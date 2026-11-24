@@ -203,15 +203,16 @@ A project's settings are split into tabs, each its own page:
 |---|---|---|
 | General | `/projects/<name>/settings` (also `/settings/general`) | Default message turn time limit, writable project directories, use of the global instruction, skills for chat and discussion, Downloads (Delibra downloads, approval, URL model check) and Document conversion (on/off, converter models status), each with its own form |
 | Prompts | `/settings/prompts` | This project's prompt overrides, the Pass prompt among them ([Editable prompts](#editable-prompts)) |
-| Coding | `/settings/coding` | Coding mode and its environment, Docker, build guidance and skills, Git ignore list, command network access |
+| Code execution | `/settings/coding` | The project switch and its Python environment, Docker, writable roots, guidance and skills for code execution, Git ignore list, command network access |
 | Agents | `/settings/agents` | Create agent, agent cards (edit, delete, permanent name) |
 | Reset | `/settings/reset` | Refresh (new phase), Clear and reset |
 
 Every save returns to the tab of its form. A refused save stays on that tab,
 keeps what you typed and pops up the reason as a browser alert ("Nothing was
-saved: …"). Leaving a tab with an edited, unsaved form asks first. The Coding
-tab has one form per part (coding mode, Docker, build guidance and skills, Git
-ignore list, network access), so saving one part never changes another.
+saved: …"). Leaving a tab with an edited, unsaved form asks first. The Code
+execution tab has one form per part (project switch, environment, Docker, writable
+roots, guidance and skills, Git ignore list, network access), so saving one part
+never changes another.
 
 Each section says when a change takes effect:
 
@@ -220,12 +221,12 @@ Each section says when a change takes effect:
 | Now | Applies from its next use. | Access lists; presets (copied only when a Use button is pressed); the Pass prompt; default turn time limit (new messages and new Auto runs) |
 | New session | New chat sessions and Auto turns use this from their next turn; ongoing chats keep their version until Compact or Clear context. | Use of the global instruction; the global instruction text; an agent's role instructions; downloads and document conversion; the prompts that go into a chat turn's system part (global instruction heading, chat skills note, notes, notes live file, download and conversion requests and their manual-approval and no-shell variants) |
 | Skills list | Changes to the list reach ongoing chats from their next turn; turning skills on or off waits for a new session (Compact or Clear context). | Chat skills |
-| Next turn | A running Auto run uses this from its next turn. | Every other prompt (global or project); writable project directories; command network access; build skills |
+| Next turn | A running Auto run uses this from its next turn. | Every other prompt (global or project); writable project directories; command network access; skills for code execution; default writable roots for code execution; an agent's code execution checkbox |
 | Next check | Used from the next check. | The URL model check prompt |
 | Next commit | A running Auto run uses this from its next build commit. | Git ignore list |
-| Next run | A running Auto run keeps what it started with; new runs use this. | Build guidance files |
+| Next run | A running Auto run keeps what it started with; new runs use this. | Guidance for code execution (Auto build runs; code-execution turns read it each turn) |
 | New agent | Allowed during Auto; a running Auto run keeps its participants. | Creating an agent (the new agent does not join a running Auto run) |
-| Locked | Locked while an Auto run is active. | Coding on/off; Docker (all actions); editing and deleting agents; Reset |
+| Locked | Locked while an Auto run is active. | The project switch and its environment; Docker (all actions); editing and deleting agents; Reset |
 
 ### When changes reach an agent
 
@@ -256,7 +257,7 @@ context. New chat sessions and Auto turns use this from their next turn.
 Save?" Cancel saves nothing and keeps what you typed. Prompt edits on the
 Prompts tabs do not ask.
 
-While an Auto run is active, the Coding, Agents and Reset tabs show which of
+While an Auto run is active, the Code execution, Agents and Reset tabs show which of
 their settings are locked ("Auto run #N is active: … locked until it ends.").
 The line checks every 5 seconds while the tab is visible and appears and clears
 without a reload; those checks are left out of the terminal's access log. A
@@ -323,7 +324,7 @@ settings may add roots for that agent. Both lists change from this machine only:
 other allowed clients see them read-only, and may still create and edit agents
 without changing their roots. A writable root is always stored relative
 to the registered project directory. The effective grant is the normalized union
-of the project and agent lists, with at most 16 roots after redundant descendants
+of the project and agent lists, with at most 64 roots after redundant descendants
 are removed.
 
 Only symlink-free directories may be saved. A directory that does not exist yet
@@ -432,10 +433,11 @@ makes the browser contact another site.
 
 Every fixed text Delibra sends to an agent is a template you can edit: the Pass
 and compaction prompts, the stateless-continuation prompts, the Auto
-preparation, discussion, compaction and build turn prompts, the Docker, skills,
+preparation, discussion, compaction and build turn prompts, the Code execution
+note, the Docker, skills,
 approval, 3-cycle, questions and notes notes, the download and conversion notes
 (with their manual-approval and no-shell wordings), the URL model check and the
-global instruction heading — 27 prompts in all.
+global instruction heading — 28 prompts in all.
 
 - **Where.** The global **Prompts** tab (`/settings/prompts`, this machine only)
   holds the defaults; a project's **Prompts** tab overrides any prompt for that
@@ -927,9 +929,9 @@ undelivered. Preparation and compaction turns do not read notes.
 ## Skills for chat and discussion
 
 Project settings hold a **Skills for chat and discussion** list, separate from
-the build skills: absolute Markdown paths, one per line, with the same limits,
+the skills for code execution: absolute Markdown paths, one per line, with the same limits,
 saved from this machine only. A **Use <name> skills** button sets it from each
-Settings preset that has skills. Coding mode does not need to be on. Chat
+Settings preset that has skills. Code execution does not need to be on. Chat
 replies and Auto discussion runs (discussion and preparation turns) read it
 from `.delibra/skills/chat/`. A chat reply rewrites that folder when a file
 changed, unless another agent of the project is running a turn at that moment.
@@ -942,87 +944,141 @@ discussion runs the other agents stand in, as in build runs. Build runs never
 read this list, and chat never reads the build list. A project whose path has
 characters Claude's read rules cannot express cannot save a chat list.
 
-## Coding mode and build runs (experimental)
+## Code execution (experimental)
 
-Delibra is research-first; coding mode and build runs are experimental.
+Delibra is research-first; code execution is experimental. It gives chosen agents a
+sandboxed shell, the project's Python environment and the project's command network,
+in chat replies and in Auto discussion turns, so they can write and run research
+scripts (crawling, data processing, charts). Prompts stay discussion prompts and
+convergence works as in any discussion. Agents without it keep the capabilities in
+"Isolation and security boundary".
 
-Each project has a **Coding** tab in its settings. Coding mode is off by default,
-and only this machine (a loopback client) can change it. While it is off, every
-agent keeps the capabilities described in "Isolation and security boundary".
+### Settings
 
-Turning it on does three things:
+- **Project switch.** Each project's **Code execution** tab has **Allow code execution
+  in this project (experimental)**, off by default; only this machine (a loopback
+  client) can change it.
+- **Python environment.** The **Environment folder** is the one place the
+  environment's path is stored, relative to the project (for example `pyenv/py312`).
+  Empty: Delibra adopts the first of `.venv`, `venv`, `envs` that has `bin/python`,
+  otherwise it creates one with **Create with** (the first available: conda
+  `conda create -y -p ./envs python=3.12`, uv `uv venv --seed --python 3.12 .venv`,
+  venv `python3 -m venv .venv`) and records the folder it used. A folder you type
+  follows the writable-roots rules (inside the project, no `..`, no symlinked folder
+  or `bin`; `bin/python` itself may be a link; `.git`, `.delibra` and request-only
+  names refused); an environment already there is adopted, otherwise one is created
+  there. Editing the folder prepares it again; clearing it detects again. Creation
+  runs on the server under this machine's network, not the agents' list. A folder
+  that exists without a working `bin/python` is reported as an error and never
+  modified; **Retry environment** removes only a partial folder Delibra created.
+  Every use reads the recorded folder: `PATH`, the write grant, the `{env}` path in
+  the agent's note, `.git/info/exclude` and the download-folder check (the download
+  and environment folders may never overlap). The base interpreter a venv links to
+  (for example a uv- or pyenv-managed Python under your home folder) is granted
+  read-only to the sandbox; `uv`, when on the server's `PATH`, follows the
+  environment's `bin` on `PATH` with its cache in the turn's temp folder and
+  `UV_PYTHON_DOWNLOADS=never`. Node.js and npm are not provisioned and may not be
+  readable inside the sandbox; only the project's Python environment is supported.
+- **Agent checkbox.** **Code execution (experimental)** on each agent form (same row
+  as its text), stored as the agent's `code_execution` flag; only this machine can
+  change it. It is in effect only while the project switch is on and the environment
+  is ready; otherwise the agent form says why. Changing it starts a fresh provider
+  session from staged history (the native resume id is cleared). Cards show
+  "code execution" next to model and effort.
+- **Default writable roots for code execution.** Global **Settings → Agents** holds a
+  list of project-relative folders and files (built-in: `tmp spike tests docs .plans
+  build dist out config app scripts tools graphify-out data outputs figures notebooks
+  analysis` and `.gitignore THIRD_PARTY_NOTICES.md Makefile pyproject.toml
+  requirements.txt requirements-dev.txt requirements.lock pytest.ini recommends.md
+  implements.md modifications.md`), with **Reset to built-in**. A project's **Writable
+  roots for code execution** box shows the list in effect: it follows the global list
+  until you **Save** its own, and **Reset to global** follows the global list again
+  (later global changes included); saving the global list unchanged keeps following
+  it. Never accepted in these lists (they need a request, planned): `.env` and
+  `.env.*`, `.envrc`, `.github`, `.vscode`, `.idea`, `.devcontainer`,
+  `.pre-commit-config.yaml`, `pip.conf`, `.npmrc`, `.pypirc`, `.claude`, `.codex`,
+  `.mcp.json`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor`; `.delibra`, `.git`,
+  `.hg`, `.svn` stay never grantable.
+- **Guidance and skills for code execution.** Two lists of Markdown files, one
+  absolute path per line (guidance at most 32 files and 256 KB; skills at most 512
+  files and 4 MB); nothing in them runs. Skills are copied read-only into
+  `.delibra/skills/build/` with an index of each skill's name, path and description,
+  and rebuilt beside the old copy when a file changes. In chat replies the guidance
+  files are copied next to the skills (`.delibra/skills/build/guidance/`) and the
+  agent is told to read them before acting (not pasted into the system prompt, which
+  may not change on native resume); in Auto turns they are read at the turn's start
+  and added to its context. Approval steps in them are taken by the other agents;
+  you are asked only when they have not agreed within 3 cycles. Presets on the
+  **Instruction** tab of Settings add a **Use <name> guidance** button.
+- **Command network access.** One exact host per line; empty means no network. The
+  default is the PyPI and Anaconda package hosts. Local-only names (`.local`, `.lan`,
+  `.internal`, `.home.arpa`, `.localdomain`), IP literals, ports and wildcards are
+  rejected; a listed host that resolves to a private address is kept with a warning.
+  The list governs **shell commands only**: Claude's web search and web fetch and
+  Codex's hosted search can reach any public host, so a prompt-injected agent could
+  send project content to an arbitrary site through a research tool.
 
-- **Environment.** Delibra adopts an existing `./envs/bin/python` without touching
-  it. Otherwise it runs `conda create -y -p ./envs python=3.12`, or
-  `python3 -m venv ./envs` when conda is absent. Creation runs on the server under
-  this machine's network, not the agents' allowlist. A `./envs` that exists without
-  `bin/python`, or whose `python --version` fails or prints no version, is
-  reported as an error and never modified. **Retry environment**
-  removes only a partial `./envs` that Delibra itself created. Creating or
-  continuing a build run runs `envs/bin/python --version` again; if it fails,
-  the run is refused and the environment is marked as an error, and Retry then
-  re-adopts a fixed `./envs`. A venv Delibra created whose base Python was
-  removed has a dangling `bin/python`, so Retry removes and recreates it;
-  reinstall its packages afterwards.
-- **Build-agent command network access.** This is one exact host per line, and an
-  empty list means no network. The default is the PyPI and Anaconda package
-  hosts. Local-only names (`.local`, `.lan`, `.internal`, `.home.arpa`,
-  `.localdomain`), IP literals, ports and wildcards are rejected. On save, Delibra
-  warns about any listed host that resolves to a private address, but keeps it.
-  This list governs **shell commands only**: Claude's web search and web fetch and
-  Codex's hosted search stay available for research and can reach any public
-  host. A prompt-injected agent could therefore send project content to an
-  arbitrary site through a research tool.
-- **Build guidance files and skills.** Two optional lists of Markdown files,
-  one absolute path per line; nothing in them is executed and no plugins,
-  skills or hooks load in build turns. **Build guidance files** (at most 32
-  files and 256 KB) are pasted into every build turn, so they cost tokens on
-  every turn. **Skills agents can read** (at most 512 files and 4 MB) are
-  copied read-only into `.delibra/skills/build/` (never committed; rewritten
-  at the start of every Auto turn when a listed file changed; runs made
-  before 2026-11-02 keep their own copy) with an index of each skill's name,
-  path and description; agents
-  read a skill when they need it, and a skill's `references/` files sit beside
-  its `SKILL.md`. For a skill suite with a router skill, paste the router (for
-  code-craft, `using-code-craft/SKILL.md`) and list the rest as skills. Guidance
-  files are snapshotted when a run starts. Skills may change during a run: the
-  folder is rebuilt beside the old one and swapped in at the next turn's start,
-  so a running turn keeps its files; if the rebuild fails (a file removed, or
-  the index too large) the old folder stays and that turn shows
-  `Skills were not refreshed: <reason>`. Approval steps in them (for example
-  "wait for the user to approve the design") are taken by the other agents;
-  you are asked, as a blocking question, only if they have not agreed within
-  3 cycles. Leave out finishing-work and using-git-worktrees: they merge,
-  push or work outside the project, and Delibra makes the build commits.
-  Presets made on the **Instruction** tab of **Settings** (header link, this machine only) add a **Use
-  <name> guidance** button that sets both lists. A preset holds fixed lists:
-  **Choose pasted files…** and **Choose skills…** browse this machine's
-  folders, where you tick files or folders and add them; a folder adds the
-  `.md` files it holds at that moment (with **Include sub-directories**,
-  those of its sub-folders too), skipping symlinks and names starting with
-  `.`. The button copies the lists after checking each file still exists; it
-  never looks in a folder again, so pick again after a skill gains files. A
-  path that passes through a symlink anywhere is refused (on macOS that means
-  `/private/tmp/...`, not `/tmp/...`).
+### Effective write scope
 
-With coding on and the environment ready, the Auto dialog offers **Build**:
-agents take turns implementing the topic as a task. A build turn:
+A code-execution turn may write its workspace (`.delibra/sessions/<name>/workspace/`,
+its working directory, as for every agent), the agent's and the project's writable
+roots, the environment folder, and the default roots for code execution **that exist
+at turn start** (missing ones are neither created nor granted), plus a private temp
+folder outside the project. Every root is checked again each turn (no symlinks,
+inside the project, expressible in a permission rule). Folders and single files both
+work: the sandbox spike of 2026-11-24 showed both CLIs enforce a single-file grant
+and refuse its siblings. The project is readable; `.git`, other agents' workspaces
+and everything else in the project stay read-only. The turn is told every path
+absolutely in its **Code execution note** (an editable prompt).
 
-- runs from the project root and may write anything in the project except
-  `.delibra/` and `.git/`, plus a private temp directory outside the project;
-- reads the project but nothing else under your home directory;
-- has `envs/bin` first on `PATH`, `GIT_CONFIG_GLOBAL=/dev/null`, and
-  `PIP_USE_DEPRECATED=legacy-certs`. Inside the sandbox, `~/.gitconfig` is
-  unreadable and the macOS trust store is blocked;
-- for Claude, gets sandboxed Bash, which refuses loopback, link-local and this
-  machine's own addresses;
-- for Codex, uses a permission profile behind its domain proxy, which refuses
-  loopback and private destinations. Its browser and computer-use features are
-  disabled in build turns.
+### Turns
 
-Build runs skip preparation and end the same way discussion runs do: an agent
-writes `Converged` once the whole task is complete and verified, or the run reaches
-the cycle limit.
+- **Claude**: `Bash` is added to its tools, with `--settings` carrying the sandbox
+  (`failIfUnavailable`, no unsandboxed commands, `denyRead ~/` with the project, the
+  temp folder and the developer tools readable, `allowWrite` = the roots above,
+  `network.allowedDomains` = the project's list with `strictAllowlist`), and edit
+  rules for each folder and file root. Sandboxed Bash refuses loopback, link-local
+  and this machine's own addresses.
+- **Codex**: a permission profile anchored on the workspace (`:root` denied, the
+  project read, each root `write`) behind Codex's domain proxy, which refuses
+  loopback and private destinations; its browser and computer-use features are off.
+- **Environment**: the environment's `bin` first on `PATH`, `VIRTUAL_ENV` (or
+  `CONDA_PREFIX`), `GIT_CONFIG_GLOBAL=/dev/null` and `PIP_USE_DEPRECATED=legacy-certs`
+  (inside the sandbox `~/.gitconfig` is unreadable and the macOS trust store is
+  blocked).
+- **Chat replies** resume natively with this argv (the spike verified `--resume` and
+  `codex exec resume` with the sandbox); the reply's system part gains the Code
+  execution note and the code-execution skills note instead of the chat one.
+- **Auto discussion runs** give these capabilities only to participants whose code
+  execution is in effect, each turn; the others are plain discussion turns.
+  Preparation and compaction turns never get code execution. The Auto dialog marks
+  code-execution agents. With project Docker on and at least one code-execution
+  participant, the run leases Docker (below) and offers it only to those turns.
+- **Verified CLIs.** Every code-execution turn requires a CLI version whose sandbox
+  was verified (`app/coding.py:BUILD_VERIFIED_VERSIONS`; evidence in
+  `spike/FINDINGS.md`): Claude Code `2.1.322` and codex-cli `0.169.0`, or a newer
+  release of the same major. Otherwise the chat reply is refused, or the Auto run
+  ends, with "<agent>: code execution is not in effect (<cli> CLI <version> is not
+  verified for code execution)." After an upgrade run
+  `envs/bin/python scripts/validate_clis.py --tier 1` (no model calls) and, with your
+  agreement to spend a few tiny turns, `--tier 2`; record a new version only when
+  both pass, and re-run the full spikes (`spike/spike_code_execution.py`,
+  `spike/spike_build_sandbox.py`, the Docker spikes) on a major version change.
+
+### Who may start what
+
+Code-execution agents run commands as you. Only this machine (loopback) may send a
+chat message, a Pass, a Retry or a note to a code-execution agent, or start,
+continue, add cycles to or note an Auto run in which any participant has code
+execution: "Only this machine can run agents with code execution."
+
+### Build runs (being removed)
+
+The Build run type is being replaced by code execution: the Auto dialog no longer
+offers it and starting one is refused ("Build runs were removed; give agents code
+execution instead."). Build runs created before can still be continued from this
+machine until they are removed. They run from the project root and write the project
+except `.delibra/` and `.git/`.
 
 **Commits.** When the project root is a clean Git worktree root, Delibra commits
 after each completed build turn that changed files. The commit is subject
@@ -1049,21 +1105,6 @@ partial output and the list of files it changed. If no agent is left, the run
 stops in a resumable state, and **Continue Auto** makes every agent available
 again. Discussion runs keep their existing pause-on-quota behaviour.
 
-**Verified versions.** Build runs accept the CLI versions whose sandbox was
-verified (`app/coding.py:BUILD_VERIFIED_VERSIONS`; evidence in
-`spike/FINDINGS.md`), Claude Code `2.1.322` and codex-cli `0.169.0`, or any
-newer release of the same major (Claude Code `2.x`, codex-cli `0.x`). A new
-major, a downgrade, or a pre-release is refused. A run on a newer, unverified
-CLI says so in its status box: the spikes never ran against it, and a CLI
-update can change what a sandbox setting means. After an upgrade, run
-`envs/bin/python scripts/validate_clis.py --tier 1` (no model calls: every flag,
-value and Codex config key Delibra sends, plus the Codex build-sandbox probes
-under `codex sandbox`) and, with your agreement to spend a few tiny turns,
-`--tier 2` (a Claude and Codex sandbox-probe turn, event and usage parsing, and
-native resume). Record the new version only when both pass; re-run the full
-spikes (`spike/spike_build_sandbox.py`, the Docker spikes) on a major version
-change.
-
 Known limits:
 
 - Tools that verify TLS through the macOS trust store rather than a CA file may
@@ -1077,12 +1118,12 @@ Known limits:
   arrives during a commit waits for its 60-second budget plus up to three
   seconds of subprocess cleanup. A slower commit is abandoned and turns
   commits off for the run.
-- Each project's Coding settings hold a **Git ignore list for build commits**,
+- Each project's Code execution settings hold a **Git ignore list for build commits**,
   Delibra's default (`app/build_git_exclude.txt`: common build, cache, editor
-  and OS files) until edited. Saving with coding on in a Git repository writes
-  `/.delibra/`, `/envs/` and that list to `.git/info/exclude` (local to the
+  and OS files) until edited. Saving with code execution on in a Git repository writes
+  `/.delibra/`, the environment folder and that list to `.git/info/exclude` (local to the
   clone, never committed). The list lives between `# >>> Delibra coding mode`
-  and `# <<< Delibra coding mode` markers and is rewritten when coding mode, the
+  and `# <<< Delibra coding mode` markers and is rewritten when the project switch, the
   Git ignore list or downloads are saved with coding on (a list saved during a
   run applies from its next build commit);
   lines outside the markers are left alone. For a project below the repository
@@ -1091,10 +1132,11 @@ Known limits:
   includes, in the default list, directories such as `lib/`, `build/`, `dist`,
   `out` and `tmp/` at any depth. Delibra never edits `.gitignore`.
 
-### Docker in build runs
+### Docker for code execution
 
-Settings → Coding → **Docker for build runs** lets build agents run
-`docker` and `docker compose`. Delibra prefers a per-project
+Settings → Code execution → **Docker** lets agents with code execution run
+`docker` and `docker compose` in Auto runs (and existing build runs); chat
+replies get no Docker yet. Delibra prefers a per-project
 [Lima](https://lima-vm.io) VM (stable Lima ≥ 2.2.1, `vmType: vz`) and
 needs the host Docker CLI with the compose plugin (Docker Desktop, or
 `brew install lima docker docker-compose docker-buildx`).
@@ -1106,7 +1148,7 @@ needs the host Docker CLI with the compose plugin (Docker Desktop, or
   checks by digest; once Ubuntu removes that one, it uses the current
   release image, checked only by HTTPS. Docker comes from Docker's signed
   apt repository; any stable release from 29.9.2 up is accepted.
-- It runs only while a build run is active and stops when the run ends,
+- It runs only while such an Auto run is active and stops when the run ends,
   stops or pauses. Delibra removes every container when a run starts and
   ends; images, volumes and build cache persist until **Delete Docker VM**.
   The VM's disk is untrusted across runs: code an agent leaves inside the
@@ -1142,7 +1184,7 @@ hosts are rarely known in advance. With project settings → General →
 file instead: Delibra checks the URL, waits for your approval (by default),
 and downloads it from outside the sandbox into the project. The sandbox
 network stays closed. This works in Auto build turns, Auto discussion turns
-and chat replies alike, and does not need coding mode.
+and chat replies alike, and does not need code execution.
 
 | Setting | Values | Default |
 |---|---|---|
@@ -1379,12 +1421,12 @@ Delibra provides write isolation, not read confidentiality:
 - Agent cwd is the session `workspace/`, with private temp at `workspace/.tmp/`.
   Write access starts there and may include the explicitly granted writable
   project directories described above.
-  Build turns (see "Coding mode and build runs (experimental)") are the
-  exception: they run from the project root, write the project except
-  `.delibra/` and `.git/`, and get a sandboxed shell with allowlisted command
-  network. With Docker on, their containers run in a VM with the risks listed
-  under "Docker in build runs": on Lima 2.2.x and on local Docker, a container
-  can reach Delibra's port.
+  Agents with code execution (see "Code execution (experimental)") also get a
+  sandboxed shell with allowlisted command network and write the code-execution
+  roots and the environment folder; old build runs write the whole project except
+  `.delibra/` and `.git/`. With Docker on, their containers run in a VM with the
+  risks listed under "Docker for code execution": on Lima 2.2.x and on local
+  Docker, a container can reach Delibra's port.
 - Claude receives only Read/Write/Edit/Glob/Grep and native web tools under the
   verified safe command. Codex runs in `workspace-write`, with shell network disabled
   and native web search enabled.
