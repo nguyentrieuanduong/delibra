@@ -7,12 +7,20 @@ reads only signatures and sips's text output; it never decodes image data itself
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
+import sys
+import tempfile
 from typing import Literal
 
-from app.storage import atomic_write_bytes
+from app import doc_convert
+from app.storage import atomic_write_bytes, open_project_file
 
 ImageKind = Literal["native", "svg", "converted"]
 NATIVE_SUFFIXES = {
@@ -182,3 +190,226 @@ class ImageCache:
                 break
             (self.root / name).unlink(missing_ok=True)
             total -= size
+
+
+Variant = Literal["preview", "full"]
+PREVIEW_EDGE = 4096
+PREVIEW_TRIGGER_BYTES = 10_000_000
+SVG_MAX_BYTES = 10_000_000
+MAX_PIXELS = 200_000_000
+CONVERT_SECONDS = 60
+PREVIEW_QUALITY = 88
+FULL_QUALITY = 92
+CONVERTER_VERSION = "sips-1"
+CONVERTED_MAX_BYTES = 256 * 1024**2
+INFO_MAX_BYTES = 64 * 1024
+SNIFF_BYTES = 4096
+_LOCKS = 64
+
+
+class ImageRefused(Exception):
+    """The image cannot be shown; str(exc) is the sentence the user sees."""
+
+
+@dataclass(frozen=True)
+class ImageInfo:
+    label: str
+    width: int | None
+    height: int | None
+    has_alpha: bool
+    size: int
+    converted: bool
+
+    def caption(self) -> str:
+        parts = [] if self.converted else [self.label]
+        if self.width and self.height:
+            parts.append(f"{self.width} × {self.height}")
+        parts.append(human_size(self.size))
+        if self.converted:
+            parts.append(f"Converted from {self.label}")
+        return " · ".join(parts)
+
+
+@dataclass
+class ServedImage:
+    size: int
+    media_type: str
+    etag: str
+    descriptor: int | None = None
+    body: bytes | None = None
+
+    def close(self) -> None:
+        if self.descriptor is not None:
+            os.close(self.descriptor)
+            self.descriptor = None
+
+
+@dataclass(frozen=True)
+class _Source:
+    descriptor: int
+    kind: ImageKind
+    fmt: str
+    suffix: str
+    size: int
+    key: str
+
+
+def _copy_descriptor(descriptor: int, destination: Path, size: int) -> None:
+    with destination.open("xb") as target:
+        offset = 0
+        while offset < size:
+            chunk = os.pread(descriptor, min(1024 * 1024, size - offset), offset)
+            if not chunk:
+                break
+            target.write(chunk)
+            offset += len(chunk)
+
+
+class ImageService:
+    def __init__(
+        self, *, cache_root: Path, scratch_root: Path, max_bytes: int, cache_bytes: int,
+        sandbox: str = doc_convert.SANDBOX_EXEC, python: str = sys.executable,
+        private_root: Path | None = None,
+    ) -> None:
+        self.cache = ImageCache(cache_root, cache_bytes)
+        self.scratch_root = scratch_root
+        self.max_bytes = max_bytes
+        self.sandbox = sandbox
+        self.python = python
+        self.private_root = private_root or Path.home()
+        self._slots = asyncio.Semaphore(2)
+        self._locks = [asyncio.Lock() for _ in range(_LOCKS)]
+
+    def _can_convert(self) -> bool:
+        return Path(self.sandbox).is_file()
+
+    def _lock(self, name: str) -> asyncio.Lock:
+        return self._locks[int(sha256(name.encode()).hexdigest()[:4], 16) % _LOCKS]
+
+    def _open(self, project_id: str, root: Path, path: str) -> _Source:
+        kind = image_kind(path)
+        if kind is None:
+            raise ImageRefused("This file type cannot be displayed.")
+        descriptor = open_project_file(root, path)
+        try:
+            info = os.fstat(descriptor)
+            limit = SVG_MAX_BYTES if kind == "svg" else self.max_bytes
+            if info.st_size > limit:
+                raise ImageRefused(f"This image is larger than {human_size(limit)}.")
+            head = os.pread(descriptor, SNIFF_BYTES, 0)
+            suffix = PurePosixPath(path).suffix.casefold()
+            if kind == "native":
+                fmt = NATIVE_SUFFIXES[suffix]
+                if sniff(head) != fmt:
+                    raise ImageRefused(f"This file is not a valid {LABELS[fmt]} image.")
+            elif kind == "svg":
+                fmt = "svg"
+                if not looks_like_svg(head):
+                    raise ImageRefused("This file is not a valid SVG image.")
+            else:
+                fmt = suffix.lstrip(".")
+            key = sha256("\0".join((
+                project_id, path, str(info.st_dev), str(info.st_ino), str(info.st_size),
+                str(info.st_mtime_ns), CONVERTER_VERSION,
+            )).encode()).hexdigest()
+            return _Source(descriptor, kind, fmt, suffix, info.st_size, key)
+        except BaseException:
+            os.close(descriptor)
+            raise
+
+    async def _sips(self, source: _Source, kind: str, args: tuple[str, ...], output_name: str, max_bytes: int) -> bytes:
+        async with self._slots:
+            self.scratch_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            work = Path(tempfile.mkdtemp(prefix="image-", dir=self.scratch_root)).resolve()
+            try:
+                staged = work / f"source{source.suffix}"  # sips may use the suffix as a hint
+                await asyncio.to_thread(_copy_descriptor, source.descriptor, staged, source.size)
+                body, reason = await doc_convert.run_sips(
+                    staged, kind, args=args, sandbox=self.sandbox, python=self.python,
+                    scratch_root=work / "scratch", private_root=self.private_root,
+                    output_name=output_name, max_bytes=max_bytes + 1, limit=CONVERT_SECONDS,
+                )
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+        if body is None:
+            raise ImageRefused(f"This image cannot be displayed ({reason}).")
+        if len(body) > max_bytes:
+            raise ImageRefused("This image cannot be displayed (the converted image is too large).")
+        return body
+
+    async def _info(self, source: _Source) -> ImageInfo:
+        label = LABELS.get(source.fmt, source.fmt.upper())
+        converted = source.kind == "converted"
+        if source.kind == "svg" or not self._can_convert():
+            if converted:
+                raise ImageRefused(f"Converting {label} needs macOS.")
+            return ImageInfo(label, None, None, False, source.size, False)
+        name = f"{source.key}.json"
+        async with self._lock(name):
+            cached = self.cache.read(name, INFO_MAX_BYTES)
+            if cached is not None:
+                try:
+                    info = ImageInfo(**json.loads(cached))
+                except (ValueError, TypeError):
+                    info = None
+            else:
+                info = None
+            if info is None:
+                text = await self._sips(source, "sips-info", (), "info.txt", INFO_MAX_BYTES)
+                parsed = parse_sips_info(text.decode("utf-8", errors="replace"))
+                if parsed is None:
+                    raise ImageRefused("This image cannot be displayed (macOS cannot read it).")
+                width, height, alpha, _fmt = parsed
+                info = ImageInfo(label, width, height, alpha, source.size, converted)
+                self.cache.put(name, json.dumps(asdict(info)).encode())
+        if (info.width or 0) * (info.height or 0) > MAX_PIXELS:
+            raise ImageRefused(f"This image has more than {MAX_PIXELS // 1_000_000} megapixels.")
+        return info
+
+    def _needs_preview(self, info: ImageInfo) -> bool:
+        edge = max(info.width or 0, info.height or 0)
+        return self._can_convert() and (info.size > PREVIEW_TRIGGER_BYTES or edge > PREVIEW_EDGE)
+
+    async def info(self, project_id: str, root: Path, path: str) -> ImageInfo:
+        source = self._open(project_id, root, path)
+        try:
+            return await self._info(source)
+        finally:
+            os.close(source.descriptor)
+
+    async def serve(self, project_id: str, root: Path, path: str, variant: Variant) -> ServedImage:
+        source = self._open(project_id, root, path)
+        handed_over = False
+        try:
+            info = await self._info(source)
+            original = source.kind == "svg" or (
+                source.kind == "native" and (variant == "full" or not self._needs_preview(info))
+            )
+            if original:
+                handed_over = True
+                return ServedImage(source.size, MEDIA_TYPES[source.fmt], f'"{source.key}-original"',
+                                   descriptor=source.descriptor)
+            return await self._converted(source, info, variant)
+        finally:
+            if not handed_over:
+                os.close(source.descriptor)
+
+    async def _converted(self, source: _Source, info: ImageInfo, variant: Variant) -> ServedImage:
+        ext, fmt = ("png", "png") if info.has_alpha else ("jpg", "jpeg")
+        name = f"{sha256(f'{source.key}:{variant}'.encode()).hexdigest()}.{ext}"
+        media = MEDIA_TYPES[fmt]
+        async with self._lock(name):
+            descriptor = self.cache.open(name)
+            if descriptor is None:
+                args: tuple[str, ...] = ("-s", "format", fmt)
+                if fmt == "jpeg":
+                    quality = PREVIEW_QUALITY if variant == "preview" else FULL_QUALITY
+                    args += ("-s", "formatOptions", str(quality))
+                if variant == "preview" and max(info.width or 0, info.height or 0) > PREVIEW_EDGE:
+                    args = ("-Z", str(PREVIEW_EDGE), *args)  # sips -Z also upscales: only shrink
+                body = await self._sips(source, "sips", args, f"out.{ext}", CONVERTED_MAX_BYTES)
+                if self.cache.put(name, body):
+                    descriptor = self.cache.open(name)
+                if descriptor is None:  # bigger than the whole cache, or evicted at once
+                    return ServedImage(len(body), media, f'"{name}"', body=body)
+        return ServedImage(os.fstat(descriptor).st_size, media, f'"{name}"', descriptor=descriptor)

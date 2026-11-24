@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
+import subprocess
 
 import pytest
 
@@ -10,6 +12,7 @@ from app.storage import ProjectFileSecurityError, open_project_file
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 24
 AVIF_MIF1 = (24).to_bytes(4, "big") + b"ftypmif1" + b"\0\0\0\0" + b"mif1avif"
+MAC = pytest.mark.skipif(not Path("/usr/bin/sandbox-exec").exists(), reason="macOS sandbox-exec")
 
 
 @pytest.mark.parametrize(("name", "kind"), [
@@ -129,3 +132,144 @@ def test_cache_files_are_private(tmp_path: Path) -> None:
     assert (tmp_path / "c").stat().st_mode & 0o777 == 0o700
     assert (tmp_path / "c" / _name(5, "json")).stat().st_mode & 0o777 == 0o600
     assert cache.read(_name(5, "json"), 10) == b"{}"
+
+
+def _service(tmp_path: Path, **kw) -> image_view.ImageService:
+    return image_view.ImageService(
+        cache_root=tmp_path / "cache", scratch_root=tmp_path / "scratch",
+        max_bytes=kw.pop("max_bytes", 150_000_000), cache_bytes=kw.pop("cache_bytes", 10**9), **kw,
+    )
+
+
+def _image(path: Path, size=(64, 32), mode="RGB", fmt=None) -> Path:
+    from PIL import Image
+    Image.new(mode, size, (10, 20, 30, 128) if mode == "RGBA" else (10, 20, 30)).save(path, format=fmt)
+    return path
+
+
+def _body(served: image_view.ServedImage) -> bytes:
+    try:
+        if served.body is not None:
+            return served.body
+        return os.pread(served.descriptor, served.size, 0)
+    finally:
+        served.close()
+
+
+@pytest.mark.asyncio
+async def test_refusals(tmp_path: Path) -> None:
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "fake.png").write_bytes(b"\xff\xd8\xff" + b"0" * 10)
+    (root / "big.png").write_bytes(PNG + b"0" * 200)
+    (root / "notes.txt").write_text("x")
+    service = _service(tmp_path, max_bytes=100)
+    for path, sentence in (
+        ("fake.png", "This file is not a valid PNG image."),
+        ("big.png", "This image is larger than 100 B."),
+        ("notes.txt", "This file type cannot be displayed."),
+    ):
+        with pytest.raises(image_view.ImageRefused, match=re.escape(sentence)):
+            await service.info("p" * 32, root, path)
+
+
+@pytest.mark.asyncio
+async def test_without_sandbox_native_is_served_as_is_and_converted_is_refused(tmp_path: Path) -> None:
+    root = tmp_path / "p"
+    root.mkdir()
+    _image(root / "a.png")
+    _image(root / "b.tiff", fmt="TIFF")
+    service = _service(tmp_path, sandbox=str(tmp_path / "none"))
+    info = await service.info("p" * 32, root, "a.png")
+    assert (info.label, info.width, info.converted) == ("PNG", None, False)
+    assert _body(await service.serve("p" * 32, root, "a.png", "preview")).startswith(b"\x89PNG")
+    with pytest.raises(image_view.ImageRefused, match="Converting TIFF needs macOS."):
+        await service.info("p" * 32, root, "b.tiff")
+
+
+@MAC
+@pytest.mark.asyncio
+async def test_a_small_native_image_is_served_as_is_with_its_size(tmp_path: Path) -> None:
+    root = tmp_path / "p"
+    root.mkdir()
+    original = _image(root / "a.png", (64, 32)).read_bytes()
+    service = _service(tmp_path)
+    info = await service.info("p" * 32, root, "a.png")
+    assert info.caption() == "PNG · 64 × 32 · " + image_view.human_size(len(original))
+    assert _body(await service.serve("p" * 32, root, "a.png", "preview")) == original
+
+
+@MAC
+@pytest.mark.asyncio
+async def test_a_wide_native_image_gets_a_4096_preview_and_full_is_the_original(tmp_path: Path) -> None:
+    root = tmp_path / "p"
+    root.mkdir()
+    original = _image(root / "wide.png", (5000, 20)).read_bytes()
+    service = _service(tmp_path)
+    preview = _body(await service.serve("p" * 32, root, "wide.png", "preview"))
+    assert preview.startswith(b"\xff\xd8\xff")
+    (tmp_path / "check.jpg").write_bytes(preview)
+    assert "pixelWidth: 4096" in subprocess.run(
+        ["/usr/bin/sips", "-g", "pixelWidth", str(tmp_path / "check.jpg")], capture_output=True, text=True
+    ).stdout
+    assert _body(await service.serve("p" * 32, root, "wide.png", "full")) == original
+
+
+@MAC
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "fmt", "label"), [
+    ("a.heic", "heic", "HEIC"), ("a.tiff", "tiff", "TIFF"), ("a.psd", "psd", "PSD"), ("a.jp2", "jp2", "JP2"),
+])
+async def test_converted_formats_show_a_preview(tmp_path: Path, name, fmt, label) -> None:
+    root = tmp_path / "p"
+    root.mkdir()
+    source = _image(tmp_path / "src.png", (300, 200))
+    subprocess.run(["/usr/bin/sips", "-s", "format", fmt, str(source), "--out", str(root / name)],
+                   check=True, capture_output=True)
+    service = _service(tmp_path)
+    info = await service.info("p" * 32, root, name)
+    assert info.converted and info.caption().endswith(f"Converted from {label}")
+    assert (info.width, info.height) == (300, 200)
+    assert _body(await service.serve("p" * 32, root, name, "preview"))[:3] == b"\xff\xd8\xff"
+    assert _body(await service.serve("p" * 32, root, name, "full"))[:3] == b"\xff\xd8\xff"
+
+
+@MAC
+@pytest.mark.asyncio
+async def test_alpha_converts_to_png_and_cache_is_reused(tmp_path: Path) -> None:
+    root = tmp_path / "p"
+    root.mkdir()
+    source = _image(tmp_path / "src.png", (40, 40), mode="RGBA")
+    subprocess.run(["/usr/bin/sips", "-s", "format", "tiff", str(source), "--out", str(root / "a.tiff")],
+                   check=True, capture_output=True)
+    service = _service(tmp_path)
+    assert _body(await service.serve("p" * 32, root, "a.tiff", "preview")).startswith(b"\x89PNG")
+    cached = sorted(p.name.rsplit(".", 1)[1] for p in (tmp_path / "cache").iterdir())
+    assert cached == ["json", "png"]
+    service.sandbox = str(tmp_path / "none")  # a cache hit must not need sips again
+    service._can_convert = lambda: True
+    assert _body(await service.serve("p" * 32, root, "a.tiff", "preview")).startswith(b"\x89PNG")
+
+
+@MAC
+@pytest.mark.asyncio
+async def test_more_than_the_pixel_limit_is_refused(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "p"
+    root.mkdir()
+    _image(root / "a.png", (100, 100))
+    monkeypatch.setattr(image_view, "MAX_PIXELS", 9_999)
+    with pytest.raises(image_view.ImageRefused, match="more than 0 megapixels"):
+        await _service(tmp_path).info("p" * 32, root, "a.png")
+
+
+@pytest.mark.asyncio
+async def test_an_svg_must_have_an_svg_root_and_is_served_as_is(tmp_path: Path) -> None:
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "ok.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"><script>x</script></svg>')
+    (root / "bad.svg").write_text("<html></html>")
+    service = _service(tmp_path)
+    served = await service.serve("p" * 32, root, "ok.svg", "preview")
+    assert served.media_type == "image/svg+xml" and b"<script>" in _body(served)
+    with pytest.raises(image_view.ImageRefused, match="not a valid SVG image"):
+        await service.info("p" * 32, root, "bad.svg")
