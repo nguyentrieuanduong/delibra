@@ -683,7 +683,9 @@ def test_downloads_round_trip() -> None:
     assert CodingPolicy.from_manifest({"coding": policy.to_dict()}) == policy
 
 
-@pytest.mark.parametrize("value", ["", "/abs", "../x", ".delibra/x", ".git", "envs/raw", "a,b"])
+@pytest.mark.parametrize(
+    "value", ["", "/abs", "../x", ".delibra/x", ".git", "envs/raw", ".venv/raw", "VENV", "a,b"]
+)
 def test_download_folder_rejects_unsafe_values(value: str) -> None:
     with pytest.raises(CodingPolicyError, match="Download folder"):
         normalize_download_folder(value)

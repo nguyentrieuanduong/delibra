@@ -1334,22 +1334,30 @@ class RunManager:
         if docker is not None:
             write_cli_config(temp_dir / "docker", docker.plugin_dirs)
         tools = await self.developer_tools()
+        env_dir = store.project_path / policy.env.dir
+        uv_dir = Path(policy.env.uv_dir) if policy.env.uv_dir is not None else None
         return CodingContext(
             project_root=store.project_path,
             temp_dir=temp_dir,
-            env_dir=store.project_path / "envs",
+            env_dir=env_dir,
             # An adopted env may be conda; conda-meta/ is what marks one.
             env_tool=(
                 "conda"
-                if (store.project_path / "envs" / "conda-meta").is_dir()
+                if (env_dir / "conda-meta").is_dir()
                 else policy.env.tool or "existing"
             ),
             network_allowlist=tuple(policy.network_allowlist),
-            # Amendment A2: /usr/bin/git shims into the developer tools.
-            read_roots=(tools,) if tools is not None else (),
+            # Amendment A2: /usr/bin/git shims into the developer tools. The
+            # base interpreter and uv are read-only (Task 2b).
+            read_roots=(
+                *((tools,) if tools is not None else ()),
+                *(Path(path) for path in policy.env.base_reads),
+                *((uv_dir,) if uv_dir is not None else ()),
+            ),
             docker=docker,
             downloads=downloads,
             convert=convert,
+            uv_dir=uv_dir,
         )
 
     def _discard_tree(self, path: Path) -> None:
@@ -1390,7 +1398,8 @@ class RunManager:
             environment["CODEX_HOME"] = str(self.settings.codex_home)
         if coding is not None:
             env_bin = coding.env_dir / "bin"
-            environment["PATH"] = f"{env_bin}{os.pathsep}{environment.get('PATH', '')}"
+            uv = f"{coding.uv_dir}{os.pathsep}" if coding.uv_dir is not None else ""
+            environment["PATH"] = f"{env_bin}{os.pathsep}{uv}{environment.get('PATH', '')}"
             if coding.docker is not None and coding.docker.bin_dir is not None:
                 # Last, so it shadows nothing; Codex finds docker here (S4).
                 environment["PATH"] += f"{os.pathsep}{coding.docker.bin_dir}"

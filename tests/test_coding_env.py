@@ -275,3 +275,156 @@ async def test_probe_env_python_times_out(
     write_python(project / "envs" / "bin" / "python", "exec sleep 5\n")
 
     assert await probe_env_python(project, environ=environ(tmp_path / "bin")) is None
+
+
+# --- Python environment location and tool (P1a Task 2b) ---------------------
+
+
+def fake_python_body(version: str, base: Path | None = None) -> str:
+    """`--version` answers; the base-prefix probe prints `base` (or nothing useful)."""
+
+    probe = f'echo "{base}"\necho "{base}/bin/python3.12"\n' if base is not None else "echo Python\n"
+    return f'if [ "$1" = "--version" ]; then echo Python {version}; exit 0; fi\n{probe}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", [".venv", "venv", "envs"])
+async def test_adopts_the_first_existing_environment(tmp_path: Path, project: Path, name: str) -> None:
+    write_python(project / name / "bin" / "python", fake_python_body("3.12.2"))
+
+    state = await prepare_env(project, environ=environ(tmp_path / "bin"))
+
+    assert (state.status, state.dir, state.tool) == ("ready", name, "existing")
+
+
+@pytest.mark.asyncio
+async def test_dot_venv_wins_over_envs(tmp_path: Path, project: Path) -> None:
+    write_python(project / "envs" / "bin" / "python", fake_python_body("3.11.0"))
+    write_python(project / ".venv" / "bin" / "python", fake_python_body("3.12.2"))
+
+    state = await prepare_env(project, environ=environ(tmp_path / "bin"))
+
+    assert (state.dir, state.python) == (".venv", "3.12.2")
+
+
+@pytest.mark.asyncio
+async def test_creates_with_uv_when_chosen(tmp_path: Path, project: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    record = tmp_path / "uv-argv"
+    # uv venv --seed --python 3.12 <dir>  ->  $5 is the target
+    stub(bin_dir, "uv", f'echo "$@" > "{record}"\n' + make_env("$5", "3.12.7"))
+    stub(bin_dir, "conda", f'touch "{tmp_path}/conda-ran"\nexit 1\n')
+
+    state = await prepare_env(project, environ=environ(bin_dir), tool="uv")
+
+    assert record.read_text().split() == ["venv", "--seed", "--python", "3.12", str(project / ".venv")]
+    assert (state.status, state.dir, state.tool, state.python) == ("ready", ".venv", "uv", "3.12.7")
+    assert state.uv_dir == str(bin_dir.resolve())
+    assert not (tmp_path / "conda-ran").exists()
+
+
+@pytest.mark.asyncio
+async def test_auto_prefers_uv_then_conda_then_venv(tmp_path: Path, project: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    stub(bin_dir, "uv", make_env("$5", "3.12.7"))
+    stub(bin_dir, "conda", make_env("$4", "3.12.9"))
+
+    state = await prepare_env(project, environ=environ(bin_dir))
+
+    assert (state.tool, state.dir) == ("uv", ".venv")
+
+
+@pytest.mark.asyncio
+async def test_venv_creates_dot_venv_and_conda_creates_envs(tmp_path: Path, project: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    stub(bin_dir, "python3", make_env("$3", "3.12.4"))
+    assert (await prepare_env(project, environ=environ(bin_dir), tool="venv")).dir == ".venv"
+    other = tmp_path / "other"
+    other.mkdir()
+    stub(bin_dir, "conda", make_env("$4", "3.12.9"))
+    assert (await prepare_env(other, environ=environ(bin_dir), tool="conda")).dir == "envs"
+
+
+@pytest.mark.asyncio
+async def test_a_chosen_tool_that_is_missing_is_an_error(tmp_path: Path, project: Path) -> None:
+    (tmp_path / "bin").mkdir()
+
+    state = await prepare_env(project, environ=environ(tmp_path / "bin"), tool="uv")
+
+    assert state.status == "error"
+    assert "uv was not found" in (state.error or "")
+    assert not (project / ".venv").exists()
+
+
+@pytest.mark.asyncio
+async def test_records_base_interpreter_reads_outside_the_project(tmp_path: Path, project: Path) -> None:
+    base = tmp_path / "pythons" / "cpython-3.12"
+    base.mkdir(parents=True)
+    write_python(project / ".venv" / "bin" / "python", fake_python_body("3.12.2", base))
+
+    state = await prepare_env(project, environ=environ(tmp_path / "bin"))
+
+    assert state.base_reads == [str(base)]
+
+
+@pytest.mark.asyncio
+async def test_base_reads_inside_the_project_or_too_broad_are_dropped(tmp_path: Path, project: Path) -> None:
+    inside = project / "toolchain"
+    inside.mkdir()
+    write_python(project / ".venv" / "bin" / "python", fake_python_body("3.12.2", inside))
+    assert (await prepare_env(project, environ=environ(tmp_path / "bin"))).base_reads == []
+
+    write_python(project / ".venv" / "bin" / "python", fake_python_body("3.12.2", tmp_path))
+    # tmp_path holds the project: granting it would expose every sibling.
+    assert (await prepare_env(project, environ=environ(tmp_path / "bin"))).base_reads == []
+
+
+@pytest.mark.asyncio
+async def test_a_real_venv_with_a_symlinked_python_is_adopted(tmp_path: Path, project: Path) -> None:
+    import subprocess
+    import sys
+
+    from app.coding_env import server_environment
+
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(project / ".venv")], check=True)
+    assert (project / ".venv" / "bin" / "python").is_symlink()
+
+    state = await prepare_env(project, environ=server_environment())
+
+    assert (state.status, state.dir) == ("ready", ".venv")
+    assert all(not Path(path).is_relative_to(project) for path in state.base_reads)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("link", ["folder", "bin"])
+async def test_a_symlinked_env_folder_or_bin_is_refused(tmp_path: Path, project: Path, link: str) -> None:
+    outside = tmp_path / "outside"
+    write_python(outside / "bin" / "python", fake_python_body("3.12.0"))
+    if link == "folder":
+        (project / ".venv").symlink_to(outside)
+    else:
+        (project / ".venv").mkdir()
+        (project / ".venv" / "bin").symlink_to(outside / "bin")
+
+    state = await prepare_env(project, environ=environ(tmp_path / "bin"))
+
+    assert state.status == "error"
+    assert "symlink" in (state.error or "")
+
+
+@pytest.mark.asyncio
+async def test_probe_env_python_reads_the_recorded_folder(tmp_path: Path, project: Path) -> None:
+    write_python(project / ".venv" / "bin" / "python", "echo Python 3.12.3\n")
+
+    assert await probe_env_python(project, environ=environ(tmp_path / "bin"), env_dir=".venv") == "3.12.3"
+    assert await probe_env_python(project, environ=environ(tmp_path / "bin")) is None
+
+
+def test_old_records_default_to_envs() -> None:
+    from app.coding import CodingEnvState, CodingPolicyError
+
+    state = CodingEnvState.from_dict({"status": "ready"})
+    assert (state.dir, state.base_reads, state.uv_dir) == ("envs", [], None)
+    for bad in ({"dir": "../x"}, {"dir": "src"}, {"base_reads": ["relative"]}, {"uv_dir": 3}):
+        with pytest.raises(CodingPolicyError):
+            CodingEnvState.from_dict({"status": "ready", **bad})

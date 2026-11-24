@@ -64,6 +64,14 @@ def test_skips_git_at_every_depth_but_envs_and_delibra_only_at_the_root(tmp_path
     assert modified_files_since(root, SINCE) == ["src/.delibra/note.md", "src/envs/tool.py"]
 
 
+def test_skips_the_recorded_environment_folder_at_the_root(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    for path in (".venv/lib/x.py", "envs/tool.py", "src/.venv/y.py"):
+        touch(root / path, SINCE + 10)
+
+    assert modified_files_since(root, SINCE, env_dir=".venv") == ["envs/tool.py", "src/.venv/y.py"]
+
+
 def test_stops_walking_after_the_entry_budget(tmp_path: Path) -> None:
     root = tmp_path / "project"
     for index in range(10):

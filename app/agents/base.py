@@ -64,7 +64,7 @@ class CodingContext:
     project_root: Path
     temp_dir: Path
     env_dir: Path
-    env_tool: Literal["conda", "venv", "existing"]
+    env_tool: Literal["conda", "venv", "uv", "existing"]
     network_allowlist: tuple[str, ...]
     # System directories commands must read, granted read-only. Codex denies
     # `:root` reads, which hides the macOS developer tools that /usr/bin/git
@@ -76,6 +76,8 @@ class CodingContext:
     downloads: bool = False
     # Delibra conversions: the convert request spool exists this turn.
     convert: bool = False
+    # Real directory of the server's `uv`, after the environment's bin on PATH.
+    uv_dir: Path | None = None
 
 
 def model_option(model: str) -> list[str]:
@@ -87,7 +89,8 @@ def model_option(model: str) -> list[str]:
 def build_command_environment(coding: CodingContext) -> dict[str, str]:
     """Variables every build-turn command gets, for both providers.
 
-    PATH is not here: the runner prepends ``envs/bin`` to the inherited one.
+    PATH is not here: the runner prepends the environment's ``bin`` (then
+    ``uv``'s directory) to the inherited one.
     The git and pip entries come from spike S1: with HOME unreadable, git
     aborts on ``~/.gitconfig`` (EPERM rather than EACCES) and pip's macOS
     trust-store lookup fails, while pip's bundled CA list works.
@@ -103,6 +106,12 @@ def build_command_environment(coding: CodingContext) -> dict[str, str]:
         "XDG_CONFIG_HOME": f"{temp}/xdg",
         "PIP_USE_DEPRECATED": "legacy-certs",
     }
+    if coding.uv_dir is not None:
+        # HOME is unreadable, so uv's cache lives in the turn's temp dir, and a
+        # missing interpreter must fail rather than download outside the list.
+        environment["UV_CACHE_DIR"] = f"{temp}/uv-cache"
+        environment["UV_PYTHON_DOWNLOADS"] = "never"
+        environment["UV_PROJECT_ENVIRONMENT"] = coding.env_dir.as_posix()
     if coding.docker is not None:
         # HOME is unreadable in the sandbox, so the CLI's config lives in the
         # turn's temp dir, written by the runner.

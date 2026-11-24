@@ -103,3 +103,13 @@ def test_reason_names_the_project_switch(project_store: ProjectStore) -> None:
     assert ce.code_execution_reason(project_store, config) == "the project does not allow code execution"
     project_store.set_coding_enabled(True)
     assert ce.code_execution_reason(project_store, config) == "the Python environment is not ready"
+
+
+def test_scope_always_grants_the_environment_folder(project_store: ProjectStore) -> None:
+    from app.coding import CodingEnvState
+
+    root = project_store.project_path
+    (root / ".venv" / "bin").mkdir(parents=True)
+    project_store.set_coding_env(CodingEnvState(status="ready", tool="uv", dir=".venv"))
+    config = project_store.load_session("a" * 32)
+    assert ce.code_scope(project_store, config, []).dirs == (root / ".venv",)

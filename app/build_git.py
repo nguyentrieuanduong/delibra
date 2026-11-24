@@ -136,7 +136,7 @@ async def guarded_preflight(root: Path, extra_excludes: Sequence[str] | None) ->
     return await git_preflight(root, extra_excludes)
 
 
-LOCAL_EXCLUDES = (".delibra/", "envs/")
+LOCAL_EXCLUDES = (".delibra/",)
 # Delibra's own copy of the user's default ignore template (taken from the
 # repository's .gitignore at cdf1587). Never read a project's .gitignore.
 DEFAULT_EXCLUDE_TEMPLATE = Path(__file__).with_name("build_git_exclude.txt")
@@ -167,7 +167,11 @@ def _scoped(pattern: str, prefix: str) -> str:
 
 
 async def ensure_local_excludes(
-    root: Path, patterns: Sequence[str] | None = None, trailing: Sequence[str] = ()
+    root: Path,
+    patterns: Sequence[str] | None = None,
+    trailing: Sequence[str] = (),
+    *,
+    env_dir: str = "envs",
 ) -> list[str]:
     """Write Delibra's managed ignore block into this clone's `.git/info/exclude`.
 
@@ -198,7 +202,7 @@ async def ensure_local_excludes(
         return []  # would be read as a pattern, not a path
     template = list(patterns) if patterns is not None else default_git_exclude()
     body = (
-        [f"/{prefix}{name}" for name in LOCAL_EXCLUDES]
+        [f"/{prefix}{name}" for name in (*LOCAL_EXCLUDES, f"{env_dir}/")]
         + [_scoped(line.rstrip(), prefix) for line in template]
         + [f"/{prefix}{folder}/" for folder in trailing]
     )

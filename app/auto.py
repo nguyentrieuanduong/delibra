@@ -207,10 +207,11 @@ def docker_note(backend: str, *, prompts: Prompts = BUILT_IN) -> str:
     return " " + prompts.render(f"docker_{backend}")
 
 
-ENV_BROKEN_ERROR = (
-    "envs/bin/python no longer runs --version; fix ./envs, then press "
-    "Retry environment in Settings"
-)
+def env_broken_error(env_dir: str) -> str:
+    return (
+        f"{env_dir}/bin/python no longer runs --version; fix ./{env_dir}, then press "
+        "Retry environment in Settings"
+    )
 
 
 @dataclass(frozen=True)
@@ -641,7 +642,7 @@ class AutoManager:
             else {}
         )
         env_python = (
-            await self._env_python(ProjectStore(project).project_path)
+            await self._env_python(ProjectStore(project))
             if kind == "build"
             else None
         )
@@ -832,14 +833,16 @@ class AutoManager:
         found = await asyncio.gather(*(self._build_version(agent) for agent in unique))
         return dict(zip(unique, found))
 
-    async def _env_python(self, project_path: Path) -> str | None:
-        """A fresh `envs/bin/python --version`; None if it failed.
+    async def _env_python(self, store: ProjectStore) -> str | None:
+        """A fresh `<env>/bin/python --version`; None if it failed.
 
         The saved "ready" status only records what setup saw. Like the CLI
         probe, this runs before any lock is held.
         """
 
-        return await probe_env_python(project_path, environ=server_environment())
+        return await probe_env_python(
+            store.project_path, environ=server_environment(), env_dir=store.coding_policy().env.dir
+        )
 
     async def _build_turn_refusal(self, record: AutoRunRecord) -> str | None:
         participant = record.participants[record.next_participant]
@@ -922,10 +925,11 @@ class AutoManager:
         if env_python is None:
             store.set_coding_env(
                 replace(
-                    policy.env, status="error", error=ENV_BROKEN_ERROR, updated_at=utc_now()
+                    policy.env, status="error", error=env_broken_error(policy.env.dir),
+                    updated_at=utc_now(),
                 )
             )
-            raise StorageError(ENV_BROKEN_ERROR)
+            raise StorageError(env_broken_error(policy.env.dir))
         if first_unsafe_writable_root_character(str(store.project_path)) is not None:
             raise StorageError("project path cannot be expressed in a sandbox rule")
         for name, agent in participants:
@@ -990,7 +994,7 @@ class AutoManager:
             else {}
         )
         env_python = (
-            await self._env_python(ProjectStore(self.registry.get(project_id)).project_path)
+            await self._env_python(ProjectStore(self.registry.get(project_id)))
             if pending.kind == "build"
             else None
         )
@@ -3332,7 +3336,10 @@ class AutoManager:
             except NotFoundError:
                 partial = b""
         files = (
-            await asyncio.to_thread(modified_files_since, store.project_path, latest.started_epoch)
+            await asyncio.to_thread(
+                modified_files_since, store.project_path, latest.started_epoch,
+                env_dir=store.coding_policy().env.dir,
+            )
             if latest.started_epoch is not None
             else []
         )

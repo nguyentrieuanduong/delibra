@@ -25,7 +25,10 @@ DEFAULT_NETWORK_ALLOWLIST = (
 )
 MAX_ALLOWLIST_HOSTS = 64
 ENV_STATUSES = frozenset({"absent", "creating", "ready", "error"})
-ENV_TOOLS = frozenset({"conda", "venv", "existing"})
+ENV_TOOLS = frozenset({"conda", "venv", "uv", "existing"})
+# Adopted in this order when one has bin/python; uv and venv create `.venv`,
+# conda creates `envs` (design 2026-11-24, confirmed by the user).
+ENV_CANDIDATES = (".venv", "venv", "envs")
 # CLI versions that passed spikes S1 (claude) and S2 (codex), as
 # app/health.py reports them (spike/FINDINGS.md, 2026-10-16). Build runs
 # accept these or a newer release of the same major (user decision,
@@ -545,17 +548,33 @@ class CodingEnvState:
     error: str | None = None
     created_by_delibra: bool = False
     updated_at: str | None = None
+    # The project-relative environment folder; records before 2026-11-24 used `envs`.
+    dir: str = "envs"
+    # The base interpreter's directories outside the project, granted read-only
+    # to code-execution turns (a venv links to them; `denyRead ~/` hides them).
+    base_reads: list[str] = field(default_factory=list)
+    # The real directory of `uv` on the server's PATH, when found.
+    uv_dir: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "CodingEnvState":
         if not isinstance(data, dict):
             raise CodingPolicyError("coding environment is invalid")
-        for key in ("tool", "python", "error", "updated_at"):
+        for key in ("tool", "python", "error", "updated_at", "uv_dir"):
             value = data.get(key)
             if value is not None and type(value) is not str:
                 raise CodingPolicyError(f"coding environment {key} is invalid")
         if type(data.get("created_by_delibra", False)) is not bool:
             raise CodingPolicyError("coding environment ownership is invalid")
+        if data.get("dir", "envs") not in ENV_CANDIDATES:
+            raise CodingPolicyError("coding environment folder is invalid")
+        base_reads = data.get("base_reads", [])
+        if not isinstance(base_reads, list) or any(
+            type(item) is not str or not Path(item).is_absolute() for item in base_reads
+        ):
+            raise CodingPolicyError("coding environment base reads are invalid")
+        if data.get("uv_dir") is not None and not Path(data["uv_dir"]).is_absolute():
+            raise CodingPolicyError("coding environment uv_dir is invalid")
         state = cls(
             status=str(data.get("status", "absent")),
             tool=data.get("tool"),
@@ -563,6 +582,9 @@ class CodingEnvState:
             error=data.get("error"),
             created_by_delibra=data.get("created_by_delibra", False),
             updated_at=data.get("updated_at"),
+            dir=data.get("dir", "envs"),
+            base_reads=list(base_reads),
+            uv_dir=data.get("uv_dir"),
         )
         if type(data.get("status", "absent")) is not str or state.status not in ENV_STATUSES:
             raise CodingPolicyError("coding environment status is invalid")
@@ -667,8 +689,10 @@ def normalize_download_folder(value: object) -> str:
         parts = writable_root_parts(value.strip())
     except ProjectFileSecurityError as exc:
         raise CodingPolicyError(f"Download folder: {exc}") from exc
-    if parts[0].casefold() == "envs":
-        raise CodingPolicyError("Download folder: must not be inside envs")
+    # Every candidate, not only the recorded one: the environment can be
+    # re-created in another candidate folder later.
+    if parts[0].casefold() in ENV_CANDIDATES:
+        raise CodingPolicyError(f"Download folder: must not be inside {parts[0]}")
     return "/".join(parts)
 
 
