@@ -59,7 +59,7 @@ class DockerAccess:
 
 @dataclass(frozen=True)
 class CodingContext:
-    """Build-turn capabilities. Present only on Auto build turns."""
+    """Shell capabilities: Auto build turns, and code-execution turns (chat and Auto)."""
 
     project_root: Path
     temp_dir: Path
@@ -78,6 +78,11 @@ class CodingContext:
     convert: bool = False
     # Real directory of the server's `uv`, after the environment's bin on PATH.
     uv_dir: Path | None = None
+    # "project": build turns (cwd = project root, write all but .delibra/.git).
+    # "workspace": code execution (cwd = the agent workspace; writes = these roots).
+    scope: Literal["project", "workspace"] = "project"
+    write_dirs: tuple[Path, ...] = ()
+    write_files: tuple[Path, ...] = ()
 
 
 def model_option(model: str) -> list[str]:
