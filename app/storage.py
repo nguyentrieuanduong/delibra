@@ -605,6 +605,17 @@ def read_project_file(root: Path, relative_path: str, limit: int) -> ProjectFile
             raise ProjectFileDisplayError("file cannot be displayed") from exc
 
 
+def open_project_file(root: Path, relative_path: str) -> int:
+    """A new read-only descriptor for a regular project file, opened with the
+    reader's no-follow, same-descriptor checks. The caller closes it."""
+
+    parts = project_path_parts(relative_path)
+    if not parts:
+        raise ProjectFileDisplayError("file cannot be displayed")
+    with _open_project_file(root, parts) as file_descriptor:
+        return os.dup(file_descriptor)
+
+
 def _fsync_directory(path: Path) -> None:
     try:
         descriptor = os.open(path, os.O_RDONLY)
