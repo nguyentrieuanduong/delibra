@@ -32,7 +32,13 @@ from app.coding import (
 )
 from app.converter_models import models_state
 from app.build_git import default_git_exclude, ensure_local_excludes
-from app.code_execution import project_code_reason
+from app.code_execution import (
+    folder_conflict,
+    global_code_roots,
+    normalize_code_roots,
+    normalize_env_folder,
+    project_code_reason,
+)
 from app.coding_env import ENV_TOOL_CHOICES, EnvTool, prepare_env, server_environment
 from app.docker_backend import DockerUnavailable
 from app.download_store import written_folders
@@ -68,7 +74,7 @@ RESET_SCOPES = frozenset({"questions", "notes", "context", "all", *CLEAR_SCOPES}
 PROJECT_TABS = (
     ("general", "General"),
     ("prompts", "Prompts"),
-    ("coding", "Coding"),
+    ("coding", "Code execution"),
     ("agents", "Agents"),
     ("reset", "Reset"),
 )
@@ -155,10 +161,10 @@ def _reject_in_memory_work(request: Request, project_id: str) -> None:
 LOGGER = logging.getLogger(__name__)
 
 
-def _start_env_creation(app, project_id: str, token: str, tool: EnvTool) -> None:
+def _start_env_creation(app, project_id: str, token: str, tool: EnvTool, folder: str | None) -> None:
     tasks = app.state.coding_env_tasks
     task = asyncio.create_task(
-        _create_env(app, project_id, token, tool), name=f"delibra-coding-env-{project_id}"
+        _create_env(app, project_id, token, tool, folder), name=f"delibra-coding-env-{project_id}"
     )
     tasks[project_id] = task
 
@@ -185,10 +191,12 @@ def _env_tool(value: str) -> EnvTool:
     return value
 
 
-async def _create_env(app, project_id: str, token: str, tool: EnvTool) -> None:
+async def _create_env(app, project_id: str, token: str, tool: EnvTool, folder: str | None) -> None:
     store = ProjectStore(app.state.registry.get(project_id))
     try:
-        result = await prepare_env(store.project_path, environ=server_environment(), tool=tool)
+        result = await prepare_env(
+            store.project_path, environ=server_environment(), tool=tool, folder=folder
+        )
     except asyncio.CancelledError:
         await _save_env_result(
             app, project_id, token,
@@ -482,6 +490,7 @@ async def _save_coding_part(
     refresh_excludes: bool,
     tab: str = "coding",
     env_tool: str = "auto",
+    env_folder: str = "",
 ) -> Response:
     """Save one form of the coding policy: replace its fields, keep every other saved field."""
 
@@ -496,6 +505,7 @@ async def _save_coding_part(
                 store.require_auto_inactive()
             current = store.coding_policy()
             tool = _env_tool(env_tool)
+            folder = normalize_env_folder(env_folder)
             try:
                 updated = change(current)
             except CodingPolicyError as exc:
@@ -503,10 +513,16 @@ async def _save_coding_part(
             token = None
             if updated.enabled and current.env.status == "absent":
                 token = utc_now()
-                updated.env = CodingEnvState(status="creating", updated_at=token)
+                updated.env = CodingEnvState(
+                    status="creating", updated_at=token, dir=folder or current.env.dir
+                )
+            # Downloads never land in the environment, whichever form moved a folder.
+            conflict = folder_conflict(updated)
+            if conflict is not None:
+                raise StorageError(conflict)
             store.replace_coding_policy(updated)
             if token is not None:
-                _start_env_creation(request.app, resolved_project_id, token, tool)
+                _start_env_creation(request.app, resolved_project_id, token, tool, folder)
             if refresh_excludes and updated.enabled:
                 # Under the project lock that build commits also take: they read
                 # this file, and these saves are allowed while Auto runs.
@@ -525,13 +541,57 @@ async def save_coding_mode(
     request: Request,
     project_id: str,
     enabled: bool = Form(False),
-    # Used only when no environment exists yet ("auto": uv, else conda, else venv).
+    # Used only when no environment exists yet ("auto": conda, else uv, else venv).
     env_tool: str = Form("auto"),
+    # Empty: detect .venv, venv or envs, else create one.
+    env_folder: str = Form(""),
 ):
     require_loopback_client(request, CODING_ONLY_HERE)
     return await _save_coding_part(
         request, project_id, lambda current: replace(current, enabled=enabled),
-        locked=True, typed={}, refresh_excludes=True, env_tool=env_tool,
+        locked=True, refresh_excludes=True,
+        typed={"enabled": "true" if enabled else "", "env_tool": env_tool, "env_folder": env_folder},
+        env_tool=env_tool, env_folder=env_folder,
+    )
+
+
+def _global_code_roots_or_none(home: Path) -> list[str] | None:
+    """The global list for the project tab's box; None when config.json holds an
+    invalid one (the Settings page names the problem)."""
+
+    try:
+        return global_code_roots(home)
+    except (StorageError, ValueError):
+        return None
+
+
+@router.post("/projects/{project_id}/code-roots")
+async def save_code_roots(
+    request: Request,
+    project_id: str,
+    code_roots: str = Form(""),
+    action: str = Form("save"),
+):
+    """Save this project's own default roots for code execution, or Reset to
+    global (null: the project follows the global list, later edits included)."""
+
+    require_loopback_client(request, CODING_ONLY_HERE)
+    if action not in ("save", "reset"):
+        raise HTTPException(status_code=422, detail="Unknown action")
+    lines = [line.strip() for line in code_roots.splitlines() if line.strip()]
+    global_roots = global_code_roots(request.app.state.settings.home)
+
+    def change(current: CodingPolicy) -> CodingPolicy:
+        if action == "reset":
+            return replace(current, code_roots=None)
+        roots = normalize_code_roots(lines)
+        # The global list saved unchanged keeps following it (documented choice).
+        following = current.code_roots is None and roots == global_roots
+        return replace(current, code_roots=None if following else roots)
+
+    return await _save_coding_part(
+        request, project_id, change, locked=False,
+        typed={"code_roots": code_roots}, refresh_excludes=False,
     )
 
 
@@ -746,36 +806,66 @@ async def save_conversion_settings(
     )
 
 
+@router.post("/projects/{project_id}/coding/env")
 @router.post("/projects/{project_id}/coding/env/retry")
-async def retry_coding_env(request: Request, project_id: str, env_tool: str = Form("auto")):
+async def prepare_coding_env(
+    request: Request,
+    project_id: str,
+    env_tool: str = Form("auto"),
+    env_folder: str = Form(""),
+):
+    """Prepare the environment again: in the edited Environment folder (adopt or
+    create there), or, with the field cleared, by detecting .venv, venv, envs."""
+
     require_loopback_client(request)
-    tool = _env_tool(env_tool)
     project = request_project(request, project_id)
     resolved_project_id = project.id
-    async with request.app.state.locks.registry_project_sessions(resolved_project_id):
-        _reject_in_memory_work(request, resolved_project_id)
-        project = request.app.state.registry.get(resolved_project_id)
-        store = ProjectStore(project)
-        store.require_auto_inactive()
-        policy = store.coding_policy()
-        if not policy.enabled:
-            raise StorageError("Coding is not enabled for this project")
-        if policy.env.status != "error":
-            raise ConflictError("Coding environment is not in an error state")
-        envs = store.project_path / policy.env.dir
-        partial = (envs.exists() or envs.is_symlink()) and not (envs / "bin" / "python").exists()
-        if partial:
-            if not policy.env.created_by_delibra:
-                raise StorageError(f"{envs} was not created by Delibra; fix or remove it yourself")
-            if envs.is_symlink() or not envs.is_dir() or (envs / "bin").is_symlink():
-                raise StorageError(f"{envs} is not a plain directory; Delibra will not delete it")
-            # The only deletion in coding mode (D§1): a partial env this
-            # attempt's predecessor created. rmtree never follows links.
-            await asyncio.to_thread(shutil.rmtree, envs)
-        token = utc_now()
-        store.set_coding_env(CodingEnvState(status="creating", updated_at=token))
-        _start_env_creation(request.app, resolved_project_id, token, tool)
+    try:
+        tool = _env_tool(env_tool)
+        folder = normalize_env_folder(env_folder)
+        async with request.app.state.locks.registry_project_sessions(resolved_project_id):
+            _reject_in_memory_work(request, resolved_project_id)
+            project = request.app.state.registry.get(resolved_project_id)
+            store = ProjectStore(project)
+            store.require_auto_inactive()
+            policy = store.coding_policy()
+            if not policy.enabled:
+                raise StorageError("Allow code execution in this project first")
+            if policy.env.status not in ("ready", "error"):
+                raise ConflictError("The Python environment is being prepared; wait for it to finish")
+            if policy.env.status == "error" and folder in (None, policy.env.dir):
+                await _remove_partial_env(store, policy)
+            token = utc_now()
+            creating = CodingEnvState(
+                status="creating", updated_at=token, dir=folder or policy.env.dir
+            )
+            conflict = folder_conflict(replace(policy, env=creating))
+            if conflict is not None:
+                raise StorageError(conflict)
+            store.set_coding_env(creating)
+            _start_env_creation(request.app, resolved_project_id, token, tool, folder)
+    except NotFoundError:
+        raise
+    except StorageError as exc:
+        return await render_refusal(
+            request, project, "coding", exc, {"env_tool": env_tool, "env_folder": env_folder}
+        )
     return RedirectResponse(settings_tab_url(project.name, "coding"), status_code=303)
+
+
+async def _remove_partial_env(store: ProjectStore, policy: CodingPolicy) -> None:
+    """The only deletion in coding mode (D§1): a partial env the failed attempt
+    created. rmtree never follows links."""
+
+    envs = store.project_path / policy.env.dir
+    partial = (envs.exists() or envs.is_symlink()) and not (envs / "bin" / "python").exists()
+    if not partial:
+        return
+    if not policy.env.created_by_delibra:
+        raise StorageError(f"{envs} was not created by Delibra; fix or remove it yourself")
+    if envs.is_symlink() or not envs.is_dir() or (envs / "bin").is_symlink():
+        raise StorageError(f"{envs} is not a plain directory; Delibra will not delete it")
+    await asyncio.to_thread(shutil.rmtree, envs)
 
 
 def _start_docker_preparation(app, project_id: str, token: str) -> None:
@@ -1109,6 +1199,7 @@ async def render_project_settings(
             ),
             "coding_local": is_loopback_client(request),
             "code_reason": project_code_reason(store),
+            "global_code_roots": _global_code_roots_or_none(request.app.state.settings.home),
             "converter_models": models_state(request.app.state.settings.home),
             "guidance_presets": request.app.state.settings.guidance_presets,
             "docker_lima": docker_lima,

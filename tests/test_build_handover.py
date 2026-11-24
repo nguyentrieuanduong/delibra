@@ -72,6 +72,14 @@ def test_skips_the_recorded_environment_folder_at_the_root(tmp_path: Path) -> No
     assert modified_files_since(root, SINCE, env_dir=".venv") == ["envs/tool.py", "src/.venv/y.py"]
 
 
+def test_skips_a_nested_environment_folder(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    for path in ("pyenv/py312/lib/x.py", "pyenv/notes.md"):
+        touch(root / path, SINCE + 10)
+
+    assert modified_files_since(root, SINCE, env_dir="pyenv/py312") == ["pyenv/notes.md"]
+
+
 def test_stops_walking_after_the_entry_budget(tmp_path: Path) -> None:
     root = tmp_path / "project"
     for index in range(10):

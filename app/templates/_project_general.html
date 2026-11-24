@@ -65,7 +65,7 @@
       <textarea id="chat-skills" name="chat_skills" maxlength="262144">{{ chat_skills_text }}</textarea>
     </label>
     {% if coding_local %}{{ browse_button("/browse?mode=guidance", "chat-skills") }}{% endif %}
-    <p class="hint">Markdown files (a skill's SKILL.md with its references/ files) that chat replies and Auto discussion runs may read. Delibra keeps one copy in <code>.delibra/skills/chat/</code> and refreshes it when a file changes. Build runs use their own list under Coding. At most 512 files and 4 MB. One absolute path per line.</p>
+    <p class="hint">Markdown files (a skill's SKILL.md with its references/ files) that chat replies and Auto discussion runs may read. Delibra keeps one copy in <code>.delibra/skills/chat/</code> and refreshes it when a file changes. Agents with code execution use their own list under Code execution. At most 512 files and 4 MB. One absolute path per line.</p>
     <button type="submit"{% if not coding_local %} disabled{% endif %}>Save skills</button>
     {% for preset in guidance_presets if preset.skills %}
     <button type="submit" name="chat_preset" value="{{ preset.name }}"{% if not coding_local %} disabled{% endif %}>Use {{ preset.name }} skills</button>

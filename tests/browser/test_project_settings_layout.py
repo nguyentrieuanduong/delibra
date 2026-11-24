@@ -37,7 +37,7 @@ def test_coding_and_docker_checkboxes_share_a_line_with_their_text(
     page.goto(f"{app['base_url']}/projects/Verify/settings")
     rows += page.evaluate(measure, ["/global-instruction", "/writable-roots", "/conversion-settings"])
     assert [row["text"] for row in rows] == [
-        "Enable coding (Auto build runs)",
+        "Allow code execution in this project (experimental)",
         "Let build agents use Docker (a Lima VM per project)",
         "Use the global instruction in this project",
         "Create directories that don't exist",

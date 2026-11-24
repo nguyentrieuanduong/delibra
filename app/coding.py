@@ -26,9 +26,23 @@ DEFAULT_NETWORK_ALLOWLIST = (
 MAX_ALLOWLIST_HOSTS = 64
 ENV_STATUSES = frozenset({"absent", "creating", "ready", "error"})
 ENV_TOOLS = frozenset({"conda", "venv", "uv", "existing"})
-# Adopted in this order when one has bin/python; uv and venv create `.venv`,
-# conda creates `envs` (design 2026-11-24, confirmed by the user).
+# Adopted in this order when one has bin/python; conda creates `envs`, uv and
+# venv create `.venv` (design 2026-11-24; order conda, uv, venv from the UI review).
 ENV_CANDIDATES = (".venv", "venv", "envs")
+
+
+def _canonical_project_path(value: object) -> bool:
+    """A stored project-relative path in its canonical form (the environment folder)."""
+
+    # Local import: storage imports this module.
+    from app.storage import StorageError, writable_root_parts
+
+    if type(value) is not str:
+        return False
+    try:
+        return "/".join(writable_root_parts(value)) == value
+    except StorageError:
+        return False
 # CLI versions that passed spikes S1 (claude) and S2 (codex), as
 # app/health.py reports them (spike/FINDINGS.md, 2026-10-16). Build runs
 # accept these or a newer release of the same major (user decision,
@@ -580,7 +594,7 @@ class CodingEnvState:
                 raise CodingPolicyError(f"coding environment {key} is invalid")
         if type(data.get("created_by_delibra", False)) is not bool:
             raise CodingPolicyError("coding environment ownership is invalid")
-        if data.get("dir", "envs") not in ENV_CANDIDATES:
+        if not _canonical_project_path(data.get("dir", "envs")):
             raise CodingPolicyError("coding environment folder is invalid")
         base_reads = data.get("base_reads", [])
         if not isinstance(base_reads, list) or any(

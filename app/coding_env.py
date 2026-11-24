@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 from app.coding import ENV_CANDIDATES, CodingEnvState
-from app.storage import utc_now
+from app.storage import StorageError, ensure_project_subdirectory, utc_now
 
 CREATE_TIMEOUT_SECONDS = 900
 PROBE_TIMEOUT_SECONDS = 10
@@ -129,12 +129,25 @@ async def _ready(
     )
 
 
-async def _adopt(project_root: Path, environ: dict[str, str]) -> CodingEnvState | None:
+def _symlinked(project_root: Path, folder: str) -> bool:
+    """Any folder on the way, the folder itself or its bin is a symlink."""
+
+    path = project_root
+    for part in (*folder.split("/"), "bin"):
+        path = path / part
+        if path.is_symlink():
+            return True
+    return False
+
+
+async def _adopt(
+    project_root: Path, environ: dict[str, str], candidates: tuple[str, ...] = ENV_CANDIDATES
+) -> CodingEnvState | None:
     """The first candidate folder with bin/python, or an error for one Delibra must not touch."""
 
-    for folder in ENV_CANDIDATES:
+    for folder in candidates:
         target = project_root / folder
-        if target.is_symlink() or (target / "bin").is_symlink():
+        if _symlinked(project_root, folder):
             return _error("coding environment symlinks are not allowed", created=False, folder=folder)
         # bin/python itself may be a symlink, as every venv's is; running it checks it.
         python = target / "bin" / "python"
@@ -146,7 +159,7 @@ async def _adopt(project_root: Path, environ: dict[str, str]) -> CodingEnvState 
                     created=False, folder=folder,
                 )
             return await _ready(project_root, folder, "existing", version, created=False, environ=environ)
-    for folder in ENV_CANDIDATES:
+    for folder in candidates:
         target = project_root / folder
         if target.exists():
             return _error(
@@ -156,8 +169,12 @@ async def _adopt(project_root: Path, environ: dict[str, str]) -> CodingEnvState 
     return None
 
 
-def _creation(project_root: Path, environ: dict[str, str], tool: EnvTool) -> tuple[str, str, list[str]] | str:
-    """(tool, folder, argv) for the chosen or first available tool, or why none can run."""
+def _creation(
+    project_root: Path, environ: dict[str, str], tool: EnvTool, folder: str | None
+) -> tuple[str, str, list[str]] | str:
+    """(tool, folder, argv) for the chosen or first available tool (conda, uv,
+    venv), or why none can run. Without a chosen folder conda uses `envs`, the
+    others `.venv`."""
 
     search = environ.get("PATH")
     uv = shutil.which("uv", path=search)
@@ -165,35 +182,50 @@ def _creation(project_root: Path, environ: dict[str, str], tool: EnvTool) -> tup
     base = shutil.which("python3.12", path=search) or shutil.which("python3", path=search)
     if tool == "auto":
         if uv is None and conda is None and base is None:
-            return "neither conda nor python3 was found on PATH"
-        tool = "uv" if uv else "conda" if conda else "venv"
+            return "neither conda, uv nor python3 was found on PATH"
+        tool = "conda" if conda else "uv" if uv else "venv"
     if tool == "uv":
         if uv is None:
             return "uv was not found on PATH"
-        return "uv", ".venv", [uv, "venv", "--seed", "--python", "3.12", str(project_root / ".venv")]
+        target = folder or ".venv"
+        return "uv", target, [uv, "venv", "--seed", "--python", "3.12", str(project_root / target)]
     if tool == "conda":
         if conda is None:
             return "conda was not found on PATH"
-        return "conda", "envs", [conda, "create", "-y", "-p", str(project_root / "envs"), "python=3.12"]
+        target = folder or "envs"
+        return "conda", target, [conda, "create", "-y", "-p", str(project_root / target), "python=3.12"]
     if base is None:
         return "python3 was not found on PATH"
-    return "venv", ".venv", [base, "-m", "venv", str(project_root / ".venv")]
+    target = folder or ".venv"
+    return "venv", target, [base, "-m", "venv", str(project_root / target)]
 
 
 async def prepare_env(
-    project_root: Path, *, environ: dict[str, str], tool: EnvTool = "auto"
+    project_root: Path,
+    *,
+    environ: dict[str, str],
+    tool: EnvTool = "auto",
+    folder: str | None = None,
 ) -> CodingEnvState:
-    """Adopt the first of .venv, venv, envs; otherwise create one with `tool`."""
+    """Adopt `folder` (a validated project-relative path) or, without one, the
+    first of .venv, venv, envs; otherwise create the environment with `tool`."""
 
-    adopted = await _adopt(project_root, environ)
+    adopted = await _adopt(project_root, environ, ENV_CANDIDATES if folder is None else (folder,))
     if adopted is not None:
         return adopted
-    plan = _creation(project_root, environ, tool)
+    plan = _creation(project_root, environ, tool, folder)
     if isinstance(plan, str):
-        return _error(plan, created=False)
+        return _error(plan, created=False, folder=folder or "envs")
     chosen, folder, argv = plan
     target = project_root / folder
     python = target / "bin" / "python"
+    parent = "/".join(folder.split("/")[:-1])
+    if parent:
+        try:
+            # Symlink-free, one level at a time (the writable-roots rule).
+            ensure_project_subdirectory(project_root, parent)
+        except StorageError as exc:
+            return _error(str(exc), created=False, folder=folder)
     code, _out, err = await _run(argv, environ)
     created = target.exists()
     if code != 0 or not python.exists():

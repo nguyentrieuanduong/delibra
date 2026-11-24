@@ -6,10 +6,17 @@ import asyncio
 from dataclasses import replace
 import logging
 import os
+from pathlib import Path
 
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from app.code_execution import (
+    CONFIG_KEY as CODE_ROOTS_KEY,
+    global_code_roots_view,
+    reset_global_code_roots,
+    set_global_code_roots,
+)
 from app.agent_defaults import EFFORT_LEVELS, AgentDefault, read_agent_defaults, save_agent_defaults, typed_model
 from app.converter_models import (
     MODEL_REPOS, check_listing, check_updates, download_models, installed_models, load_check, models_state,
@@ -257,6 +264,7 @@ def _settings_page(
     prompts_view: dict[str, object] | None = None,
     ongoing_chats: bool = True,
     instruction_refused: bool = False,
+    code_roots_typed: str | None = None,
 ):
     if rows is None:
         # The Instruction tab carries the presets form: every rendering of it, a refused
@@ -302,6 +310,7 @@ def _settings_page(
             **(_converter_context(request.app.state.settings.home, converter_typed or {},
                                   request.app.state.converter_models_lock.locked()) if tab == "converter" else {}),
             **(prompts_view or {}),
+            **(_code_roots_context(request.app.state.settings.home, code_roots_typed) if tab == "agents" else {}),
             "tab": tab,
             "tab_label": dict(GLOBAL_TABS_LABELS)[tab],
             "settings_tabs": GLOBAL_TABS,
@@ -661,6 +670,35 @@ async def save_agent_default_settings(request: Request):
                 request, "agents", None, settings.allowed_clients, settings.allowed_hosts,
                 error=f"Nothing was saved: {_sentence(str(exc))}", status_code=422,
                 agent_rows=_agent_rows(typed),
+            )
+    return RedirectResponse("/settings/agents", status_code=303)
+
+
+def _code_roots_context(home: Path, typed: str | None) -> dict[str, object]:
+    try:
+        text, custom = global_code_roots_view(home)
+    except (StorageError, ValueError) as exc:
+        # Shown in the box as stored, with the reason; saving replaces it.
+        text, custom = str(read_config_file(home).get(CODE_ROOTS_KEY, "")), True
+        LOGGER.warning("default roots for code execution are invalid: %s", exc)
+    return {"code_roots_text": typed if typed is not None else text, "code_roots_custom": custom}
+
+
+@router.post("/settings/code-roots")
+async def save_code_roots(request: Request, code_roots: str = Form(""), action: str = Form("save")):
+    _require_local(request)
+    async with request.app.state.global_settings_lock:
+        settings = request.app.state.settings
+        try:
+            if action == "reset":
+                await asyncio.to_thread(reset_global_code_roots, settings.home)
+            else:
+                await asyncio.to_thread(set_global_code_roots, settings.home, _lines(code_roots))
+        except (StorageError, ValueError, OSError) as exc:
+            return _settings_page(
+                request, "agents", None, settings.allowed_clients, settings.allowed_hosts,
+                error=f"Nothing was saved: {_sentence(str(exc))}", status_code=422,
+                code_roots_typed=code_roots,
             )
     return RedirectResponse("/settings/agents", status_code=303)
 

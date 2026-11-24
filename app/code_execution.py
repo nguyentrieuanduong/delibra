@@ -6,6 +6,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.coding import CodingPolicy
 from app.config import read_config_file, write_config_file
 from app.models import SessionConfig
 from app.prompts import Prompts
@@ -75,6 +76,36 @@ def normalize_code_roots(values: object) -> list[str]:
     return roots
 
 
+def normalize_env_folder(value: str) -> str | None:
+    """The Environment folder field: None (empty) means detect; otherwise a
+    project-relative path under the writable-roots rules, never request-only."""
+
+    text = value.strip()
+    if not text:
+        return None
+    if text.startswith(("/", "~")):
+        raise StorageError("Environment folder must be relative to the project")
+    folder = "/".join(writable_root_parts(text))
+    if request_only(folder):
+        raise StorageError(f"{folder!r} cannot be the environment folder")
+    return folder
+
+
+def _inside(path: str, folder: str) -> bool:
+    path, folder = path.casefold(), folder.casefold()
+    return path == folder or path.startswith(folder + "/")
+
+
+def folder_conflict(policy: CodingPolicy) -> str | None:
+    """Downloads (and their converted Markdown) never go into the environment
+    folder, and the environment never sits inside the download folder."""
+
+    env, downloads = policy.env.dir, policy.downloads.folder
+    if _inside(downloads, env) or _inside(env, downloads):
+        return f"the download folder {downloads!r} and the environment folder {env!r} must not overlap"
+    return None
+
+
 def global_code_roots(home: Path) -> list[str]:
     values = read_config_file(home).get(CONFIG_KEY)
     return normalize_code_roots(list(BUILT_IN_DEFAULT_ROOTS) if values is None else values)
@@ -86,6 +117,21 @@ def set_global_code_roots(home: Path, values: object) -> list[str]:
     data[CONFIG_KEY] = roots
     write_config_file(home, data)
     return roots
+
+
+def reset_global_code_roots(home: Path) -> None:
+    """Back to the built-in list: the key is removed (absent means built-in)."""
+
+    data = read_config_file(home)
+    if data.pop(CONFIG_KEY, None) is not None:
+        write_config_file(home, data)
+
+
+def global_code_roots_view(home: Path) -> tuple[str, bool]:
+    """(the list as text, whether it is the user's own) for the Settings page."""
+
+    custom = read_config_file(home).get(CONFIG_KEY) is not None
+    return "\n".join(global_code_roots(home)), custom
 
 
 @dataclass(frozen=True)
