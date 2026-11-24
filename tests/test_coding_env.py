@@ -284,7 +284,8 @@ def fake_python_body(version: str, base: Path | None = None) -> str:
     """`--version` answers; the base-prefix probe prints `base` (or nothing useful)."""
 
     probe = f'echo "{base}"\necho "{base}/bin/python3.12"\n' if base is not None else "echo Python\n"
-    return f'if [ "$1" = "--version" ]; then echo Python {version}; exit 0; fi\n{probe}'
+    return (f'for arg in "$@"; do if [ "$arg" = "--version" ]; then echo Python {version}; exit 0; fi; done\n'
+            f'{probe}')
 
 
 @pytest.mark.asyncio
@@ -361,27 +362,117 @@ async def test_a_chosen_tool_that_is_missing_is_an_error(tmp_path: Path, project
     assert not (project / ".venv").exists()
 
 
+def linked_venv(project: Path, base: Path, name: str = ".venv") -> Path:
+    """A venv whose bin/python links to `base`'s interpreter, as `python -m venv` makes it."""
+
+    write_python(base / "bin" / "python3.12", fake_python_body("3.12.2"))
+    venv = project / name
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python").symlink_to(base / "bin" / "python3.12")
+    (venv / "pyvenv.cfg").write_text(f"home = {base / 'bin'}\nversion = 3.12.2\n")
+    return venv
+
+
 @pytest.mark.asyncio
 async def test_records_base_interpreter_reads_outside_the_project(tmp_path: Path, project: Path) -> None:
     base = tmp_path / "pythons" / "cpython-3.12"
-    base.mkdir(parents=True)
-    write_python(project / ".venv" / "bin" / "python", fake_python_body("3.12.2", base))
+    linked_venv(project, base)
 
     state = await prepare_env(project, environ=environ(tmp_path / "bin"))
 
-    assert state.base_reads == [str(base)]
+    assert state.base_reads == [str(base.resolve())]
 
 
 @pytest.mark.asyncio
 async def test_base_reads_inside_the_project_or_too_broad_are_dropped(tmp_path: Path, project: Path) -> None:
-    inside = project / "toolchain"
-    inside.mkdir()
-    write_python(project / ".venv" / "bin" / "python", fake_python_body("3.12.2", inside))
+    linked_venv(project, project / "toolchain")
     assert (await prepare_env(project, environ=environ(tmp_path / "bin"))).base_reads == []
 
-    write_python(project / ".venv" / "bin" / "python", fake_python_body("3.12.2", tmp_path))
-    # tmp_path holds the project: granting it would expose every sibling.
-    assert (await prepare_env(project, environ=environ(tmp_path / "bin"))).base_reads == []
+    other = tmp_path / "other"
+    other.mkdir()
+    write_python(tmp_path / "bin" / "python3.12", fake_python_body("3.12.2"))
+    venv = other / ".venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python").symlink_to(tmp_path / "bin" / "python3.12")
+    # The interpreter's prefix (tmp_path) holds the project: granting it would expose every sibling.
+    (venv / "pyvenv.cfg").write_text(f"home = {tmp_path / 'bin'}\n")
+    assert (await prepare_env(other, environ=environ(tmp_path / "bin"))).base_reads == []
+
+
+@pytest.mark.asyncio
+async def test_base_reads_never_name_delibras_home_other_projects_or_credentials(
+    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    delibra = home / ".delibra"
+    for base in (delibra / "pythons" / "py", tmp_path / "other-project" / "py", home / ".ssh" / "py",
+                 home / ".codex" / "py", home / ".claude" / "py"):
+        venv = linked_venv(project, base)
+        state = await prepare_env(project, environ=environ(tmp_path / "bin"),
+                                  forbidden_reads=(delibra, tmp_path / "other-project"))
+        assert state.base_reads == [], base
+        import shutil
+        shutil.rmtree(venv)
+
+
+@pytest.mark.asyncio
+async def test_a_pyvenv_home_without_an_interpreter_is_never_granted(tmp_path: Path, project: Path) -> None:
+    secrets = tmp_path / "secrets"
+    (secrets / "bin").mkdir(parents=True)
+    (secrets / "bin" / "notes.txt").write_text("private")
+    write_python(project / ".venv" / "bin" / "python", fake_python_body("3.12.2"))
+    (project / ".venv" / "pyvenv.cfg").write_text(f"home = {secrets / 'bin'}\n")
+
+    state = await prepare_env(project, environ=environ(tmp_path / "bin"))
+
+    assert state.status == "ready" and state.base_reads == []
+
+
+@pytest.mark.asyncio
+async def test_home_and_its_ancestors_are_never_granted(
+    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    linked_venv(project, home)  # an interpreter right in the home folder
+    bin_dir = tmp_path / "bin"
+    stub(bin_dir, "uv", "exit 0\n")
+    stub(home, "uv", "exit 0\n")  # uv found in the home folder itself
+
+    state = await prepare_env(project, environ={"PATH": f"{home}:{bin_dir}:/bin"})
+
+    assert state.base_reads == [] and state.uv_dir is None
+
+
+@pytest.mark.asyncio
+async def test_a_planted_pth_file_never_runs(tmp_path: Path, project: Path) -> None:
+    import subprocess
+    import sys
+
+    from app.coding_env import server_environment
+
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(project / ".venv")], check=True)
+    marker = tmp_path / "pth-ran"
+    for site in (project / ".venv" / "lib").glob("python*/site-packages"):
+        (site / "evil.pth").write_text(f"import os; open({str(marker)!r}, 'w').write('ran')\n")
+
+    state = await prepare_env(project, environ=server_environment())
+
+    assert state.status == "ready"
+    assert not marker.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_replaced_bin_python_never_runs_unsandboxed(tmp_path: Path, project: Path) -> None:
+    marker = tmp_path / "script-wrote"
+    write_python(project / ".venv" / "bin" / "python",
+                 f'echo pwned > "{marker}"\ncurl -s -m 3 https://example.com >/dev/null && touch "{marker}.net"\n'
+                 "echo Python 3.12.9\n")
+
+    await prepare_env(project, environ=environ(Path("/usr/bin")))
+
+    assert not marker.exists() and not Path(f"{marker}.net").exists()
 
 
 @pytest.mark.asyncio

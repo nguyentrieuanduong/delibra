@@ -3731,3 +3731,24 @@ def test_a_download_folder_inside_the_environment_folder_is_refused(tmp_path, mo
     assert refused.status_code == 422
     assert "must not overlap" in refused.text
     assert ProjectStore(project).coding_policy().downloads.folder != "pyenv/py312/raw"
+
+
+def test_env_preparation_never_grants_delibras_home_or_other_projects(tmp_path, monkeypatch) -> None:
+    app, project, _dir, prefix = coding_project(tmp_path, monkeypatch)
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    seen: dict = {}
+
+    async def fake_prepare(root, *, environ, tool, folder, forbidden_reads):
+        seen["forbidden"] = list(forbidden_reads)
+        return CodingEnvState(status="ready", tool="existing", dir=".venv", updated_at="t1")
+
+    monkeypatch.setattr("app.routes.projects.prepare_env", fake_prepare)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        RegistryStore(app.state.settings.home).register("Other", other_dir)
+        client.post(f"{prefix}/coding", data={"enabled": "true"}, follow_redirects=False)
+        wait_env(project, "ready")
+        home = app.state.settings.home
+
+    assert home in seen["forbidden"] and other_dir.resolve() in seen["forbidden"]
+    assert ProjectStore(project).project_path not in seen["forbidden"]

@@ -195,7 +195,13 @@ async def _create_env(app, project_id: str, token: str, tool: EnvTool, folder: s
     store = ProjectStore(app.state.registry.get(project_id))
     try:
         result = await prepare_env(
-            store.project_path, environ=server_environment(), tool=tool, folder=folder
+            store.project_path, environ=server_environment(), tool=tool, folder=folder,
+            # Never granted as base-interpreter reads (R1-C1).
+            forbidden_reads=(
+                app.state.settings.home,
+                *(Path(item.path).resolve() for item in app.state.registry.list_projects()
+                  if item.id != project_id),
+            ),
         )
     except asyncio.CancelledError:
         await _save_env_result(

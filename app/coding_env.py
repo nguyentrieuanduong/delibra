@@ -8,7 +8,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Sequence
 
 from app.coding import ENV_CANDIDATES, CodingEnvState
 from app.storage import StorageError, ensure_project_subdirectory, utc_now
@@ -18,7 +18,20 @@ PROBE_TIMEOUT_SECONDS = 10
 STDERR_TAIL_BYTES = 4_000
 SERVER_ENV_KEYS = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "CONDA_EXE")
 _PYTHON_VERSION = re.compile(r"Python (\d+\.\d+\.\d+\S*)")
-_BASE_PROBE = "import sys, os; print(sys.base_prefix); print(os.path.realpath(sys.executable))"
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+# R1-C1/S3: bin/python is agent-writable (a planted script, .pth files), so the one
+# probe that runs it does so under sandbox-exec: no writes, network, forks, Apple
+# events, launchd jobs or mach lookups, and Python with -I -S (no site, no .pth).
+_PROBE_PROFILE = (
+    "(version 1)(allow default)(deny network*)"
+    '(deny file-write*)(allow file-write* (literal "/dev/null"))'
+    "(deny process-fork)(deny lsopen)(deny appleevent-send)"
+    "(deny process-info* (target others))(deny signal (target others))"
+    "(deny user-preference-write)(deny job-creation)(deny file-mount)"
+    "(deny mach-register)(deny mach-lookup)(deny distributed-notification-post)"
+)
+# Never granted as a base-interpreter read, nor anything inside them.
+_PRIVATE_HOME_DIRS = (".ssh", ".codex", ".claude", ".gnupg", ".aws", ".config/gh")
 EnvTool = Literal["auto", "uv", "conda", "venv"]
 ENV_TOOL_CHOICES: tuple[EnvTool, ...] = ("auto", "uv", "conda", "venv")
 
@@ -59,9 +72,14 @@ async def _run(
 async def _python_version(
     python: Path, environ: dict[str, str], timeout: float = CREATE_TIMEOUT_SECONDS
 ) -> str | None:
-    """`python --version`'s version number; None unless it ran and printed one."""
+    """`python --version`'s version number, run sandboxed; None unless it ran and
+    printed one (or sandbox-exec is missing: the probe never runs unsandboxed)."""
 
-    code, out, err = await _run([str(python), "--version"], environ, timeout)
+    if not os.path.exists(SANDBOX_EXEC):
+        return None
+    code, out, err = await _run(
+        [SANDBOX_EXEC, "-p", _PROBE_PROFILE, str(python), "-I", "-S", "--version"], environ, timeout
+    )
     match = _PYTHON_VERSION.fullmatch((out or err).strip())
     return match.group(1) if code == 0 and match else None
 
@@ -76,47 +94,64 @@ def _error(message: str, *, created: bool, folder: str = "envs") -> CodingEnvSta
     )
 
 
-def _grantable_read(path: Path, project_root: Path) -> bool:
+def _grantable_read(path: Path, project_root: Path, forbidden: Sequence[Path] = ()) -> bool:
     """A directory the sandbox may read without exposing the project's
-    surroundings: not inside the project (already readable), not an ancestor
-    of it, and not the home folder or one of its ancestors."""
+    surroundings: not inside the project (already readable), not the home
+    folder, Delibra's home, another project or a credentials folder, and no
+    ancestor of any of them."""
 
-    home = Path.home().resolve()
-    project = project_root.resolve()
+    home = Path(os.path.realpath(Path.home()))
+    project = Path(os.path.realpath(project_root))
+    private = [project, home, *(Path(os.path.realpath(item)) for item in forbidden),
+               *(home / name for name in _PRIVATE_HOME_DIRS)]
     return (
         path.is_absolute()
         and path.is_dir()
         and not path.is_relative_to(project)
-        and not project.is_relative_to(path)
-        and not home.is_relative_to(path)
+        and not any(item.is_relative_to(path) for item in private)
+        and not any(path.is_relative_to(item) for item in private[2:])
     )
 
 
-async def _base_reads(python: Path, project_root: Path, environ: dict[str, str]) -> list[str]:
-    """The venv's base interpreter directories (base prefix and the real
-    executable's prefix); none when the probe fails."""
-
-    code, out, _err = await _run([str(python), "-I", "-c", _BASE_PROBE], environ, PROBE_TIMEOUT_SECONDS)
-    lines = out.splitlines()
-    if code != 0 or len(lines) != 2:
-        return []
-    prefix, executable = (Path(os.path.realpath(line.strip())) for line in lines)
-    found = {prefix, executable.parent.parent}
-    return sorted(str(path) for path in found if _grantable_read(path, project_root))
+def _holds_interpreter(path: Path) -> bool:
+    try:
+        return any(name.startswith("python") for name in os.listdir(path / "bin"))
+    except OSError:
+        return False
 
 
-def _uv_dir(environ: dict[str, str], project_root: Path) -> str | None:
+def _base_reads(env_dir: Path, project_root: Path, forbidden: Sequence[Path]) -> list[str]:
+    """The base interpreter's prefixes a venv links to, read without running
+    anything (R1-C1): pyvenv.cfg's `home` and the real path of bin/python.
+    Both are agent-writable, so only folders holding an interpreter pass."""
+
+    found = {Path(os.path.realpath(env_dir / "bin" / "python")).parent.parent}
+    try:
+        config = (env_dir / "pyvenv.cfg").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        config = ""
+    for line in config.splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() == "home" and value.strip():
+            found.add(Path(os.path.realpath(value.strip())).parent)
+    return sorted(
+        str(path) for path in found
+        if _grantable_read(path, project_root, forbidden) and _holds_interpreter(path)
+    )
+
+
+def _uv_dir(environ: dict[str, str], project_root: Path, forbidden: Sequence[Path]) -> str | None:
     found = shutil.which("uv", path=environ.get("PATH"))
     if found is None:
         return None
     directory = Path(os.path.realpath(found)).parent
-    return str(directory) if _grantable_read(directory, project_root) else None
+    return str(directory) if _grantable_read(directory, project_root, forbidden) else None
 
 
 async def _ready(
-    project_root: Path, folder: str, tool: str, version: str, *, created: bool, environ: dict[str, str]
+    project_root: Path, folder: str, tool: str, version: str, *, created: bool,
+    environ: dict[str, str], forbidden: Sequence[Path],
 ) -> CodingEnvState:
-    python = project_root / folder / "bin" / "python"
     return CodingEnvState(
         status="ready",
         tool=tool,
@@ -124,8 +159,8 @@ async def _ready(
         created_by_delibra=created,
         updated_at=utc_now(),
         dir=folder,
-        base_reads=await _base_reads(python, project_root, environ),
-        uv_dir=_uv_dir(environ, project_root),
+        base_reads=_base_reads(project_root / folder, project_root, forbidden),
+        uv_dir=_uv_dir(environ, project_root, forbidden),
     )
 
 
@@ -141,7 +176,7 @@ def _symlinked(project_root: Path, folder: str) -> bool:
 
 
 async def _adopt(
-    project_root: Path, environ: dict[str, str], candidates: tuple[str, ...] = ENV_CANDIDATES
+    project_root: Path, environ: dict[str, str], candidates: tuple[str, ...], forbidden: Sequence[Path]
 ) -> CodingEnvState | None:
     """The first candidate folder with bin/python, or an error for one Delibra must not touch."""
 
@@ -158,7 +193,9 @@ async def _adopt(
                     f"{python} does not answer --version; Delibra will not modify it",
                     created=False, folder=folder,
                 )
-            return await _ready(project_root, folder, "existing", version, created=False, environ=environ)
+            return await _ready(
+                project_root, folder, "existing", version, created=False, environ=environ, forbidden=forbidden
+            )
     for folder in candidates:
         target = project_root / folder
         if target.exists():
@@ -206,11 +243,14 @@ async def prepare_env(
     environ: dict[str, str],
     tool: EnvTool = "auto",
     folder: str | None = None,
+    forbidden_reads: Sequence[Path] = (),
 ) -> CodingEnvState:
     """Adopt `folder` (a validated project-relative path) or, without one, the
     first of .venv, venv, envs; otherwise create the environment with `tool`."""
 
-    adopted = await _adopt(project_root, environ, ENV_CANDIDATES if folder is None else (folder,))
+    adopted = await _adopt(
+        project_root, environ, ENV_CANDIDATES if folder is None else (folder,), forbidden_reads
+    )
     if adopted is not None:
         return adopted
     plan = _creation(project_root, environ, tool, folder)
@@ -235,7 +275,9 @@ async def prepare_env(
         return _error(
             f"{chosen} created {python}, but it does not answer --version", created=True, folder=folder
         )
-    return await _ready(project_root, folder, chosen, version, created=True, environ=environ)
+    return await _ready(
+        project_root, folder, chosen, version, created=True, environ=environ, forbidden=forbidden_reads
+    )
 
 
 async def probe_env_python(
