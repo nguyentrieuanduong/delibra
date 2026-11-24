@@ -10,6 +10,7 @@ from app.agents.base import (
     CodingContext,
     Command,
     build_command_environment,
+    shell_only_environment,
     build_system_instructions,
     RunContext,
     system_instructions,
@@ -142,7 +143,7 @@ def _codex_environment(coding: CodingContext) -> str:
         "shell_environment_policy={inherit=\"core\", set={"
         + ", ".join(
             f"{_toml_string(key)}={_toml_string(value)}"
-            for key, value in build_command_environment(coding).items()
+            for key, value in {**build_command_environment(coding), **shell_only_environment(coding)}.items()
         )
         + "}}"
     )

@@ -7,7 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from app.agents.base import CodingContext, DockerAccess, RunContext, build_command_environment
+from app.agents.base import (
+    CodingContext, DockerAccess, RunContext, build_command_environment, shell_only_environment,
+)
 from app.agents.codex import BUILD_DISABLED_FEATURES, CodexAdapter, codex_build_overrides
 from app.models import SessionConfig
 
@@ -433,6 +435,7 @@ def coding(allowlist: tuple[str, ...] = ("pypi.org",)) -> CodingContext:
         env_dir=Path("/project/envs"),
         env_tool="venv",
         network_allowlist=allowlist,
+        base_path="/usr/bin:/bin",
     )
 
 
@@ -489,6 +492,8 @@ def test_build_overrides_allow_only_listed_hosts_through_the_proxy() -> None:
     command_env = next(item for item in overrides if item.startswith("shell_environment_policy="))
     assert '"PIP_CACHE_DIR"="/home/.delibra/build-tmp/' in command_env
     assert '"VIRTUAL_ENV"="/project/envs"' in command_env
+    # R1-S1: the environment's bin reaches shell commands only, never the CLI process.
+    assert '"PATH"="/project/envs/bin:/usr/bin:/bin"' in command_env
 
 
 def test_build_turn_never_resumes_even_with_a_resume_id() -> None:
@@ -556,7 +561,6 @@ def test_build_command_environment_fixes_git_and_pip_under_the_sandbox() -> None
     # both working without widening the sandbox.
     environment = build_command_environment(coding())
     assert environment == {
-        "VIRTUAL_ENV": "/project/envs",
         "TMPDIR": "/home/.delibra/build-tmp/" + "b" * 32,
         "PIP_CACHE_DIR": "/home/.delibra/build-tmp/" + "b" * 32 + "/pip-cache",
         "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -640,8 +644,18 @@ def test_command_environment_points_uv_at_the_turn_temp_and_the_environment() ->
     environment = build_command_environment(with_uv)
     assert environment["UV_CACHE_DIR"] == "/home/.delibra/build-tmp/" + "b" * 32 + "/uv-cache"
     assert environment["UV_PYTHON_DOWNLOADS"] == "never"
-    assert environment["UV_PROJECT_ENVIRONMENT"] == "/project/.venv"
-    assert environment["VIRTUAL_ENV"] == "/project/.venv"
+    shell = shell_only_environment(with_uv)
+    assert shell["UV_PROJECT_ENVIRONMENT"] == "/project/.venv"
+    assert shell["VIRTUAL_ENV"] == "/project/.venv"
+    assert shell["PATH"] == "/project/.venv/bin:/opt/uv/bin:/usr/bin:/bin"
+    assert not {"PATH", "VIRTUAL_ENV", "CONDA_PREFIX", "UV_PROJECT_ENVIRONMENT"} & set(environment)
+
+
+def test_docker_bin_is_last_on_the_shell_path_only() -> None:
+    base = docker_coding()
+    with_bin = replace(base, docker=replace(base.docker, bin_dir=Path("/Applications/Docker.app/Contents/Resources/bin")))
+    shell = shell_only_environment(with_bin)
+    assert shell["PATH"].endswith(":/Applications/Docker.app/Contents/Resources/bin")
 
 
 def _code_context(tmp_path: Path, *, resume: str | None = None, docker: DockerAccess | None = None) -> RunContext:

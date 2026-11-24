@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import shutil
 from contextlib import asynccontextmanager
 from dataclasses import replace
 import logging
@@ -134,6 +136,20 @@ def _recover_interrupted_docker(store: ProjectStore, controller: DockerControlle
     )
 
 
+def resolve_commands(commands: dict[str, str]) -> dict[str, str]:
+    """Each CLI by absolute path, found once on the server's own PATH (R1-S1).
+
+    A bare name would be looked up on the child's PATH at every spawn; no
+    agent-writable folder is on that PATH any more, but turns must not depend
+    on it. A name not found stays as given, so the health check reports it.
+    """
+
+    return {
+        name: command if os.path.isabs(command) else shutil.which(command) or command
+        for name, command in commands.items()
+    }
+
+
 def create_app(
     *,
     settings_override: Settings | None = None,
@@ -145,7 +161,7 @@ def create_app(
     # must fail the server that would have used it, not every import of this
     # package.
     app_settings = settings_override or Settings.from_env()
-    commands = provider_commands or {"claude": "claude", "codex": "codex"}
+    commands = resolve_commands(provider_commands or {"claude": "claude", "codex": "codex"})
 
     def built_in_adapter(config):
         if config.agent == "claude":
