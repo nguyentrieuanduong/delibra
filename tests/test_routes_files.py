@@ -842,3 +842,64 @@ async def test_a_client_that_disconnects_mid_image_releases_the_file(tmp_path: P
         before = len(os.listdir("/dev/fd"))
         await asyncio.wait_for(app(scope, receive, send), 10)
         assert len(os.listdir("/dev/fd")) == before
+
+
+HOSTILE_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="4" height="4">'
+    '<script>alert(1)</script><a xlink:href="https://example.com/"><rect width="4" height="4"/></a></svg>'
+)
+PAGE_REQUESTS = (
+    {"Sec-Fetch-Dest": "document", "Accept": "*/*"},
+    {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},  # no Sec-Fetch-* (http LAN)
+)
+IMAGE_REQUESTS = (
+    {"Sec-Fetch-Dest": "image", "Accept": "text/html"},
+    {"Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"},
+    {},
+)
+
+
+def test_an_svg_opened_as_a_page_gets_a_sandboxed_image_wrapper(tmp_path: Path) -> None:
+    """Amendment A6: a click on a link inside an SVG shown as a page navigates (CSP sandbox
+    allows self-navigation), so a page request gets <img>, where SVG links and scripts are inert."""
+
+    app, project, project_path = setup_file_project(tmp_path)
+    name = 'x"><b>.svg'
+    (project_path / name).write_text(HOSTILE_SVG)
+    url = f"/projects/{project.name}/files/image"
+    params = {"path": name, "variant": "full"}
+    with TestClient(app, base_url="http://localhost") as client:
+        raw = client.get(url, params=params, headers=IMAGE_REQUESTS[0])
+        for headers in PAGE_REQUESTS:
+            page = client.get(url, params=params, headers=headers)
+            assert page.status_code == 200 and page.headers["content-type"].startswith("text/html")
+            assert page.headers["content-security-policy"] == (
+                "sandbox; default-src 'none'; img-src 'self'; style-src 'unsafe-inline'"
+            )
+            assert page.headers["x-content-type-options"] == "nosniff"
+            assert page.headers["vary"] == "Sec-Fetch-Dest, Accept"
+            assert page.headers["etag"] != raw.headers["etag"]
+            body = page.text
+            assert "<script" not in body and "<svg" not in body and '"><b>' not in body
+            src = f"/projects/{project.name}/files/image?path=x%22%3E%3Cb%3E.svg&amp;variant=full"
+            assert f'<img src="{src}"' in body
+            # A 304 answers only the same representation: the raw ETag never revalidates the page.
+            stale = client.get(url, params=params, headers={**headers, "If-None-Match": raw.headers["etag"]})
+            assert stale.status_code == 200 and stale.text == body
+            fresh = client.get(url, params=params, headers={**headers, "If-None-Match": page.headers["etag"]})
+            assert fresh.status_code == 304
+
+
+def test_an_svg_fetched_as_an_image_stays_raw(tmp_path: Path) -> None:
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / "a.svg").write_text(HOSTILE_SVG)
+    with TestClient(app, base_url="http://localhost") as client:
+        for headers in IMAGE_REQUESTS:
+            raw = client.get(f"/projects/{project.name}/files/image", params={"path": "a.svg"}, headers=headers)
+            assert raw.status_code == 200 and raw.headers["content-type"] == "image/svg+xml"
+            assert raw.text == HOSTILE_SVG
+            assert raw.headers["content-security-policy"].startswith("sandbox;")
+            assert raw.headers["vary"] == "Sec-Fetch-Dest, Accept"
+        page = client.get(f"/projects/{project.name}/files/image", params={"path": "a.svg"},
+                          headers=PAGE_REQUESTS[0])
+        assert page.headers["etag"] != raw.headers["etag"]
