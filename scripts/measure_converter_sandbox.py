@@ -5,8 +5,9 @@ Run from the repository root with your own sample documents (none ship with Deli
     envs/bin/python -I scripts/measure_converter_sandbox.py [--models DIR] [--repeat N]
         [--without SERVICE ...] FILE [FILE ...]
 
-Each file goes through the real converter (app.doc_convert.convert_file) with the
-mach-lookup allows marked `(with report)`; afterwards the script reads the kernel's
+Each file goes through the real converter (app.doc_convert.convert_file), and a HEIC
+sample the script makes itself goes through the image viewer's sips steps
+(app.doc_convert.run_sips), with the mach-lookup allows marked `(with report)`; afterwards the script reads the kernel's
 sandbox reports with `/usr/bin/log show` (no sudo needed; in zsh a bare `log` is a
 shell builtin) and prints, per step program, the services that were looked up and any
 mach-lookup the profile denied. `--without` drops a service from both allow-lists, to
@@ -23,10 +24,12 @@ from datetime import datetime
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
@@ -76,6 +79,39 @@ def reports(since: str) -> dict[tuple[str, str], set[str]]:
     return found
 
 
+def sample_png(path: Path, size: int = 64) -> None:
+    """A small RGB PNG written with the standard library only."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    rows = (b"\x00" + bytes((x * 7 + y) % 256 for x in range(size * 3)) for y in range(size))
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(b"".join(rows))) + chunk(b"IEND", b"")
+    )
+
+
+async def convert_sips_sample(work: Path) -> bool:
+    """HEIC needs the most services (HEVC decoding); sips makes the sample from a PNG."""
+
+    png, heic = work / "sips-sample.png", work / "sips-sample.heic"
+    sample_png(png)
+    subprocess.run([converter.SIPS, "-s", "format", "heic", str(png), "--out", str(heic)],
+                   check=True, capture_output=True)
+    passed = True
+    for kind, args, name in (("sips-info", (), "info.txt"), ("sips", ("-s", "format", "jpeg"), "out.jpg")):
+        started = time.monotonic()
+        body, reason = await converter.run_sips(
+            heic, kind, args=args, scratch_root=work / "scratch", private_root=Path.home(),
+            output_name=name, max_bytes=64 * 1024**2, limit=60,
+        )
+        print(f"sips sample {kind}: {'converted' if body is not None else 'failed'} "
+              f"{time.monotonic() - started:.1f}s {reason or ''}", flush=True)
+        passed = passed and body is not None
+    return passed
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("files", nargs="+", type=Path)
@@ -90,6 +126,7 @@ def main() -> int:
             [path.resolve() for path in args.files], args.models.resolve() if args.models else None,
             args.repeat, Path(work),
         ))
+        passed = asyncio.run(convert_sips_sample(Path(work))) and passed
     for (program, verdict), services in sorted(reports(since).items()):
         print(f"{program} {verdict}: {', '.join(sorted(services))}")
     print("all converted" if passed else "SOME CONVERSIONS FAILED")

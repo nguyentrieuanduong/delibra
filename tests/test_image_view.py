@@ -200,6 +200,7 @@ async def test_a_small_native_image_is_served_as_is_with_its_size(tmp_path: Path
 
 
 @MAC
+@pytest.mark.xdist_group("sips-temp")  # sips writes in the shared Darwin temp folder
 @pytest.mark.asyncio
 async def test_a_wide_native_image_gets_a_4096_preview_and_full_is_the_original(tmp_path: Path) -> None:
     root = tmp_path / "p"
@@ -216,6 +217,7 @@ async def test_a_wide_native_image_gets_a_4096_preview_and_full_is_the_original(
 
 
 @MAC
+@pytest.mark.xdist_group("sips-temp")  # sips writes in the shared Darwin temp folder
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("name", "fmt", "label"), [
     ("a.heic", "heic", "HEIC"), ("a.tiff", "tiff", "TIFF"), ("a.psd", "psd", "PSD"), ("a.jp2", "jp2", "JP2"),
@@ -235,6 +237,7 @@ async def test_converted_formats_show_a_preview(tmp_path: Path, name, fmt, label
 
 
 @MAC
+@pytest.mark.xdist_group("sips-temp")  # sips writes in the shared Darwin temp folder
 @pytest.mark.asyncio
 async def test_alpha_converts_to_png_and_cache_is_reused(tmp_path: Path) -> None:
     root = tmp_path / "p"

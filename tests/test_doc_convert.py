@@ -5,6 +5,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import random
+import re
 import socket
 import subprocess
 import sys
@@ -757,6 +759,7 @@ async def test_sips_info_reads_the_size_inside_the_sandbox(tmp_path) -> None:
 
 
 @MAC
+@pytest.mark.xdist_group("sips-temp")  # writes in the shared Darwin temp folder
 @pytest.mark.asyncio
 async def test_sips_converts_inside_the_sandbox(tmp_path) -> None:
     staged = _png(tmp_path / "source.png", (5000, 100))
@@ -765,6 +768,7 @@ async def test_sips_converts_inside_the_sandbox(tmp_path) -> None:
 
 
 @MAC
+@pytest.mark.xdist_group("sips-temp")  # writes in the shared Darwin temp folder
 @pytest.mark.asyncio
 async def test_sips_cannot_write_outside_scratch(tmp_path) -> None:
     staged = _png(tmp_path / "source.png")
@@ -780,13 +784,84 @@ async def test_sips_cannot_write_outside_scratch(tmp_path) -> None:
     )
     assert not outside.exists(), result.stdout
     outside.unlink(missing_ok=True)
+    # Positive control: the same command writing into scratch succeeds.
+    inside = tmp_path / "inside.jpg"
+    subprocess.run(
+        [doc_convert.SANDBOX_EXEC, "-D", f"OUT={tmp_path}", "-D", f"SOURCE={staged}",
+         "-D", f"PRIVATE={Path.home()}", "-D", f"PREFIX={tmp_path}", "-D", f"BASE_PREFIX={tmp_path}",
+         "-D", f"WORKER_DIR={tmp_path}", "-D", f"MODELS={tmp_path}", "-D", f"EXEC={doc_convert.SIPS}",
+         "-p", profile, doc_convert.SIPS, "-s", "format", "jpeg", str(staged), "--out", str(inside)],
+        capture_output=True, env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}, cwd=tmp_path,
+    )
+    assert inside.read_bytes().startswith(b"\xff\xd8\xff")
 
 
-def test_the_sips_profile_allows_only_uuid_temp_names() -> None:
-    rule = doc_convert._sips_temp_rule()
-    if not rule:
-        pytest.skip("no Darwin user temp folder on this platform")
-    assert rule.startswith("(allow file-write* file-read-data (regex #\"^/")
-    assert rule.endswith('/\\.?[0-9A-F][0-9A-F-]+(-[A-Za-z0-9]+)?$"))')
+SIPS_UUID = "633E9B87-1A2B-4C3D-8E9F-0123456789AB"
+SIPS_TEMP_SHAPE = re.compile(
+    r"\.?[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}(-[A-Za-z0-9]+)?"
+)
+
+
+def _darwin_temp() -> Path:
+    return Path(os.path.realpath(os.confstr(65537)))
+
+
+def _sips_temp_names() -> set[str]:
+    return {name for name in os.listdir(_darwin_temp()) if SIPS_TEMP_SHAPE.fullmatch(name)}
+
+
+@MAC
+@pytest.mark.xdist_group("sips-temp")  # writes in the shared Darwin temp folder
+@pytest.mark.parametrize(("name", "allowed"), [
+    (f".{SIPS_UUID}-nKs5", True), (SIPS_UUID, True),
+    (".ABC-DEF", False), (f"{SIPS_UUID}.txt", False), ("delibra-x", False), (f".{SIPS_UUID[:-1]}", False),
+])
+def test_the_sips_profile_allows_only_uuid_temp_names(tmp_path, name, allowed) -> None:
+    """Review round 1 (S3): only sips's observed temp shape, a UUID, in the Darwin temp folder."""
+
+    target = _darwin_temp() / name
+    assert not target.exists()
+    try:
+        subprocess.run(
+            [doc_convert.SANDBOX_EXEC, "-D", f"OUT={tmp_path}", "-D", f"SOURCE={tmp_path}",
+             "-D", f"PRIVATE={Path.home()}", "-D", f"PREFIX={tmp_path}", "-D", f"BASE_PREFIX={tmp_path}",
+             "-D", f"WORKER_DIR={tmp_path}", "-D", f"MODELS={tmp_path}", "-D", "EXEC=/usr/bin/touch",
+             "-p", doc_convert.profile_for("sips"), "/usr/bin/touch", str(target)],
+            capture_output=True, env={"PATH": "/usr/bin:/bin"}, cwd=tmp_path,
+        )
+        assert target.exists() is allowed
+    finally:
+        target.unlink(missing_ok=True)
     assert "com.apple.coremedia.videodecoder" in doc_convert.profile_for("sips")
     assert "com.apple.coremedia.videodecoder" not in doc_convert.profile_for("pdf")
+
+
+@pytest.mark.parametrize("confstr", [
+    lambda _name: '/tmp/a")(allow default)(', lambda _name: "", lambda _name: (_ for _ in ()).throw(OSError(22, "x")),
+])
+def test_an_unusable_temp_folder_gives_no_temp_rule(monkeypatch, confstr) -> None:
+    """Review round 1 (A3): an odd or missing folder means no rule at all, never a wider one."""
+
+    monkeypatch.setattr(doc_convert.os, "confstr", confstr)
+    assert doc_convert._sips_temp_rule() == ""
+    assert "regex" not in doc_convert.profile_for("sips")
+
+
+@MAC
+@pytest.mark.asyncio
+@pytest.mark.xdist_group("sips-temp")
+async def test_a_killed_sips_run_leaves_no_temp_file(tmp_path) -> None:
+    """Review round 1 (A1): sips writes its output in the Darwin temp folder first; a run
+    killed on timeout must not leave that partial file behind (seen: 26 MB per kill)."""
+
+    from PIL import Image
+    staged = tmp_path / "noise.png"
+    Image.frombytes("RGB", (4000, 4000), random.Random(7).randbytes(4000 * 4000 * 3)).save(staged, compress_level=0)
+    before = _sips_temp_names()
+    body, reason = await doc_convert.run_sips(
+        staged, "sips", args=("-s", "format", "png"), sandbox=doc_convert.SANDBOX_EXEC, python=sys.executable,
+        scratch_root=tmp_path / "scratch", private_root=Path.home(), output_name="out.png",
+        max_bytes=256 * 1024**2, limit=0.8,
+    )
+    assert body is None and reason == "timed out after 0.8 s"
+    assert _sips_temp_names() - before == set()
