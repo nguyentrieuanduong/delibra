@@ -402,6 +402,30 @@ a diagram. Each diagram is drawn in a sandboxed frame that runs no script and
 cannot navigate or open windows, so links and click actions inside diagrams
 do nothing. A diagram Mermaid cannot parse shows its source and the error.
 
+### Images in the file reader
+
+The file reader, Focus and rendered Markdown show images. PNG, JPEG, GIF, WebP, AVIF,
+BMP, ICO and SVG are shown as they are; a file whose bytes do not match its extension is
+refused. An image larger than 10 MB or wider or taller than 4096 px shows a 4096 px
+preview, and **Open full size** opens the original. Other formats are converted by macOS
+(`sips`) inside the document converter's sandbox: HEIC/HEIF, JPEG XL, TIFF, PSD, camera
+RAW (DNG including iPhone ProRAW, Sony ARW, Canon CR2/CR3, Nikon NEF, Fujifilm RAF and
+the others `sips --formats` lists), OpenEXR, TGA, DDS, ICNS, JPEG 2000, PBM, SGI and MPO.
+RAW and JPEG XL have not yet been tested with camera files. Converting needs macOS; on
+other systems only the browser formats show, without previews.
+
+Limits: 150 MB per image (`DELIBRA_IMAGE_MAX_BYTES`), 10 MB per SVG, 200 megapixels,
+60 s per conversion, two conversions at a time. Previews and conversions are cached in
+`DELIBRA_HOME/cache/images/` up to 1 GB (`DELIBRA_IMAGE_CACHE_BYTES`); the least recently
+viewed go first. An SVG is always shown as an image under a sandboxing content policy;
+opened on its own, it is shown inside a small page as an image too, so its scripts,
+external resources and links do nothing.
+
+In Markdown, `![alt](path)` shows the image when the path is inside the project (relative
+to the file's folder, or to the project root in replies). An image from another site or a
+`data:` URI is shown as its text, linked when it is a web address, so viewing a reply never
+makes the browser contact another site.
+
 ## Editable prompts
 
 Every fixed text Delibra sends to an agent is a template you can edit: the Pass
@@ -1385,8 +1409,9 @@ Delibra provides write isolation, not read confidentiality:
   directory through the localhost HTTP service; register only directories whose
   contents may cross that boundary.
 - File paths are walked from a verified project-directory descriptor without
-  following symlinks. Files are limited to the displayed text-extension allowlist,
-  binary/non-regular files are rejected, and each view reads at most the configured
+  following symlinks. Text files are limited to the displayed text-extension
+  allowlist and images to the formats under "Images in the file reader"; other
+  binary and non-regular files are rejected, and each view reads at most the configured
   byte limit plus one byte used to detect truncation. This is a display boundary, not
   an access-control system for other local processes.
 
@@ -1441,6 +1466,7 @@ The main environment settings are:
 - `DELIBRA_STATELESS_ROUND_LIMIT` (default 20)
 - `DELIBRA_REQUEST_BODY_LIMIT` (default 2 MiB)
 - `DELIBRA_FILE_VIEW_LIMIT` (default 512 KiB)
+- `DELIBRA_IMAGE_MAX_BYTES` (default 150000000) and `DELIBRA_IMAGE_CACHE_BYTES` (default 1000000000)
 - `DELIBRA_AUTO_RESUME_DRAIN_SECONDS` (default 30; 1 through 300) — how long
   **Continue Auto** waits for a finishing Auto task to release its slot before
   returning a conflict
