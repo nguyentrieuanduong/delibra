@@ -7,9 +7,12 @@ reads only signatures and sips's text output; it never decodes image data itself
 
 from __future__ import annotations
 
-from pathlib import PurePosixPath
+import os
+from pathlib import Path, PurePosixPath
 import re
 from typing import Literal
+
+from app.storage import atomic_write_bytes
 
 ImageKind = Literal["native", "svg", "converted"]
 NATIVE_SUFFIXES = {
@@ -109,3 +112,73 @@ def human_size(size: int) -> str:
         if size >= scale:
             return f"{size / scale:.3g} {unit}"
     return f"{size} B"
+
+
+_CACHE_NAME = re.compile(r"[0-9a-f]{64}\.(?:jpg|png|json)")
+_OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+
+class ImageCache:
+    """Previews, full-size conversions and sips info, capped by total size; the least
+    recently used entries go first. The file mtime is the use stamp."""
+
+    def __init__(self, root: Path, cap: int) -> None:
+        self.root = root
+        self.cap = cap
+
+    def _path(self, name: str) -> Path:
+        if not _CACHE_NAME.fullmatch(name):
+            raise ValueError(f"not an image cache name: {name!r}")
+        return self.root / name
+
+    def open(self, name: str) -> int | None:
+        path = self._path(name)
+        try:
+            descriptor = os.open(path, _OPEN_FLAGS)
+        except OSError:
+            return None
+        try:
+            os.utime(path)
+        except OSError:
+            pass  # evicted meanwhile; the open descriptor still reads it
+        return descriptor
+
+    def read(self, name: str, limit: int) -> bytes | None:
+        descriptor = self.open(name)
+        if descriptor is None:
+            return None
+        try:
+            return os.read(descriptor, limit)
+        finally:
+            os.close(descriptor)
+
+    def put(self, name: str, data: bytes) -> bool:
+        path = self._path(name)
+        if len(data) > self.cap:
+            return False
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.root, 0o700)
+        atomic_write_bytes(path, data)
+        self.evict()
+        return path.exists()
+
+    def evict(self) -> None:
+        entries: list[tuple[int, str, int]] = []
+        try:
+            scan = list(os.scandir(self.root))
+        except FileNotFoundError:
+            return
+        for entry in scan:
+            if not _CACHE_NAME.fullmatch(entry.name):
+                continue  # an atomic write in progress
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            entries.append((info.st_mtime_ns, entry.name, info.st_size))
+        total = sum(size for _stamp, _name, size in entries)
+        for _stamp, name, size in sorted(entries):
+            if total <= self.cap:
+                break
+            (self.root / name).unlink(missing_ok=True)
+            total -= size

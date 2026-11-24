@@ -95,3 +95,37 @@ def test_parsers_survive_generated_input() -> None:
         # The alphabet cannot spell a sips key, so the noise never adds or changes a value.
         sample = f"/{text}/x\n{text}\n" + "\n".join(lines) + "\n"
         assert image_view.parse_sips_info(sample) == (width, height, alpha == "yes", "tiff")
+
+
+def _name(n: int, ext: str = "jpg") -> str:
+    return f"{n:064x}.{ext}"
+
+
+def test_cache_evicts_least_recently_used_down_to_the_cap(tmp_path: Path) -> None:
+    cache = image_view.ImageCache(tmp_path / "c", cap=350)
+    for n in range(3):  # 300 bytes: all three fit
+        assert cache.put(_name(n), b"x" * 100)
+        os.utime(tmp_path / "c" / _name(n), ns=(n * 10**9, n * 10**9))
+    # Reading 0 refreshes it, so 1 becomes the least recently used.
+    descriptor = cache.open(_name(0))
+    assert descriptor is not None
+    os.close(descriptor)
+    cache.put(_name(3), b"y" * 100)  # 400 > 350: exactly one entry (1) goes
+    left = sorted(p.name for p in (tmp_path / "c").iterdir())
+    assert left == sorted([_name(0), _name(2), _name(3)])
+
+
+def test_cache_refuses_entries_bigger_than_the_cap_and_bad_names(tmp_path: Path) -> None:
+    cache = image_view.ImageCache(tmp_path / "c", cap=10)
+    assert cache.put(_name(1), b"z" * 11) is False
+    assert cache.open(_name(1)) is None
+    with pytest.raises(ValueError):
+        cache.put("../escape.jpg", b"1")
+
+
+def test_cache_files_are_private(tmp_path: Path) -> None:
+    cache = image_view.ImageCache(tmp_path / "c", cap=100)
+    cache.put(_name(5, "json"), b"{}")
+    assert (tmp_path / "c").stat().st_mode & 0o777 == 0o700
+    assert (tmp_path / "c" / _name(5, "json")).stat().st_mode & 0o777 == 0o600
+    assert cache.read(_name(5, "json"), 10) == b"{}"
