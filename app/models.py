@@ -1747,8 +1747,10 @@ class AutoRunRecord:
             payload["guidance"] = self.guidance.to_dict() if self.guidance is not None else None
             if self.cli_notes:
                 payload["cli_notes"] = list(self.cli_notes)
-            if self.docker is not None:
-                payload["docker"] = self.docker.to_dict()
+        # Either kind: discussion runs lease Docker for code-execution
+        # participants (design 2026-11-24); a record without it keeps its shape.
+        if self.docker is not None:
+            payload["docker"] = self.docker.to_dict()
         # Either kind; a record without skills keeps its exact on-disk shape.
         if self.skills is not None:
             payload["skills"] = self.skills.to_dict()

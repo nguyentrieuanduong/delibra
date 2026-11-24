@@ -28,6 +28,13 @@ from app.coding import (
     docker_capable,
     read_guidance,
 )
+from app.code_execution import (
+    CodeScope,
+    code_execution_reason,
+    code_scope,
+    global_code_roots,
+    render_code_execution_note,
+)
 from app.coding_env import probe_env_python, server_environment
 from app.config import Settings
 from app.download_manager import DownloadManager, DownloadTurn, turn_spool_notes
@@ -158,7 +165,33 @@ def skill_mode(kind: str) -> SkillMode:
 def skill_paths(store: ProjectStore, kind: str) -> list[str]:
     """The saved skill list a run of this kind reads (build or chat)."""
 
-    return store.coding_policy().guidance_skills if kind == "build" else store.chat_skills()
+    return skill_paths_for(store, skill_mode(kind))
+
+
+def skill_paths_for(store: ProjectStore, mode: SkillMode) -> list[str]:
+    """Code-execution agents read the build list; every other turn chat's."""
+
+    return store.coding_policy().guidance_skills if mode == "build" else store.chat_skills()
+
+
+def code_on(store: ProjectStore, record: AutoRunRecord, session_id: str) -> bool:
+    """Whether this participant's discussion turns run with code execution."""
+
+    if record.kind != "discussion":
+        return False
+    config = store.load_session(session_id)
+    return config.code_execution and code_execution_reason(store, config) is None
+
+
+def code_sessions(store: ProjectStore, kind: str, sessions: Sequence[SessionConfig]) -> list[SessionConfig]:
+    """The discussion participants whose code execution is in effect."""
+
+    if kind != "discussion":
+        return []
+    return [
+        session for session in sessions
+        if session.code_execution and code_execution_reason(store, session) is None
+    ]
 
 
 def guidance_gate_note(can_ask: bool, *, prompts: Prompts = BUILT_IN) -> str:
@@ -634,11 +667,17 @@ class AutoManager:
             else None
         )
         discovered = ProjectStore(project).list_sessions()
+        # Discussion runs whose code-execution participants may get Docker.
+        coders = code_sessions(
+            ProjectStore(project), kind, [session for session in discovered if session.id in requested_ids]
+        )
         build_versions = (
             await self._build_versions(
                 [session.agent for session in discovered if session.id in requested_ids]
             )
             if kind == "build"
+            else await self._build_versions([session.agent for session in coders])
+            if coders
             else {}
         )
         env_python = (
@@ -647,7 +686,7 @@ class AutoManager:
             else None
         )
         docker_checked = (
-            ProjectStore(project).coding_policy().docker if kind == "build" else None
+            ProjectStore(project).coding_policy().docker if kind == "build" or coders else None
         )
         docker_refusal = (
             await self.docker.backend_refusal(docker_checked)
@@ -707,6 +746,15 @@ class AutoManager:
                         raise StorageError(
                             f"Guidance file changed or is unavailable: {exc}"
                         ) from exc
+            elif coders := code_sessions(store, kind, [by_id[item] for item in requested_ids]):
+                # Leased for the run as build runs do; offered only to code turns.
+                docker_state = self._require_docker_ready(
+                    store,
+                    [(session.name, session.agent) for session in coders],
+                    build_versions,
+                    docker_checked,
+                    docker_refusal,
+                )
             if any(session.status == "running" for session in sessions) or any(
                 self.runner.active_key(project_id, session.id) is not None
                 for session in sessions
@@ -986,11 +1034,19 @@ class AutoManager:
                 pass
 
         pending = self.get(project_id, auto_id)
+        pending_store = ProjectStore(self.registry.get(project_id))
+        participant_ids = {participant.session_id for participant in pending.participants}
+        pending_coders = code_sessions(
+            pending_store, pending.kind,
+            [session for session in pending_store.list_sessions() if session.id in participant_ids],
+        )
         build_versions = (
             await self._build_versions(
                 [participant.agent for participant in pending.participants]
             )
             if pending.kind == "build"
+            else await self._build_versions([session.agent for session in pending_coders])
+            if pending_coders
             else {}
         )
         env_python = (
@@ -1000,7 +1056,7 @@ class AutoManager:
         )
         docker_checked = (
             ProjectStore(self.registry.get(project_id)).coding_policy().docker
-            if pending.kind == "build"
+            if pending.kind == "build" or pending_coders
             else None
         )
         docker_refusal = (
@@ -1081,6 +1137,19 @@ class AutoManager:
                     build_versions,
                     docker_checked,
                     docker_refusal,
+                )
+            elif record.kind == "discussion":
+                coders = code_sessions(
+                    store, record.kind,
+                    [by_id[participant.session_id] for participant in record.participants],
+                )
+                record.docker = (
+                    self._require_docker_ready(
+                        store, [(session.name, session.agent) for session in coders],
+                        build_versions, docker_checked, docker_refusal,
+                    )
+                    if coders
+                    else None
                 )
 
             # Every session is idle (checked above), so the folder can be
@@ -1410,8 +1479,7 @@ class AutoManager:
                     continue
                 if record.status == "discussing":
                     if (
-                        record.kind == "build"
-                        and record.docker is not None
+                        record.docker is not None
                         and (project_id, auto_id) not in self._docker_leases
                     ):
                         if not await self._acquire_docker(record):
@@ -2258,6 +2326,16 @@ class AutoManager:
             # Prime the cache outside the session lock; the call inside
             # _build_coding_context then reads it.
             await self.runner.developer_tools()
+        coding_turn = code_on(store, record, record.participants[record.next_participant].session_id)
+        if coding_turn:
+            lease = self._docker_leases.get((record.project_id, record.id))
+            refusal = await self._code_turn_refusal(record, docker=lease is not None)
+            if refusal is None and record.docker is not None and lease is None:
+                refusal = "Docker lease is missing for this code-execution turn"
+            if refusal is not None:
+                await self._transition_terminal(record.project_id, record.id, "error", refusal)
+                return "done"
+            await self.runner.developer_tools()
         prompts = await self._turn_prompts(store, record)
         if prompts is None:
             return "done"
@@ -2265,6 +2343,9 @@ class AutoManager:
             # Build turns add guidance/handover sections, so a frozen
             # compaction rendering made without them is never reused.
             context = await self._build_turn_context(store, record, prompts=prompts)
+        elif coding_turn:
+            # Guidance and the code-execution skills: never the frozen rendering.
+            context = self._code_turn_context(store, record)
         else:
             context = (
                 frozen_context
@@ -2311,7 +2392,26 @@ class AutoManager:
                     marks_path = (
                         spool_dir.with_name(MARKS_NAME) if spool_dir is not None else None
                     )
-                    turn_skills = self._turn_skills(store, current)
+                    turn_skills = self._turn_skills(
+                        store, current, "build" if coding_turn else None
+                    )
+                    code_paths: CodeScope | None = None
+                    code_note = ""
+                    if coding_turn:
+                        policy = store.coding_policy()
+                        code_paths = code_scope(
+                            store, store.load_session(participant.session_id),
+                            global_code_roots(self.settings.home),
+                        )
+                        code_note = " " + render_code_execution_note(
+                            prompts, project=store.project_path,
+                            env=store.project_path / policy.env.dir, scope=code_paths,
+                            hosts=policy.network_allowlist,
+                        ) + (
+                            docker_note(current.docker.backend, prompts=prompts)
+                            if current.docker is not None
+                            else ""
+                        )
                     round_n = store.allocate_round(participant.session_id)
                     staged = Path("inputs") / f"round-{round_n:02d}" / "auto-context.md"
                     skills_note = (
@@ -2354,9 +2454,12 @@ class AutoManager:
                             if current.kind == "build"
                             else (
                                 discussion_prompt(staged.as_posix(), prompts=prompts)
+                                + code_note
+                                + skills_note
                                 + (
-                                    skills_note + guidance_gate_note(spool_dir is not None, prompts=prompts)
+                                    guidance_gate_note(spool_dir is not None, prompts=prompts)
                                     if turn_skills is not None
+                                    or (coding_turn and store.coding_policy().guidance_files)
                                     else ""
                                 )
                                 + disagreement_note(spool_dir is not None, prompts=prompts)
@@ -2370,6 +2473,8 @@ class AutoManager:
                         docker=lease[0] if lease is not None else None,
                         downloads=downloads_on,
                         convert=convert_on,
+                        code_execution=coding_turn,
+                        code_scope=code_paths,
                         initial_timeout_seconds=current.future_turn_timeout_seconds,
                         preserve_native_session=False,
                         ignore_returned_session=True,
@@ -3388,10 +3493,16 @@ class AutoManager:
                 or current.stop_requested
             ):
                 return None
+            mode = skill_mode(current.kind)
+            if (
+                current.status == "discussing"
+                and current.next_participant < len(current.participants)
+                and code_on(store, current, current.participants[current.next_participant].session_id)
+            ):
+                mode = "build"
             try:
                 await asyncio.to_thread(
-                    refresh_skill_folder, store.root, skill_mode(current.kind),
-                    skill_paths(store, current.kind),
+                    refresh_skill_folder, store.root, mode, skill_paths_for(store, mode),
                     rewrite=True, max_index_bytes=SKILLS_INDEX_MAX_BYTES,
                 )
             except StorageError as exc:
@@ -3399,10 +3510,11 @@ class AutoManager:
         return None
 
     def _turn_skills(
-        self, store: ProjectStore, record: AutoRunRecord
+        self, store: ProjectStore, record: AutoRunRecord, mode: SkillMode | None = None
     ) -> tuple[Path, bytes] | None:
         """The folder and index a turn reads: a run made before the shared
-        folders keeps its own copy; every other run reads its mode's folder."""
+        folders keeps its own copy; every other run reads its mode's folder
+        (`mode`, when given: code-execution participants read the build one)."""
 
         legacy = store.skills_dir(record.id)
         if legacy.is_dir():
@@ -3411,9 +3523,39 @@ class AutoManager:
             return legacy, store.load_auto_artifact(
                 record.id, record.skills, SKILLS_INDEX_MAX_BYTES
             )
-        mode = skill_mode(record.kind)
+        mode = skill_mode(record.kind) if mode is None else mode
         index = read_skill_index(store.root, mode)
         return (skill_folder(store.root, mode), index) if index is not None else None
+
+    def _code_turn_context(self, store: ProjectStore, record: AutoRunRecord) -> bytes:
+        """A code-execution participant's context: the project's guidance files
+        read now, the code-execution skills, then the discussion."""
+
+        guidance_files = store.coding_policy().guidance_files
+        try:
+            guidance = read_guidance(guidance_files) if guidance_files else b""
+        except CodingPolicyError as exc:
+            raise StorageError(f"Guidance file changed or is unavailable: {exc}") from exc
+        before = _untrusted_section("Guidance", guidance) if guidance else b""
+        skills = self._turn_skills(store, record, "build")
+        if skills is not None:
+            before += _untrusted_section("Skills", skills[1])
+        return before + self._discussion_context(store, record, reserve=len(before))
+
+    async def _code_turn_refusal(self, record: AutoRunRecord, *, docker: bool) -> str | None:
+        """The next participant's CLI must be verified for code execution (and Docker)."""
+
+        participant = record.participants[record.next_participant]
+        version = await self._build_version(participant.agent)
+        if build_capable(participant.agent, version) and (
+            not docker or docker_capable(participant.agent, version)
+        ):
+            return None
+        found = version if version is not None else "(version probe failed)"
+        return (
+            f"{participant.name}: code execution is not in effect "
+            f"({participant.agent} CLI {found} is not verified for code execution)."
+        )
 
     async def _build_turn_context(
         self, store: ProjectStore, record: AutoRunRecord, *, prompts: Prompts = BUILT_IN
