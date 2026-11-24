@@ -175,7 +175,7 @@ async def test_nothing_found_is_error(tmp_path: Path, project: Path) -> None:
     state = await prepare_env(project, environ=environ(tmp_path / "bin"))
 
     assert state.status == "error"
-    assert "neither conda nor python3" in (state.error or "")
+    assert "neither conda, uv nor python3" in (state.error or "")
 
 
 def test_developer_tools_dir_reports_an_existing_directory(tmp_path: Path) -> None:
@@ -324,13 +324,18 @@ async def test_creates_with_uv_when_chosen(tmp_path: Path, project: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_auto_prefers_uv_then_conda_then_venv(tmp_path: Path, project: Path) -> None:
+async def test_auto_prefers_conda_then_uv_then_venv(tmp_path: Path, project: Path) -> None:
+    # User decision 2026-11-24 (UI review): conda first, then uv, then venv.
     bin_dir = tmp_path / "bin"
     stub(bin_dir, "uv", make_env("$5", "3.12.7"))
     stub(bin_dir, "conda", make_env("$4", "3.12.9"))
+    stub(bin_dir, "python3", make_env("$3", "3.12.4"))
+    assert ((await prepare_env(project, environ=environ(bin_dir))).tool,) == ("conda",)
 
-    state = await prepare_env(project, environ=environ(bin_dir))
-
+    (bin_dir / "conda").unlink()
+    other = tmp_path / "other"
+    other.mkdir()
+    state = await prepare_env(other, environ=environ(bin_dir))
     assert (state.tool, state.dir) == ("uv", ".venv")
 
 
@@ -425,6 +430,70 @@ def test_old_records_default_to_envs() -> None:
 
     state = CodingEnvState.from_dict({"status": "ready"})
     assert (state.dir, state.base_reads, state.uv_dir) == ("envs", [], None)
-    for bad in ({"dir": "../x"}, {"dir": "src"}, {"base_reads": ["relative"]}, {"uv_dir": 3}):
+    assert CodingEnvState.from_dict({"status": "ready", "dir": "pyenv/py312"}).dir == "pyenv/py312"
+    for bad in ({"dir": "../x"}, {"dir": "/abs"}, {"dir": ".git/x"}, {"dir": "a//b"}, {"dir": ""},
+                {"base_reads": ["relative"]}, {"uv_dir": 3}):
         with pytest.raises(CodingPolicyError):
             CodingEnvState.from_dict({"status": "ready", **bad})
+
+
+
+# --- A chosen environment folder (UI review 2026-11-24, A13) ---------------
+
+
+@pytest.mark.asyncio
+async def test_a_chosen_folder_is_created_with_the_tool_and_recorded(tmp_path: Path, project: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    record = tmp_path / "uv-argv"
+    stub(bin_dir, "uv", f'echo "$@" > "{record}"\n' + make_env("$5", "3.12.7"))
+    write_python(project / ".venv" / "bin" / "python", fake_python_body("3.11.0"))  # ignored
+
+    state = await prepare_env(project, environ=environ(bin_dir), tool="uv", folder="pyenv/py312")
+
+    assert record.read_text().split() == ["venv", "--seed", "--python", "3.12", str(project / "pyenv/py312")]
+    assert (state.status, state.dir, state.tool, state.created_by_delibra) == ("ready", "pyenv/py312", "uv", True)
+
+
+@pytest.mark.asyncio
+async def test_an_existing_chosen_folder_is_adopted(tmp_path: Path, project: Path) -> None:
+    write_python(project / "pyenv" / "py312" / "bin" / "python", fake_python_body("3.12.5"))
+    bin_dir = tmp_path / "bin"
+    stub(bin_dir, "conda", f'touch "{tmp_path}/conda-ran"\nexit 1\n')
+
+    state = await prepare_env(project, environ=environ(bin_dir), folder="pyenv/py312")
+
+    assert (state.status, state.dir, state.tool, state.python) == ("ready", "pyenv/py312", "existing", "3.12.5")
+    assert not (tmp_path / "conda-ran").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_chosen_folder_without_python_is_left_alone(tmp_path: Path, project: Path) -> None:
+    (project / "pyenv" / "py312").mkdir(parents=True)
+    (project / "pyenv" / "py312" / "keep.txt").write_text("mine\n")
+    bin_dir = tmp_path / "bin"
+    stub(bin_dir, "conda", make_env("$4", "3.12.9"))
+
+    state = await prepare_env(project, environ=environ(bin_dir), folder="pyenv/py312")
+
+    assert (state.status, state.dir) == ("error", "pyenv/py312")
+    assert sorted(path.name for path in (project / "pyenv" / "py312").iterdir()) == ["keep.txt"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("link", ["parent", "folder", "bin"])
+async def test_a_chosen_folder_through_a_symlink_is_refused(tmp_path: Path, project: Path, link: str) -> None:
+    outside = tmp_path / "outside"
+    write_python(outside / "py312" / "bin" / "python", fake_python_body("3.12.0"))
+    if link == "parent":
+        (project / "pyenv").symlink_to(outside)
+    elif link == "folder":
+        (project / "pyenv").mkdir()
+        (project / "pyenv" / "py312").symlink_to(outside / "py312")
+    else:
+        (project / "pyenv" / "py312").mkdir(parents=True)
+        (project / "pyenv" / "py312" / "bin").symlink_to(outside / "py312" / "bin")
+
+    state = await prepare_env(project, environ=environ(tmp_path / "bin"), folder="pyenv/py312")
+
+    assert state.status == "error"
+    assert "symlink" in (state.error or "")

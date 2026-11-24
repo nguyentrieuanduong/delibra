@@ -47,8 +47,8 @@ def modified_files_since(
                         ]
                     scanned += 1
                     if entry.name in SKIPPED_EVERYWHERE or (
-                        directory == root and entry.name in (*SKIPPED_AT_ROOT, env_dir)
-                    ):
+                        directory == root and entry.name in SKIPPED_AT_ROOT
+                    ) or Path(entry.path).relative_to(root).as_posix() == env_dir:
                         continue
                     try:
                         if entry.is_symlink():

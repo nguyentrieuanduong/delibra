@@ -129,3 +129,30 @@ def test_the_note_names_every_path_absolutely(tmp_path: Path) -> None:
     empty = ce.render_code_execution_note(
         BUILT_IN, project=project, env=project / ".venv", scope=ce.CodeScope((), (), ()), hosts=())
     assert "these places: nothing else." in empty and "reach only: no hosts;" in empty
+
+
+
+@pytest.mark.parametrize("bad", ["/abs", "../x", "a/../b", ".git/x", ".delibra/env", ".env", ".env.py",
+                                 ".github/env", ".claude", "CLAUDE.md", "a*b", "a\nb"])
+def test_an_environment_folder_follows_the_project_path_rules(bad: str) -> None:
+    with pytest.raises(StorageError):
+        ce.normalize_env_folder(bad)
+
+
+def test_an_environment_folder_is_canonical_and_empty_means_detect() -> None:
+    assert ce.normalize_env_folder(" pyenv/./py312/ ") == "pyenv/py312"
+    assert ce.normalize_env_folder("   ") is None
+
+
+@pytest.mark.parametrize(("env", "downloads", "clash"), [
+    ("pyenv/py312", "pyenv/py312/raw", True),
+    ("docs/raw/env", "docs/raw", True),
+    ("pyenv", "pyenv", True),
+    ("pyenv/py312", "docs/source/raw", False),
+    ("Pyenv", "pyenv/raw", True),
+])
+def test_the_environment_and_download_folders_never_overlap(env: str, downloads: str, clash: bool) -> None:
+    from app.coding import CodingEnvState, CodingPolicy, DownloadPolicy
+
+    policy = CodingPolicy(env=CodingEnvState(dir=env), downloads=DownloadPolicy(folder=downloads))
+    assert (ce.folder_conflict(policy) is not None) is clash

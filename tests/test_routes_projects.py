@@ -1382,7 +1382,7 @@ def test_enabling_coding_creates_env_and_persists_allowlist(tmp_path, monkeypatc
     assert policy.network_allowlist == ["pypi.org", "files.pythonhosted.org"]
     assert (state.tool, state.python, state.created_by_delibra) == ("venv", "3.12.4", True)
     assert 'id="coding-heading"' in page.text
-    assert "Environment: ready · venv · Python 3.12.4" in page.text
+    assert "Environment: ready · .venv · venv · Python 3.12.4" in page.text
 
 
 @pytest.mark.parametrize("allowlist", ["https://pypi.org", "pypi.org\n\nfiles.pythonhosted.org"])
@@ -1406,7 +1406,7 @@ def test_lan_client_cannot_change_coding(tmp_path, monkeypatch) -> None:
     assert saved.json()["detail"] == CODING_ONLY_HERE
     assert retry.status_code == 403
     assert ProjectStore(project).coding_policy().enabled is False
-    assert "Only this machine can change coding settings" in page.text
+    assert "Only this machine can change code execution settings" in page.text
 
 
 def test_coding_save_requires_inactive_auto(tmp_path, monkeypatch) -> None:
@@ -2866,7 +2866,7 @@ def test_a_refused_coding_form_pops_up_and_keeps_the_typed_text(tmp_path, monkey
     assert response.status_code == 422
     assert "<div hidden data-page-alert>Nothing was saved: " in response.text
     assert ">https://pypi.org</textarea>" in response.text
-    assert 'aria-current="page">Coding</a>' in response.text
+    assert 'aria-current="page">Code execution</a>' in response.text
     assert ProjectStore(project).coding_policy().network_allowlist == list(DEFAULT_NETWORK_ALLOWLIST)
 
 
@@ -3618,3 +3618,116 @@ def test_saving_the_conversion_form_keeps_the_exclude_file_in_step(tmp_path, mon
     folder = store.coding_policy().downloads.folder
     assert f"/{folder}/converted/\n" not in off
     assert f"/{folder}/converted/\n" in on
+
+
+def test_project_code_roots_follow_the_global_list_until_saved_and_reset(tmp_path, monkeypatch) -> None:
+    from app.code_execution import BUILT_IN_DEFAULT_ROOTS
+
+    app, project, _dir, prefix = coding_project(tmp_path, monkeypatch)
+    built_in = "\n".join(sorted(BUILT_IN_DEFAULT_ROOTS))
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get(f"{prefix}/settings/coding").text
+        same = client.post(f"{prefix}/code-roots", data={"code_roots": built_in}, follow_redirects=False)
+        after_same = ProjectStore(project).code_roots_override()
+        listed = client.post(f"{prefix}/code-roots", data={"code_roots": "figures\ndata"}, follow_redirects=False)
+        stored = ProjectStore(project).code_roots_override()
+        own_page = client.get(f"{prefix}/settings/coding").text
+        refused = client.post(f"{prefix}/code-roots", data={"code_roots": "CLAUDE.md"})
+        kept = ProjectStore(project).code_roots_override()
+        reset = client.post(f"{prefix}/code-roots", data={"action": "reset", "code_roots": "ignored"},
+                            follow_redirects=False)
+
+    # The box shows the effective list: the global one while the project follows it.
+    assert f">{built_in}</textarea>" in page and "Following the global list" in page
+    # Saving the global list unchanged keeps following it (later global edits apply).
+    assert same.status_code == 303 and after_same is None
+    assert listed.status_code == 303 and stored == ["data", "figures"]
+    assert ">data\nfigures</textarea>" in own_page and "This project's own list" in own_page
+    assert refused.status_code == 422
+    assert "needs an agent request; it cannot be a default root" in refused.text
+    assert ">CLAUDE.md</textarea>" in refused.text
+    assert kept == stored
+    assert reset.status_code == 303
+    assert ProjectStore(project).code_roots_override() is None
+
+
+def test_a_network_client_cannot_change_project_code_roots(tmp_path, monkeypatch) -> None:
+    app, project, _dir, prefix = coding_project(tmp_path, monkeypatch)
+    with TestClient(app, base_url="http://localhost", client=LAN) as client:
+        refused = client.post(f"{prefix}/code-roots", data={"code_roots_mode": "list", "code_roots": "figures"})
+
+    assert refused.status_code == 403
+    assert ProjectStore(project).code_roots_override() is None
+
+
+
+# --- Environment folder (UI review 2026-11-24, A13) --------------------------
+
+
+def test_enabling_with_an_environment_folder_creates_it_there(tmp_path, monkeypatch) -> None:
+    app, project, project_dir, prefix = coding_project(tmp_path, monkeypatch)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        saved = client.post(f"{prefix}/coding", data={
+            "enabled": "true", "env_tool": "venv", "env_folder": " pyenv/py312 ",
+        }, follow_redirects=False)
+        state = wait_env(project, "ready")
+        page = client.get(f"{prefix}/settings/coding").text
+
+    assert saved.status_code == 303
+    assert (state.dir, state.tool) == ("pyenv/py312", "venv")
+    assert (project_dir / "pyenv" / "py312" / "bin" / "python").exists()
+    assert 'name="env_folder" value="pyenv/py312"' in page
+
+
+@pytest.mark.parametrize("folder", [".github/env", "../outside", "/abs/env", ".delibra/env", "docs/source/raw/env"])
+def test_a_refused_environment_folder_pops_up_and_keeps_the_input(tmp_path, monkeypatch, folder) -> None:
+    app, project, _dir, prefix = coding_project(tmp_path, monkeypatch)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        refused = client.post(f"{prefix}/coding", data={"enabled": "true", "env_folder": folder})
+
+    assert refused.status_code == 422
+    assert "<div hidden data-page-alert>Nothing was saved: " in refused.text
+    assert f'name="env_folder" value="{folder}"' in refused.text
+    assert 'name="enabled" value="true" checked' in refused.text  # the tick is kept too
+    policy = ProjectStore(project).coding_policy()
+    assert policy.enabled is False and policy.env.status == "absent"
+
+
+def test_editing_the_environment_folder_prepares_it_and_clearing_detects_again(tmp_path, monkeypatch) -> None:
+    app, project, project_dir, prefix = coding_project(tmp_path, monkeypatch)
+    store = ProjectStore(project)
+    store.set_coding_enabled(True)
+    store.set_coding_env(CodingEnvState(status="ready", tool="venv", dir=".venv", updated_at="t0"))
+    write = project_dir / "envs" / "bin" / "python"
+    write.parent.mkdir(parents=True)
+    write.write_text("#!/bin/sh\necho Python 3.12.6\n")
+    write.chmod(0o755)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        moved = client.post(f"{prefix}/coding/env", data={"env_folder": "tools/py", "env_tool": "venv"},
+                            follow_redirects=False)
+        state = wait_env(project, "ready")
+        cleared = client.post(f"{prefix}/coding/env", data={"env_folder": "", "env_tool": "auto"},
+                              follow_redirects=False)
+        for _ in range(100):
+            detected = ProjectStore(project).coding_policy().env
+            if detected.status == "ready" and detected.dir != "tools/py":
+                break
+            time.sleep(0.05)
+
+    assert moved.status_code == cleared.status_code == 303
+    assert (state.dir, state.tool) == ("tools/py", "venv")
+    assert (detected.dir, detected.tool, detected.python) == ("envs", "existing", "3.12.6")
+
+
+def test_a_download_folder_inside_the_environment_folder_is_refused(tmp_path, monkeypatch) -> None:
+    app, project, _dir, prefix = coding_project(tmp_path, monkeypatch)
+    store = ProjectStore(project)
+    store.set_coding_env(CodingEnvState(status="ready", tool="venv", dir="pyenv/py312"))
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        refused = client.post(f"{prefix}/download-settings", data={
+            "downloads_enabled": "true", "downloads_folder": "pyenv/py312/raw",
+        })
+
+    assert refused.status_code == 422
+    assert "must not overlap" in refused.text
+    assert ProjectStore(project).coding_policy().downloads.folder != "pyenv/py312/raw"

@@ -16,3 +16,15 @@
     <button type="submit">Save agent defaults</button>
   </section>
 </form>
+<form method="post" action="/settings/code-roots" class="global-settings">
+  <section aria-labelledby="code-roots-heading">
+    <h2 id="code-roots-heading">Default writable roots for code execution</h2>
+    {{ takes_effect("next_turn") }}
+    <p class="hint">Project folders and files that agents with code execution (experimental) may write, besides their workspace and the environment folder, when they exist. One project-relative path per line. A project can use its own list instead. {% if code_roots_custom %}Your list.{% else %}Delibra's built-in list.{% endif %}</p>
+    <label>Default writable roots
+      <textarea name="code_roots" rows="10" maxlength="65536">{{ code_roots_text }}</textarea>
+    </label>
+    <button type="submit">Save default roots</button>
+    <button type="submit" name="action" value="reset">Reset to built-in</button>
+  </section>
+</form>
