@@ -406,8 +406,10 @@ do nothing. A diagram Mermaid cannot parse shows its source and the error.
 
 The file reader, Focus and rendered Markdown show images. PNG, JPEG, GIF, WebP, AVIF,
 BMP, ICO and SVG are shown as they are; a file whose bytes do not match its extension is
-refused. An image larger than 10 MB or wider or taller than 4096 px shows a 4096 px
-preview, and **Open full size** opens the original. Other formats are converted by macOS
+refused. An image wider or taller than 4096 px shows a preview scaled to 4096 px; one
+larger than 10 MB but not over 4096 px is re-encoded at its own size, not resized.
+**Open full size** opens the original, or for a converted format the full-resolution
+conversion. Other formats are converted by macOS
 (`sips`) inside the document converter's sandbox: HEIC/HEIF, JPEG XL, TIFF, PSD, camera
 RAW (DNG including iPhone ProRAW, Sony ARW, Canon CR2/CR3, Nikon NEF, Fujifilm RAF and
 the others `sips --formats` lists), OpenEXR, TGA, DDS, ICNS, JPEG 2000, PBM, SGI and MPO.
@@ -1405,15 +1407,21 @@ Delibra provides write isolation, not read confidentiality:
   as your user. See "Reaching Delibra from another machine" before binding it
   anywhere but `127.0.0.1`.
 - Project-file browsing is read-only.
-  The browser still exposes allowed text files below the entire registered project
-  directory through the localhost HTTP service; register only directories whose
+  The browser still exposes allowed text files and images below the entire registered
+  project directory through the localhost HTTP service; register only directories whose
   contents may cross that boundary.
 - File paths are walked from a verified project-directory descriptor without
   following symlinks. Text files are limited to the displayed text-extension
   allowlist and images to the formats under "Images in the file reader"; other
-  binary and non-regular files are rejected, and each view reads at most the configured
-  byte limit plus one byte used to detect truncation. This is a display boundary, not
-  an access-control system for other local processes.
+  binary and non-regular files are rejected. A text view reads at most the configured
+  byte limit (`DELIBRA_FILE_VIEW_LIMIT`) plus one byte used to detect truncation; an
+  image is served whole up to `DELIBRA_IMAGE_MAX_BYTES` (10 MB for SVG), and formats a
+  browser cannot show are converted by macOS `sips` inside the document converter's
+  sandbox. The image route answers only Delibra's own pages and typed or bookmarked
+  addresses: a request another site's page makes (`Sec-Fetch-Site` other than
+  `same-origin` or `none`) is refused, and every image response carries
+  `Cross-Origin-Resource-Policy: same-origin`. This is a display boundary, not an
+  access-control system for other local processes.
 
 Complete JSON, YAML, and YML files are parsed as data and shown in normalized,
 escaped preformatted views. Invalid structured content, truncated reads, and pretty
