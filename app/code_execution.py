@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from app.config import read_config_file, write_config_file
 from app.models import SessionConfig
+from app.prompts import Prompts
 from app.storage import (
     RESERVED_SHARED_ROOTS,
     ProjectStore,
@@ -106,3 +108,20 @@ def code_execution_reason(store: ProjectStore, config: SessionConfig) -> str | N
     if policy.env.status != "ready":
         return "the Python environment is not ready"
     return None
+
+
+def render_code_execution_note(
+    prompts: Prompts, *, project: Path, env: Path, scope: CodeScope, hosts: Sequence[str]
+) -> str:
+    """The Code execution note with every path absolute: the turn's cwd is the
+    workspace, so a project-relative name would point inside it (Codex review B1)."""
+
+    roots = ", ".join(str(path) for path in (*scope.dirs, *scope.files))
+    return prompts.render(
+        "code_execution",
+        project=str(project),
+        env=str(env),
+        roots=roots or "nothing else",
+        hosts=", ".join(hosts) or "no hosts",
+        requests="",
+    )
