@@ -23,7 +23,7 @@ from app.storage import (
     read_project_file,
 )
 from app.structured import StructuredKind, pretty_structured_text
-from app.urls import project_url
+from app.urls import image_url, project_url
 
 
 router = APIRouter()
@@ -235,10 +235,6 @@ def _svg_page(image_url: str, path: str) -> bytes:
     ).encode()
 
 
-def _image_url(project_name: str, path: str, variant: str) -> str:
-    return project_url(project_name, f"/files/image?{urlencode({'path': path, 'variant': variant})}")
-
-
 def _chunks(descriptor: int, size: int) -> Iterator[bytes]:
     offset = 0
     while offset < size:
@@ -295,7 +291,7 @@ async def image_file(
             headers.update({"Content-Security-Policy": SVG_PAGE_CSP, "ETag": served.etag[:-1] + '-page"'})
             if request.headers.get("if-none-match") == headers["ETag"]:
                 return Response(status_code=304, headers=headers)
-            page = _svg_page(_image_url(project.name, path, variant), path)
+            page = _svg_page(image_url(project.name, path, variant), path)
             return Response(page, media_type="text/html", headers=headers)
     if request.headers.get("if-none-match") == served.etag:
         served.close()
@@ -324,8 +320,8 @@ async def _image_view_context(request: Request, project_id: str, path: str) -> d
         context["file_error"] = str(exc)
     else:
         context["image"] = {
-            "preview_url": _image_url(project.name, path, "preview"),
-            "full_url": _image_url(project.name, path, "full"),
+            "preview_url": image_url(project.name, path, "preview"),
+            "full_url": image_url(project.name, path, "full"),
             "caption": info.caption(),
         }
     return context

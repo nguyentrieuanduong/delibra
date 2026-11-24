@@ -17,7 +17,7 @@ from markdown_it.token import Token
 from app.image_view import IMAGE_SUFFIXES
 from app.models import Project
 from app.storage import ProjectFileSecurityError, project_path_parts
-from app.urls import project_url
+from app.urls import image_url, project_url
 
 
 LinkTarget = Literal["reader", "focus"]
@@ -91,12 +91,6 @@ def _project_markdown_path(
     return normalized, fragment if separator else ""
 
 
-def _image_urls(project: Project, path: str) -> tuple[str, str]:
-    def url(variant: str) -> str:
-        return project_url(project.name, f"/files/image?{urlencode({'path': path, 'variant': variant})}")
-    return url("preview"), url("full")
-
-
 def _render_image(self, tokens: list[Token], idx: int, options, env) -> str:
     """A project image shows inline; any other image becomes text or a link, so a
     rendered reply never makes the browser fetch from elsewhere (design 2026-11-24)."""
@@ -138,7 +132,9 @@ def _mark_images(tokens: list[Token], project: Project | None, base_dir: str | N
                     if project is not None and src else None
                 )
                 if found is not None:
-                    token.meta["delibra_image"] = _image_urls(project, found[0])
+                    token.meta["delibra_image"] = (
+                        image_url(project.name, found[0], "preview"), image_url(project.name, found[0], "full")
+                    )
 
 
 def _tokens(tokens: list[Token]) -> Iterator[Token]:

@@ -429,7 +429,7 @@ test("closing a file restores the dimmed reader placeholder", () => {
   assert.equal(children.length, 1);
   assert.equal(children[0], empty);
   assert.equal(empty.className, "file-reader-empty");
-  assert.equal(empty.textContent, "Select a text file to read it here.");
+  assert.equal(empty.textContent, "Select a file to read it here.");
   assert.deepEqual(focusOptions, { preventScroll: true });
 });
 

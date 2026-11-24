@@ -200,3 +200,13 @@ def test_an_image_inside_a_link_is_not_wrapped_again(tmp_path: Path) -> None:
     project = _project(tmp_path)
     rendered = str(render_markdown("[![a](a.png)](https://example.com)", project))
     assert rendered.count("<a ") == 1 and "<img" in rendered
+
+
+def test_image_alt_text_and_labels_are_escaped(tmp_path: Path) -> None:
+    """Review round 1 (B1): alt text reaches an attribute and labels reach HTML, escaped."""
+
+    project = _project(tmp_path)
+    inline = str(render_markdown('![a "q" <b>](a.png)', project))
+    assert 'alt="a &quot;q&quot; &lt;b&gt;"' in inline and "<b>" not in inline
+    external = str(render_markdown("![<i>](https://e.com/x.png)", project))
+    assert "<i>" not in external and "&lt;i&gt;" in external
