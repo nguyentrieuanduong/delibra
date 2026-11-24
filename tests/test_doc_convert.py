@@ -865,3 +865,79 @@ async def test_a_killed_sips_run_leaves_no_temp_file(tmp_path) -> None:
     )
     assert body is None and reason == "timed out after 0.8 s"
     assert _sips_temp_names() - before == set()
+
+
+def _noise_png(path: Path, seed: int) -> Path:
+    from PIL import Image
+    Image.frombytes("RGB", (4000, 4000), random.Random(seed).randbytes(4000 * 4000 * 3)).save(path, compress_level=0)
+    return path
+
+
+async def _png_run(tmp_path: Path, staged: Path, limit: float, delay: float = 0.0, name: str = "run"):
+    await asyncio.sleep(delay)
+    return await doc_convert.run_sips(
+        staged, "sips", args=("-s", "format", "png"), sandbox=doc_convert.SANDBOX_EXEC, python=sys.executable,
+        scratch_root=tmp_path / f"scratch-{name}", private_root=Path.home(), output_name="out.png",
+        max_bytes=256 * 1024**2, limit=limit,
+    )
+
+
+@MAC
+@pytest.mark.asyncio
+@pytest.mark.xdist_group("sips-temp")
+async def test_a_failed_run_does_not_delete_an_overlapping_runs_temp_file(tmp_path) -> None:
+    """Review round 2 (R2-2): B times out while A is still writing its temp file; cleaning up
+    after B must wait until A ends, or A loses its output (reproduced 3/3)."""
+
+    staged = _noise_png(tmp_path / "noise.png", 11)
+    before = _sips_temp_names()
+    (b_body, b_reason), (a_body, a_reason) = await asyncio.gather(
+        _png_run(tmp_path, staged, 0.8, name="b"), _png_run(tmp_path, staged, 60, delay=0.3, name="a"),
+    )
+    assert b_body is None and b_reason == "timed out after 0.8 s"
+    assert a_reason is None and a_body.startswith(b"\x89PNG")
+    assert _sips_temp_names() - before == set()
+
+
+@MAC
+@pytest.mark.asyncio
+@pytest.mark.xdist_group("sips-temp")
+async def test_overlapping_failed_runs_leave_no_temp_file(tmp_path) -> None:
+    """Review round 2 (R2-2): C keeps sips busy; B is killed first, then A starts (so a
+    snapshot taken by A would hold B's leftover) and is killed too. When C ends, both
+    leftovers go and C's own output is intact."""
+
+    staged = _noise_png(tmp_path / "noise.png", 12)
+    before = _sips_temp_names()
+    (c_body, c_reason), (b_body, _), (a_body, _) = await asyncio.gather(
+        _png_run(tmp_path, staged, 60, name="c"),
+        _png_run(tmp_path, staged, 0.5, name="b"),
+        _png_run(tmp_path, staged, 0.4, delay=0.7, name="a"),
+    )
+    assert c_reason is None and c_body.startswith(b"\x89PNG")
+    assert (b_body, a_body) == (None, None)
+    assert _sips_temp_names() - before == set()
+
+
+@MAC
+@pytest.mark.asyncio
+@pytest.mark.xdist_group("sips-temp")
+async def test_cleanup_leaves_bare_uuid_files_of_other_apps(tmp_path) -> None:
+    """Review round 2 (R2-3): other apps write bare-UUID names (NSTemporaryDirectory + UUID);
+    cleanup removes only sips's own shape: a dot, a UUID and a suffix."""
+
+    other = _darwin_temp() / str(uuid.uuid4()).upper()
+    sips_like = _darwin_temp() / f".{str(uuid.uuid4()).upper()}-AbC1"
+    staged = _noise_png(tmp_path / "noise.png", 13)
+    try:
+        async def make_files() -> None:  # while the run that will time out is under way
+            await asyncio.sleep(0.2)
+            other.write_bytes(b"other app")
+            sips_like.write_bytes(b"partial")
+        (body, reason), _ = await asyncio.gather(_png_run(tmp_path, staged, 0.8), make_files())
+        assert body is None and reason == "timed out after 0.8 s"
+        assert other.exists() and not sips_like.exists()
+    finally:
+        other.unlink(missing_ok=True)
+        sips_like.unlink(missing_ok=True)
+
