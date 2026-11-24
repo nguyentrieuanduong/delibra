@@ -1417,9 +1417,9 @@ Delibra provides write isolation, not read confidentiality:
   byte limit (`DELIBRA_FILE_VIEW_LIMIT`) plus one byte used to detect truncation; an
   image is served whole up to `DELIBRA_IMAGE_MAX_BYTES` (10 MB for SVG), and formats a
   browser cannot show are converted by macOS `sips` inside the document converter's
-  sandbox. The image route answers only Delibra's own pages and typed or bookmarked
-  addresses: a request another site's page makes (`Sec-Fetch-Site` other than
-  `same-origin` or `none`) is refused, and every image response carries
+  sandbox. The file reader, Focus and image routes answer only Delibra's own pages and
+  typed or bookmarked addresses: a request another site's page makes (`Sec-Fetch-Site`
+  other than `same-origin` or `none`) is refused, and every image response carries
   `Cross-Origin-Resource-Policy: same-origin`. This is a display boundary, not an
   access-control system for other local processes.
 
