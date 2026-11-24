@@ -1144,7 +1144,7 @@ def test_project_writable_roots_reject_invalid_candidates_atomically(
     elif case == "unsafe":
         submitted = "src,unsafe"
     else:
-        roots = [f"root-{index:02d}" for index in range(17)]
+        roots = [f"root-{index:02d}" for index in range(65)]
         for root in roots:
             (project_path / root).mkdir()
         submitted = "\n".join(roots)
@@ -1211,7 +1211,7 @@ def test_project_writable_roots_union_cap_is_atomic_for_existing_agent(
 ) -> None:
     app, settings = project_app(tmp_path)
     project_path = tmp_path / "writable-project"
-    roots = [f"root-{index:02d}" for index in range(17)]
+    roots = [f"root-{index:02d}" for index in range(65)]
     for root in roots:
         (project_path / root).mkdir(parents=True)
     project = RegistryStore(settings.home).register("Writable", project_path)
@@ -1227,7 +1227,7 @@ def test_project_writable_roots_union_cap_is_atomic_for_existing_agent(
         status="idle",
         created_at="2026-09-10T00:00:00Z",
         rounds=[],
-        writable_roots=roots[:16],
+        writable_roots=roots[:64],
     )
     store.create_session(config)
     manifest_before = store.manifest_path.read_bytes()
@@ -1237,7 +1237,7 @@ def test_project_writable_roots_union_cap_is_atomic_for_existing_agent(
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
         response = client.post(
             f"/projects/{quote(project.name, safe='')}/writable-roots",
-            data={"writable_roots": roots[16]},
+            data={"writable_roots": roots[64]},
             follow_redirects=False,
         )
 
