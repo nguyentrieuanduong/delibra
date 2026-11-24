@@ -709,3 +709,15 @@ def test_invalid_download_fields_are_rejected_on_load() -> None:
 def test_the_verified_build_versions_are_the_validated_clis_and_docker_keeps_its_own() -> None:
     assert BUILD_VERIFIED_VERSIONS == {"claude": "2.1.322 (Claude Code)", "codex": "codex-cli 0.169.0"}
     assert DOCKER_VERIFIED_VERSIONS == {"claude": "2.1.296 (Claude Code)", "codex": "codex-cli 0.163.0"}
+
+
+def test_guidance_files_are_read_one_by_one_within_the_limit(tmp_path) -> None:
+    from app.coding import read_guidance_files
+
+    first, second = tmp_path / "a.md", tmp_path / "b.md"
+    first.write_text("A\n")
+    second.write_text("B\n")
+    assert read_guidance_files([str(first), str(second)]) == [(str(first), b"A\n"), (str(second), b"B\n")]
+    second.write_bytes(b"x" * GUIDANCE_MAX_BYTES)
+    with pytest.raises(CodingPolicyError, match="exceed"):
+        read_guidance_files([str(first), str(second)])

@@ -298,11 +298,12 @@ def normalize_git_exclude(values: object) -> list[str]:
 
 
 
-def read_guidance(paths: list[str]) -> bytes:
-    """Read a bounded snapshot from regular files at run creation."""
+def read_guidance_files(paths: list[str]) -> list[tuple[str, bytes]]:
+    """(path, contents) of each regular file, read now; together within the limit."""
 
     normalize_guidance_paths(paths)
-    parts: list[bytes] = []
+    files: list[tuple[str, bytes]] = []
+    total = 0
     for path in paths:
         try:
             fd = open_without_symlinks(Path(path))
@@ -312,7 +313,20 @@ def read_guidance(paths: list[str]) -> bytes:
                 body = source.read(GUIDANCE_MAX_BYTES + 1)
         except OSError as exc:
             raise CodingPolicyError(f"{path!r} changed or is unavailable") from exc
-        parts.append(f"### {path}\n\n".encode() + body.rstrip() + b"\n")
+        total += len(body)
+        if total > GUIDANCE_MAX_BYTES:
+            raise CodingPolicyError(f"guidance exceeds {GUIDANCE_MAX_BYTES} bytes")
+        files.append((path, body))
+    return files
+
+
+def read_guidance(paths: list[str]) -> bytes:
+    """Read a bounded snapshot from regular files at run creation."""
+
+    parts = [
+        f"### {path}\n\n".encode() + body.rstrip() + b"\n"
+        for path, body in read_guidance_files(paths)
+    ]
     snapshot = b"\n".join(parts)
     if len(snapshot) > GUIDANCE_MAX_BYTES:
         raise CodingPolicyError(f"guidance snapshot exceeds {GUIDANCE_MAX_BYTES} bytes")
