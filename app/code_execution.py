@@ -1,0 +1,104 @@
+"""Code execution per agent (design 2026-11-24): default roots and effective scope."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from app.config import read_config_file, write_config_file
+from app.models import SessionConfig
+from app.storage import (
+    RESERVED_SHARED_ROOTS,
+    ProjectStore,
+    StorageError,
+    merge_writable_roots,
+    normalize_writable_roots,
+    resolve_project_entry,
+    writable_root_parts,
+)
+
+BUILT_IN_DEFAULT_ROOTS = (
+    "tmp", "spike", "tests", "docs", ".plans", "build", "dist", "out", "config", "app",
+    "scripts", "tools", "graphify-out", "data", "outputs", "figures", "notebooks",
+    "analysis", ".gitignore", "THIRD_PARTY_NOTICES.md", "Makefile", "pyproject.toml",
+    "requirements.txt", "requirements-dev.txt", "requirements.lock", "pytest.ini",
+    "recommends.md", "implements.md", "modifications.md",
+)
+# Never a default root: these change how tools, CI or agents behave, so each
+# needs an agent request the user approves (P2). Compared case-insensitively.
+REQUEST_ONLY = frozenset({
+    ".env", ".envrc", ".github", ".vscode", ".idea", ".devcontainer",
+    ".pre-commit-config.yaml", "pip.conf", ".npmrc", ".pypirc", ".claude", ".codex",
+    ".mcp.json", "claude.md", "agents.md", "gemini.md", ".cursor",
+})
+CONFIG_KEY = "code_execution_roots"
+
+
+def request_only(relative_path: str) -> bool:
+    first = writable_root_parts(relative_path)[0].casefold()
+    return first in REQUEST_ONLY or first.startswith(".env.")
+
+
+def normalize_code_roots(values: object) -> list[str]:
+    roots = normalize_writable_roots(values)
+    for root in roots:
+        if writable_root_parts(root)[0].casefold() in RESERVED_SHARED_ROOTS:
+            raise StorageError(f"{root!r} can never be writable")
+        if request_only(root):
+            raise StorageError(f"{root!r} needs an agent request; it cannot be a default root")
+    return roots
+
+
+def global_code_roots(home: Path) -> list[str]:
+    values = read_config_file(home).get(CONFIG_KEY)
+    return normalize_code_roots(list(BUILT_IN_DEFAULT_ROOTS) if values is None else values)
+
+
+def set_global_code_roots(home: Path, values: object) -> list[str]:
+    roots = normalize_code_roots(values)
+    data = read_config_file(home)
+    data[CONFIG_KEY] = roots
+    write_config_file(home, data)
+    return roots
+
+
+@dataclass(frozen=True)
+class CodeScope:
+    dirs: tuple[Path, ...]
+    files: tuple[Path, ...]
+    missing: tuple[str, ...]
+
+
+def code_scope(store: ProjectStore, config: SessionConfig, global_roots: list[str]) -> CodeScope:
+    """Project and agent roots (directories, as for every agent) plus the
+    code-execution defaults that exist now; missing defaults are only listed."""
+
+    override = store.code_roots_override()
+    defaults = global_roots if override is None else override
+    base = store.resolve_session_writable_roots(config.id)
+    dirs: list[Path] = list(base)
+    files: list[Path] = []
+    missing: list[str] = []
+    covered = [path.as_posix() for path in base]
+    for relative in merge_writable_roots(defaults, []):
+        found = resolve_project_entry(store.project_path, relative)
+        if found is None:
+            missing.append(relative)
+            continue
+        path, kind = found
+        text = path.as_posix()
+        if any(text == root or text.startswith(root + "/") for root in covered):
+            continue
+        (dirs if kind == "dir" else files).append(path)
+    return CodeScope(tuple(sorted(dirs)), tuple(sorted(files)), tuple(missing))
+
+
+def code_execution_reason(store: ProjectStore, config: SessionConfig) -> str | None:
+    """Why this agent's code execution is not in effect; None when it is (CLI checked elsewhere)."""
+
+    policy = store.coding_policy()
+    if not policy.enabled:
+        return "the project does not allow code execution"
+    if policy.env.status != "ready":
+        return "the Python environment is not ready"
+    return None

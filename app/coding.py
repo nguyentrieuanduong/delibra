@@ -754,6 +754,8 @@ class CodingPolicy:
     git_exclude: list[str] | None = None
     docker: DockerPolicy = field(default_factory=DockerPolicy)
     downloads: DownloadPolicy = field(default_factory=DownloadPolicy)
+    # Default roots for code execution; None follows the global list (Settings).
+    code_roots: list[str] | None = None
 
     @classmethod
     def from_manifest(cls, manifest: dict[str, Any]) -> "CodingPolicy":
@@ -795,6 +797,7 @@ class CodingPolicy:
             ),
             docker=DockerPolicy.from_dict(data.get("docker", {})),
             downloads=DownloadPolicy.from_dict(data.get("downloads", {})),
+            code_roots=_code_roots(data.get("code_roots")),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -808,7 +811,20 @@ class CodingPolicy:
             "git_exclude": None if self.git_exclude is None else list(self.git_exclude),
             "docker": self.docker.to_dict(),
             "downloads": self.downloads.to_dict(),
+            "code_roots": None if self.code_roots is None else list(self.code_roots),
         }
+
+
+def _code_roots(value: object) -> list[str] | None:
+    # Local import: storage imports this module.
+    from app.storage import StorageError, normalize_writable_roots
+
+    if value is None:
+        return None
+    try:
+        return normalize_writable_roots(value)
+    except StorageError as exc:
+        raise CodingPolicyError(f"code execution roots are invalid: {exc}") from exc
 
 
 def download_excludes(policy: CodingPolicy, used_folders: Iterable[str] = ()) -> tuple[str, ...]:
