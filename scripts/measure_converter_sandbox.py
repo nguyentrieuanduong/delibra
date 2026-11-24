@@ -32,7 +32,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 import app.doc_convert as converter  # noqa: E402
 
-REPORT = re.compile(r"Sandbox: (python3[.\d]*|textutil)\(\d+\) (allow|deny)\(?\d?\)? mach-lookup (\S+)")
+REPORT = re.compile(r"Sandbox: (python3[.\d]*|textutil|sips)\(\d+\) (allow|deny)\(?\d?\)? mach-lookup (\S+)")
 
 
 def patch_profiles(without: set[str]) -> None:
@@ -72,7 +72,7 @@ def reports(since: str) -> dict[tuple[str, str], set[str]]:
     ).stdout
     found: dict[tuple[str, str], set[str]] = defaultdict(set)
     for program, verdict, service in REPORT.findall(shown):
-        found[("textutil" if program == "textutil" else "python", verdict)].add(service)
+        found[(program if program in ("textutil", "sips") else "python", verdict)].add(service)
     return found
 
 
