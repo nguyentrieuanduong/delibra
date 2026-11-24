@@ -24,6 +24,7 @@ import signal
 import stat
 import sys
 import tempfile
+import time
 from typing import Literal
 
 from app.storage import (
@@ -121,24 +122,62 @@ MACH_SERVICES = {
 MACH_SERVICES["sips"] = _WORKER_SERVICES + ("com.apple.coremedia.videodecoder", "com.apple.lsd.mapdb")
 
 
-def _sips_temp_rule() -> str:
-    """sips ignores TMPDIR: it writes a UUID-named file in the Darwin user temp folder,
-    reads it back and renames it to --out (spike 2026-11-24). Allow only such names."""
+# The name sips gives its temp file: an optional dot, a UUID, an optional suffix
+# (".633E9B87-1A2B-4C3D-8E9F-0123456789AB-nKs5" seen; review round 1, S3).
+# Repetitions spelled out: the sandbox's regex engine has no {n} (checked 2026-11-24).
+_HEX = "[0-9A-F]"
+_SIPS_TEMP_NAME = (
+    r"\.?" + "-".join(_HEX * count for count in (8, 4, 4, 4, 12)) + "(-[A-Za-z0-9]+)?"
+)
+_SIPS_TEMP = re.compile(_SIPS_TEMP_NAME)
+
+
+def _sips_temp_dir() -> Path | None:
+    """The Darwin user temp folder (sips ignores TMPDIR), or None when it is missing or
+    its path is not plain enough to put in a sandbox rule."""
 
     try:
         temp = os.confstr(_DARWIN_USER_TEMP_DIR)
     except (OSError, ValueError):
-        return ""
+        return None
     if not temp:
-        return ""
+        return None
     real = os.path.realpath(temp).rstrip("/")
-    if not _SAFE_TEMP.fullmatch(real):
+    return Path(real) if _SAFE_TEMP.fullmatch(real) else None
+
+
+def _sips_temp_rule() -> str:
+    """sips writes a UUID-named file in the Darwin user temp folder, reads it back and
+    renames it to --out (spike 2026-11-24). Allow only such names, nothing else there."""
+
+    temp = _sips_temp_dir()
+    if temp is None:
         return ""
-    escaped = real.replace(".", "\\.").replace("+", "\\+")
-    return (
-        '(allow file-write* file-read-data (regex #"^' + escaped
-        + '/\\.?[0-9A-F][0-9A-F-]+(-[A-Za-z0-9]+)?$"))'
-    )
+    escaped = str(temp).replace(".", "\\.").replace("+", "\\+")
+    return '(allow file-write* file-read-data (regex #"^' + escaped + "/" + _SIPS_TEMP_NAME + '$"))'
+
+
+def _sips_temp_names(temp: Path) -> frozenset[str]:
+    try:
+        return frozenset(name for name in os.listdir(temp) if _SIPS_TEMP.fullmatch(name))
+    except OSError:
+        return frozenset()
+
+
+def _remove_sips_leftovers(temp: Path, before: frozenset[str], started_ns: int) -> None:
+    """A killed or failed sips leaves its partial temp file (review round 1, A1). Remove only
+    regular files of ours with sips's name shape that appeared during the run; lstat and
+    unlink never follow a link, and a directory is never touched."""
+
+    uid = os.getuid()
+    for name in _sips_temp_names(temp) - before:
+        path = temp / name
+        try:
+            info = os.lstat(path)
+            if stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_mtime_ns >= started_ns:
+                os.unlink(path)
+        except OSError:
+            pass  # renamed or removed meanwhile
 
 
 def profile_for(kind: str) -> str:
@@ -416,8 +455,17 @@ async def run_sips(
         return None, "conversion needs macOS sandbox-exec"
     run = _Run(sandbox, python, WORKER, scratch_root, None, private_root,
                IMAGE_FILE_MAX_BYTES, IMAGE_SCRATCH_MAX_BYTES, SCRATCH_POLL_SECONDS)
-    out = await _step_bytes(run, staged, kind, limit, max_bytes, args=args, output_name=output_name)
-    return out.body, out.reason
+    temp = _sips_temp_dir()
+    before = _sips_temp_names(temp) if temp is not None else frozenset()
+    started_ns = time.time_ns()
+    body: bytes | None = None
+    try:
+        out = await _step_bytes(run, staged, kind, limit, max_bytes, args=args, output_name=output_name)
+        body = out.body
+        return out.body, out.reason
+    finally:
+        if body is None and temp is not None:  # timeout, cancellation or a failed run
+            _remove_sips_leftovers(temp, before, started_ns)
 
 
 @dataclass(frozen=True)
