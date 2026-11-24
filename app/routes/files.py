@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from html import escape
 import os
 from pathlib import Path, PurePosixPath
 from typing import Literal
@@ -12,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
-from app.image_view import ImageRefused, image_kind
+from app.image_view import MEDIA_TYPES, ImageRefused, image_kind
 from app.project_routing import request_project
 from app.storage import (
     ProjectFileDisplayError,
@@ -204,6 +205,31 @@ IMAGE_HEADERS = {
 }
 
 
+SVG_PAGE_CSP = "sandbox; default-src 'none'; img-src 'self'; style-src 'unsafe-inline'"
+SVG_VARY = {"Vary": "Sec-Fetch-Dest, Accept"}
+
+
+def _wants_page(request: Request) -> bool:
+    """A browser navigation, not an <img> fetch. Without Sec-Fetch-* (plain http from
+    another machine is not a secure context) the Accept header tells them apart."""
+
+    destination = request.headers.get("sec-fetch-dest")
+    if destination is not None:
+        return destination == "document"
+    return request.headers.get("accept", "").startswith("text/html")
+
+
+def _svg_page(image_url: str, path: str) -> bytes:
+    """An SVG shown in <img> runs no script, loads nothing and follows no link; as a page
+    a click on its links would navigate (CSP sandbox allows self-navigation; amendment A6)."""
+
+    title = escape(path, quote=True)
+    return (
+        f'<!doctype html><meta charset="utf-8"><title>{title}</title>'
+        f'<img src="{escape(image_url, quote=True)}" alt="{title}" style="max-width:100%;height:auto">'
+    ).encode()
+
+
 def _image_url(project_name: str, path: str, variant: str) -> str:
     return project_url(project_name, f"/files/image?{urlencode({'path': path, 'variant': variant})}")
 
@@ -253,6 +279,15 @@ async def image_file(
     except ImageRefused as exc:
         return PlainTextResponse(str(exc), status_code=422, headers=IMAGE_HEADERS)
     headers = {**IMAGE_HEADERS, "ETag": served.etag, "Content-Disposition": "inline"}
+    if served.media_type == MEDIA_TYPES["svg"]:
+        headers.update(SVG_VARY)
+        if _wants_page(request):
+            served.close()
+            headers.update({"Content-Security-Policy": SVG_PAGE_CSP, "ETag": served.etag[:-1] + '-page"'})
+            if request.headers.get("if-none-match") == headers["ETag"]:
+                return Response(status_code=304, headers=headers)
+            page = _svg_page(_image_url(project.name, path, variant), path)
+            return Response(page, media_type="text/html", headers=headers)
     if request.headers.get("if-none-match") == served.etag:
         served.close()
         return Response(status_code=304, headers=headers)
