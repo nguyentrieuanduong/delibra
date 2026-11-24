@@ -46,6 +46,9 @@ def test_svg_detection_accepts_an_svg_root(head) -> None:
     b"<html><svg></svg></html>",              # nested <svg> is not a root (Codex review round 2, S1)
     b"text before <svg>",
     b"<svgfoo>",
+    # A DOCTYPE internal subset can hide "<svg>" inside an entity (review round 1, S2).
+    b'<!DOCTYPE x [ <!ENTITY a "]><svg>"> ]><html xmlns="http://www.w3.org/1999/xhtml"></html>',
+    b"<!DOCTYPE svg [ ]><svg>",
 ])
 def test_svg_detection_refuses_other_roots(head) -> None:
     assert not image_view.looks_like_svg(head)
@@ -86,7 +89,7 @@ def test_parsers_survive_generated_input() -> None:
     alphabet = b"<>?!-[]svgSVG \n\t:\x89PNGRIFFWEBPftypavifBM\xff\xd8\x00\x01xml"
     for _ in range(2000):
         head = bytes(rng.choice(alphabet) for _ in range(rng.randint(0, 64)))
-        assert image_view.sniff(head) in (None, *image_view.MEDIA_TYPES)
+        assert image_view.sniff(head) in (None, *image_view.NATIVE_SUFFIXES.values())
         assert isinstance(image_view.looks_like_svg(head), bool)
         text = head.decode("latin-1")
         parsed = image_view.parse_sips_info(text)
@@ -232,7 +235,13 @@ async def test_converted_formats_show_a_preview(tmp_path: Path, name, fmt, label
     info = await service.info("p" * 32, root, name)
     assert info.converted and info.caption().endswith(f"Converted from {label}")
     assert (info.width, info.height) == (300, 200)
-    assert _body(await service.serve("p" * 32, root, name, "preview"))[:3] == b"\xff\xd8\xff"
+    preview = _body(await service.serve("p" * 32, root, name, "preview"))
+    assert preview[:3] == b"\xff\xd8\xff"
+    # sips -Z also upscales: a small image's preview keeps its size (review round 1, A2).
+    (tmp_path / "preview.jpg").write_bytes(preview)
+    shown = subprocess.run(["/usr/bin/sips", "-g", "pixelWidth", "-g", "pixelHeight", str(tmp_path / "preview.jpg")],
+                           capture_output=True, text=True).stdout
+    assert "pixelWidth: 300" in shown and "pixelHeight: 200" in shown
     assert _body(await service.serve("p" * 32, root, name, "full"))[:3] == b"\xff\xd8\xff"
 
 
@@ -276,3 +285,86 @@ async def test_an_svg_must_have_an_svg_root_and_is_served_as_is(tmp_path: Path) 
     assert served.media_type == "image/svg+xml" and b"<script>" in _body(served)
     with pytest.raises(image_view.ImageRefused, match="not a valid SVG image"):
         await service.info("p" * 32, root, "bad.svg")
+
+
+JPEG = b"\xff\xd8\xff\xe0" + b"\0" * 60
+
+
+def _fake_sips(peak: list[int] | None = None, delay: float = 0.0):
+    """Stands in for doc_convert.run_sips: sips -g text for info, JPEG bytes otherwise."""
+
+    import asyncio
+    running = [0]
+
+    async def run_sips(staged, kind, **_kw):
+        running[0] += 1
+        if peak is not None:
+            peak[0] = max(peak[0], running[0])
+        try:
+            await asyncio.sleep(delay)
+            if kind == "sips-info":
+                return b"x\n  pixelWidth: 30\n  pixelHeight: 20\n  hasAlpha: no\n", None
+            return JPEG, None
+        finally:
+            running[0] -= 1
+    return run_sips
+
+
+def _converting_service(tmp_path: Path, monkeypatch, run_sips, **kw) -> image_view.ImageService:
+    import sys
+    monkeypatch.setattr(image_view.doc_convert, "run_sips", run_sips)
+    return _service(tmp_path, sandbox=sys.executable, **kw)  # any existing file: conversions allowed
+
+
+@pytest.mark.asyncio
+async def test_at_most_two_conversions_run_at_once(tmp_path: Path, monkeypatch) -> None:
+    """Review round 1 (A4): five images opened together still run sips two at a time."""
+
+    import asyncio
+    root = tmp_path / "p"
+    root.mkdir()
+    for n in range(5):
+        (root / f"{n}.tiff").write_bytes(b"II*\0" + bytes([n]) * 64)
+    peak = [0]
+    service = _converting_service(tmp_path, monkeypatch, _fake_sips(peak, delay=0.05))
+    served = await asyncio.gather(*(service.serve("p" * 32, root, f"{n}.tiff", "preview") for n in range(5)))
+    assert [_body(item) for item in served] == [JPEG] * 5
+    assert peak[0] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_failed_copy_is_refused_without_paths(tmp_path: Path, monkeypatch) -> None:
+    """Review round 1 (A5): an OSError while staging becomes the user's sentence, no path in it."""
+
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+
+    def broken(_descriptor, destination, _size):
+        raise OSError(28, "No space left on device", str(destination))
+
+    monkeypatch.setattr(image_view, "_copy_descriptor", broken)
+    service = _converting_service(tmp_path, monkeypatch, _fake_sips())
+    with pytest.raises(image_view.ImageRefused) as refused:
+        await service.serve("p" * 32, root, "a.tiff", "preview")
+    assert str(refused.value) == "This image cannot be displayed (the file could not be staged for conversion)."
+    assert not list((tmp_path / "scratch").iterdir())
+
+
+@pytest.mark.asyncio
+async def test_a_cache_that_cannot_write_still_serves_the_conversion(tmp_path: Path, monkeypatch) -> None:
+    """Review round 1 (A5): a failed cache write means "not cached", never a failed view."""
+
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+
+    def full_disk(path, contents, **_kw):
+        raise OSError(28, "No space left on device", str(path))
+
+    monkeypatch.setattr(image_view, "atomic_write_bytes", full_disk)
+    service = _converting_service(tmp_path, monkeypatch, _fake_sips())
+    assert service.cache.put(_name(9), b"x") is False
+    served = await service.serve("p" * 32, root, "a.tiff", "preview")
+    assert served.descriptor is None and _body(served) == JPEG
+
