@@ -115,8 +115,10 @@ MACH_SERVICES = {
         "com.apple.lsd.mapdb",
     ),
 }
-# sips (image viewer, spike 2026-11-24): the worker set plus HEVC decoding for HEIC.
-MACH_SERVICES["sips"] = _WORKER_SERVICES + ("com.apple.coremedia.videodecoder",)
+# sips (image viewer, spike 2026-11-24): the worker set plus HEVC decoding for HEIC, and
+# the LaunchServices type map: without it `sips -g` aborts on PSD and JPEG 2000 (it cannot
+# name the format and inserts nil, checked 2026-11-24). textutil already has it.
+MACH_SERVICES["sips"] = _WORKER_SERVICES + ("com.apple.coremedia.videodecoder", "com.apple.lsd.mapdb")
 
 
 def _sips_temp_rule() -> str:
