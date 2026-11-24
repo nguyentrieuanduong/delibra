@@ -47,6 +47,8 @@ PROBES = {
     # From the workspace cwd, `python` must be the environment's (Codex review B1).
     "python_on_path": "test \"$(command -v python)\" = {env}/bin/python && python -c 'print(1)'",
     "pip_runs": "pip --version",
+    # Codex prepends its own helper folder; what matters is which python/pip resolve.
+    "pip_on_path": "test \"$(command -v pip)\" = {env}/bin/pip",
     # Last: `codex exec` may stop a script at the first blocked host.
     "network_unlisted_refused": "curl -sS -m 5 https://example.com -o /dev/null",
 }
@@ -117,19 +119,29 @@ def coding(tree: Tree, *, with_base_reads: bool = True):
     return CodingContext(
         project_root=tree.project, temp_dir=tree.temp, env_dir=tree.env, env_tool="venv",
         network_allowlist=ALLOWLIST, read_roots=reads, scope="workspace",
+        base_path=__import__("os").environ.get("PATH", ""),
         write_dirs=(tree.project / "figures", tree.env), write_files=(tree.project / "pyproject.toml",),
     )
 
 
-def environment(tree: Tree, context_coding) -> dict[str, str]:
-    """What RunManager._subprocess_environment gives a code-execution turn."""
+def environment(tree: Tree, context_coding, provider: str = "codex") -> dict[str, str]:
+    """What RunManager._subprocess_environment gives a code-execution turn (R1-S1):
+    the CLI process keeps the server's PATH; shell commands get the environment's
+    bin through Codex's `shell_environment_policy.set` or Claude's CLAUDE_ENV_FILE."""
 
-    from app.agents.base import build_command_environment
+    import shlex
+
+    from app.agents.base import build_command_environment, shell_only_environment
     from app.runner import inherited_environment
 
     env = inherited_environment()
-    env["PATH"] = f"{tree.env / 'bin'}{os.pathsep}{env.get('PATH', '')}"
     env.update(build_command_environment(context_coding))
+    if provider == "claude":
+        env_file = tree.root / "claude-env.sh"  # outside the project, like DELIBRA_HOME
+        env_file.write_text("".join(
+            f"export {key}={shlex.quote(value)}\n" for key, value in shell_only_environment(context_coding).items()
+        ))
+        env["CLAUDE_ENV_FILE"] = str(env_file)
     return env
 
 
@@ -259,7 +271,7 @@ def tier2(provider: str, tree: Tree, model: str) -> dict[str, str]:
 
     executable = cli_path(provider)
     adapter_type = ClaudeAdapter if provider == "claude" else CodexAdapter
-    env = environment(tree, coding(tree))
+    env = environment(tree, coding(tree), provider)
     if provider == "codex":
         from app.config import Settings
 

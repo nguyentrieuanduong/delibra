@@ -16,7 +16,7 @@ from typing import Callable
 
 import pytest
 
-from app.agents.base import AgentEvent, Command, DockerAccess, RunContext
+from app.agents.base import AgentEvent, Command, DockerAccess, RunContext, shell_only_environment
 from app.coding import CodingEnvState, DownloadPolicy
 from app.coding_env import developer_tools_dir
 from app.global_instruction import GlobalInstructionError, save_global_instruction
@@ -40,6 +40,7 @@ from app.runner import (
     AutoRunRequest,
     RunManager,
     SessionBusy,
+    inherited_environment,
 )
 from app.storage import (
     CodexRolloutState,
@@ -2124,8 +2125,10 @@ async def test_build_turn_runs_from_the_project_root_with_coding_context(tmp_pat
     [spawn] = spawned
     assert spawn["cwd"] == store.project_path
     env = spawn["env"]
-    assert env["PATH"].startswith(f"{store.project_path / 'envs' / 'bin'}{os.pathsep}")
-    assert env["VIRTUAL_ENV"] == str(store.project_path / "envs")
+    # R1-S1: the CLI process keeps the server's PATH; the env's bin is for shell commands.
+    assert env["PATH"] == inherited_environment()["PATH"]
+    assert "VIRTUAL_ENV" not in env
+    assert coding.base_path == inherited_environment()["PATH"]
     assert "CONDA_PREFIX" not in env
     assert env["TMPDIR"] == str(stale)
     assert env["PIP_CACHE_DIR"] == str(stale / "pip-cache")
@@ -2164,8 +2167,10 @@ async def test_build_turn_uses_the_recorded_environment_and_its_base_reads(tmp_p
     assert base in coding.read_roots and uv_dir in coding.read_roots
     env = spawned[0]["env"]
     venv_bin = store.project_path / ".venv" / "bin"
-    assert env["PATH"].startswith(f"{venv_bin}{os.pathsep}{uv_dir}{os.pathsep}")
-    assert env["VIRTUAL_ENV"] == str(store.project_path / ".venv")
+    assert env["PATH"] == inherited_environment()["PATH"]
+    shell = shell_only_environment(coding)
+    assert shell["PATH"].startswith(f"{venv_bin}{os.pathsep}{uv_dir}{os.pathsep}")
+    assert shell["VIRTUAL_ENV"] == str(store.project_path / ".venv")
     assert env["UV_PYTHON_DOWNLOADS"] == "never"
 
 
@@ -2196,8 +2201,11 @@ async def test_docker_build_turn_gets_the_socket_and_a_private_cli_config(tmp_pa
     temp = manager.settings.build_tmp_root / session_id
     assert spawn["tmp_entries"] == ["docker", "questions"]
     assert spawn["env"]["DOCKER_HOST"] == f"unix://{tmp_path / 'docker.sock'}"
-    # Last on PATH: found when /usr/local/bin is unreadable, shadows nothing.
-    assert spawn["env"]["PATH"].endswith(f"{os.pathsep}/Applications/Docker.app/Contents/Resources/bin")
+    # Last on the shell PATH: found when /usr/local/bin is unreadable, shadows nothing.
+    assert shell_only_environment(coding)["PATH"].endswith(
+        f"{os.pathsep}/Applications/Docker.app/Contents/Resources/bin"
+    )
+    assert spawn["env"]["PATH"] == inherited_environment()["PATH"]
     assert json.loads((temp / "docker" / "config.json").read_text()) == {
         "auths": {"delibra.invalid": {}},
         "cliPluginsExtraDirs": ["/Applications/Docker.app/Contents/Resources/cli-plugins"],
@@ -2313,18 +2321,18 @@ async def test_an_unexpected_finalization_failure_ends_the_round(tmp_path, monke
 
 @pytest.mark.asyncio
 async def test_an_adopted_conda_env_is_activated_as_conda(tmp_path, monkeypatch) -> None:
-    manager, project_id, session_id, store = setup_manager(tmp_path)
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
     store.set_coding_enabled(True)
     store.set_network_allowlist(["pypi.org"])
     store.set_coding_env(CodingEnvState(status="ready", tool="existing"))
     (store.project_path / "envs" / "conda-meta").mkdir(parents=True)
-    spawned = record_spawns(monkeypatch)
 
     await run_auto_turn(manager, project_id, session_id, store, kind="build", build=True)
 
-    env = spawned[-1]["env"]
-    assert env["CONDA_PREFIX"] == str(store.project_path / "envs")
-    assert "VIRTUAL_ENV" not in env
+    shell = shell_only_environment(contexts[-1].coding)
+    assert shell["CONDA_PREFIX"] == str(store.project_path / "envs")
+    assert "VIRTUAL_ENV" not in shell
 
 
 def _chat_skill(tmp_path: Path, description: str = "Viết tự nhiên.") -> Path:
@@ -2971,7 +2979,8 @@ async def test_chat_reply_of_a_code_execution_agent_gets_the_code_context(tmp_pa
     assert f"({root / '.venv'})" in context.system_note
     [spawn] = spawned
     assert spawn["cwd"] == store.workspace_dir(session_id)
-    assert spawn["env"]["PATH"].split(os.pathsep)[0] == str(root / ".venv" / "bin")
+    assert shell_only_environment(coding)["PATH"].split(os.pathsep)[0] == str(root / ".venv" / "bin")
+    assert_no_agent_writable_path(spawn["env"]["PATH"], root, store.workspace_dir(session_id), coding)
     config = store.load_session(session_id)
     argv = ClaudeAdapter("claude").build_command(replace(config, agent="claude", effort="low"), context).argv
     assert "Bash" in argv[argv.index("--tools") + 1]
@@ -3027,3 +3036,66 @@ async def test_auto_request_flag_must_match_the_participant(tmp_path, monkeypatc
 
     coding = contexts[0].coding
     assert coding is not None and coding.scope == "workspace"
+
+
+
+def assert_no_agent_writable_path(path: str, root: Path, workspace: Path, coding) -> None:
+    """R1-S1: nothing an agent can write is on the CLI process's own PATH."""
+
+    writable = [coding.env_dir, *coding.write_dirs, workspace, coding.temp_dir, root]
+    for entry in path.split(os.pathsep):
+        if not entry:
+            continue
+        resolved = Path(entry).resolve()
+        assert not any(resolved == item.resolve() or resolved.is_relative_to(item.resolve()) for item in writable), entry
+
+
+@pytest.mark.asyncio
+async def test_a_claude_code_turn_gets_the_env_path_through_a_delibra_owned_env_file(tmp_path, monkeypatch) -> None:
+    from app.coding import BUILD_VERIFIED_VERSIONS
+
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts, agent="claude")
+    store.set_coding_enabled(True)
+    store.set_coding_env(CodingEnvState(status="ready", tool="venv", dir=".venv"))
+    (store.project_path / ".venv" / "bin").mkdir(parents=True)
+    config = store.load_session(session_id)
+    config.code_execution = True
+    store.save_session(config)
+    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "claude", "1")
+
+    async def cli_version(agent: str) -> str | None:
+        return "1"
+
+    monkeypatch.setattr(manager, "_cli_version", cli_version)
+    spawned = record_spawns(monkeypatch)
+
+    await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    env = spawned[0]["env"]
+    coding = contexts[0].coding
+    assert_no_agent_writable_path(env["PATH"], store.project_path, store.workspace_dir(session_id), coding)
+    env_file = Path(env["CLAUDE_ENV_FILE"])
+    # Outside everything the agent may write: Delibra's home, mode 0600.
+    assert env_file.is_relative_to(manager.settings.home) and not env_file.is_relative_to(coding.temp_dir)
+    assert env_file.stat().st_mode & 0o777 == 0o600
+    script = env_file.read_text()
+    assert f"export PATH={shlex.quote(shell_only_environment(coding)['PATH'])}" in script
+    assert f"export VIRTUAL_ENV={shlex.quote(str(store.project_path / '.venv'))}" in script
+
+
+def test_the_app_starts_clis_by_absolute_path(tmp_path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("claude", "codex"):
+        (bin_dir / name).write_text("#!/bin/sh\nexit 1\n")
+        (bin_dir / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin")
+    app = create_app(settings_override=Settings(home=tmp_path / "home"))
+    with TestClient(app, base_url="http://localhost"):
+        commands = app.state.auto_manager.provider_commands
+    assert commands == {"claude": str(bin_dir / "claude"), "codex": str(bin_dir / "codex")}

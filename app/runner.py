@@ -29,6 +29,7 @@ from app.agents.base import (
     DockerAccess,
     RunContext,
     build_command_environment,
+    shell_only_environment,
 )
 from app.agents.errors import CODEX_AUTH_MARKERS, classify_text, fold_categories
 from app.auto import parse_auto_verdict
@@ -1485,6 +1486,7 @@ class RunManager:
             downloads=downloads,
             convert=convert,
             uv_dir=uv_dir,
+            base_path=inherited_environment().get("PATH", ""),
             scope="project" if scope_paths is None else "workspace",
             write_dirs=() if scope_paths is None else scope_paths.dirs,
             # A CLI whose spike failed the file-root gate gets directories only.
@@ -1532,16 +1534,29 @@ class RunManager:
             self._prepare_codex_home()
             environment["CODEX_HOME"] = str(self.settings.codex_home)
         if coding is not None:
-            env_bin = coding.env_dir / "bin"
-            uv = f"{coding.uv_dir}{os.pathsep}" if coding.uv_dir is not None else ""
-            environment["PATH"] = f"{env_bin}{os.pathsep}{uv}{environment.get('PATH', '')}"
-            if coding.docker is not None and coding.docker.bin_dir is not None:
-                # Last, so it shadows nothing; Codex finds docker here (S4).
-                environment["PATH"] += f"{os.pathsep}{coding.docker.bin_dir}"
             # Overrides the workspace TMPDIR set above, and adds the git/pip
-            # variables spike S1 showed are needed (amendment A1).
+            # variables spike S1 showed are needed (amendment A1). PATH stays
+            # the server's (R1-S1); shell commands get the environment's bin.
             environment.update(build_command_environment(coding))
+            if config.agent == "claude":
+                environment["CLAUDE_ENV_FILE"] = str(self._write_claude_env_file(config.id, coding))
         return environment
+
+    def _write_claude_env_file(self, session_id: str, coding: CodingContext) -> Path:
+        """Claude sources this before each Bash command. It lives in Delibra's
+        home, which no sandbox may write, and is rewritten every turn."""
+
+        folder = self.settings.home / "code-env"
+        ensure_owned_directory(folder, self.settings.home)
+        os.chmod(folder, 0o700)
+        path = folder / f"{session_id}.sh"
+        script = "".join(
+            f"export {key}={shlex.quote(value)}\n"
+            for key, value in shell_only_environment(coding).items()
+        )
+        atomic_write_bytes(path, script.encode("utf-8"))
+        os.chmod(path, 0o600)
+        return path
 
     def _prepare_codex_home(self) -> None:
         codex_home = self.settings.codex_home
