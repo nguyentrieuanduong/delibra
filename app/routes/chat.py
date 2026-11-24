@@ -13,7 +13,6 @@ from app.routes.auto import (
     auto_status_context,
     project_auto_record,
     projected_auto_setup_context,
-    with_build_git_preview,
 )
 from app.routes.conversions import conversions_panel_context
 from app.routes.downloads import downloads_panel_context
@@ -152,15 +151,12 @@ async def chat_page(
         and auto_projection.migration_complete
         and len(sessions) >= 2
     ):
-        setup_context = await with_build_git_preview(
-            projected_auto_setup_context(
-                request,
-                project,
-                store,
-                sessions,
-                auto_projection.history,
-            ),
+        setup_context = projected_auto_setup_context(
+            request,
+            project,
             store,
+            sessions,
+            auto_projection.history,
         )
     sidebar = _sidebar_context(
         store,
