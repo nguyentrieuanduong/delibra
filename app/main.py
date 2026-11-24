@@ -24,6 +24,7 @@ from app.coding import CodingEnvState, DockerPolicy, build_capable, cli_newer_th
 from app.config import Settings
 from app.docker_backend import DockerController
 from app.health import checking_health, probe_all
+from app.image_view import ImageService
 from app.log_setup import LOG_DIRNAME, LOG_FILENAME, install_logging
 from app.markdown import render_markdown
 from app.project_list import DEFAULT_SORT, SORTS, list_projects
@@ -334,6 +335,12 @@ def create_app(
     app.state.coding_env_tasks = {}
     app.state.coding_docker_tasks = {}
     app.state.docker_controller = None
+    app.state.image_service = ImageService(
+        cache_root=app_settings.image_cache_root,
+        scratch_root=app_settings.image_scratch_root,
+        max_bytes=app_settings.image_max_bytes,
+        cache_bytes=app_settings.image_cache_bytes,
+    )
     app.include_router(projects_router)
     app.include_router(auto_router)
     app.include_router(chat_router)
