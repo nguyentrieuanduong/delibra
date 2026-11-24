@@ -30,7 +30,14 @@ from app.models import (
 )
 from app.project_routing import request_project
 from app.questions import QuestionStore
-from app.security import CODING_ONLY_HERE, is_loopback_client, require_loopback_client, validate_field
+from app.code_execution import any_code_execution
+from app.security import (
+    CODING_ONLY_HERE,
+    is_loopback_client,
+    require_code_execution_local,
+    require_loopback_client,
+    validate_field,
+)
 from app.storage import ProjectStore, StorageError, parse_auto_reference
 from app.urls import project_url
 from app.views import agent_views, auto_notes_context, auto_run_usage, undelivered_notes
@@ -628,6 +635,7 @@ async def start_auto(
     topic = validate_field(topic, "Topic", maximum=100_000)
     project = request_project(request, project_id)
     resolved_project_id = project.id
+    require_code_execution_local(request, any_code_execution(ProjectStore(project), participant_id))
     try:
         context_policy = AutoContextPolicy(
             mode=context_mode,
@@ -795,6 +803,9 @@ async def extend_auto_cycles(
     if record.kind == "build":
         # More cycles is more shell time for build agents, as Continue Auto is.
         require_loopback_client(request, CODING_ONLY_HERE)
+    require_code_execution_local(request, any_code_execution(
+        ProjectStore(project), [participant.session_id for participant in record.participants]
+    ))
     record = await request.app.state.auto_manager.extend_cycles(
         resolved_project_id,
         record.id,
@@ -821,6 +832,9 @@ async def resume_auto(
     record, _ = _load_auto_reference(ProjectStore(project), auto_id)
     if record.kind == "build":
         require_loopback_client(request, CODING_ONLY_HERE)
+    require_code_execution_local(request, any_code_execution(
+        ProjectStore(project), [participant.session_id for participant in record.participants]
+    ))
     # The form asks for cycles to add; the manager stores a cumulative limit.
     # Translate here so the two never have to mean the same number.
     cursor = reconstruct_resume_cursor(record)
