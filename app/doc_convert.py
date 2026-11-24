@@ -24,6 +24,7 @@ import signal
 import stat
 import sys
 import tempfile
+import threading
 import time
 from typing import Literal
 
@@ -129,7 +130,9 @@ _HEX = "[0-9A-F]"
 _SIPS_TEMP_NAME = (
     r"\.?" + "-".join(_HEX * count for count in (8, 4, 4, 4, 12)) + "(-[A-Za-z0-9]+)?"
 )
-_SIPS_TEMP = re.compile(_SIPS_TEMP_NAME)
+# What cleanup may remove: only the shape sips leaves (a dot, a UUID and a suffix), never a
+# bare UUID, which other apps write there too (NSTemporaryDirectory + UUID; round 2, R2-3).
+_SIPS_LEFTOVER = re.compile(r"\." + "-".join(_HEX * count for count in (8, 4, 4, 4, 12)) + "-[A-Za-z0-9]+")
 
 
 def _sips_temp_dir() -> Path | None:
@@ -157,20 +160,20 @@ def _sips_temp_rule() -> str:
     return '(allow file-write* file-read-data (regex #"^' + escaped + "/" + _SIPS_TEMP_NAME + '$"))'
 
 
-def _sips_temp_names(temp: Path) -> frozenset[str]:
+def _sips_leftovers(temp: Path) -> frozenset[str]:
     try:
-        return frozenset(name for name in os.listdir(temp) if _SIPS_TEMP.fullmatch(name))
+        return frozenset(name for name in os.listdir(temp) if _SIPS_LEFTOVER.fullmatch(name))
     except OSError:
         return frozenset()
 
 
 def _remove_sips_leftovers(temp: Path, before: frozenset[str], started_ns: int) -> None:
     """A killed or failed sips leaves its partial temp file (review round 1, A1). Remove only
-    regular files of ours with sips's name shape that appeared during the run; lstat and
-    unlink never follow a link, and a directory is never touched."""
+    regular files of ours with sips's leftover shape that appeared since `started_ns`; lstat
+    and unlink never follow a link, and a directory is never touched."""
 
     uid = os.getuid()
-    for name in _sips_temp_names(temp) - before:
+    for name in _sips_leftovers(temp) - before:
         path = temp / name
         try:
             info = os.lstat(path)
@@ -178,6 +181,41 @@ def _remove_sips_leftovers(temp: Path, before: frozenset[str], started_ns: int) 
                 os.unlink(path)
         except OSError:
             pass  # renamed or removed meanwhile
+
+
+class _SipsRuns:
+    """The sips runs in flight. The temp folder is shared and its names are random, so a
+    leftover cannot be tied to the run that made it: a failed run's cleanup waits until no
+    run is writing (review round 2, R2-2; otherwise it deleted a live run's file). The
+    snapshot is taken when the first run of a busy spell starts; every later run's own
+    snapshot contains it, so a leftover from one failed run is never kept by another's."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()  # not asyncio.Lock: runs may come from different loops
+        self._in_flight = 0
+        self._before: frozenset[str] = frozenset()
+        self._started_ns = 0
+        self._failed = False
+
+    def start(self, temp: Path) -> None:
+        with self._lock:
+            if self._in_flight == 0:
+                self._before = _sips_leftovers(temp)
+                self._started_ns = time.time_ns()
+                self._failed = False
+            self._in_flight += 1
+
+    def end(self, temp: Path, *, failed: bool) -> None:
+        with self._lock:
+            self._in_flight -= 1
+            self._failed = self._failed or failed
+            if self._in_flight == 0 and self._failed:
+                _remove_sips_leftovers(temp, self._before, self._started_ns)
+                self._failed = False
+
+
+# Process-wide on purpose: every sips run shares the one Darwin temp folder.
+_SIPS_RUNS = _SipsRuns()
 
 
 def profile_for(kind: str) -> str:
@@ -456,16 +494,16 @@ async def run_sips(
     run = _Run(sandbox, python, WORKER, scratch_root, None, private_root,
                IMAGE_FILE_MAX_BYTES, IMAGE_SCRATCH_MAX_BYTES, SCRATCH_POLL_SECONDS)
     temp = _sips_temp_dir()
-    before = _sips_temp_names(temp) if temp is not None else frozenset()
-    started_ns = time.time_ns()
+    if temp is not None:
+        _SIPS_RUNS.start(temp)
     body: bytes | None = None
     try:
         out = await _step_bytes(run, staged, kind, limit, max_bytes, args=args, output_name=output_name)
         body = out.body
         return out.body, out.reason
     finally:
-        if body is None and temp is not None:  # timeout, cancellation or a failed run
-            _remove_sips_leftovers(temp, before, started_ns)
+        if temp is not None:  # a timeout, cancellation or failed run counts as failed
+            _SIPS_RUNS.end(temp, failed=body is None)
 
 
 @dataclass(frozen=True)
