@@ -126,6 +126,12 @@ def code_scope(store: ProjectStore, config: SessionConfig, global_roots: list[st
 def code_execution_reason(store: ProjectStore, config: SessionConfig) -> str | None:
     """Why this agent's code execution is not in effect; None when it is (CLI checked elsewhere)."""
 
+    return project_code_reason(store)
+
+
+def project_code_reason(store: ProjectStore) -> str | None:
+    """The project's part of the reason: its switch and its environment."""
+
     policy = store.coding_policy()
     if not policy.enabled:
         return "the project does not allow code execution"

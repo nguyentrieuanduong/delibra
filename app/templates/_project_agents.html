@@ -1,4 +1,4 @@
-{% from "_path_picker_macros.html" import writable_roots_field %}
+{% from "_path_picker_macros.html" import code_execution_field, writable_roots_field %}
 {% from "_form_macros.html" import effort_options, takes_effect %}
 <section aria-labelledby="agents-heading">
   <h2 id="agents-heading">Sessions</h2>
@@ -34,6 +34,7 @@
       {{ writable_roots_field("Additional writable roots", c.get('writable_roots', ''), coding_local,
                               c.get('create_missing_writable_roots'), "new-session-writable-roots",
                               project_url(project.name, "/browse")) }}
+      {{ code_execution_field(c.get('code_execution') == 'true', coding_local, none) }}
       <button type="submit">Create session</button>
     </form>
   </details>
@@ -45,7 +46,7 @@
         {% set e_agent = e.get('agent', session.agent) %}
         <article class="session-card">
           <h3><a href="{{ project_url(project.name, '/sessions/' ~ session.id) }}">{{ session.name }}</a></h3>
-          <p>{{ session.agent }} · {{ session.model|model_label }} · {{ session.effort }} · {{ session.status }}</p>
+          <p>{{ session.agent }} · {{ session.model|model_label }} · {{ session.effort }}{% if session.code_execution %} · code execution{% endif %} · {{ session.status }}</p>
           <details{% if e %} open{% endif %}>
             <summary>Edit</summary>
             <form method="post" action="{{ project_url(project.name, '/sessions/' ~ session.id ~ '/edit') }}" data-session-config-form data-agent="{{ e_agent }}">
@@ -79,6 +80,8 @@
               {{ writable_roots_field("Additional writable roots", e.get('writable_roots', session.writable_roots|join('\n')), coding_local,
                                       e.get('create_missing_writable_roots') if 'create_missing_writable_roots' in e else session.create_missing_writable_roots,
                                       "session-writable-roots-" ~ session.id, project_url(project.name, "/browse")) }}
+              {{ code_execution_field(e.get('code_execution') == 'true' if 'code_execution' in e else session.code_execution,
+                                      coding_local, code_reason) }}
               <button type="submit" data-disable-during-auto{% if session.status == 'running' or auto_active %} disabled{% endif %}{% if auto_active %} data-auto-disabled="true"{% endif %}>Save</button>
             </form>
           </details>
