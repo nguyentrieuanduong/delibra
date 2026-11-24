@@ -1859,6 +1859,16 @@ class ProjectStore:
         policy.enabled = enabled
         return self._save_coding(policy)
 
+    def code_roots_override(self) -> list[str] | None:
+        """This project's default roots for code execution; None uses the global list."""
+
+        return self.coding_policy().code_roots
+
+    def set_code_roots_override(self, values: list[str] | None) -> CodingPolicy:
+        policy = self.coding_policy()
+        policy.code_roots = None if values is None else list(values)
+        return self.replace_coding_policy(policy)
+
     def set_network_allowlist(
         self, values: object, *, warnings: list[str] | None = None
     ) -> CodingPolicy:
