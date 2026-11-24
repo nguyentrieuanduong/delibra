@@ -642,3 +642,57 @@ def test_command_environment_points_uv_at_the_turn_temp_and_the_environment() ->
     assert environment["UV_PYTHON_DOWNLOADS"] == "never"
     assert environment["UV_PROJECT_ENVIRONMENT"] == "/project/.venv"
     assert environment["VIRTUAL_ENV"] == "/project/.venv"
+
+
+def _code_context(tmp_path: Path, *, resume: str | None = None, docker: DockerAccess | None = None) -> RunContext:
+    project = tmp_path / "project"
+    workspace = project / ".delibra/sessions/A/workspace"
+    return RunContext(
+        user_prompt="Hi", resume_id=resume, resume_strategy="native", staged_history=[],
+        staged_source=None, workspace=workspace, writable_roots=(project / "figures",),
+        project_root=project, system_note="NOTE",
+        coding=CodingContext(
+            project_root=project, temp_dir=tmp_path / "tmp", env_dir=project / "envs",
+            env_tool="venv", network_allowlist=("pypi.org",), scope="workspace",
+            read_roots=(tmp_path / "base-python",),
+            write_dirs=(project / "figures",), write_files=(project / "pyproject.toml",),
+            docker=docker,
+        ),
+    )
+
+
+def test_codex_code_execution_profile_and_resume(tmp_path: Path) -> None:
+    argv = CodexAdapter("codex").build_command(config(), _code_context(tmp_path, resume="t1")).argv
+    joined = " ".join(argv)
+    project = (tmp_path / "project").as_posix()
+    assert f'"{project}"="read"' in joined
+    assert f'"{(tmp_path / "base-python").as_posix()}"="read"' in joined
+    assert f'"{project}/figures"="write"' in joined and f'"{project}/pyproject.toml"="write"' in joined
+    assert f'"{(tmp_path / "tmp").as_posix()}"="write"' in joined
+    assert '":workspace_roots"={"."="write"}' in joined
+    assert '":root"="deny"' in joined
+    assert argv[argv.index("--cd") + 1] == (tmp_path / "project/.delibra/sessions/A/workspace").as_posix()
+    assert argv[-9:] == ["exec", "resume", "--json", "--skip-git-repo-check", "--ignore-user-config",
+                         "--ignore-rules", "--strict-config", "t1", "-"]
+    assert "--sandbox" not in argv and "--add-dir" not in argv
+    assert "NOTE" in joined
+    for feature in BUILD_DISABLED_FEATURES:
+        assert ["--disable", feature] == argv[argv.index(feature) - 1: argv.index(feature) + 1]
+
+
+def test_codex_code_execution_fresh_turn_and_docker_socket(tmp_path: Path) -> None:
+    docker = DockerAccess(socket=tmp_path / "docker.sock", cli_read_roots=(tmp_path / "docker-bin",))
+    argv = CodexAdapter("codex").build_command(config(), _code_context(tmp_path, docker=docker)).argv
+    joined = " ".join(argv)
+    assert "resume" not in argv and argv[-1] == "-"
+    assert argv[argv.index("--cd") + 1] == (tmp_path / "project/.delibra/sessions/A/workspace").as_posix()
+    assert f'unix_sockets={{"{(tmp_path / "docker.sock").as_posix()}"="allow"}}' in joined
+    assert f'"{(tmp_path / "docker-bin").as_posix()}"="read"' in joined
+
+
+def test_codex_code_execution_stateless_prompt_lists_history(tmp_path: Path) -> None:
+    context = replace(_code_context(tmp_path), resume_strategy="stateless",
+                      staged_history=[Path("inputs/round-02/history-01.md")])
+    command = CodexAdapter("codex").build_command(config(), context)
+    assert "resume" not in command.argv
+    assert "inputs/round-02/history-01.md" in command.stdin
