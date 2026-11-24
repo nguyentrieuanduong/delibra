@@ -164,3 +164,39 @@ def test_without_a_base_folder_links_keep_the_project_root_rule(tmp_path: Path) 
     rendered = str(render_markdown("[a](docs/x.md) [b](a/../b.md)", project, "reader"))
     assert f'href="{_reader_url(project, "docs/x.md")}"' in rendered
     assert 'href="a/../b.md"' in rendered
+
+
+def _project(tmp_path: Path) -> Project:
+    root = tmp_path / "project"
+    root.mkdir(exist_ok=True)
+    return Project(id="a" * 32, name="Links", path=str(root), created_at="2026-07-19T00:00:00Z")
+
+
+def test_external_and_data_images_never_load() -> None:
+    rendered = str(render_markdown(
+        "![chart](https://example.com/x.png?q=secret) ![dot](data:image/png;base64,AAAA)"
+    ))
+    assert "<img" not in rendered
+    assert '<a href="https://example.com/x.png?q=secret" rel="noopener noreferrer">chart</a>' in rendered
+    assert "dot" in rendered
+
+
+def test_project_images_render_inline_from_the_reply_root(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    rendered = str(render_markdown("![A chart](figures/a.png) ![out](../x.png)", project))
+    base = f"/projects/{quote(project.name, safe='')}/files/image?path=figures%2Fa.png"
+    assert f'<img src="{base}&amp;variant=preview" alt="A chart" loading="lazy">' in rendered
+    assert f'<a class="md-image" href="{base}&amp;variant=full" target="_blank" rel="noopener">' in rendered
+    assert rendered.count("<img") == 1  # ../x.png leaves the project: text only
+
+
+def test_images_in_a_viewed_file_resolve_from_its_folder(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    rendered = str(render_markdown("![a](a.png)", project, "reader", "docs"))
+    assert "files/image?path=docs%2Fa.png&amp;variant=preview" in rendered
+
+
+def test_an_image_inside_a_link_is_not_wrapped_again(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    rendered = str(render_markdown("[![a](a.png)](https://example.com)", project))
+    assert rendered.count("<a ") == 1 and "<img" in rendered
