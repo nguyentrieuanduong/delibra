@@ -915,3 +915,28 @@ def test_an_svg_fetched_as_an_image_stays_raw(tmp_path: Path) -> None:
         page = client.get(f"/projects/{project.name}/files/image", params={"path": "a.svg"},
                           headers=PAGE_REQUESTS[0])
         assert page.headers["etag"] != raw.headers["etag"]
+
+
+def test_every_image_response_is_same_origin_only(tmp_path: Path) -> None:
+    """Review round 1 (S1): another site can neither embed nor read a project image."""
+
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / "a.png").write_bytes(_png_bytes())
+    (project_path / "fake.png").write_bytes(b"nope")
+    (project_path / "a.svg").write_text(HOSTILE_SVG)
+    url = f"/projects/{project.name}/files/image"
+    corp = "cross-origin-resource-policy"
+    with TestClient(app, base_url="http://localhost") as client:
+        for site in ("cross-site", "same-site"):
+            refused = client.get(url, params={"path": "a.png"}, headers={"Sec-Fetch-Site": site})
+            assert refused.status_code == 403 and refused.headers[corp] == "same-origin"
+        for headers in ({"Sec-Fetch-Site": "same-origin"}, {"Sec-Fetch-Site": "none"}, {}):
+            ok = client.get(url, params={"path": "a.png"}, headers=headers)
+            assert ok.status_code == 200 and ok.headers[corp] == "same-origin"
+        revalidated = client.get(url, params={"path": "a.png"}, headers={"If-None-Match": ok.headers["etag"]})
+        assert revalidated.status_code == 304 and revalidated.headers[corp] == "same-origin"
+        page = client.get(url, params={"path": "a.svg"}, headers=PAGE_REQUESTS[0])
+        assert page.headers["content-type"].startswith("text/html") and page.headers[corp] == "same-origin"
+        for path, status in (("fake.png", 422), ("../a.png", 422), ("none.png", 404)):
+            failed = client.get(url, params={"path": path})
+            assert failed.status_code == status and failed.headers[corp] == "same-origin"

@@ -20,7 +20,7 @@ import tempfile
 from typing import Literal
 
 from app import doc_convert
-from app.storage import atomic_write_bytes, open_project_file
+from app.storage import atomic_write_bytes, open_project_file, project_path_parts
 
 ImageKind = Literal["native", "svg", "converted"]
 NATIVE_SUFFIXES = {
@@ -310,8 +310,10 @@ class ImageService:
                     raise ImageRefused("This file is not a valid SVG image.")
             else:
                 fmt = suffix.lstrip(".")
+            # One key per file, however the path is spelled ("./a.png", "a.png/"; round 1, S1).
+            canonical = "/".join(project_path_parts(path))
             key = sha256("\0".join((
-                project_id, path, str(info.st_dev), str(info.st_ino), str(info.st_size),
+                project_id, canonical, str(info.st_dev), str(info.st_ino), str(info.st_size),
                 str(info.st_mtime_ns), CONVERTER_VERSION,
             )).encode()).hexdigest()
             return _Source(descriptor, kind, fmt, suffix, info.st_size, key)

@@ -202,7 +202,12 @@ IMAGE_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'",
     "Cache-Control": "private, max-age=0, must-revalidate",
+    # Review round 1 (S1): other sites may not embed or read project images.
+    "Cross-Origin-Resource-Policy": "same-origin",
 }
+# Sec-Fetch-Site values a browser sends for Delibra's own pages and for a typed or
+# bookmarked address; anything else (same-site, cross-site) is another site asking.
+ALLOWED_FETCH_SITES = frozenset({"same-origin", "none"})
 
 
 SVG_PAGE_CSP = "sandbox; default-src 'none'; img-src 'self'; style-src 'unsafe-inline'"
@@ -269,13 +274,17 @@ async def image_file(
     path: str = Query(...),
     variant: Literal["preview", "full"] = Query("preview"),
 ) -> Response:
+    site = request.headers.get("sec-fetch-site")
+    if site is not None and site not in ALLOWED_FETCH_SITES:
+        return PlainTextResponse("Images are shown only on Delibra's own pages.", status_code=403,
+                                 headers=IMAGE_HEADERS)
     project = request_project(request, project_id)
     try:
         served = await request.app.state.image_service.serve(project.id, Path(project.path), path, variant)
     except ProjectFileSecurityError as exc:
-        raise HTTPException(status_code=422, detail="invalid project file path") from exc
+        raise HTTPException(status_code=422, detail="invalid project file path", headers=IMAGE_HEADERS) from exc
     except ProjectFileDisplayError as exc:
-        raise HTTPException(status_code=404, detail="file cannot be displayed") from exc
+        raise HTTPException(status_code=404, detail="file cannot be displayed", headers=IMAGE_HEADERS) from exc
     except ImageRefused as exc:
         return PlainTextResponse(str(exc), status_code=422, headers=IMAGE_HEADERS)
     headers = {**IMAGE_HEADERS, "ETag": served.etag, "Content-Disposition": "inline"}

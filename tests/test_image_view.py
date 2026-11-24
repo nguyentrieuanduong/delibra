@@ -368,3 +368,28 @@ async def test_a_cache_that_cannot_write_still_serves_the_conversion(tmp_path: P
     served = await service.serve("p" * 32, root, "a.tiff", "preview")
     assert served.descriptor is None and _body(served) == JPEG
 
+
+
+@pytest.mark.asyncio
+async def test_spellings_of_one_path_share_one_cache_entry(tmp_path: Path, monkeypatch) -> None:
+    """Review round 1 (S1): "./a.tiff", "././a.tiff" and "a.tiff/" are the same file, so
+    they share one key (one conversion, one cache entry, one ETag)."""
+
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    calls: list[str] = []
+    fake = _fake_sips()
+
+    async def counting(staged, kind, **kw):
+        calls.append(kind)
+        return await fake(staged, kind, **kw)
+
+    service = _converting_service(tmp_path, monkeypatch, counting)
+    etags = set()
+    for spelling in ("a.tiff", "./a.tiff", "././a.tiff", "a.tiff/"):
+        served = await service.serve("p" * 32, root, spelling, "preview")
+        etags.add(served.etag)
+        assert _body(served) == JPEG
+    assert calls == ["sips-info", "sips"] and len(etags) == 1
+    assert len(list((tmp_path / "cache").iterdir())) == 2
