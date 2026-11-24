@@ -570,3 +570,15 @@ def test_a_preset_path_keeps_unicode_spaces_files_really_use() -> None:
     # macOS names screenshots with a narrow no-break space before "PM".
     entry = "/Screenshot 10.00.00 PM.md"
     assert parse_guidance_presets({"x": {"files": [entry]}})[0].files == (entry,)
+
+
+def test_image_limits_come_from_the_environment(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("DELIBRA_HOME", str(tmp_path))
+    defaults = Settings.from_env()
+    assert (defaults.image_max_bytes, defaults.image_cache_bytes) == (150_000_000, 1_000_000_000)
+    assert defaults.image_cache_root == tmp_path / "cache" / "images"
+    assert defaults.image_scratch_root == tmp_path / "image-scratch"
+    monkeypatch.setenv("DELIBRA_IMAGE_MAX_BYTES", "200000000")
+    monkeypatch.setenv("DELIBRA_IMAGE_CACHE_BYTES", "5000000")
+    changed = Settings.from_env()
+    assert (changed.image_max_bytes, changed.image_cache_bytes) == (200_000_000, 5_000_000)
