@@ -1494,6 +1494,44 @@ def test_retry_never_deletes_an_env_delibra_did_not_create(tmp_path, monkeypatch
     assert (project_dir / "envs" / "mine").read_text() == "user data\n"
 
 
+def test_enabling_coding_creates_the_env_with_the_chosen_tool(tmp_path, monkeypatch) -> None:
+    app, project, project_dir, prefix = coding_project(tmp_path, monkeypatch)
+    uv_stub = tmp_path / "bin" / "uv"
+    # uv venv --seed --python 3.12 <dir>: python3 -m venv's stub reads its target from $3.
+    uv_stub.write_text(f'#!/bin/sh\nexec "{tmp_path / "bin" / "python3"}" -m venv "$5"\n')
+    uv_stub.chmod(0o755)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        refused = client.post(f"{prefix}/coding", data={"enabled": "true", "env_tool": "pip"})
+        saved = client.post(
+            f"{prefix}/coding", data={"enabled": "true", "env_tool": "venv"}, follow_redirects=False
+        )
+        state = wait_env(project, "ready")
+
+    assert refused.status_code == 422
+    assert saved.status_code == 303
+    assert (state.tool, state.dir) == ("venv", ".venv")
+    assert (project_dir / ".venv" / "bin" / "python").exists()
+
+
+def test_retry_removes_a_partial_dot_venv_delibra_created(tmp_path, monkeypatch) -> None:
+    app, project, project_dir, prefix = coding_project(tmp_path, monkeypatch)
+    store = ProjectStore(project)
+    store.set_coding_enabled(True)
+    (project_dir / ".venv").mkdir()
+    (project_dir / ".venv" / "partial").write_text("half-built\n")
+    store.set_coding_env(CodingEnvState(
+        status="error", error="boom", created_by_delibra=True, updated_at="t0", dir=".venv",
+    ))
+
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        retry = client.post(f"{prefix}/coding/env/retry", follow_redirects=False)
+        state = wait_env(project, "ready")
+
+    assert retry.status_code == 303
+    assert (state.tool, state.dir) == ("venv", ".venv")
+    assert not (project_dir / ".venv" / "partial").exists()
+
+
 def test_guidance_files_are_saved_from_the_textarea(tmp_path, monkeypatch) -> None:
     app, project, _dir, prefix = coding_project(tmp_path, monkeypatch)
     guide = tmp_path / "guide.md"
@@ -3017,7 +3055,7 @@ def test_the_exclude_refresh_runs_under_the_project_lock(tmp_path, monkeypatch, 
     ProjectStore(project).set_coding_enabled(True)
     held: list[bool] = []
 
-    async def record(root, patterns=None, trailing=()):
+    async def record(root, patterns=None, trailing=(), *, env_dir="envs"):
         held.append(app.state.locks.project_lock(project.id).locked())
         return []
 

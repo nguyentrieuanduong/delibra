@@ -631,3 +631,14 @@ def test_an_empty_model_leaves_the_choice_to_the_cli() -> None:
     for run_context in (context("Hi."), build_context()):
         argv = CodexAdapter(executable="codex").build_command(replace(config(), model=""), run_context).argv
         assert "--model" not in argv and "-m" not in argv
+
+
+def test_command_environment_points_uv_at_the_turn_temp_and_the_environment() -> None:
+    base = coding()
+    assert not any(key.startswith("UV_") for key in build_command_environment(base))
+    with_uv = replace(base, env_dir=Path("/project/.venv"), env_tool="uv", uv_dir=Path("/opt/uv/bin"))
+    environment = build_command_environment(with_uv)
+    assert environment["UV_CACHE_DIR"] == "/home/.delibra/build-tmp/" + "b" * 32 + "/uv-cache"
+    assert environment["UV_PYTHON_DOWNLOADS"] == "never"
+    assert environment["UV_PROJECT_ENVIRONMENT"] == "/project/.venv"
+    assert environment["VIRTUAL_ENV"] == "/project/.venv"

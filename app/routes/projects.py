@@ -32,7 +32,7 @@ from app.coding import (
 )
 from app.converter_models import models_state
 from app.build_git import default_git_exclude, ensure_local_excludes
-from app.coding_env import ENV_DIRNAME, prepare_env, server_environment
+from app.coding_env import ENV_TOOL_CHOICES, EnvTool, prepare_env, server_environment
 from app.docker_backend import DockerUnavailable
 from app.download_store import written_folders
 from app.global_instruction import GlobalInstructionError, read_global_instruction
@@ -154,10 +154,10 @@ def _reject_in_memory_work(request: Request, project_id: str) -> None:
 LOGGER = logging.getLogger(__name__)
 
 
-def _start_env_creation(app, project_id: str, token: str) -> None:
+def _start_env_creation(app, project_id: str, token: str, tool: EnvTool) -> None:
     tasks = app.state.coding_env_tasks
     task = asyncio.create_task(
-        _create_env(app, project_id, token), name=f"delibra-coding-env-{project_id}"
+        _create_env(app, project_id, token, tool), name=f"delibra-coding-env-{project_id}"
     )
     tasks[project_id] = task
 
@@ -178,10 +178,16 @@ async def _save_env_result(app, project_id: str, token: str, result: CodingEnvSt
             store.set_coding_env(result)
 
 
-async def _create_env(app, project_id: str, token: str) -> None:
+def _env_tool(value: str) -> EnvTool:
+    if value not in ENV_TOOL_CHOICES:
+        raise StorageError("Create with: choose uv, conda or venv")
+    return value
+
+
+async def _create_env(app, project_id: str, token: str, tool: EnvTool) -> None:
     store = ProjectStore(app.state.registry.get(project_id))
     try:
-        result = await prepare_env(store.project_path, environ=server_environment())
+        result = await prepare_env(store.project_path, environ=server_environment(), tool=tool)
     except asyncio.CancelledError:
         await _save_env_result(
             app, project_id, token,
@@ -457,6 +463,7 @@ async def _refresh_local_excludes(project: Project, policy: CodingPolicy) -> Non
             ProjectStore(project).project_path,
             policy.git_exclude,
             trailing=download_excludes(policy, used_folders),
+            env_dir=policy.env.dir,
         )
     except (OSError, StorageError):
         LOGGER.warning(
@@ -473,6 +480,7 @@ async def _save_coding_part(
     typed: dict[str, str],
     refresh_excludes: bool,
     tab: str = "coding",
+    env_tool: str = "auto",
 ) -> Response:
     """Save one form of the coding policy: replace its fields, keep every other saved field."""
 
@@ -486,6 +494,7 @@ async def _save_coding_part(
                 _reject_in_memory_work(request, resolved_project_id)
                 store.require_auto_inactive()
             current = store.coding_policy()
+            tool = _env_tool(env_tool)
             try:
                 updated = change(current)
             except CodingPolicyError as exc:
@@ -496,7 +505,7 @@ async def _save_coding_part(
                 updated.env = CodingEnvState(status="creating", updated_at=token)
             store.replace_coding_policy(updated)
             if token is not None:
-                _start_env_creation(request.app, resolved_project_id, token)
+                _start_env_creation(request.app, resolved_project_id, token, tool)
             if refresh_excludes and updated.enabled:
                 # Under the project lock that build commits also take: they read
                 # this file, and these saves are allowed while Auto runs.
@@ -515,11 +524,13 @@ async def save_coding_mode(
     request: Request,
     project_id: str,
     enabled: bool = Form(False),
+    # Used only when no environment exists yet ("auto": uv, else conda, else venv).
+    env_tool: str = Form("auto"),
 ):
     require_loopback_client(request, CODING_ONLY_HERE)
     return await _save_coding_part(
         request, project_id, lambda current: replace(current, enabled=enabled),
-        locked=True, typed={}, refresh_excludes=True,
+        locked=True, typed={}, refresh_excludes=True, env_tool=env_tool,
     )
 
 
@@ -735,8 +746,9 @@ async def save_conversion_settings(
 
 
 @router.post("/projects/{project_id}/coding/env/retry")
-async def retry_coding_env(request: Request, project_id: str):
+async def retry_coding_env(request: Request, project_id: str, env_tool: str = Form("auto")):
     require_loopback_client(request)
+    tool = _env_tool(env_tool)
     project = request_project(request, project_id)
     resolved_project_id = project.id
     async with request.app.state.locks.registry_project_sessions(resolved_project_id):
@@ -749,7 +761,7 @@ async def retry_coding_env(request: Request, project_id: str):
             raise StorageError("Coding is not enabled for this project")
         if policy.env.status != "error":
             raise ConflictError("Coding environment is not in an error state")
-        envs = store.project_path / ENV_DIRNAME
+        envs = store.project_path / policy.env.dir
         partial = (envs.exists() or envs.is_symlink()) and not (envs / "bin" / "python").exists()
         if partial:
             if not policy.env.created_by_delibra:
@@ -761,7 +773,7 @@ async def retry_coding_env(request: Request, project_id: str):
             await asyncio.to_thread(shutil.rmtree, envs)
         token = utc_now()
         store.set_coding_env(CodingEnvState(status="creating", updated_at=token))
-        _start_env_creation(request.app, resolved_project_id, token)
+        _start_env_creation(request.app, resolved_project_id, token, tool)
     return RedirectResponse(settings_tab_url(project.name, "coding"), status_code=303)
 
 

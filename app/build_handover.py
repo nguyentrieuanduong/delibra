@@ -7,11 +7,11 @@ from pathlib import Path
 
 from app.prompts import BUILT_IN, Prompts
 
-# Delibra owns only the root `.delibra` and `envs`; same-named directories
-# deeper down are project code. `.git` is skipped at every depth (nested
-# repositories and submodules).
+# Delibra owns only the root `.delibra` and the environment folder; same-named
+# directories deeper down are project code. `.git` is skipped at every depth
+# (nested repositories and submodules).
 SKIPPED_EVERYWHERE = frozenset({".git"})
-SKIPPED_AT_ROOT = frozenset({".delibra", "envs"})
+SKIPPED_AT_ROOT = frozenset({".delibra"})
 MAX_SCANNED_ENTRIES = 50_000
 # Only the tail of a failed turn's output: the end is where it stopped.
 HANDOVER_PARTIAL_LIMIT = 65_536
@@ -22,6 +22,8 @@ def modified_files_since(
     since_epoch: float,
     limit: int = 200,
     max_entries: int = MAX_SCANNED_ENTRIES,
+    *,
+    env_dir: str = "envs",
 ) -> list[str]:
     """Paths changed since a failed turn started, for the next agent.
 
@@ -45,7 +47,7 @@ def modified_files_since(
                         ]
                     scanned += 1
                     if entry.name in SKIPPED_EVERYWHERE or (
-                        directory == root and entry.name in SKIPPED_AT_ROOT
+                        directory == root and entry.name in (*SKIPPED_AT_ROOT, env_dir)
                     ):
                         continue
                     try:

@@ -2144,6 +2144,32 @@ async def test_build_turn_runs_from_the_project_root_with_coding_context(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_build_turn_uses_the_recorded_environment_and_its_base_reads(tmp_path, monkeypatch) -> None:
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
+    ready_build_project(store)
+    base = tmp_path / "pythons" / "cpython-3.12"
+    uv_dir = tmp_path / "uv-bin"
+    store.set_coding_env(CodingEnvState(
+        status="ready", tool="uv", dir=".venv", base_reads=[str(base)], uv_dir=str(uv_dir),
+    ))
+    spawned = record_spawns(monkeypatch)
+
+    await run_auto_turn(manager, project_id, session_id, store, kind="build", build=True)
+
+    coding = contexts[0].coding
+    assert coding is not None
+    assert coding.env_dir == store.project_path / ".venv"
+    assert coding.env_tool == "uv"
+    assert base in coding.read_roots and uv_dir in coding.read_roots
+    env = spawned[0]["env"]
+    venv_bin = store.project_path / ".venv" / "bin"
+    assert env["PATH"].startswith(f"{venv_bin}{os.pathsep}{uv_dir}{os.pathsep}")
+    assert env["VIRTUAL_ENV"] == str(store.project_path / ".venv")
+    assert env["UV_PYTHON_DOWNLOADS"] == "never"
+
+
+@pytest.mark.asyncio
 async def test_docker_build_turn_gets_the_socket_and_a_private_cli_config(tmp_path, monkeypatch) -> None:
     contexts: list[RunContext] = []
     manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)

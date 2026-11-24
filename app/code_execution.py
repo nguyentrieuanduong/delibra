@@ -90,6 +90,10 @@ def code_scope(store: ProjectStore, config: SessionConfig, global_roots: list[st
         if any(text == root or text.startswith(root + "/") for root in covered):
             continue
         (dirs if kind == "dir" else files).append(path)
+    # Always writable, so `pip install` works (design, Python environment).
+    env = resolve_project_entry(store.project_path, store.coding_policy().env.dir)
+    if env is not None and env[1] == "dir" and env[0] not in dirs:
+        dirs.append(env[0])
     return CodeScope(tuple(sorted(dirs)), tuple(sorted(files)), tuple(missing))
 
 

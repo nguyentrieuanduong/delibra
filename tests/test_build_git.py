@@ -392,6 +392,15 @@ async def test_local_excludes_write_a_projects_own_list(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_local_excludes_name_the_recorded_environment_folder(tmp_path) -> None:
+    root = make_repo(tmp_path)
+
+    lines = await ensure_local_excludes(root, ["only-this/"], env_dir=".venv")
+
+    assert lines == ["/.delibra/", "/.venv/", "only-this/"]
+
+
+@pytest.mark.asyncio
 async def test_a_cancelled_git_command_stays_cancelled_when_cleanup_is_slow(tmp_path, monkeypatch) -> None:
     import app.build_git as build_git
 

@@ -1,4 +1,4 @@
-"""Create or adopt a project's ./envs outside any agent sandbox."""
+"""Create or adopt a project's Python environment outside any agent sandbox."""
 
 from __future__ import annotations
 
@@ -8,16 +8,19 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Literal
 
-from app.coding import CodingEnvState
+from app.coding import ENV_CANDIDATES, CodingEnvState
 from app.storage import utc_now
 
-ENV_DIRNAME = "envs"
 CREATE_TIMEOUT_SECONDS = 900
 PROBE_TIMEOUT_SECONDS = 10
 STDERR_TAIL_BYTES = 4_000
 SERVER_ENV_KEYS = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "CONDA_EXE")
 _PYTHON_VERSION = re.compile(r"Python (\d+\.\d+\.\d+\S*)")
+_BASE_PROBE = "import sys, os; print(sys.base_prefix); print(os.path.realpath(sys.executable))"
+EnvTool = Literal["auto", "uv", "conda", "venv"]
+ENV_TOOL_CHOICES: tuple[EnvTool, ...] = ("auto", "uv", "conda", "venv")
 
 
 def server_environment() -> dict[str, str]:
@@ -63,73 +66,156 @@ async def _python_version(
     return match.group(1) if code == 0 and match else None
 
 
-def _error(message: str, *, created: bool) -> CodingEnvState:
+def _error(message: str, *, created: bool, folder: str = "envs") -> CodingEnvState:
     return CodingEnvState(
         status="error",
         error=message.encode("utf-8")[-STDERR_TAIL_BYTES:].decode("utf-8", "ignore"),
         created_by_delibra=created,
         updated_at=utc_now(),
+        dir=folder,
     )
 
 
-async def prepare_env(project_root: Path, *, environ: dict[str, str]) -> CodingEnvState:
-    target = project_root / ENV_DIRNAME
-    python = target / "bin" / "python"
-    if target.is_symlink() or (target / "bin").is_symlink():
-        return _error("coding environment symlinks are not allowed", created=False)
-    if python.exists():
-        version = await _python_version(python, environ)
-        if version is None:
-            return _error(
-                f"{python} does not answer --version; Delibra will not modify it",
-                created=False,
-            )
-        return CodingEnvState(
-            status="ready",
-            tool="existing",
-            python=version,
-            updated_at=utc_now(),
-        )
-    if target.exists():
-        return _error(
-            f"{target} exists without bin/python; Delibra will not modify it",
-            created=False,
-        )
-    search = environ.get("PATH")
-    conda = environ.get("CONDA_EXE") or shutil.which("conda", path=search)
-    if conda:
-        tool = "conda"
-        argv = [conda, "create", "-y", "-p", str(target), "python=3.12"]
-    else:
-        base = shutil.which("python3.12", path=search) or shutil.which("python3", path=search)
-        if base is None:
-            return _error("neither conda nor python3 was found on PATH", created=False)
-        tool = "venv"
-        argv = [base, "-m", "venv", str(target)]
-    code, _out, err = await _run(argv, environ)
-    created = target.exists()
-    if code != 0 or not python.exists():
-        return _error(err or f"{tool} exited with status {code}", created=created)
-    version = await _python_version(python, environ)
-    if version is None:
-        return _error(f"{tool} created {python}, but it does not answer --version", created=True)
+def _grantable_read(path: Path, project_root: Path) -> bool:
+    """A directory the sandbox may read without exposing the project's
+    surroundings: not inside the project (already readable), not an ancestor
+    of it, and not the home folder or one of its ancestors."""
+
+    home = Path.home().resolve()
+    project = project_root.resolve()
+    return (
+        path.is_absolute()
+        and path.is_dir()
+        and not path.is_relative_to(project)
+        and not project.is_relative_to(path)
+        and not home.is_relative_to(path)
+    )
+
+
+async def _base_reads(python: Path, project_root: Path, environ: dict[str, str]) -> list[str]:
+    """The venv's base interpreter directories (base prefix and the real
+    executable's prefix); none when the probe fails."""
+
+    code, out, _err = await _run([str(python), "-I", "-c", _BASE_PROBE], environ, PROBE_TIMEOUT_SECONDS)
+    lines = out.splitlines()
+    if code != 0 or len(lines) != 2:
+        return []
+    prefix, executable = (Path(os.path.realpath(line.strip())) for line in lines)
+    found = {prefix, executable.parent.parent}
+    return sorted(str(path) for path in found if _grantable_read(path, project_root))
+
+
+def _uv_dir(environ: dict[str, str], project_root: Path) -> str | None:
+    found = shutil.which("uv", path=environ.get("PATH"))
+    if found is None:
+        return None
+    directory = Path(os.path.realpath(found)).parent
+    return str(directory) if _grantable_read(directory, project_root) else None
+
+
+async def _ready(
+    project_root: Path, folder: str, tool: str, version: str, *, created: bool, environ: dict[str, str]
+) -> CodingEnvState:
+    python = project_root / folder / "bin" / "python"
     return CodingEnvState(
         status="ready",
         tool=tool,
         python=version,
-        created_by_delibra=True,
+        created_by_delibra=created,
         updated_at=utc_now(),
+        dir=folder,
+        base_reads=await _base_reads(python, project_root, environ),
+        uv_dir=_uv_dir(environ, project_root),
     )
 
 
-async def probe_env_python(project_root: Path, *, environ: dict[str, str]) -> str | None:
-    """Re-read ./envs/bin/python's version when a build run starts; None if it fails.
+async def _adopt(project_root: Path, environ: dict[str, str]) -> CodingEnvState | None:
+    """The first candidate folder with bin/python, or an error for one Delibra must not touch."""
+
+    for folder in ENV_CANDIDATES:
+        target = project_root / folder
+        if target.is_symlink() or (target / "bin").is_symlink():
+            return _error("coding environment symlinks are not allowed", created=False, folder=folder)
+        # bin/python itself may be a symlink, as every venv's is; running it checks it.
+        python = target / "bin" / "python"
+        if python.exists():
+            version = await _python_version(python, environ)
+            if version is None:
+                return _error(
+                    f"{python} does not answer --version; Delibra will not modify it",
+                    created=False, folder=folder,
+                )
+            return await _ready(project_root, folder, "existing", version, created=False, environ=environ)
+    for folder in ENV_CANDIDATES:
+        target = project_root / folder
+        if target.exists():
+            return _error(
+                f"{target} exists without bin/python; Delibra will not modify it",
+                created=False, folder=folder,
+            )
+    return None
+
+
+def _creation(project_root: Path, environ: dict[str, str], tool: EnvTool) -> tuple[str, str, list[str]] | str:
+    """(tool, folder, argv) for the chosen or first available tool, or why none can run."""
+
+    search = environ.get("PATH")
+    uv = shutil.which("uv", path=search)
+    conda = environ.get("CONDA_EXE") or shutil.which("conda", path=search)
+    base = shutil.which("python3.12", path=search) or shutil.which("python3", path=search)
+    if tool == "auto":
+        if uv is None and conda is None and base is None:
+            return "neither conda nor python3 was found on PATH"
+        tool = "uv" if uv else "conda" if conda else "venv"
+    if tool == "uv":
+        if uv is None:
+            return "uv was not found on PATH"
+        return "uv", ".venv", [uv, "venv", "--seed", "--python", "3.12", str(project_root / ".venv")]
+    if tool == "conda":
+        if conda is None:
+            return "conda was not found on PATH"
+        return "conda", "envs", [conda, "create", "-y", "-p", str(project_root / "envs"), "python=3.12"]
+    if base is None:
+        return "python3 was not found on PATH"
+    return "venv", ".venv", [base, "-m", "venv", str(project_root / ".venv")]
+
+
+async def prepare_env(
+    project_root: Path, *, environ: dict[str, str], tool: EnvTool = "auto"
+) -> CodingEnvState:
+    """Adopt the first of .venv, venv, envs; otherwise create one with `tool`."""
+
+    adopted = await _adopt(project_root, environ)
+    if adopted is not None:
+        return adopted
+    plan = _creation(project_root, environ, tool)
+    if isinstance(plan, str):
+        return _error(plan, created=False)
+    chosen, folder, argv = plan
+    target = project_root / folder
+    python = target / "bin" / "python"
+    code, _out, err = await _run(argv, environ)
+    created = target.exists()
+    if code != 0 or not python.exists():
+        return _error(err or f"{chosen} exited with status {code}", created=created, folder=folder)
+    version = await _python_version(python, environ)
+    if version is None:
+        return _error(
+            f"{chosen} created {python}, but it does not answer --version", created=True, folder=folder
+        )
+    return await _ready(project_root, folder, chosen, version, created=True, environ=environ)
+
+
+async def probe_env_python(
+    project_root: Path, *, environ: dict[str, str], env_dir: str = "envs"
+) -> str | None:
+    """Re-read the environment's bin/python version when a run starts; None if it fails.
 
     A saved "ready" only records what setup saw: a venv whose base Python
     was removed, or an env edited by hand, can stop working later.
     """
 
-    target = project_root / ENV_DIRNAME
+    target = project_root / env_dir
     python = target / "bin" / "python"
     if target.is_symlink() or (target / "bin").is_symlink() or not python.exists():
         return None

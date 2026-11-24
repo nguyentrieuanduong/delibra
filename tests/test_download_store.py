@@ -220,6 +220,17 @@ def test_project_excludes_cover_where_conversions_write(tmp_path: Path) -> None:
     assert project_download_excludes(store) is None  # unknown: build commits fail closed
 
 
+def test_project_excludes_add_an_environment_folder_other_than_envs(tmp_path: Path) -> None:
+    from app.coding import CodingEnvState
+
+    project_dir = tmp_path / "project"; project_dir.mkdir()
+    store = ProjectStore(RegistryStore(tmp_path / "home").register("P", project_dir))
+    before = project_download_excludes(store)
+    assert before is not None and ".venv" not in before and "envs" not in before
+    store.set_coding_env(CodingEnvState(status="ready", tool="uv", dir=".venv"))
+    assert project_download_excludes(store) == (*before, ".venv")
+
+
 def _conversions_project(tmp_path: Path, folder: str, *, convert: bool = False):
     from app.convert_store import ConversionStore
 
