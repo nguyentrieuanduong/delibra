@@ -24,6 +24,8 @@ import signal
 import stat
 import sys
 import tempfile
+import threading
+import time
 from typing import Literal
 
 from app.storage import (
@@ -53,6 +55,10 @@ IDENTIFY_SECONDS = 60
 FALLBACK_SECONDS = 300
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 TEXTUTIL = "/usr/bin/textutil"
+SIPS = "/usr/bin/sips"
+SIPS_KINDS = frozenset({"sips-info", "sips"})
+_DARWIN_USER_TEMP_DIR = 65537  # _CS_DARWIN_USER_TEMP_DIR (<unistd.h>); Python names no constant for it
+_SAFE_TEMP = re.compile(r"/[A-Za-z0-9/_+-]+(?:\.[A-Za-z0-9_+-]+)*")
 # What every real conversion needs to read besides its own paths (review round 2).
 SYSTEM_READ_PATHS = ("/System", "/usr", "/Library/Frameworks", "/private/var/db/dyld",
                      "/System/Volumes/Preboot/Cryptexes",
@@ -111,14 +117,117 @@ MACH_SERVICES = {
         "com.apple.lsd.mapdb",
     ),
 }
+# sips (image viewer, spike 2026-11-24): the worker set plus HEVC decoding for HEIC, and
+# the LaunchServices type map: without it `sips -g` aborts on PSD and JPEG 2000 (it cannot
+# name the format and inserts nil, checked 2026-11-24). textutil already has it.
+MACH_SERVICES["sips"] = _WORKER_SERVICES + ("com.apple.coremedia.videodecoder", "com.apple.lsd.mapdb")
+
+
+# The name sips gives its temp file: an optional dot, a UUID, an optional suffix
+# (".633E9B87-1A2B-4C3D-8E9F-0123456789AB-nKs5" seen; review round 1, S3).
+# Repetitions spelled out: the sandbox's regex engine has no {n} (checked 2026-11-24).
+_HEX = "[0-9A-F]"
+_SIPS_TEMP_NAME = (
+    r"\.?" + "-".join(_HEX * count for count in (8, 4, 4, 4, 12)) + "(-[A-Za-z0-9]+)?"
+)
+# What cleanup may remove: only the shape sips leaves (a dot, a UUID and a suffix), never a
+# bare UUID, which other apps write there too (NSTemporaryDirectory + UUID; round 2, R2-3).
+_SIPS_LEFTOVER = re.compile(r"\." + "-".join(_HEX * count for count in (8, 4, 4, 4, 12)) + "-[A-Za-z0-9]+")
+
+
+def _sips_temp_dir() -> Path | None:
+    """The Darwin user temp folder (sips ignores TMPDIR), or None when it is missing or
+    its path is not plain enough to put in a sandbox rule."""
+
+    try:
+        temp = os.confstr(_DARWIN_USER_TEMP_DIR)
+    except (OSError, ValueError):
+        return None
+    if not temp:
+        return None
+    real = os.path.realpath(temp).rstrip("/")
+    return Path(real) if _SAFE_TEMP.fullmatch(real) else None
+
+
+def _sips_temp_rule() -> str:
+    """sips writes a UUID-named file in the Darwin user temp folder, reads it back and
+    renames it to --out (spike 2026-11-24). Allow only such names, nothing else there."""
+
+    temp = _sips_temp_dir()
+    if temp is None:
+        return ""
+    escaped = str(temp).replace(".", "\\.").replace("+", "\\+")
+    return '(allow file-write* file-read-data (regex #"^' + escaped + "/" + _SIPS_TEMP_NAME + '$"))'
+
+
+def _sips_leftovers(temp: Path) -> frozenset[str]:
+    try:
+        return frozenset(name for name in os.listdir(temp) if _SIPS_LEFTOVER.fullmatch(name))
+    except OSError:
+        return frozenset()
+
+
+def _remove_sips_leftovers(temp: Path, before: frozenset[str], started_ns: int) -> None:
+    """A killed or failed sips leaves its partial temp file (review round 1, A1). Remove only
+    regular files of ours with sips's leftover shape that appeared since `started_ns`; lstat
+    and unlink never follow a link, and a directory is never touched."""
+
+    uid = os.getuid()
+    for name in _sips_leftovers(temp) - before:
+        path = temp / name
+        try:
+            info = os.lstat(path)
+            if stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_mtime_ns >= started_ns:
+                os.unlink(path)
+        except OSError:
+            pass  # renamed or removed meanwhile
+
+
+class _SipsRuns:
+    """The sips runs in flight. The temp folder is shared and its names are random, so a
+    leftover cannot be tied to the run that made it: a failed run's cleanup waits until no
+    run is writing (review round 2, R2-2; otherwise it deleted a live run's file). The
+    snapshot is taken when the first run of a busy spell starts; every later run's own
+    snapshot contains it, so a leftover from one failed run is never kept by another's."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()  # not asyncio.Lock: runs may come from different loops
+        self._in_flight = 0
+        self._before: frozenset[str] = frozenset()
+        self._started_ns = 0
+        self._failed = False
+
+    def start(self, temp: Path) -> None:
+        with self._lock:
+            if self._in_flight == 0:
+                self._before = _sips_leftovers(temp)
+                self._started_ns = time.time_ns()
+                self._failed = False
+            self._in_flight += 1
+
+    def end(self, temp: Path, *, failed: bool) -> None:
+        with self._lock:
+            self._in_flight -= 1
+            self._failed = self._failed or failed
+            if self._in_flight == 0 and self._failed:
+                _remove_sips_leftovers(temp, self._before, self._started_ns)
+                self._failed = False
+
+
+# Process-wide on purpose: every sips run shares the one Darwin temp folder.
+_SIPS_RUNS = _SipsRuns()
 
 
 def profile_for(kind: str) -> str:
     """The sandbox profile for one step: the shared rules plus its own mach services."""
 
-    services = MACH_SERVICES["textutil" if kind == "textutil" else "worker"]
+    if kind in SIPS_KINDS:
+        services, extra = MACH_SERVICES["sips"], _sips_temp_rule()
+    else:
+        services, extra = MACH_SERVICES["textutil" if kind == "textutil" else "worker"], ""
     return (
         _BASE_PROFILE
+        + extra
         + "(deny mach-lookup)(allow mach-lookup"
         + "".join(f' (global-name "{name}")' for name in services) + ")"
         + '(deny mach-lookup (global-name-prefix "com.apple.pasteboard"))'
@@ -249,12 +358,17 @@ async def _watch(process: asyncio.subprocess.Process, scratch: Path, run: _Run, 
             return f"scratch use over {_mib(run.scratch_limit)}"
 
 
-def _command(run: _Run, staged: Path, output: Path, kind: str) -> tuple[Path, list[str]]:
-    """(the one program this step may start, its argv). textutil runs as its own step,
-    so a worker step never needs to start anything (review round 2)."""
+def _command(run: _Run, staged: Path, output: Path, kind: str, args: tuple[str, ...] = ()) -> tuple[Path, list[str]]:
+    """(the one program this step may start, its argv). textutil and sips run as their
+    own steps, so a worker step never needs to start anything (review round 2)."""
 
     if kind == "textutil":
         return Path(TEXTUTIL), [TEXTUTIL, "-convert", "docx", "-stdout", str(staged)]
+    if kind == "sips-info":
+        return Path(SIPS), [SIPS, "-g", "pixelWidth", "-g", "pixelHeight", "-g", "hasAlpha",
+                            "-g", "format", str(staged)]
+    if kind == "sips":
+        return Path(SIPS), [SIPS, *args, str(staged), "--out", str(output)]
     # The exec rule matches the real file; the argv keeps the venv's own path, whose
     # pyvenv.cfg gives the worker the venv's packages (review round 2).
     return Path(run.python).resolve(), [run.python, "-I", "-B", str(run.worker), str(staged), str(output), kind]
@@ -285,19 +399,22 @@ def _text_chars(stats: bytes | None) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
-async def _step_bytes(run: _Run, staged: Path, kind: str, limit: float, max_bytes: int) -> _Output:
+async def _step_bytes(
+    run: _Run, staged: Path, kind: str, limit: float, max_bytes: int, *,
+    args: tuple[str, ...] = (), output_name: str = "out.md",
+) -> _Output:
     """Run one sandboxed step; at most max_bytes of its output, or why it failed."""
 
     run.scratch_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix="convert-", dir=run.scratch_root)).resolve()
     stdout: int | None = None
     try:
-        output = scratch / "out.md"
+        output = scratch / output_name
         env = {"PATH": "/usr/bin:/bin", "HOME": str(scratch), "TMPDIR": str(scratch),
                "PYTHONDONTWRITEBYTECODE": "1", "HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "4"}
         if run.models_dir is not None:
             env["DELIBRA_DOCLING_MODELS"] = str(run.models_dir)
-        program, argv = _command(run, staged, output, kind)
+        program, argv = _command(run, staged, output, kind, args)
         interpreter = Path(run.python).absolute()
         params = {
             "EXEC": program,
@@ -311,7 +428,8 @@ async def _step_bytes(run: _Run, staged: Path, kind: str, limit: float, max_byte
             "MODELS": (run.models_dir or scratch).resolve(),
         }
         defines = [arg for name, value in params.items() for arg in ("-D", f"{name}={value}")]
-        if kind == "textutil":  # textutil writes the .docx to stdout: its own save is denied (Task 1)
+        # textutil and sips -g write to stdout (textutil's own save is denied, Task 1)
+        if kind in ("textutil", "sips-info"):
             stdout = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         process = await asyncio.create_subprocess_exec(
             run.python, "-I", "-B", "-c", LIMIT_SHIM, str(run.file_limit),
@@ -356,6 +474,36 @@ async def _step_bytes(run: _Run, staged: Path, kind: str, limit: float, max_byte
             scratch.unlink()
         else:
             shutil.rmtree(scratch, ignore_errors=True)
+
+
+IMAGE_FILE_MAX_BYTES = 512 * 1024**2  # one full-size converted image (RLIMIT_FSIZE)
+IMAGE_SCRATCH_MAX_BYTES = 1024**3
+
+
+async def run_sips(
+    staged: Path, kind: str, *, args: tuple[str, ...] = (), sandbox: str = SANDBOX_EXEC,
+    python: str = sys.executable, scratch_root: Path, private_root: Path, output_name: str,
+    max_bytes: int, limit: float,
+) -> tuple[bytes | None, str | None]:
+    """One sandboxed sips call for the image viewer: (output, None) or (None, reason)."""
+
+    if kind not in SIPS_KINDS:
+        raise ValueError(f"not a sips step: {kind}")
+    if not Path(sandbox).is_file():
+        return None, "conversion needs macOS sandbox-exec"
+    run = _Run(sandbox, python, WORKER, scratch_root, None, private_root,
+               IMAGE_FILE_MAX_BYTES, IMAGE_SCRATCH_MAX_BYTES, SCRATCH_POLL_SECONDS)
+    temp = _sips_temp_dir()
+    if temp is not None:
+        _SIPS_RUNS.start(temp)
+    body: bytes | None = None
+    try:
+        out = await _step_bytes(run, staged, kind, limit, max_bytes, args=args, output_name=output_name)
+        body = out.body
+        return out.body, out.reason
+    finally:
+        if temp is not None:  # a timeout, cancellation or failed run counts as failed
+            _SIPS_RUNS.end(temp, failed=body is None)
 
 
 @dataclass(frozen=True)

@@ -252,6 +252,8 @@ class Settings:
     # DELIBRA_LOG_LEVEL as given; app/log_setup.py resolves it, falling back to INFO.
     log_level: str | None = None
     file_view_limit: int = 512 * 1024
+    image_max_bytes: int = 150_000_000
+    image_cache_bytes: int = 1_000_000_000
     auto_resume_drain_seconds: int = 30
     auto_turn_retries: int = 2
     auto_retry_backoff_seconds: int = 5
@@ -320,6 +322,14 @@ class Settings:
     @property
     def build_tmp_root(self) -> Path:
         return self.home / "build-tmp"
+
+    @property
+    def image_cache_root(self) -> Path:
+        return self.home / "cache" / "images"
+
+    @property
+    def image_scratch_root(self) -> Path:
+        return self.home / "image-scratch"
 
     @property
     def effective_compact_output_limit(self) -> int:
@@ -398,6 +408,8 @@ class Settings:
             stateless_round_limit=_integer("DELIBRA_STATELESS_ROUND_LIMIT", 20),
             request_body_limit=_integer("DELIBRA_REQUEST_BODY_LIMIT", 2 * MIB),
             file_view_limit=_integer("DELIBRA_FILE_VIEW_LIMIT", 512 * 1024),
+            image_max_bytes=_integer("DELIBRA_IMAGE_MAX_BYTES", 150_000_000),
+            image_cache_bytes=_integer("DELIBRA_IMAGE_CACHE_BYTES", 1_000_000_000),
             auto_resume_drain_seconds=_integer(
                 "DELIBRA_AUTO_RESUME_DRAIN_SECONDS",
                 30,
