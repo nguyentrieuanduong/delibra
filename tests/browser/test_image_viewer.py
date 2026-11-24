@@ -80,3 +80,17 @@ def test_a_hostile_svg_neither_runs_nor_fetches(live_server: LiveServer, page: A
         assert hits == [], hits
     finally:
         trap.shutdown()
+
+
+@pytest.mark.browser
+def test_an_svg_opened_on_its_own_shows_the_image(live_server: LiveServer, page: Any, tmp_path: Path) -> None:
+    """Review round 2 (R2-1): the SVG page's own <img> must load. A bare `sandbox` gives the
+    page an opaque origin, so that request looked cross-site and was refused."""
+
+    app = live_server(["success"], tmp_path)
+    (tmp_path / "project" / "ok.svg").write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="40" height="30" fill="teal"/></svg>'
+    )
+    page.goto(f"{app['base_url']}/projects/Verify/files/image?path=ok.svg&variant=full")
+    page.wait_for_function("() => document.images.length === 1 && document.images[0].complete", timeout=10_000)
+    assert page.evaluate("document.images[0].naturalWidth") > 0
