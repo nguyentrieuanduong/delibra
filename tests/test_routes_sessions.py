@@ -689,20 +689,20 @@ def test_session_writable_root_create_and_edit_reject_unavailable_candidates(
     assert config_path.read_bytes() == before
 
 
-def test_session_writable_root_create_rejects_seventeenth_effective_root(
+def test_session_writable_root_create_rejects_sixty_fifth_effective_root(
     tmp_path: Path,
 ) -> None:
     client, project, store = seeded_client(tmp_path, local=True)
-    roots = [f"root-{index:02d}" for index in range(17)]
+    roots = [f"root-{index:02d}" for index in range(65)]
     for root in roots:
         (store.project_path / root).mkdir()
-    store.set_writable_roots(roots[:16])
+    store.set_writable_roots(roots[:64])
 
     with client:
         response = create_session(
             client,
             project.id,
-            writable_roots=roots[16],
+            writable_roots=roots[64],
         )
 
     assert response.status_code == 422

@@ -70,7 +70,7 @@ RESERVED_SHARED_ROOTS = frozenset({".delibra", ".git", ".hg", ".svn"})
 # character occurs above the registered project directory, because the provider
 # receives the resolved absolute path. Reject by name instead.
 UNSAFE_WRITABLE_ROOT_CHARACTERS = frozenset(",*?[]!#\\")
-MAX_WRITABLE_ROOTS = 16
+MAX_WRITABLE_ROOTS = 64
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 AUTO_STATUSES = frozenset(
     {
@@ -392,6 +392,36 @@ def resolve_project_subdirectory(root: Path, relative_path: str) -> Path:
             f"writable root {canonical!r} has unsafe resolved character {unsafe!r}"
         )
     return resolved
+
+
+def resolve_project_entry(
+    root: Path, relative_path: str
+) -> tuple[Path, Literal["dir", "file"]] | None:
+    """An existing project directory or regular file for a code-execution root;
+    None when it does not exist. Symlinks anywhere on the path are refused."""
+
+    parts = writable_root_parts(relative_path)
+    try:
+        with _open_project_directory(root, parts[:-1]) as parent:
+            try:
+                info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return None
+    except ProjectFileSecurityError as exc:
+        raise StorageError(f"code root {relative_path!r} is unavailable: {exc}") from exc
+    except ProjectFileDisplayError:
+        return None  # a missing (or non-directory) parent
+    if stat.S_ISLNK(info.st_mode):
+        raise StorageError(f"code root {relative_path!r} is a symlink")
+    path = root.joinpath(*parts)
+    unsafe = first_unsafe_writable_root_character(str(path))
+    if unsafe is not None:
+        raise StorageError(f"code root {relative_path!r} has unsafe resolved character {unsafe!r}")
+    if stat.S_ISDIR(info.st_mode):
+        return path, "dir"
+    if stat.S_ISREG(info.st_mode):
+        return path, "file"
+    raise StorageError(f"code root {relative_path!r} is not a directory or regular file")
 
 
 def ensure_project_subdirectory(root: Path, relative_path: str) -> Path:
