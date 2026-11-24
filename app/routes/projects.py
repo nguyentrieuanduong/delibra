@@ -32,6 +32,7 @@ from app.coding import (
 )
 from app.converter_models import models_state
 from app.build_git import default_git_exclude, ensure_local_excludes
+from app.code_execution import project_code_reason
 from app.coding_env import ENV_TOOL_CHOICES, EnvTool, prepare_env, server_environment
 from app.docker_backend import DockerUnavailable
 from app.download_store import written_folders
@@ -1107,6 +1108,7 @@ async def render_project_settings(
                 coding.git_exclude if coding.git_exclude is not None else default_git_exclude()
             ),
             "coding_local": is_loopback_client(request),
+            "code_reason": project_code_reason(store),
             "converter_models": models_state(request.app.state.settings.home),
             "guidance_presets": request.app.state.settings.guidance_presets,
             "docker_lima": docker_lima,

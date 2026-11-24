@@ -81,3 +81,40 @@ def test_chat_page_create_missing_checkbox_shares_a_line_with_its_text(
         assert row["text"] == "Create directories that don't exist", row
         assert row["textMiddle"] is not None, row
         assert abs(row["textMiddle"] - row["boxMiddle"]) <= 6, row
+
+
+CODE_CHOICE = """(selector) => Array.from(document.querySelectorAll(selector)).map((input) => {
+      const label = input.closest("label");
+      const box = input.getBoundingClientRect();
+      const range = document.createRange();
+      range.selectNodeContents(label);
+      const text = Array.from(range.getClientRects()).filter((line) => line.left >= box.right - 0.5);
+      return {
+        text: label.textContent.trim(),
+        textMiddle: text.length ? (text[0].top + text[0].bottom) / 2 : null,
+        boxMiddle: (box.top + box.bottom) / 2,
+      };
+    })"""
+
+
+@pytest.mark.browser
+def test_code_execution_checkbox_shares_a_line_with_its_text(
+    live_server: LiveServer,
+    page: Any,
+    tmp_path: Path,
+) -> None:
+    app = live_server(["success"], tmp_path)
+    page.set_viewport_size({"width": 1400, "height": 1000})
+    page.goto(f"{app['base_url']}/projects/Verify/chat")
+    page.evaluate("() => document.querySelectorAll('.workspace-agents details').forEach((d) => { d.open = true; })")
+    rows = page.evaluate(CODE_CHOICE, ".workspace-agents input[name=code_execution]")
+    page.goto(f"{app['base_url']}/projects/Verify/settings/agents")
+    page.evaluate("() => document.querySelectorAll('details').forEach((d) => { d.open = true; })")
+    rows += page.evaluate(CODE_CHOICE, "input[name=code_execution]")
+
+    # Chat: the create-agent form and both agents' cards; settings: create and both edits.
+    assert len(rows) == 6, rows
+    for row in rows:
+        assert row["text"].startswith("Code execution (experimental)"), row
+        assert row["textMiddle"] is not None, row
+        assert abs(row["textMiddle"] - row["boxMiddle"]) <= 6, row
