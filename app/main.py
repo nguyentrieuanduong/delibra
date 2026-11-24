@@ -200,6 +200,7 @@ def create_app(
                 # The account quota read is a Codex CLI invocation like any other,
                 # so it resolves through the same command.
                 codex_executable=commands["codex"],
+                provider_commands=commands,
             )
             docker_controller = docker_controller_override or DockerController(app_settings)
             mark_interrupted(app_settings.home)  # a models download cut by the last stop

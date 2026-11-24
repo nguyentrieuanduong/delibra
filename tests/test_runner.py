@@ -2924,3 +2924,89 @@ async def test_an_invalid_stored_prompt_refuses_the_chat_turn_before_a_round(tmp
         await manager.start(project_id, session_id, "Question")
     assert store.load_session(session_id).rounds == []
     assert contexts == []
+
+
+# --- Code execution in chat replies (P1a Task 6) ----------------------------
+
+
+def code_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, version: str = "1"):
+    from app.coding import BUILD_VERIFIED_VERSIONS
+
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
+    store.set_coding_enabled(True)
+    store.set_network_allowlist(["pypi.org"])
+    store.set_coding_env(CodingEnvState(status="ready", tool="venv", dir=".venv"))
+    (store.project_path / ".venv" / "bin").mkdir(parents=True)
+    (store.project_path / "figures").mkdir()
+    config = store.load_session(session_id)
+    config.code_execution = True
+    store.save_session(config)
+    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "fake", "1")
+
+    async def cli_version(agent: str) -> str | None:
+        return version
+
+    monkeypatch.setattr(manager, "_cli_version", cli_version)
+    return manager, project_id, session_id, store, contexts
+
+
+@pytest.mark.asyncio
+async def test_chat_reply_of_a_code_execution_agent_gets_the_code_context(tmp_path, monkeypatch) -> None:
+    from app.agents.claude import ClaudeAdapter
+
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    spawned = record_spawns(monkeypatch)
+
+    await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    [context] = contexts
+    root = store.project_path
+    coding = context.coding
+    assert coding is not None and coding.scope == "workspace"
+    assert coding.write_dirs == (root / ".venv", root / "figures")
+    assert coding.env_dir == root / ".venv"
+    assert "You can run shell commands in a sandbox." in context.system_note
+    assert f"{root / 'figures'}" in context.system_note
+    assert f"({root / '.venv'})" in context.system_note
+    [spawn] = spawned
+    assert spawn["cwd"] == store.workspace_dir(session_id)
+    assert spawn["env"]["PATH"].split(os.pathsep)[0] == str(root / ".venv" / "bin")
+    config = store.load_session(session_id)
+    argv = ClaudeAdapter("claude").build_command(replace(config, agent="claude", effort="low"), context).argv
+    assert "Bash" in argv[argv.index("--tools") + 1]
+
+
+@pytest.mark.asyncio
+async def test_code_execution_replies_read_guidance_beside_the_code_skills(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    guide = tmp_path / "guide.md"
+    guide.write_text("# Use pandas\n")
+    store.set_build_guidance([str(guide)])
+
+    await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    copied = store.root / "skills" / "build" / "guidance" / "01-guide.md"
+    assert copied.read_text() == "# Use pandas\n"
+    assert f"Read the files in {copied.parent} before acting" in contexts[0].system_note
+
+
+@pytest.mark.asyncio
+async def test_without_project_switch_the_agent_replies_without_code(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    store.set_coding_enabled(False)
+
+    await manager.wait(await manager.start(project_id, session_id, "Hi"))
+
+    assert contexts[0].coding is None
+    assert "sandbox" not in contexts[0].system_note
+
+
+@pytest.mark.asyncio
+async def test_unverified_cli_refuses_the_reply(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch, version="9.0.0")
+
+    with pytest.raises(StorageError, match=r"code execution is not in effect \(fake CLI 9.0.0 is not verified"):
+        await manager.start(project_id, session_id, "Hi")
+
+    assert contexts == [] and store.load_session(session_id).rounds == []

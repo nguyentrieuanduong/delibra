@@ -38,7 +38,7 @@ from app.global_instruction import read_global_instruction
 from app.config import Settings
 from app.pass_prompts import PassPromptTemplateError, render_pass_prompt
 from app.prompts import PromptError, Prompts, load_prompts
-from app.coding import DownloadPolicy
+from app.coding import CodingPolicyError, DownloadPolicy, build_capable, read_guidance_files
 from app.download_manager import DownloadManager, DownloadTurn, turn_spool_notes
 from app.download_rules import CONVERT_DIR, CONVERT_SPOOL, DOWNLOAD_SPOOL, DOWNLOADS_DIR
 from app.questions import QUESTIONS_DIR, SPOOL_NAME
@@ -60,7 +60,20 @@ from app.models import (
     TurnUsage,
 )
 from app.notes import chat_note_store, notes_prompt
-from app.skill_folders import chat_skills_note, refresh_skill_folder, skill_index_path
+from app.skill_folders import chat_skills_note, refresh_skill_folder, skill_folder, skill_index_path
+from app.code_execution import (
+    CODEX_RESUME_WITH_PROFILE,
+    GUIDANCE_DIR,
+    CodeScope,
+    code_execution_reason,
+    code_scope,
+    files_supported,
+    global_code_roots,
+    guidance_entries,
+    guidance_note,
+    render_code_execution_note,
+)
+from app.health import probe_build_version
 from app.storage import (
     CodexRolloutState,
     ConflictError,
@@ -230,6 +243,7 @@ class RunManager:
         usage_monitor: UsageMonitor | None = None,
         quota_clock: Callable[[], datetime] = _utc_now,
         codex_executable: str = "codex",
+        provider_commands: dict[str, str] | None = None,
     ) -> None:
         self.registry = registry
         self.locks = locks
@@ -239,6 +253,10 @@ class RunManager:
         self.usage = usage_monitor or UsageMonitor(settings=settings)
         self._quota_clock = quota_clock
         self._codex_executable = codex_executable
+        # The CLIs code-execution replies check against BUILD_VERIFIED_VERSIONS.
+        self._provider_commands = provider_commands or {
+            "claude": "claude", "codex": codex_executable,
+        }
         # The last *attempt* to read Codex quota, and the task doing so.
         self._codex_quota_read_at: datetime | None = None
         self._codex_quota_task: asyncio.Task[None] | None = None
@@ -594,6 +612,55 @@ class RunManager:
             else ""
         )
 
+    async def _cli_version(self, agent: str) -> str | None:
+        """A fresh `--version` of the CLI this turn launches (never the health cache)."""
+
+        executable = self._provider_commands.get(agent)
+        return None if executable is None else await probe_build_version(agent, executable)
+
+    async def _code_execution_scope(
+        self, store: ProjectStore, config: SessionConfig
+    ) -> CodeScope | None:
+        """This agent's write scope when its code execution is in effect; None when the
+        project or environment does not allow it (the agent card says why)."""
+
+        if code_execution_reason(store, config) is not None:
+            return None
+        version = await self._cli_version(config.agent)
+        if not build_capable(config.agent, version):
+            found = version if version is not None else "(version probe failed)"
+            raise StorageError(
+                f"{config.name}: code execution is not in effect "
+                f"({config.agent} CLI {found} is not verified for code execution)."
+            )
+        roots = await asyncio.to_thread(global_code_roots, self.settings.home)
+        return code_scope(store, config, roots)
+
+    async def _code_skills_note(
+        self, store: ProjectStore, project_id: str, session_id: str, prompts: Prompts
+    ) -> str:
+        """The code-execution skills and guidance files, refreshed like chat's (design A)."""
+
+        policy = store.coding_policy()
+        try:
+            guidance = await asyncio.to_thread(read_guidance_files, policy.guidance_files)
+        except CodingPolicyError as exc:
+            raise StorageError(f"Guidance file changed or is unavailable: {exc}") from exc
+        others = any(
+            key.project_id == project_id and key.session_id != session_id
+            for key in self._active
+        )
+        snapshot = await asyncio.to_thread(
+            refresh_skill_folder, store.root, "build", policy.guidance_skills,
+            rewrite=not others, extra=guidance_entries(guidance),
+        )
+        parts = []
+        if snapshot is not None and snapshot.index:
+            parts.append(chat_skills_note(skill_index_path(store.root, "build"), prompts=prompts))
+        if guidance:
+            parts.append(guidance_note(skill_folder(store.root, "build") / GUIDANCE_DIR))
+        return " ".join(parts)
+
     async def _start_locked(
         self,
         project_id: str,
@@ -645,8 +712,25 @@ class RunManager:
         chat_notes_seen: tuple[str, ...] | None = None
         system_note = ""
         download_policy: DownloadPolicy | None = None
+        # Before allocate_round: an unverified CLI refuses without leaving a round.
+        code_paths = (
+            await self._code_execution_scope(store, config)
+            if chat_turn and config.code_execution
+            else None
+        )
         if chat_turn:
-            skills_note = await self._chat_skills_note(store, project_id, session_id, prompts)
+            if code_paths is None:
+                skills_note = await self._chat_skills_note(store, project_id, session_id, prompts)
+            else:
+                policy = store.coding_policy()
+                skills_note = " ".join(part for part in (
+                    await self._code_skills_note(store, project_id, session_id, prompts),
+                    render_code_execution_note(
+                        prompts, project=store.project_path,
+                        env=store.project_path / policy.env.dir, scope=code_paths,
+                        hosts=policy.network_allowlist,
+                    ),
+                ) if part)
             notes = chat_note_store(store, session_id)
             # Settles an earlier reply's credit before building this view.
             chat_notes_seen = notes.turn_start(
@@ -687,6 +771,12 @@ class RunManager:
             strategy = "stateless"
             resume_id = None
         elif request.force_stateless:
+            strategy = "stateless"
+            resume_id = None
+            config.cli_session_id = None
+        elif code_paths is not None and config.agent == "codex" and not CODEX_RESUME_WITH_PROFILE:
+            # Spike gate: Codex refused `exec resume` with the profile, so
+            # these replies always run from staged history.
             strategy = "stateless"
             resume_id = None
             config.cli_session_id = None
@@ -839,6 +929,10 @@ class RunManager:
                 store, session_id, auto_request.docker, downloads=auto_request.downloads,
                 convert=auto_request.convert,
             )
+        elif code_paths is not None:
+            coding_context = await self._build_coding_context(
+                store, session_id, scope_paths=code_paths, agent=config.agent,
+            )
         context = RunContext(
             user_prompt=execution_prompt,
             resume_id=resume_id,
@@ -978,7 +1072,11 @@ class RunManager:
             environment = self._subprocess_environment(config, workspace, coding=context.coding)
             active.process = await asyncio.create_subprocess_exec(
                 *command.argv,
-                cwd=context.coding.project_root if context.coding is not None else workspace,
+                cwd=(
+                    context.coding.project_root
+                    if context.coding is not None and context.coding.scope == "project"
+                    else workspace
+                ),
                 env=environment,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
@@ -1301,8 +1399,15 @@ class RunManager:
         docker: DockerAccess | None = None,
         downloads: bool = False,
         convert: bool = False,
+        *,
+        scope_paths: CodeScope | None = None,
+        agent: str = "",
     ) -> CodingContext:
         """Recreate the turn's private temp dir and describe its capabilities.
+
+        With `scope_paths` the turn is a code-execution turn: cwd stays the
+        workspace, writes are those roots, and the questions, downloads and
+        conversion spools stay in the workspace as for any discussion turn.
 
         Runs under the session lock. The old temp dir is renamed aside and
         deleted off the event loop; AutoManager primes the developer-tools
@@ -1322,9 +1427,10 @@ class RunManager:
             os.replace(temp_dir, discarded)
             self._discard_tree(discarded)
         temp_dir.mkdir(mode=0o700)
-        # The agent's questions spool; AutoManager harvests it as files land.
-        (temp_dir / QUESTIONS_DIR).mkdir(mode=0o700)
-        (temp_dir / QUESTIONS_DIR / SPOOL_NAME).mkdir(mode=0o700)
+        if scope_paths is None:
+            # The agent's questions spool; AutoManager harvests it as files land.
+            (temp_dir / QUESTIONS_DIR).mkdir(mode=0o700)
+            (temp_dir / QUESTIONS_DIR / SPOOL_NAME).mkdir(mode=0o700)
         if downloads:
             (temp_dir / DOWNLOADS_DIR).mkdir(mode=0o700)
             (temp_dir / DOWNLOADS_DIR / DOWNLOAD_SPOOL).mkdir(mode=0o700)
@@ -1358,6 +1464,14 @@ class RunManager:
             downloads=downloads,
             convert=convert,
             uv_dir=uv_dir,
+            scope="project" if scope_paths is None else "workspace",
+            write_dirs=() if scope_paths is None else scope_paths.dirs,
+            # A CLI whose spike failed the file-root gate gets directories only.
+            write_files=(
+                scope_paths.files
+                if scope_paths is not None and files_supported(agent)
+                else ()
+            ),
         )
 
     def _discard_tree(self, path: Path) -> None:

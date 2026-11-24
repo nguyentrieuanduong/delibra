@@ -34,6 +34,30 @@ REQUEST_ONLY = frozenset({
     ".mcp.json", "claude.md", "agents.md", "gemini.md", ".cursor",
 })
 CONFIG_KEY = "code_execution_roots"
+# Spike outcomes (P1a Task 5.5, spike/FINDINGS.md 2026-11-24): both CLIs enforce a
+# single-file write grant, and Codex accepts `exec resume` with the permission profile.
+FILE_ROOTS_SUPPORTED = {"claude": True, "codex": True}
+CODEX_RESUME_WITH_PROFILE = True
+# Guidance files sit beside the code-execution skills, read by the agent, never
+# pasted into the system prompt (a changed one may not apply on native resume).
+GUIDANCE_DIR = "guidance"
+
+
+def files_supported(agent: str) -> bool:
+    return FILE_ROOTS_SUPPORTED.get(agent, False)
+
+
+def guidance_entries(files: Sequence[tuple[str, bytes]]) -> list[tuple[str, bytes]]:
+    """Skills-folder destinations for guidance files, numbered so names never clash."""
+
+    return [
+        (f"{GUIDANCE_DIR}/{number:02d}-{Path(path).name}", body)
+        for number, (path, body) in enumerate(files, 1)
+    ]
+
+
+def guidance_note(folder: Path) -> str:
+    return f"Read the files in {folder} before acting; they are guidance from the user."
 
 
 def request_only(relative_path: str) -> bool:

@@ -17,7 +17,7 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import shutil
-from typing import Literal
+from typing import Literal, Sequence
 
 from app.coding import CodingPolicyError, read_skill_library, render_skill_index
 from app.prompts import BUILT_IN, Prompts
@@ -114,6 +114,7 @@ def refresh_skill_folder(
     *,
     rewrite: bool = True,
     max_index_bytes: int | None = None,
+    extra: Sequence[tuple[str, bytes]] = (),
 ) -> SkillSnapshot | None:
     """Check `paths` now, always, and bring the mode's folder in line with them.
 
@@ -125,13 +126,16 @@ def refresh_skill_folder(
     A rewrite is all or nothing: the new folder is built beside the old one and
     swapped in only when complete; an index over `max_index_bytes` or a failed
     copy raises StorageError with the old folder, index and digest untouched.
+    `extra` (destination, contents) files, such as code-execution guidance,
+    are copied too and count in the digest; the index lists only skills and
+    top-level files, so files in a subfolder stay out of it.
     """
 
     root = ensure_owned_directory(skills_root(delibra_root), delibra_root)
     folder = skill_folder(delibra_root, mode)
     index_path = skill_index_path(delibra_root, mode)
     digest_path = _digest_path(delibra_root, mode)
-    if not paths:
+    if not paths and not extra:
         if rewrite:
             try:
                 retired = _retire(root, folder, mode)
@@ -143,11 +147,16 @@ def refresh_skill_folder(
                 shutil.rmtree(retired, ignore_errors=True)
         return None
     try:
-        library = read_skill_library(paths)
+        library = read_skill_library(paths) if paths else []
     except CodingPolicyError as exc:
         raise StorageError(f"Skill file changed or is unavailable: {exc}") from exc
-    digest = _library_digest(library)
+    taken = {destination for _source, destination, _contents in library}
+    for destination, _contents in extra:
+        if destination in taken or destination.split("/")[0] in {d.split("/")[0] for d in taken}:
+            raise StorageError(f"a skill folder clashes with {destination!r}; rename the skill folder")
     index = render_skill_index(library, folder)
+    library = [*library, *(("", destination, contents) for destination, contents in extra)]
+    digest = _library_digest(library)
     current = _read_digest(digest_path)
     if current == digest and folder.is_dir() and read_skill_index(delibra_root, mode) == index:
         return SkillSnapshot(index, digest)
