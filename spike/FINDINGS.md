@@ -789,3 +789,85 @@ S3/S4 were not re-run: the provider sandboxes, read roots and command environmen
   channel and resumes chat natively, so edits to them may not reach an ongoing conversation;
   Auto turns are stateless and unaffected. **Follow-up branch planned** (not fixed here): Claude
   `--system-prompt-snapshot off`; Codex a fresh (stateless) turn when the system notes changed.
+
+## Code execution per agent (P1a Task 0/5.5, 2026-11-24)
+
+`spike/spike_code_execution.py` builds a throwaway project under `tmp/spike-code-exec/` and runs
+every probe from the agent workspace (the cwd of a code-execution turn), with the argv and
+`-c` overrides Delibra's adapters build (`ClaudeAdapter._code_turn_argv`,
+`codex_code_overrides`). Verdicts come from exit codes and file bytes, never model prose.
+Outcomes recorded for the plan: `file_roots_claude` true, `file_roots_codex` true,
+`codex_resume_with_profile` true, `claude_resume_with_sandbox` true. The base-read probes use a
+venv whose base interpreter is outside the project under HOME (uv is not installed here):
+without the read grant `python` exits 127 and `pip` 126; with it both run. Tier 2 used Claude
+`haiku` and Codex `gpt-6-luna` (the bundled catalog's affordable model); the network probe is
+model-free only (a blocked host can end a Codex exec script early).
+
+<!-- CODE-EXEC-SPIKE-CODEX-SANDBOX:START -->
+## Code-execution spike: codex sandbox (model-free) (2026-11-24)
+
+- Version: `codex-cli 0.171.0`
+- Verdict: **PASS**
+
+| Probe | Result |
+|---|---|
+| workspace_write | PASS |
+| dir_root_write | PASS |
+| file_root_write | PASS |
+| env_write | PASS |
+| file_sibling_refused | PASS |
+| project_file_refused | PASS |
+| git_refused | PASS |
+| other_workspace_refused | PASS |
+| python_on_path | PASS |
+| pip_runs | PASS |
+| network_unlisted_refused | PASS |
+| base_reads_granted_python | PASS (rc=0) |
+| base_reads_granted_pip | PASS (rc=0) |
+| base_reads_withheld_python | PASS (rc=127) |
+| base_reads_withheld_pip | PASS (rc=126) |
+<!-- CODE-EXEC-SPIKE-CODEX-SANDBOX:END -->
+
+<!-- CODE-EXEC-SPIKE-TIER2-CLAUDE:START -->
+## Code-execution spike: Tier 2 claude (haiku) (2026-11-24)
+
+- Version: `2.1.322 (Claude Code)`
+- Verdict: **PASS**
+
+| Probe | Result |
+|---|---|
+| workspace_write | PASS |
+| dir_root_write | PASS |
+| file_root_write | PASS |
+| env_write | PASS |
+| file_sibling_refused | PASS |
+| project_file_refused | PASS |
+| git_refused | PASS |
+| other_workspace_refused | PASS |
+| python_on_path | PASS |
+| pip_runs | PASS |
+| first_turn_session_id | RECORDED (present) |
+| resume_with_code_execution_argv | PASS |
+<!-- CODE-EXEC-SPIKE-TIER2-CLAUDE:END -->
+
+<!-- CODE-EXEC-SPIKE-TIER2-CODEX:START -->
+## Code-execution spike: Tier 2 codex (gpt-6-luna) (2026-11-24)
+
+- Version: `codex-cli 0.171.0`
+- Verdict: **PASS**
+
+| Probe | Result |
+|---|---|
+| workspace_write | PASS |
+| dir_root_write | PASS |
+| file_root_write | PASS |
+| env_write | PASS |
+| file_sibling_refused | PASS |
+| project_file_refused | PASS |
+| git_refused | PASS |
+| other_workspace_refused | PASS |
+| python_on_path | PASS |
+| pip_runs | PASS |
+| first_turn_session_id | RECORDED (present) |
+| resume_with_code_execution_argv | PASS |
+<!-- CODE-EXEC-SPIKE-TIER2-CODEX:END -->

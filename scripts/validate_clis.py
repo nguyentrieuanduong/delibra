@@ -339,11 +339,27 @@ def _build(root: Path, *, docker: bool) -> RunContext:
     )
 
 
+def _code(root: Path, *, resume: str | None = None) -> RunContext:
+    project = root / "project"
+    return RunContext(
+        user_prompt="Plot it.", resume_id=resume, resume_strategy="native", staged_history=[],
+        staged_source=None, workspace=root / "workspace", writable_roots=(project / "figures",),
+        project_root=project, system_note="Code execution note.",
+        coding=CodingContext(
+            project_root=project, temp_dir=root / "build-tmp", env_dir=project / ".venv",
+            env_tool="venv", network_allowlist=("pypi.org",),
+            read_roots=(Path("/Library/Developer/CommandLineTools"),),
+            scope="workspace", write_dirs=(project / "figures",), write_files=(project / "pyproject.toml",),
+        ),
+    )
+
+
 def argv_variants(provider: str, executable: str, root: Path) -> dict[str, list[str]]:
     """Every argv shape Delibra builds, from the adapters themselves."""
 
-    for name in ("workspace", "out", "project", "build-tmp", "check"):
+    for name in ("workspace", "out", "project", "project/figures", "build-tmp", "check"):
         (root / name).mkdir(parents=True, exist_ok=True)
+    (root / "project" / "pyproject.toml").touch()
     resume = "00000000-0000-4000-8000-000000000000"
     adapter = ClaudeAdapter(executable) if provider == "claude" else CodexAdapter(executable)
     session = _session(provider, role=f"Be brief. {MARKER}")
@@ -354,6 +370,8 @@ def argv_variants(provider: str, executable: str, root: Path) -> dict[str, list[
         "stateless and compaction": adapter.build_command(session, _chat(root, stateless=True)).argv,
         "build": adapter.build_command(session, _build(root, docker=False)).argv,
         "build with Docker": adapter.build_command(session, _build(root, docker=True)).argv,
+        "code execution": adapter.build_command(session, _code(root)).argv,
+        "code execution resume": adapter.build_command(session, _code(root, resume=resume)).argv,
     }
     variants["model check"] = (
         claude_argv(executable, "m") if provider == "claude" else codex_argv(executable, "m", root / "check")
