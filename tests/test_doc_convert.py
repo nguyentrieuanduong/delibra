@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
+import uuid
 
 import pytest
 
@@ -728,3 +730,63 @@ async def test_a_bad_or_missing_text_count_falls_back_to_counting_the_markdown(t
     long = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
                               scratch_root=tmp_path / "scratch", worker=long_worker)
     assert long.reason is None  # a bad count never invents the warning either
+
+
+def _png(path: Path, size: tuple[int, int] = (64, 32), mode: str = "RGB") -> Path:
+    from PIL import Image  # Pillow is locked (13.0.0); only the test writes images
+    Image.new(mode, size, (200, 30, 30, 128) if mode == "RGBA" else (200, 30, 30)).save(path)
+    return path
+
+
+async def _sips(tmp_path: Path, staged: Path, kind: str, args: tuple[str, ...] = (), name: str = "out.jpg"):
+    return await doc_convert.run_sips(
+        staged, kind, args=args, sandbox=doc_convert.SANDBOX_EXEC, python=sys.executable,
+        scratch_root=tmp_path / "scratch", private_root=Path.home(), output_name=name,
+        max_bytes=64 * 1024**2, limit=60,
+    )
+
+
+@MAC
+@pytest.mark.asyncio
+async def test_sips_info_reads_the_size_inside_the_sandbox(tmp_path) -> None:
+    staged = _png(tmp_path / "source.png", (640, 320))
+    body, reason = await _sips(tmp_path, staged, "sips-info")
+    assert reason is None
+    assert b"pixelWidth: 640" in body and b"pixelHeight: 320" in body
+    assert not any((tmp_path / "scratch").iterdir())  # scratch removed
+
+
+@MAC
+@pytest.mark.asyncio
+async def test_sips_converts_inside_the_sandbox(tmp_path) -> None:
+    staged = _png(tmp_path / "source.png", (5000, 100))
+    body, reason = await _sips(tmp_path, staged, "sips", ("-Z", "4096", "-s", "format", "jpeg"))
+    assert reason is None and body.startswith(b"\xff\xd8\xff")
+
+
+@MAC
+@pytest.mark.asyncio
+async def test_sips_cannot_write_outside_scratch(tmp_path) -> None:
+    staged = _png(tmp_path / "source.png")
+    outside = Path("/private/tmp") / f"delibra-sips-{uuid.uuid4().hex}.jpg"
+    # sips run directly under the sips profile, told to write outside scratch: refused.
+    profile = doc_convert.profile_for("sips")
+    result = subprocess.run(
+        [doc_convert.SANDBOX_EXEC, "-D", f"OUT={tmp_path}", "-D", f"SOURCE={staged}",
+         "-D", f"PRIVATE={Path.home()}", "-D", f"PREFIX={tmp_path}", "-D", f"BASE_PREFIX={tmp_path}",
+         "-D", f"WORKER_DIR={tmp_path}", "-D", f"MODELS={tmp_path}", "-D", f"EXEC={doc_convert.SIPS}",
+         "-p", profile, doc_convert.SIPS, "-s", "format", "jpeg", str(staged), "--out", str(outside)],
+        capture_output=True, env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}, cwd=tmp_path,
+    )
+    assert not outside.exists(), result.stdout
+    outside.unlink(missing_ok=True)
+
+
+def test_the_sips_profile_allows_only_uuid_temp_names() -> None:
+    rule = doc_convert._sips_temp_rule()
+    if not rule:
+        pytest.skip("no Darwin user temp folder on this platform")
+    assert rule.startswith("(allow file-write* file-read-data (regex #\"^/")
+    assert rule.endswith('/\\.?[0-9A-F][0-9A-F-]+(-[A-Za-z0-9]+)?$"))')
+    assert "com.apple.coremedia.videodecoder" in doc_convert.profile_for("sips")
+    assert "com.apple.coremedia.videodecoder" not in doc_convert.profile_for("pdf")
