@@ -113,3 +113,19 @@ def test_scope_always_grants_the_environment_folder(project_store: ProjectStore)
     project_store.set_coding_env(CodingEnvState(status="ready", tool="uv", dir=".venv"))
     config = project_store.load_session("a" * 32)
     assert ce.code_scope(project_store, config, []).dirs == (root / ".venv",)
+
+
+def test_the_note_names_every_path_absolutely(tmp_path: Path) -> None:
+    from app.prompts import BUILT_IN
+
+    project = tmp_path / "project"
+    scope = ce.CodeScope((project / "figures", project / ".venv"), (project / "pyproject.toml",), ("data",))
+    text = ce.render_code_execution_note(
+        BUILT_IN, project=project, env=project / ".venv", scope=scope, hosts=("pypi.org",))
+    assert f"the project is at {project}." in text
+    assert f"({project / '.venv'})" in text
+    assert f"{project / 'figures'}, {project / '.venv'}, {project / 'pyproject.toml'}." in text
+    assert "reach only: pypi.org;" in text
+    empty = ce.render_code_execution_note(
+        BUILT_IN, project=project, env=project / ".venv", scope=ce.CodeScope((), (), ()), hosts=())
+    assert "these places: nothing else." in empty and "reach only: no hosts;" in empty

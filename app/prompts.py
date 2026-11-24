@@ -295,6 +295,27 @@ _SPECS = (
         untrusted_warning=True,
     ),
     PromptSpec(
+        "code_execution", "Code execution note", "Every Auto turn",
+        "Auto turns and chat replies of agents with code execution",
+        "You can run shell commands in a sandbox. Your working directory is your private "
+        "workspace; the project is at {project}. python and pip on PATH are the project's "
+        "environment ({env}); install packages with pip into it. You may write only in your "
+        "working directory and these places: {roots}. Put scripts and results there, not elsewhere. "
+        "Shell network can reach only: {hosts}; web research tools are not limited by this "
+        "list. Do not run git commands that write.{requests}",
+        (
+            _p("project", "the project's absolute path", sample="/Users/me/research/project"),
+            _p("env", "the environment folder's absolute path", sample="/Users/me/research/project/.venv"),
+            _p("roots", "the absolute places this agent may write",
+               sample="/Users/me/research/project/figures, /Users/me/research/project/pyproject.toml"),
+            _p("hosts", "the hosts shell commands may reach", sample="pypi.org, files.pythonhosted.org"),
+            # Empty until access and commit requests exist (P2); a locked
+            # placeholder needs a sample for the editor's preview.
+            _p("requests", "how to request access and commits (empty for now)", locked=True,
+               sample=" (Access and commit requests are not available yet.)"),
+        ),
+    ),
+    PromptSpec(
         "docker_lima", "Docker note (Lima VM)", "Auto build", "Build turns with a Lima Docker VM",
         "Docker is available: docker and docker compose reach this project's Docker VM through "
         "the preset DOCKER_HOST; do not change Docker contexts. Containers see the project "
