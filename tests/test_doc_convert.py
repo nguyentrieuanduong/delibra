@@ -5,8 +5,12 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import random
+import re
 import socket
 import subprocess
+import sys
+import uuid
 
 import pytest
 
@@ -728,3 +732,212 @@ async def test_a_bad_or_missing_text_count_falls_back_to_counting_the_markdown(t
     long = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
                               scratch_root=tmp_path / "scratch", worker=long_worker)
     assert long.reason is None  # a bad count never invents the warning either
+
+
+def _png(path: Path, size: tuple[int, int] = (64, 32), mode: str = "RGB") -> Path:
+    from PIL import Image  # Pillow is locked (13.0.0); only the test writes images
+    Image.new(mode, size, (200, 30, 30, 128) if mode == "RGBA" else (200, 30, 30)).save(path)
+    return path
+
+
+async def _sips(tmp_path: Path, staged: Path, kind: str, args: tuple[str, ...] = (), name: str = "out.jpg"):
+    return await doc_convert.run_sips(
+        staged, kind, args=args, sandbox=doc_convert.SANDBOX_EXEC, python=sys.executable,
+        scratch_root=tmp_path / "scratch", private_root=Path.home(), output_name=name,
+        max_bytes=64 * 1024**2, limit=60,
+    )
+
+
+@MAC
+@pytest.mark.asyncio
+async def test_sips_info_reads_the_size_inside_the_sandbox(tmp_path) -> None:
+    staged = _png(tmp_path / "source.png", (640, 320))
+    body, reason = await _sips(tmp_path, staged, "sips-info")
+    assert reason is None
+    assert b"pixelWidth: 640" in body and b"pixelHeight: 320" in body
+    assert not any((tmp_path / "scratch").iterdir())  # scratch removed
+
+
+@MAC
+@pytest.mark.xdist_group("sips-temp")  # writes in the shared Darwin temp folder
+@pytest.mark.asyncio
+async def test_sips_converts_inside_the_sandbox(tmp_path) -> None:
+    staged = _png(tmp_path / "source.png", (5000, 100))
+    body, reason = await _sips(tmp_path, staged, "sips", ("-Z", "4096", "-s", "format", "jpeg"))
+    assert reason is None and body.startswith(b"\xff\xd8\xff")
+
+
+@MAC
+@pytest.mark.xdist_group("sips-temp")  # writes in the shared Darwin temp folder
+@pytest.mark.asyncio
+async def test_sips_cannot_write_outside_scratch(tmp_path) -> None:
+    staged = _png(tmp_path / "source.png")
+    outside = Path("/private/tmp") / f"delibra-sips-{uuid.uuid4().hex}.jpg"
+    # sips run directly under the sips profile, told to write outside scratch: refused.
+    profile = doc_convert.profile_for("sips")
+    result = subprocess.run(
+        [doc_convert.SANDBOX_EXEC, "-D", f"OUT={tmp_path}", "-D", f"SOURCE={staged}",
+         "-D", f"PRIVATE={Path.home()}", "-D", f"PREFIX={tmp_path}", "-D", f"BASE_PREFIX={tmp_path}",
+         "-D", f"WORKER_DIR={tmp_path}", "-D", f"MODELS={tmp_path}", "-D", f"EXEC={doc_convert.SIPS}",
+         "-p", profile, doc_convert.SIPS, "-s", "format", "jpeg", str(staged), "--out", str(outside)],
+        capture_output=True, env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}, cwd=tmp_path,
+    )
+    assert not outside.exists(), result.stdout
+    outside.unlink(missing_ok=True)
+    # Positive control: the same command writing into scratch succeeds.
+    inside = tmp_path / "inside.jpg"
+    subprocess.run(
+        [doc_convert.SANDBOX_EXEC, "-D", f"OUT={tmp_path}", "-D", f"SOURCE={staged}",
+         "-D", f"PRIVATE={Path.home()}", "-D", f"PREFIX={tmp_path}", "-D", f"BASE_PREFIX={tmp_path}",
+         "-D", f"WORKER_DIR={tmp_path}", "-D", f"MODELS={tmp_path}", "-D", f"EXEC={doc_convert.SIPS}",
+         "-p", profile, doc_convert.SIPS, "-s", "format", "jpeg", str(staged), "--out", str(inside)],
+        capture_output=True, env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}, cwd=tmp_path,
+    )
+    assert inside.read_bytes().startswith(b"\xff\xd8\xff")
+
+
+SIPS_UUID = "633E9B87-1A2B-4C3D-8E9F-0123456789AB"
+SIPS_TEMP_SHAPE = re.compile(
+    r"\.?[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}(-[A-Za-z0-9]+)?"
+)
+
+
+def _darwin_temp() -> Path:
+    return Path(os.path.realpath(os.confstr(65537)))
+
+
+def _sips_temp_names() -> set[str]:
+    return {name for name in os.listdir(_darwin_temp()) if SIPS_TEMP_SHAPE.fullmatch(name)}
+
+
+@MAC
+@pytest.mark.xdist_group("sips-temp")  # writes in the shared Darwin temp folder
+@pytest.mark.parametrize(("name", "allowed"), [
+    (f".{SIPS_UUID}-nKs5", True), (SIPS_UUID, True),
+    (".ABC-DEF", False), (f"{SIPS_UUID}.txt", False), ("delibra-x", False), (f".{SIPS_UUID[:-1]}", False),
+])
+def test_the_sips_profile_allows_only_uuid_temp_names(tmp_path, name, allowed) -> None:
+    """Review round 1 (S3): only sips's observed temp shape, a UUID, in the Darwin temp folder."""
+
+    target = _darwin_temp() / name
+    assert not target.exists()
+    try:
+        subprocess.run(
+            [doc_convert.SANDBOX_EXEC, "-D", f"OUT={tmp_path}", "-D", f"SOURCE={tmp_path}",
+             "-D", f"PRIVATE={Path.home()}", "-D", f"PREFIX={tmp_path}", "-D", f"BASE_PREFIX={tmp_path}",
+             "-D", f"WORKER_DIR={tmp_path}", "-D", f"MODELS={tmp_path}", "-D", "EXEC=/usr/bin/touch",
+             "-p", doc_convert.profile_for("sips"), "/usr/bin/touch", str(target)],
+            capture_output=True, env={"PATH": "/usr/bin:/bin"}, cwd=tmp_path,
+        )
+        assert target.exists() is allowed
+    finally:
+        target.unlink(missing_ok=True)
+    assert "com.apple.coremedia.videodecoder" in doc_convert.profile_for("sips")
+    assert "com.apple.coremedia.videodecoder" not in doc_convert.profile_for("pdf")
+
+
+@pytest.mark.parametrize("confstr", [
+    lambda _name: '/tmp/a")(allow default)(', lambda _name: "", lambda _name: (_ for _ in ()).throw(OSError(22, "x")),
+])
+def test_an_unusable_temp_folder_gives_no_temp_rule(monkeypatch, confstr) -> None:
+    """Review round 1 (A3): an odd or missing folder means no rule at all, never a wider one."""
+
+    monkeypatch.setattr(doc_convert.os, "confstr", confstr)
+    assert doc_convert._sips_temp_rule() == ""
+    assert "regex" not in doc_convert.profile_for("sips")
+
+
+@MAC
+@pytest.mark.asyncio
+@pytest.mark.xdist_group("sips-temp")
+async def test_a_killed_sips_run_leaves_no_temp_file(tmp_path) -> None:
+    """Review round 1 (A1): sips writes its output in the Darwin temp folder first; a run
+    killed on timeout must not leave that partial file behind (seen: 26 MB per kill)."""
+
+    from PIL import Image
+    staged = tmp_path / "noise.png"
+    Image.frombytes("RGB", (4000, 4000), random.Random(7).randbytes(4000 * 4000 * 3)).save(staged, compress_level=0)
+    before = _sips_temp_names()
+    body, reason = await doc_convert.run_sips(
+        staged, "sips", args=("-s", "format", "png"), sandbox=doc_convert.SANDBOX_EXEC, python=sys.executable,
+        scratch_root=tmp_path / "scratch", private_root=Path.home(), output_name="out.png",
+        max_bytes=256 * 1024**2, limit=0.8,
+    )
+    assert body is None and reason == "timed out after 0.8 s"
+    assert _sips_temp_names() - before == set()
+
+
+def _noise_png(path: Path, seed: int) -> Path:
+    from PIL import Image
+    Image.frombytes("RGB", (4000, 4000), random.Random(seed).randbytes(4000 * 4000 * 3)).save(path, compress_level=0)
+    return path
+
+
+async def _png_run(tmp_path: Path, staged: Path, limit: float, delay: float = 0.0, name: str = "run"):
+    await asyncio.sleep(delay)
+    return await doc_convert.run_sips(
+        staged, "sips", args=("-s", "format", "png"), sandbox=doc_convert.SANDBOX_EXEC, python=sys.executable,
+        scratch_root=tmp_path / f"scratch-{name}", private_root=Path.home(), output_name="out.png",
+        max_bytes=256 * 1024**2, limit=limit,
+    )
+
+
+@MAC
+@pytest.mark.asyncio
+@pytest.mark.xdist_group("sips-temp")
+async def test_a_failed_run_does_not_delete_an_overlapping_runs_temp_file(tmp_path) -> None:
+    """Review round 2 (R2-2): B times out while A is still writing its temp file; cleaning up
+    after B must wait until A ends, or A loses its output (reproduced 3/3)."""
+
+    staged = _noise_png(tmp_path / "noise.png", 11)
+    before = _sips_temp_names()
+    (b_body, b_reason), (a_body, a_reason) = await asyncio.gather(
+        _png_run(tmp_path, staged, 0.8, name="b"), _png_run(tmp_path, staged, 60, delay=0.3, name="a"),
+    )
+    assert b_body is None and b_reason == "timed out after 0.8 s"
+    assert a_reason is None and a_body.startswith(b"\x89PNG")
+    assert _sips_temp_names() - before == set()
+
+
+@MAC
+@pytest.mark.asyncio
+@pytest.mark.xdist_group("sips-temp")
+async def test_overlapping_failed_runs_leave_no_temp_file(tmp_path) -> None:
+    """Review round 2 (R2-2): C keeps sips busy; B is killed first, then A starts (so a
+    snapshot taken by A would hold B's leftover) and is killed too. When C ends, both
+    leftovers go and C's own output is intact."""
+
+    staged = _noise_png(tmp_path / "noise.png", 12)
+    before = _sips_temp_names()
+    (c_body, c_reason), (b_body, _), (a_body, _) = await asyncio.gather(
+        _png_run(tmp_path, staged, 60, name="c"),
+        _png_run(tmp_path, staged, 0.5, name="b"),
+        _png_run(tmp_path, staged, 0.4, delay=0.7, name="a"),
+    )
+    assert c_reason is None and c_body.startswith(b"\x89PNG")
+    assert (b_body, a_body) == (None, None)
+    assert _sips_temp_names() - before == set()
+
+
+@MAC
+@pytest.mark.asyncio
+@pytest.mark.xdist_group("sips-temp")
+async def test_cleanup_leaves_bare_uuid_files_of_other_apps(tmp_path) -> None:
+    """Review round 2 (R2-3): other apps write bare-UUID names (NSTemporaryDirectory + UUID);
+    cleanup removes only sips's own shape: a dot, a UUID and a suffix."""
+
+    other = _darwin_temp() / str(uuid.uuid4()).upper()
+    sips_like = _darwin_temp() / f".{str(uuid.uuid4()).upper()}-AbC1"
+    staged = _noise_png(tmp_path / "noise.png", 13)
+    try:
+        async def make_files() -> None:  # while the run that will time out is under way
+            await asyncio.sleep(0.2)
+            other.write_bytes(b"other app")
+            sips_like.write_bytes(b"partial")
+        (body, reason), _ = await asyncio.gather(_png_run(tmp_path, staged, 0.8), make_files())
+        assert body is None and reason == "timed out after 0.8 s"
+        assert other.exists() and not sips_like.exists()
+    finally:
+        other.unlink(missing_ok=True)
+        sips_like.unlink(missing_ok=True)
+

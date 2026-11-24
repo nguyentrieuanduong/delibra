@@ -752,3 +752,234 @@ def test_file_view_scroll_javascript_contract_runs_under_node() -> None:
         timeout=10,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _png_bytes(size=(8, 4)) -> bytes:
+    from io import BytesIO
+    from PIL import Image
+    buffer = BytesIO()
+    Image.new("RGB", size, (1, 2, 3)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def test_image_route_serves_png_with_safe_headers(tmp_path: Path) -> None:
+    app, project, project_path = setup_file_project(tmp_path)
+    data = _png_bytes()
+    (project_path / "a.png").write_bytes(data)
+    with TestClient(app, base_url="http://localhost") as client:
+        response = client.get(f"/projects/{project.name}/files/image", params={"path": "a.png"})
+        assert response.status_code == 200 and response.content == data
+        assert response.headers["content-type"] == "image/png"
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["content-security-policy"].startswith("sandbox;")
+        again = client.get(f"/projects/{project.name}/files/image", params={"path": "a.png"},
+                           headers={"If-None-Match": response.headers["etag"]})
+        assert again.status_code == 304
+
+
+def test_image_route_refuses_with_a_sentence(tmp_path: Path) -> None:
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / "fake.png").write_bytes(b"not a png")
+    (project_path / "real.png").write_bytes(_png_bytes())
+    (project_path / "link.png").symlink_to(project_path / "real.png")
+    with TestClient(app, base_url="http://localhost") as client:
+        fake = client.get(f"/projects/{project.name}/files/image", params={"path": "fake.png"})
+        assert fake.status_code == 422 and fake.text == "This file is not a valid PNG image."
+        link = client.get(f"/projects/{project.name}/files/image", params={"path": "link.png"})
+        assert link.status_code == 422
+        missing = client.get(f"/projects/{project.name}/files/image", params={"path": "none.png"})
+        assert missing.status_code == 404
+
+
+def test_reader_and_focus_show_an_image_figure(tmp_path: Path) -> None:
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / "figures").mkdir()
+    (project_path / "figures" / "a.png").write_bytes(_png_bytes())
+    (project_path / "fake.png").write_bytes(b"nope")
+    with TestClient(app, base_url="http://localhost") as client:
+        for endpoint in ("view", "focus"):
+            page = client.get(f"/projects/{project.name}/files/{endpoint}", params={"path": "figures/a.png"})
+            assert '<figure class="image-view">' in page.text
+            assert "files/image?path=figures%2Fa.png&amp;variant=preview" in page.text
+            assert "files/image?path=figures%2Fa.png&amp;variant=full" in page.text
+        bad = client.get(f"/projects/{project.name}/files/view", params={"path": "fake.png"})
+        assert "This file is not a valid PNG image." in bad.text and "<figure" not in bad.text
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_disconnects_mid_image_releases_the_file(tmp_path: Path) -> None:
+    """Pre-mortem 2: the open file must close when the client goes away, not at the next
+    garbage collection (seen on a live server: 13 descriptors left after 30 disconnects)."""
+
+    import asyncio
+    from io import BytesIO
+    from PIL import Image
+
+    app, project, project_path = setup_file_project(tmp_path)
+    buffer = BytesIO()
+    Image.frombytes("RGB", (700, 700), random.Random(1).randbytes(700 * 700 * 3)).save(buffer, format="PNG")
+    assert len(buffer.getvalue()) > 1024 * 1024  # more than one streamed chunk
+    (project_path / "noise.png").write_bytes(buffer.getvalue())
+    gone = asyncio.Event()
+
+    async def receive() -> dict[str, object]:
+        await gone.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, object]) -> None:
+        if message["type"] == "http.response.body":
+            gone.set()
+            await asyncio.sleep(3600)  # the client stopped reading
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "http_version": "1.1",
+        "method": "GET", "scheme": "http", "path": f"/projects/{project.name}/files/image",
+        "raw_path": f"/projects/{project.name}/files/image".encode(), "root_path": "",
+        "query_string": b"path=noise.png&variant=full", "headers": [(b"host", b"localhost")],
+        "client": ("127.0.0.1", 50000), "server": ("localhost", 80),
+    }
+    image = (project_path / "noise.png").stat()
+
+    def open_on_image() -> list[int]:
+        found = []
+        for name in os.listdir("/dev/fd"):
+            try:
+                info = os.fstat(int(name))
+            except OSError:
+                continue  # closed meanwhile, or the listing's own descriptor
+            if (info.st_dev, info.st_ino) == (image.st_dev, image.st_ino):
+                found.append(int(name))
+        return found
+
+    async with app.router.lifespan_context(app):
+        await asyncio.wait_for(app(scope, receive, send), 10)
+        assert open_on_image() == []
+
+
+HOSTILE_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="4" height="4">'
+    '<script>alert(1)</script><a xlink:href="https://example.com/"><rect width="4" height="4"/></a></svg>'
+)
+PAGE_REQUESTS = (
+    {"Sec-Fetch-Dest": "document", "Accept": "*/*"},
+    {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},  # no Sec-Fetch-* (http LAN)
+)
+IMAGE_REQUESTS = (
+    {"Sec-Fetch-Dest": "image", "Accept": "text/html"},
+    {"Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"},
+    {},
+)
+
+
+def test_an_svg_opened_as_a_page_gets_a_sandboxed_image_wrapper(tmp_path: Path) -> None:
+    """Amendment A6: a click on a link inside an SVG shown as a page navigates (CSP sandbox
+    allows self-navigation), so a page request gets <img>, where SVG links and scripts are inert."""
+
+    app, project, project_path = setup_file_project(tmp_path)
+    name = 'x"><b>.svg'
+    (project_path / name).write_text(HOSTILE_SVG)
+    url = f"/projects/{project.name}/files/image"
+    params = {"path": name, "variant": "full"}
+    with TestClient(app, base_url="http://localhost") as client:
+        raw = client.get(url, params=params, headers=IMAGE_REQUESTS[0])
+        for headers in PAGE_REQUESTS:
+            page = client.get(url, params=params, headers=headers)
+            assert page.status_code == 200 and page.headers["content-type"].startswith("text/html")
+            # allow-same-origin keeps the page's own <img> same-origin (round 2, R2-1); never allow-scripts.
+            assert page.headers["content-security-policy"] == (
+                "sandbox allow-same-origin; default-src 'none'; img-src 'self'; style-src 'unsafe-inline'"
+            )
+            assert page.headers["x-content-type-options"] == "nosniff"
+            assert page.headers["vary"] == "Sec-Fetch-Dest, Accept"
+            assert page.headers["etag"] != raw.headers["etag"]
+            body = page.text
+            assert "<script" not in body and "<svg" not in body and '"><b>' not in body
+            src = f"/projects/{project.name}/files/image?path=x%22%3E%3Cb%3E.svg&amp;variant=full"
+            assert f'<img src="{src}"' in body
+            # A 304 answers only the same representation: the raw ETag never revalidates the page.
+            stale = client.get(url, params=params, headers={**headers, "If-None-Match": raw.headers["etag"]})
+            assert stale.status_code == 200 and stale.text == body
+            fresh = client.get(url, params=params, headers={**headers, "If-None-Match": page.headers["etag"]})
+            assert fresh.status_code == 304
+
+
+def test_an_svg_fetched_as_an_image_stays_raw(tmp_path: Path) -> None:
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / "a.svg").write_text(HOSTILE_SVG)
+    with TestClient(app, base_url="http://localhost") as client:
+        for headers in IMAGE_REQUESTS:
+            raw = client.get(f"/projects/{project.name}/files/image", params={"path": "a.svg"}, headers=headers)
+            assert raw.status_code == 200 and raw.headers["content-type"] == "image/svg+xml"
+            assert raw.text == HOSTILE_SVG
+            assert raw.headers["content-security-policy"].startswith("sandbox;")
+            assert raw.headers["vary"] == "Sec-Fetch-Dest, Accept"
+        page = client.get(f"/projects/{project.name}/files/image", params={"path": "a.svg"},
+                          headers=PAGE_REQUESTS[0])
+        assert page.headers["etag"] != raw.headers["etag"]
+
+
+def test_every_image_response_is_same_origin_only(tmp_path: Path) -> None:
+    """Review round 1 (S1): another site can neither embed nor read a project image."""
+
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / "a.png").write_bytes(_png_bytes())
+    (project_path / "fake.png").write_bytes(b"nope")
+    (project_path / "a.svg").write_text(HOSTILE_SVG)
+    url = f"/projects/{project.name}/files/image"
+    corp = "cross-origin-resource-policy"
+    with TestClient(app, base_url="http://localhost") as client:
+        for site in ("cross-site", "same-site"):
+            refused = client.get(url, params={"path": "a.png"}, headers={"Sec-Fetch-Site": site})
+            assert refused.status_code == 403 and refused.headers[corp] == "same-origin"
+        for headers in ({"Sec-Fetch-Site": "same-origin"}, {"Sec-Fetch-Site": "none"}, {}):
+            ok = client.get(url, params={"path": "a.png"}, headers=headers)
+            assert ok.status_code == 200 and ok.headers[corp] == "same-origin"
+        revalidated = client.get(url, params={"path": "a.png"}, headers={"If-None-Match": ok.headers["etag"]})
+        assert revalidated.status_code == 304 and revalidated.headers[corp] == "same-origin"
+        page = client.get(url, params={"path": "a.svg"}, headers=PAGE_REQUESTS[0])
+        assert page.headers["content-type"].startswith("text/html") and page.headers[corp] == "same-origin"
+        for path, status in (("fake.png", 422), ("../a.png", 422), ("none.png", 404)):
+            failed = client.get(url, params={"path": path})
+            assert failed.status_code == status and failed.headers[corp] == "same-origin"
+
+
+def test_a_full_disk_never_fails_an_image_view_or_shows_a_path(tmp_path: Path, monkeypatch) -> None:
+    """Review round 2 (R2S-2): with the cache unwritable, the reader still shows the image
+    and the image route still serves it, uncached; no response carries a server path."""
+
+    import sys
+    from app import image_view
+    from tests.test_image_view import JPEG, _fake_sips, full_disk_for_storage
+
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    monkeypatch.setattr(image_view.doc_convert, "run_sips", _fake_sips())
+    with TestClient(app, base_url="http://localhost") as client:
+        app.state.image_service.sandbox = sys.executable  # any existing file: conversions allowed
+        full_disk_for_storage(monkeypatch)
+        for endpoint in ("view", "focus"):
+            page = client.get(f"/projects/{project.name}/files/{endpoint}", params={"path": "a.tiff"})
+            assert page.status_code == 200 and '<figure class="image-view">' in page.text
+            assert str(tmp_path) not in page.text
+        image = client.get(f"/projects/{project.name}/files/image", params={"path": "a.tiff"})
+        assert image.status_code == 200 and image.content == JPEG
+        assert image.headers["cross-origin-resource-policy"] == "same-origin"
+
+
+def test_reader_and_focus_refuse_other_sites(tmp_path: Path) -> None:
+    """Review round 2: another site's <iframe> or <img> must not make the reader run sips
+    (or read a file) at all; Delibra's own htmx loads and typed addresses still work."""
+
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / "a.png").write_bytes(_png_bytes())
+    (project_path / "notes.md").write_text("# Notes\n")
+    with TestClient(app, base_url="http://localhost") as client:
+        for endpoint in ("view", "focus"):
+            url = f"/projects/{project.name}/files/{endpoint}"
+            for path in ("a.png", "notes.md"):
+                for site in ("cross-site", "same-site"):
+                    refused = client.get(url, params={"path": path}, headers={"Sec-Fetch-Site": site})
+                    assert refused.status_code == 403, (endpoint, path, site)
+                for headers in ({"Sec-Fetch-Site": "same-origin", "HX-Request": "true"},
+                                {"Sec-Fetch-Site": "none"}, {}):
+                    assert client.get(url, params={"path": path}, headers=headers).status_code == 200

@@ -14,9 +14,10 @@ from markdown_it import MarkdownIt
 from markdown_it.common.utils import escapeHtml
 from markdown_it.token import Token
 
+from app.image_view import IMAGE_SUFFIXES
 from app.models import Project
 from app.storage import ProjectFileSecurityError, project_path_parts
-from app.urls import project_url
+from app.urls import image_url, project_url
 
 
 LinkTarget = Literal["reader", "focus"]
@@ -56,7 +57,8 @@ _MARKDOWN.add_render_rule("fence", _render_fence)
 
 
 def _project_markdown_path(
-    href: str, project: Project, base_dir: str | None = None
+    href: str, project: Project, base_dir: str | None = None, *,
+    suffixes: frozenset[str] = _MARKDOWN_SUFFIXES,
 ) -> tuple[str, str] | None:
     raw_path, separator, fragment = href.partition("#")
     raw_path = _LINE_SUFFIX.sub(r"\1", raw_path)
@@ -83,10 +85,56 @@ def _project_markdown_path(
     normalized = "/".join(parts)
     if (
         not normalized
-        or PurePosixPath(normalized).suffix.casefold() not in _MARKDOWN_SUFFIXES
+        or PurePosixPath(normalized).suffix.casefold() not in suffixes
     ):
         return None
     return normalized, fragment if separator else ""
+
+
+def _render_image(self, tokens: list[Token], idx: int, options, env) -> str:
+    """A project image shows inline; any other image becomes text or a link, so a
+    rendered reply never makes the browser fetch from elsewhere (design 2026-11-24)."""
+
+    token = tokens[idx]
+    alt = escapeHtml(self.renderInlineAsText(token.children or [], options, env))
+    meta = token.meta or {}
+    urls = meta.get("delibra_image")
+    if urls is not None:
+        preview, full = urls
+        image = f'<img src="{escapeHtml(preview)}" alt="{alt}" loading="lazy">'
+        if meta.get("delibra_in_link"):
+            return image
+        return (f'<a class="md-image" href="{escapeHtml(full)}" target="_blank" '
+                f'rel="noopener">{image}</a>')
+    src = token.attrGet("src") or ""
+    label = alt or escapeHtml(src)
+    if src.casefold().startswith(("http://", "https://")) and not meta.get("delibra_in_link"):
+        return f'<a href="{escapeHtml(src)}" rel="noopener noreferrer">{label}</a>'
+    return label
+
+
+_MARKDOWN.add_render_rule("image", _render_image)
+
+
+def _mark_images(tokens: list[Token], project: Project | None, base_dir: str | None) -> None:
+    for block in tokens:
+        depth = 0
+        for token in block.children or []:
+            if token.type == "link_open":
+                depth += 1
+            elif token.type == "link_close":
+                depth -= 1
+            elif token.type == "image":
+                token.meta = {**(token.meta or {}), "delibra_in_link": depth > 0}
+                src = token.attrGet("src")
+                found = (
+                    _project_markdown_path(src, project, base_dir, suffixes=IMAGE_SUFFIXES)
+                    if project is not None and src else None
+                )
+                if found is not None:
+                    token.meta["delibra_image"] = (
+                        image_url(project.name, found[0], "preview"), image_url(project.name, found[0], "full")
+                    )
 
 
 def _tokens(tokens: list[Token]) -> Iterator[Token]:
@@ -131,6 +179,7 @@ def render_markdown(
     if link_target is not None and link_target not in _LINK_TARGETS:
         raise ValueError("Markdown link target is invalid")
     tokens = _MARKDOWN.parse(source or "")
+    _mark_images(tokens, project, base_dir)
     if project is not None:
         for token in _tokens(tokens):
             if token.type != "link_open":

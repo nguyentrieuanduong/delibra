@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 STATIC_ROOT = Path(__file__).resolve().parent / "static"
 
@@ -16,6 +16,12 @@ def project_url(identifier: str, suffix: str = "") -> str:
     if suffix and not suffix.startswith(("/", "?")):
         raise ValueError("project URL suffix must start with '/' or '?'")
     return f"/projects/{quote(identifier, safe='')}{suffix}"
+
+
+def image_url(project_name: str, path: str, variant: str) -> str:
+    """The image route for one project file (reader, Focus and rendered Markdown)."""
+
+    return project_url(project_name, f"/files/image?{urlencode({'path': path, 'variant': variant})}")
 
 
 def static_url(name: str, root: Path = STATIC_ROOT) -> str:

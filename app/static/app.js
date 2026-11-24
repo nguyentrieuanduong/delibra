@@ -377,7 +377,7 @@ function resetFileReader(reader) {
   reader.replaceChildren();
   const empty = reader.ownerDocument.createElement("p");
   empty.className = "file-reader-empty";
-  empty.textContent = "Select a text file to read it here.";
+  empty.textContent = "Select a file to read it here.";
   reader.appendChild(empty);
   if (typeof reader.focus === "function") {
     reader.focus({ preventScroll: true });
