@@ -114,6 +114,17 @@ def test_a_build_record_without_docker_keeps_its_shape() -> None:
     assert "docker" not in build_record().to_dict()
 
 
+def test_a_discussion_record_round_trips_docker_and_keeps_its_shape_without_it() -> None:
+    record = AutoRunRecord.from_dict(dict(BASE))
+    assert record.kind == "discussion" and "docker" not in record.to_dict()
+    record.docker = AutoBuildDocker(
+        backend="lima", instance="delibra-0123456789", lima_version="2.2.1",
+        host_loopback_closed=False, local_endpoint=None,
+    )
+    assert AutoRunRecord.from_dict(record.to_dict()).docker == record.docker
+    assert "kind" not in record.to_dict()
+
+
 @pytest.mark.parametrize(
     ("docker", "isolated", "gap"),
     [

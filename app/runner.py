@@ -229,6 +229,10 @@ class AutoRunRequest:
     downloads: bool = False
     # Build runs with conversions on: create the convert request spool.
     convert: bool = False
+    # Discussion turns of a participant whose code execution is in effect; the
+    # scope is the one the turn's Code execution note names.
+    code_execution: bool = False
+    code_scope: CodeScope | None = None
 
 
 class RunManager:
@@ -413,6 +417,14 @@ class RunManager:
         # Build runs' compaction turns stay ordinary: the summarizer needs no shell.
         if request.build != (record.kind == "build" and request.phase == "discussion"):
             raise StorageError("Auto build flag does not match the run kind")
+        code_on = (
+            record.kind == "discussion"
+            and request.phase == "discussion"
+            and config.code_execution
+            and code_execution_reason(store, config) is None
+        )
+        if request.code_execution != code_on:
+            raise StorageError("Auto code execution flag does not match the participant")
         expected_status = (
             "preparing" if request.phase == "preparation" else "discussing"
         )
@@ -718,6 +730,13 @@ class RunManager:
             if chat_turn and config.code_execution
             else None
         )
+        if auto_request is not None and auto_request.code_execution:
+            # AutoManager checked the CLI before the turn.
+            code_paths = (
+                auto_request.code_scope
+                if auto_request.code_scope is not None
+                else code_scope(store, config, global_code_roots(self.settings.home))
+            )
         if chat_turn:
             if code_paths is None:
                 skills_note = await self._chat_skills_note(store, project_id, session_id, prompts)
@@ -931,7 +950,9 @@ class RunManager:
             )
         elif code_paths is not None:
             coding_context = await self._build_coding_context(
-                store, session_id, scope_paths=code_paths, agent=config.agent,
+                store, session_id,
+                auto_request.docker if auto_request is not None else None,
+                scope_paths=code_paths, agent=config.agent,
             )
         context = RunContext(
             user_prompt=execution_prompt,

@@ -3010,3 +3010,20 @@ async def test_unverified_cli_refuses_the_reply(tmp_path, monkeypatch) -> None:
         await manager.start(project_id, session_id, "Hi")
 
     assert contexts == [] and store.load_session(session_id).rounds == []
+
+
+
+@pytest.mark.asyncio
+async def test_auto_request_flag_must_match_the_participant(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    record = create_runner_auto_record(store, session_id, status="discussing")
+    store.save_auto_run(record)
+    request = auto_run_request(store, record, phase="discussion")
+    async with manager.locks.registry_project_sessions(project_id, [session_id]):
+        with pytest.raises(StorageError, match="code execution flag"):
+            await manager.start_auto_locked(project_id, session_id, request)
+        key = await manager.start_auto_locked(project_id, session_id, replace(request, code_execution=True))
+    await manager.wait(key)
+
+    coding = contexts[0].coding
+    assert coding is not None and coding.scope == "workspace"
