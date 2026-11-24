@@ -885,8 +885,9 @@ def test_an_svg_opened_as_a_page_gets_a_sandboxed_image_wrapper(tmp_path: Path) 
         for headers in PAGE_REQUESTS:
             page = client.get(url, params=params, headers=headers)
             assert page.status_code == 200 and page.headers["content-type"].startswith("text/html")
+            # allow-same-origin keeps the page's own <img> same-origin (round 2, R2-1); never allow-scripts.
             assert page.headers["content-security-policy"] == (
-                "sandbox; default-src 'none'; img-src 'self'; style-src 'unsafe-inline'"
+                "sandbox allow-same-origin; default-src 'none'; img-src 'self'; style-src 'unsafe-inline'"
             )
             assert page.headers["x-content-type-options"] == "nosniff"
             assert page.headers["vary"] == "Sec-Fetch-Dest, Accept"
@@ -940,3 +941,45 @@ def test_every_image_response_is_same_origin_only(tmp_path: Path) -> None:
         for path, status in (("fake.png", 422), ("../a.png", 422), ("none.png", 404)):
             failed = client.get(url, params={"path": path})
             assert failed.status_code == status and failed.headers[corp] == "same-origin"
+
+
+def test_a_full_disk_never_fails_an_image_view_or_shows_a_path(tmp_path: Path, monkeypatch) -> None:
+    """Review round 2 (R2S-2): with the cache unwritable, the reader still shows the image
+    and the image route still serves it, uncached; no response carries a server path."""
+
+    import sys
+    from app import image_view
+    from tests.test_image_view import JPEG, _fake_sips, full_disk_for_storage
+
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    monkeypatch.setattr(image_view.doc_convert, "run_sips", _fake_sips())
+    with TestClient(app, base_url="http://localhost") as client:
+        app.state.image_service.sandbox = sys.executable  # any existing file: conversions allowed
+        full_disk_for_storage(monkeypatch)
+        for endpoint in ("view", "focus"):
+            page = client.get(f"/projects/{project.name}/files/{endpoint}", params={"path": "a.tiff"})
+            assert page.status_code == 200 and '<figure class="image-view">' in page.text
+            assert str(tmp_path) not in page.text
+        image = client.get(f"/projects/{project.name}/files/image", params={"path": "a.tiff"})
+        assert image.status_code == 200 and image.content == JPEG
+        assert image.headers["cross-origin-resource-policy"] == "same-origin"
+
+
+def test_reader_and_focus_refuse_other_sites(tmp_path: Path) -> None:
+    """Review round 2: another site's <iframe> or <img> must not make the reader run sips
+    (or read a file) at all; Delibra's own htmx loads and typed addresses still work."""
+
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / "a.png").write_bytes(_png_bytes())
+    (project_path / "notes.md").write_text("# Notes\n")
+    with TestClient(app, base_url="http://localhost") as client:
+        for endpoint in ("view", "focus"):
+            url = f"/projects/{project.name}/files/{endpoint}"
+            for path in ("a.png", "notes.md"):
+                for site in ("cross-site", "same-site"):
+                    refused = client.get(url, params={"path": path}, headers={"Sec-Fetch-Site": site})
+                    assert refused.status_code == 403, (endpoint, path, site)
+                for headers in ({"Sec-Fetch-Site": "same-origin", "HX-Request": "true"},
+                                {"Sec-Fetch-Site": "none"}, {}):
+                    assert client.get(url, params={"path": path}, headers=headers).status_code == 200

@@ -35,7 +35,7 @@ def test_sniff_reads_the_signature(head, found) -> None:
 @pytest.mark.parametrize("head", [
     b'\xef\xbb\xbf<?xml version="1.0"?>\n<svg xmlns="x">',
     b'<!-- made by matplotlib -->\n<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "x">\n<svg>',
-    b"  \n<SVG width='1'/>",
+    b"  \n<svg width='1'/>",
 ])
 def test_svg_detection_accepts_an_svg_root(head) -> None:
     assert image_view.looks_like_svg(head)
@@ -49,6 +49,7 @@ def test_svg_detection_accepts_an_svg_root(head) -> None:
     # A DOCTYPE internal subset can hide "<svg>" inside an entity (review round 1, S2).
     b'<!DOCTYPE x [ <!ENTITY a "]><svg>"> ]><html xmlns="http://www.w3.org/1999/xhtml"></html>',
     b"<!DOCTYPE svg [ ]><svg>",
+    b"  \n<SVG width='1'/>",  # XML names are case-sensitive: not an SVG root (review round 2)
 ])
 def test_svg_detection_refuses_other_roots(head) -> None:
     assert not image_view.looks_like_svg(head)
@@ -351,22 +352,39 @@ async def test_a_failed_copy_is_refused_without_paths(tmp_path: Path, monkeypatc
     assert not list((tmp_path / "scratch").iterdir())
 
 
+def full_disk_for_storage(monkeypatch) -> None:
+    """os.write fails with ENOSPC, but only when app.storage calls it: app.storage.os is the
+    process-wide os module, and pytest and logging write too."""
+
+    import errno
+    import sys
+    from app import storage
+    real = storage.os.write
+
+    def write(descriptor, data):
+        if sys._getframe(1).f_globals.get("__name__") == "app.storage":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(descriptor, data)
+
+    monkeypatch.setattr(storage.os, "write", write)
+
+
 @pytest.mark.asyncio
 async def test_a_cache_that_cannot_write_still_serves_the_conversion(tmp_path: Path, monkeypatch) -> None:
-    """Review round 1 (A5): a failed cache write means "not cached", never a failed view."""
+    """Review rounds 1–2 (A5, R2S-2): a full disk means "not cached", never a failed view.
+    atomic_write_bytes turns the OSError into a StorageError; both must be caught."""
 
     root = tmp_path / "p"
     root.mkdir()
     (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
-
-    def full_disk(path, contents, **_kw):
-        raise OSError(28, "No space left on device", str(path))
-
-    monkeypatch.setattr(image_view, "atomic_write_bytes", full_disk)
     service = _converting_service(tmp_path, monkeypatch, _fake_sips())
+    full_disk_for_storage(monkeypatch)
     assert service.cache.put(_name(9), b"x") is False
+    info = await service.info("p" * 32, root, "a.tiff")
+    assert (info.width, info.height) == (30, 20)
     served = await service.serve("p" * 32, root, "a.tiff", "preview")
     assert served.descriptor is None and _body(served) == JPEG
+    assert not [p.name for p in (tmp_path / "cache").iterdir() if not p.name.startswith(".")]
 
 
 

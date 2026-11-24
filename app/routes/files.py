@@ -208,9 +208,20 @@ IMAGE_HEADERS = {
 # Sec-Fetch-Site values a browser sends for Delibra's own pages and for a typed or
 # bookmarked address; anything else (same-site, cross-site) is another site asking.
 ALLOWED_FETCH_SITES = frozenset({"same-origin", "none"})
+CROSS_SITE_REFUSAL = "Project files are shown only on Delibra's own pages."
 
 
-SVG_PAGE_CSP = "sandbox; default-src 'none'; img-src 'self'; style-src 'unsafe-inline'"
+def _from_another_site(request: Request) -> bool:
+    """A browser request another site's page made: a GET here reads a file or starts sips,
+    so it is refused (review rounds 1–2). No Sec-Fetch-Site (scripts, old browsers) passes."""
+
+    site = request.headers.get("sec-fetch-site")
+    return site is not None and site not in ALLOWED_FETCH_SITES
+
+
+# allow-same-origin: a bare sandbox gives the page an opaque origin, so its own <img> looked
+# cross-site and was refused (review round 2, R2-1). Never add allow-scripts.
+SVG_PAGE_CSP = "sandbox allow-same-origin; default-src 'none'; img-src 'self'; style-src 'unsafe-inline'"
 SVG_VARY = {"Vary": "Sec-Fetch-Dest, Accept"}
 
 
@@ -270,10 +281,8 @@ async def image_file(
     path: str = Query(...),
     variant: Literal["preview", "full"] = Query("preview"),
 ) -> Response:
-    site = request.headers.get("sec-fetch-site")
-    if site is not None and site not in ALLOWED_FETCH_SITES:
-        return PlainTextResponse("Images are shown only on Delibra's own pages.", status_code=403,
-                                 headers=IMAGE_HEADERS)
+    if _from_another_site(request):
+        return PlainTextResponse(CROSS_SITE_REFUSAL, status_code=403, headers=IMAGE_HEADERS)
     project = request_project(request, project_id)
     try:
         served = await request.app.state.image_service.serve(project.id, Path(project.path), path, variant)
@@ -345,6 +354,8 @@ async def view_file(
     project_id: str,
     path: str = Query(...),
 ) -> HTMLResponse:
+    if _from_another_site(request):
+        raise HTTPException(status_code=403, detail=CROSS_SITE_REFUSAL)
     context = await _view_context(request, project_id, path)
     context["focused"] = False
     return request.app.state.templates.TemplateResponse(
@@ -360,6 +371,8 @@ async def focus_file(
     project_id: str,
     path: str = Query(...),
 ) -> HTMLResponse:
+    if _from_another_site(request):
+        raise HTTPException(status_code=403, detail=CROSS_SITE_REFUSAL)
     context = await _view_context(request, project_id, path)
     context["focused"] = True
     return request.app.state.templates.TemplateResponse(

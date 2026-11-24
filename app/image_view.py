@@ -20,7 +20,7 @@ import tempfile
 from typing import Literal
 
 from app import doc_convert
-from app.storage import atomic_write_bytes, open_project_file, project_path_parts
+from app.storage import StorageError, atomic_write_bytes, open_project_file, project_path_parts
 
 ImageKind = Literal["native", "svg", "converted"]
 NATIVE_SUFFIXES = {
@@ -49,7 +49,7 @@ _AVIF_BRANDS = (b"avif", b"avis")
 # DOCTYPEs, in any order; then the root element must be <svg (Codex review round 2, S1).
 # A DOCTYPE with an internal subset is refused: an entity there can hide "<svg>" (round 1, S2).
 _SVG_PROLOG = re.compile(r"\A(?:\s+|<\?.*?\?>|<!--.*?-->|<!DOCTYPE[^>\[]*>)*", re.DOTALL | re.IGNORECASE)
-_SVG_ROOT = re.compile(r"<svg[\s>/]", re.IGNORECASE)
+_SVG_ROOT = re.compile(r"<svg[\s>/]")  # XML names are case-sensitive (review round 2)
 _SIPS_LINE = re.compile(r"^\s+(pixelWidth|pixelHeight|hasAlpha|format):\s*(\S+)\s*$", re.MULTILINE)
 
 
@@ -167,7 +167,7 @@ class ImageCache:
             self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.chmod(self.root, 0o700)
             atomic_write_bytes(path, data)
-        except OSError:
+        except (OSError, StorageError):  # atomic_write_bytes wraps OSError (review round 2, R2S-2)
             return False  # a full or read-only disk: the caller serves it uncached
         self.evict()
         return path.exists()
