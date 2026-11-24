@@ -118,6 +118,12 @@ textarea { min-height: 7rem; }
 .file-view-actions { display: flex; flex: 0 0 auto; gap: .35rem; margin-left: auto; }
 .file-view pre { overflow: auto; white-space: pre-wrap; }
 .file-view pre.structured-data { tab-size: 2; white-space: pre; }
+.image-view { margin: 0; }
+.image-view img { display: block; height: auto; margin: 0 auto; max-height: 70vh; max-width: 100%; width: auto; }
+#focus-dialog-content .image-view img { max-height: calc(100vh - 9rem); }
+.image-view figcaption { color: #666; font-size: .85rem; margin-top: .35rem; overflow-wrap: anywhere; }
+.markdown a.md-image { display: inline-block; max-width: 100%; }
+.markdown a.md-image img { display: block; height: auto; max-height: 60vh; max-width: 100%; }
 .workspace-conversation {
   display: grid;
   gap: 0;
