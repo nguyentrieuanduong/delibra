@@ -46,10 +46,9 @@ MEDIA_TYPES = {
 }
 _AVIF_BRANDS = (b"avif", b"avis")
 # Before the root: whitespace, an XML declaration, comments, processing instructions and
-# one DOCTYPE, in any order; then the root element must be <svg (Codex review round 2, S1).
-_SVG_PROLOG = re.compile(
-    r"\A(?:\s+|<\?.*?\?>|<!--.*?-->|<!DOCTYPE[^>\[]*(?:\[.*?\])?\s*>)*", re.DOTALL | re.IGNORECASE
-)
+# DOCTYPEs, in any order; then the root element must be <svg (Codex review round 2, S1).
+# A DOCTYPE with an internal subset is refused: an entity there can hide "<svg>" (round 1, S2).
+_SVG_PROLOG = re.compile(r"\A(?:\s+|<\?.*?\?>|<!--.*?-->|<!DOCTYPE[^>\[]*>)*", re.DOTALL | re.IGNORECASE)
 _SVG_ROOT = re.compile(r"<svg[\s>/]", re.IGNORECASE)
 _SIPS_LINE = re.compile(r"^\s+(pixelWidth|pixelHeight|hasAlpha|format):\s*(\S+)\s*$", re.MULTILINE)
 
@@ -164,9 +163,12 @@ class ImageCache:
         path = self._path(name)
         if len(data) > self.cap:
             return False
-        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(self.root, 0o700)
-        atomic_write_bytes(path, data)
+        try:
+            self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(self.root, 0o700)
+            atomic_write_bytes(path, data)
+        except OSError:
+            return False  # a full or read-only disk: the caller serves it uncached
         self.evict()
         return path.exists()
 
@@ -323,7 +325,12 @@ class ImageService:
             work = Path(tempfile.mkdtemp(prefix="image-", dir=self.scratch_root)).resolve()
             try:
                 staged = work / f"source{source.suffix}"  # sips may use the suffix as a hint
-                await asyncio.to_thread(_copy_descriptor, source.descriptor, staged, source.size)
+                try:
+                    await asyncio.to_thread(_copy_descriptor, source.descriptor, staged, source.size)
+                except OSError as exc:  # the sentence the user sees carries no path
+                    raise ImageRefused(
+                        "This image cannot be displayed (the file could not be staged for conversion)."
+                    ) from exc
                 body, reason = await doc_convert.run_sips(
                     staged, kind, args=args, sandbox=self.sandbox, python=self.python,
                     scratch_root=work / "scratch", private_root=self.private_root,
