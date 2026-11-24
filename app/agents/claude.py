@@ -23,6 +23,12 @@ from app.download_rules import CONVERT_DIR, CONVERT_SPOOL, DOWNLOAD_SPOOL, DOWNL
 from app.questions import QUESTIONS_DIR, outbox_rule_expressible
 from app.storage import epoch_instant
 
+# Never visible to a sandboxed shell command (build and code-execution turns).
+CREDENTIAL_VARS = (
+    "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "NPM_TOKEN",
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+)
+
 
 # An unrecognised label proves neither window, so nothing is attributed to
 # either. The per-model weekly limits *are* the weekly window: mapping only the
@@ -172,11 +178,21 @@ class ClaudeAdapter:
     def build_command(self, config: SessionConfig, context: RunContext) -> Command:
         if config.effort not in self.EFFORT_LEVELS:
             raise ValueError(f"unsupported Claude effort: {config.effort}")
-        if context.coding is not None:
+        if context.coding is not None and context.coding.scope == "project":
             return Command(
                 argv=self._build_turn_argv(config, context),
                 stdin=context.user_prompt,
             )
+        if context.coding is not None:
+            argv = self._code_turn_argv(config, context)
+            if context.resume_strategy == "native" and context.resume_id:
+                argv.extend(["--resume", context.resume_id])
+            prompt = (
+                self._stateless_prompt(config, context)
+                if context.resume_strategy == "stateless"
+                else context.user_prompt
+            )
+            return Command(argv=argv, stdin=prompt)
         writable_roots = tuple(
             sorted(context.writable_roots, key=lambda path: path.as_posix())
         )
@@ -266,11 +282,7 @@ class ClaudeAdapter:
                     "denyWrite": [f"{root}/.delibra", f"{root}/.git"],
                 },
                 "credentials": {"envVars": [
-                    {"name": name, "mode": "deny"} for name in (
-                        "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN",
-                        "GH_TOKEN", "NPM_TOKEN", "AWS_ACCESS_KEY_ID",
-                        "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
-                    )
+                    {"name": name, "mode": "deny"} for name in CREDENTIAL_VARS
                 ]},
             }
         }
@@ -333,6 +345,57 @@ class ClaudeAdapter:
             "--no-chrome",
         ]
         return argv
+
+    def _code_turn_argv(self, config: SessionConfig, context: RunContext) -> list[str]:
+        """Code execution: the chat argv's cwd (the workspace) plus Bash in the
+        sandbox, writing only the workspace, the temp dir and the roots."""
+
+        coding = context.coding
+        assert coding is not None and coding.scope == "workspace"
+        project = coding.project_root.as_posix()
+        temp = coding.temp_dir.as_posix()
+        dirs = [path.as_posix() for path in coding.write_dirs]
+        files = [path.as_posix() for path in coding.write_files]
+        network: dict[str, object] = {
+            "allowedDomains": list(coding.network_allowlist),
+            "strictAllowlist": True,
+        }
+        allow_read = [project, temp, *(path.as_posix() for path in coding.read_roots)]
+        if coding.docker is not None:
+            # Exactly one socket, as build turns (design §6).
+            network["allowUnixSockets"] = [coding.docker.socket.as_posix()]
+            allow_read.extend(path.as_posix() for path in coding.docker.cli_read_roots)
+        settings = {"sandbox": {
+            "enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
+            "autoAllowBashIfSandboxed": True,
+            "network": network,
+            "filesystem": {
+                "denyRead": ["~/"],
+                "allowRead": allow_read,
+                # The cwd (the workspace) is writable by default; these add the roots.
+                "allowWrite": [temp, *dirs, *files],
+                "denyWrite": [f"{project}/.git"],
+            },
+            "credentials": {"envVars": [{"name": name, "mode": "deny"} for name in CREDENTIAL_VARS]},
+        }}
+        # `//` makes a rule absolute; a single `/` is relative to the cwd.
+        rules = (
+            f"Read(/**),Edit(/**),Bash,WebSearch,WebFetch,Read(/{project}/**)"
+            + "".join(f",Edit(/{path}/**)" for path in dirs)
+            + "".join(f",Edit(/{path})" for path in files)
+        )
+        return [
+            self.executable, "-p", "--output-format", "stream-json", "--verbose",
+            "--include-partial-messages", *model_option(config.model), "--effort", config.effort,
+            *[token for path in dirs for token in ("--add-dir", path)], "--add-dir", temp,
+            "--append-system-prompt", system_instructions(config, context),
+            "--permission-mode", "dontAsk",
+            "--tools", "Read,Write,Edit,Glob,Grep,Bash,WebSearch,WebFetch",
+            "--allowedTools", rules,
+            "--settings", json.dumps(settings, separators=(",", ":")),
+            "--safe-mode", "--setting-sources", "", "--strict-mcp-config",
+            "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands", "--no-chrome",
+        ]
 
     @staticmethod
     def _stateless_prompt(config: SessionConfig, context: RunContext) -> str:
