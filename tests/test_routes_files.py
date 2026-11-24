@@ -752,3 +752,93 @@ def test_file_view_scroll_javascript_contract_runs_under_node() -> None:
         timeout=10,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _png_bytes(size=(8, 4)) -> bytes:
+    from io import BytesIO
+    from PIL import Image
+    buffer = BytesIO()
+    Image.new("RGB", size, (1, 2, 3)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def test_image_route_serves_png_with_safe_headers(tmp_path: Path) -> None:
+    app, project, project_path = setup_file_project(tmp_path)
+    data = _png_bytes()
+    (project_path / "a.png").write_bytes(data)
+    with TestClient(app, base_url="http://localhost") as client:
+        response = client.get(f"/projects/{project.name}/files/image", params={"path": "a.png"})
+        assert response.status_code == 200 and response.content == data
+        assert response.headers["content-type"] == "image/png"
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["content-security-policy"].startswith("sandbox;")
+        again = client.get(f"/projects/{project.name}/files/image", params={"path": "a.png"},
+                           headers={"If-None-Match": response.headers["etag"]})
+        assert again.status_code == 304
+
+
+def test_image_route_refuses_with_a_sentence(tmp_path: Path) -> None:
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / "fake.png").write_bytes(b"not a png")
+    (project_path / "real.png").write_bytes(_png_bytes())
+    (project_path / "link.png").symlink_to(project_path / "real.png")
+    with TestClient(app, base_url="http://localhost") as client:
+        fake = client.get(f"/projects/{project.name}/files/image", params={"path": "fake.png"})
+        assert fake.status_code == 422 and fake.text == "This file is not a valid PNG image."
+        link = client.get(f"/projects/{project.name}/files/image", params={"path": "link.png"})
+        assert link.status_code == 422
+        missing = client.get(f"/projects/{project.name}/files/image", params={"path": "none.png"})
+        assert missing.status_code == 404
+
+
+def test_reader_and_focus_show_an_image_figure(tmp_path: Path) -> None:
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / "figures").mkdir()
+    (project_path / "figures" / "a.png").write_bytes(_png_bytes())
+    (project_path / "fake.png").write_bytes(b"nope")
+    with TestClient(app, base_url="http://localhost") as client:
+        for endpoint in ("view", "focus"):
+            page = client.get(f"/projects/{project.name}/files/{endpoint}", params={"path": "figures/a.png"})
+            assert '<figure class="image-view">' in page.text
+            assert "files/image?path=figures%2Fa.png&amp;variant=preview" in page.text
+            assert "files/image?path=figures%2Fa.png&amp;variant=full" in page.text
+        bad = client.get(f"/projects/{project.name}/files/view", params={"path": "fake.png"})
+        assert "This file is not a valid PNG image." in bad.text and "<figure" not in bad.text
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_disconnects_mid_image_releases_the_file(tmp_path: Path) -> None:
+    """Pre-mortem 2: the open file must close when the client goes away, not at the next
+    garbage collection (seen on a live server: 13 descriptors left after 30 disconnects)."""
+
+    import asyncio
+    from io import BytesIO
+    from PIL import Image
+
+    app, project, project_path = setup_file_project(tmp_path)
+    buffer = BytesIO()
+    Image.frombytes("RGB", (700, 700), random.Random(1).randbytes(700 * 700 * 3)).save(buffer, format="PNG")
+    assert len(buffer.getvalue()) > 1024 * 1024  # more than one streamed chunk
+    (project_path / "noise.png").write_bytes(buffer.getvalue())
+    gone = asyncio.Event()
+
+    async def receive() -> dict[str, object]:
+        await gone.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, object]) -> None:
+        if message["type"] == "http.response.body":
+            gone.set()
+            await asyncio.sleep(3600)  # the client stopped reading
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "http_version": "1.1",
+        "method": "GET", "scheme": "http", "path": f"/projects/{project.name}/files/image",
+        "raw_path": f"/projects/{project.name}/files/image".encode(), "root_path": "",
+        "query_string": b"path=noise.png&variant=full", "headers": [(b"host", b"localhost")],
+        "client": ("127.0.0.1", 50000), "server": ("localhost", 80),
+    }
+    async with app.router.lifespan_context(app):
+        before = len(os.listdir("/dev/fd"))
+        await asyncio.wait_for(app(scope, receive, send), 10)
+        assert len(os.listdir("/dev/fd")) == before

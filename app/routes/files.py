@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+import os
 from pathlib import Path, PurePosixPath
+from typing import Literal
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, Response, StreamingResponse
+from starlette.types import Receive, Scope, Send
 
+from app.image_view import ImageRefused, image_kind
 from app.project_routing import request_project
 from app.storage import (
     ProjectFileDisplayError,
@@ -192,13 +197,115 @@ def _file_view_context(
     }
 
 
+IMAGE_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+    "Cache-Control": "private, max-age=0, must-revalidate",
+}
+
+
+def _image_url(project_name: str, path: str, variant: str) -> str:
+    return project_url(project_name, f"/files/image?{urlencode({'path': path, 'variant': variant})}")
+
+
+def _chunks(descriptor: int, size: int) -> Iterator[bytes]:
+    offset = 0
+    while offset < size:
+        chunk = os.pread(descriptor, min(1024 * 1024, size - offset), offset)
+        if not chunk:
+            break
+        offset += len(chunk)
+        yield chunk
+
+
+class _DescriptorResponse(StreamingResponse):
+    """Streams an open file and closes it when the response ends, a client disconnect
+    included. Starlette runs a sync iterator through a thread wrapper, so the iterator's
+    own `finally` would wait for garbage collection (pre-mortem 2, seen 2026-11-24)."""
+
+    def __init__(self, descriptor: int, size: int, media_type: str, headers: dict[str, str]) -> None:
+        self._descriptor = descriptor
+        super().__init__(_chunks(descriptor, size), media_type=media_type,
+                         headers={**headers, "Content-Length": str(size)})
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # anyio waits for a running read thread before cancelling, so none still reads it.
+            os.close(self._descriptor)
+
+
+@router.get("/projects/{project_id}/files/image")
+async def image_file(
+    request: Request,
+    project_id: str,
+    path: str = Query(...),
+    variant: Literal["preview", "full"] = Query("preview"),
+) -> Response:
+    project = request_project(request, project_id)
+    try:
+        served = await request.app.state.image_service.serve(project.id, Path(project.path), path, variant)
+    except ProjectFileSecurityError as exc:
+        raise HTTPException(status_code=422, detail="invalid project file path") from exc
+    except ProjectFileDisplayError as exc:
+        raise HTTPException(status_code=404, detail="file cannot be displayed") from exc
+    except ImageRefused as exc:
+        return PlainTextResponse(str(exc), status_code=422, headers=IMAGE_HEADERS)
+    headers = {**IMAGE_HEADERS, "ETag": served.etag, "Content-Disposition": "inline"}
+    if request.headers.get("if-none-match") == served.etag:
+        served.close()
+        return Response(status_code=304, headers=headers)
+    if served.body is not None:
+        return Response(served.body, media_type=served.media_type, headers=headers)
+    descriptor, served.descriptor = served.descriptor, None
+    return _DescriptorResponse(descriptor, served.size, served.media_type, headers)
+
+
+async def _image_view_context(request: Request, project_id: str, path: str) -> dict[str, object]:
+    project = request_project(request, project_id)
+    context: dict[str, object] = {
+        "path": path, "text": "", "markdown": False, "markdown_base": _markdown_base(path),
+        "structured_kind": None, "truncated": False, "replacements": False,
+        "structured_warning": None, "file_error": None, "image": None,
+        "focus_url": _focus_url(project.name, path), "project": project,
+    }
+    try:
+        info = await request.app.state.image_service.info(project.id, Path(project.path), path)
+    except ProjectFileSecurityError as exc:
+        raise HTTPException(status_code=422, detail="invalid project file path") from exc
+    except ProjectFileDisplayError:
+        context["file_error"] = "This file cannot be displayed."
+    except ImageRefused as exc:
+        context["file_error"] = str(exc)
+    else:
+        context["image"] = {
+            "preview_url": _image_url(project.name, path, "preview"),
+            "full_url": _image_url(project.name, path, "full"),
+            "caption": info.caption(),
+        }
+    return context
+
+
+async def _view_context(request: Request, project_id: str, path: str) -> dict[str, object]:
+    if image_kind(path) is not None:
+        try:
+            project_path_parts(path)
+        except ProjectFileSecurityError as exc:
+            raise HTTPException(status_code=422, detail="invalid project file path") from exc
+        return await _image_view_context(request, project_id, path)
+    context = _file_view_context(request, project_id, path)
+    context["image"] = None
+    return context
+
+
 @router.get("/projects/{project_id}/files/view", response_class=HTMLResponse)
 async def view_file(
     request: Request,
     project_id: str,
     path: str = Query(...),
 ) -> HTMLResponse:
-    context = _file_view_context(request, project_id, path)
+    context = await _view_context(request, project_id, path)
     context["focused"] = False
     return request.app.state.templates.TemplateResponse(
         request=request,
@@ -213,7 +320,7 @@ async def focus_file(
     project_id: str,
     path: str = Query(...),
 ) -> HTMLResponse:
-    context = _file_view_context(request, project_id, path)
+    context = await _view_context(request, project_id, path)
     context["focused"] = True
     return request.app.state.templates.TemplateResponse(
         request=request,
