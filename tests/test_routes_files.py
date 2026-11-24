@@ -838,10 +838,22 @@ async def test_a_client_that_disconnects_mid_image_releases_the_file(tmp_path: P
         "query_string": b"path=noise.png&variant=full", "headers": [(b"host", b"localhost")],
         "client": ("127.0.0.1", 50000), "server": ("localhost", 80),
     }
+    image = (project_path / "noise.png").stat()
+
+    def open_on_image() -> list[int]:
+        found = []
+        for name in os.listdir("/dev/fd"):
+            try:
+                info = os.fstat(int(name))
+            except OSError:
+                continue  # closed meanwhile, or the listing's own descriptor
+            if (info.st_dev, info.st_ino) == (image.st_dev, image.st_ino):
+                found.append(int(name))
+        return found
+
     async with app.router.lifespan_context(app):
-        before = len(os.listdir("/dev/fd"))
         await asyncio.wait_for(app(scope, receive, send), 10)
-        assert len(os.listdir("/dev/fd")) == before
+        assert open_on_image() == []
 
 
 HOSTILE_SVG = (
