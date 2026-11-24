@@ -488,21 +488,23 @@ def test_build_handover_updates_status_box_live(
         return "3.12.1"
 
     monkeypatch.setattr(AutoManager, "_env_python", env_python)
-    app = live_server(["quota-stderr", "success"], tmp_path)
+    # Slow turns, so the page is open before the handover happens.
+    app = live_server(["quota-stderr", "success"], tmp_path, delay=1.0)
     store = app["store"]
     store.set_coding_enabled(True)
     store.set_coding_env(CodingEnvState(status="ready", tool="existing"))
 
-    page.goto(f"{app['base_url']}/projects/Verify/chat?auto_setup=1")
-    expect(page.locator(AUTO_DIALOG)).to_be_visible(timeout=10_000)
-    page.fill(f"{AUTO_DIALOG} [name=topic]", "Build handover")
-    for session_id in app["session_ids"]:
-        page.check(f"{AUTO_DIALOG} input[name=participant_id][value='{session_id}']")
-    page.check(f"{AUTO_DIALOG} input[name=kind][value=build]")
-    page.fill(f"{AUTO_DIALOG} [name=max_cycles]", "1")
+    # P1a removed the dialog's Build choice: the run starts through the manager,
+    # as only it still can, and the page opened during its first turn must
+    # follow the handover live.
+    app["run"](app["app"].state.auto_manager.create(
+        app["project_id"], topic="Build handover", participant_ids=app["session_ids"],
+        agreement_policy="first_agree", max_cycles=1, preparation_enabled=False, kind="build",
+    ))
+    page.goto(f"{app['base_url']}/projects/Verify/chat")
+    expect(page.locator("#auto-status")).to_have_class(re.compile(r"\bdiscussing\b"), timeout=10_000)
     navigations: list[str] = []
     page.on("framenavigated", lambda frame: navigations.append(frame.url))
-    page.click(f"{AUTO_DIALOG} form button[type=submit]")
 
     status = page.locator("#auto-status")
     expect(status.locator(".auto-handover")).to_contain_text(

@@ -19,8 +19,6 @@ from app.auto import (
     TERMINAL_AUTO_STATUSES,
     reconstruct_resume_cursor,
 )
-from app.build_git import guarded_preflight
-from app.download_store import project_download_excludes
 from app.models import (
     AutoContextPolicy,
     AutoRunRecord,
@@ -33,7 +31,6 @@ from app.questions import QuestionStore
 from app.code_execution import any_code_execution
 from app.security import (
     CODING_ONLY_HERE,
-    is_loopback_client,
     require_code_execution_local,
     require_loopback_client,
     validate_field,
@@ -514,7 +511,6 @@ def projected_auto_setup_context(
         default=None,
     )
     settings = request.app.state.settings
-    coding = store.coding_policy()
     return {
         "project": project,
         "sessions": ordered_sessions,
@@ -528,12 +524,6 @@ def projected_auto_setup_context(
         "context_interval": AutoContextPolicy.interval,
         "context_threshold_percent": settings.auto_context_trigger_percent,
         "stateless_history_limit": settings.stateless_history_limit,
-        "build_available": (
-            is_loopback_client(request)
-            and coding.enabled
-            and coding.env.status == "ready"
-        ),
-        "build_docker": coding.docker if coding.docker.enabled else None,
         "pending_notes": undelivered_notes(store, latest),
         "pending_notes_run": latest.number if latest is not None else None,
     }
@@ -552,32 +542,12 @@ def auto_setup_context(request: Request, project_id: str) -> dict:
     )
 
 
-async def with_build_git_preview(context: dict, store: ProjectStore) -> dict:
-    """D§5: the setup form shows why commits would be off.
-
-    Only with the Build choice, and only when the dialog renders, never on
-    status refreshes. A preview: the run records its own preflight when it
-    starts, and the status box shows that one.
-    """
-
-    context["build_git"] = (
-        await guarded_preflight(store.project_path, project_download_excludes(store))
-        if context["build_available"]
-        else None
-    )
-    return context
-
-
 @router.get("/projects/{project_id}/auto/setup", response_class=HTMLResponse)
 async def auto_setup(request: Request, project_id: str) -> HTMLResponse:
-    project = request_project(request, project_id)
-    context = await with_build_git_preview(
-        auto_setup_context(request, project_id), ProjectStore(project)
-    )
     return request.app.state.templates.TemplateResponse(
         request=request,
         name="_auto_setup.html",
-        context=context,
+        context=auto_setup_context(request, project_id),
     )
 
 
@@ -631,7 +601,8 @@ async def start_auto(
     pause_on_blocking_questions: bool = Form(False),
 ) -> HTMLResponse:
     if kind == "build":
-        require_loopback_client(request, CODING_ONLY_HERE)
+        # P1a: the Build choice is gone; agents get code execution instead.
+        raise StorageError("Build runs were removed; give agents code execution instead.")
     topic = validate_field(topic, "Topic", maximum=100_000)
     project = request_project(request, project_id)
     resolved_project_id = project.id

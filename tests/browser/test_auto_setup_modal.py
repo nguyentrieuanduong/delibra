@@ -56,3 +56,27 @@ def test_start_auto_fits_a_short_viewport(
     submit = page.locator(f"{AUTO_DIALOG} form button[type=submit]")
     submit.scroll_into_view_if_needed()
     expect(submit).to_be_in_viewport()
+
+
+@pytest.mark.browser
+def test_start_auto_has_no_build_choice_and_marks_code_execution_agents(
+    live_server: LiveServer,
+    page: Any,
+    tmp_path: Path,
+) -> None:
+    from app.coding import CodingEnvState
+
+    app = live_server(["success"], tmp_path)
+    store = app["store"]
+    # A project ready for build runs offered the Build choice before P1a.
+    store.set_coding_enabled(True)
+    store.set_coding_env(CodingEnvState(status="ready", tool="existing"))
+    alpha = store.load_session(app["session_ids"][0])
+    alpha.code_execution = True
+    store.save_session(alpha)
+    dialog = open_auto_setup(page, app["base_url"], 900)
+
+    assert dialog.locator("input[name=kind][value=build]").count() == 0
+    rows = dialog.locator("[data-auto-order-item]")
+    texts = [rows.nth(index).inner_text() for index in range(rows.count())]
+    assert [("code execution" in text) for text in texts] == [True, False], texts
