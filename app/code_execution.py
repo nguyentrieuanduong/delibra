@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -149,3 +149,10 @@ def render_code_execution_note(
         hosts=", ".join(hosts) or "no hosts",
         requests="",
     )
+
+
+def any_code_execution(store: ProjectStore, session_ids: Iterable[str]) -> list[bool]:
+    """The code-execution flags of these agents (deleted ones are skipped)."""
+
+    wanted = set(session_ids)
+    return [session.code_execution for session in store.list_sessions() if session.id in wanted]

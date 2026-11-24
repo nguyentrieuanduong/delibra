@@ -2628,3 +2628,34 @@ def test_adding_cycles_to_a_build_run_is_loopback_only(tmp_path: Path, monkeypat
         )
 
     assert refused.status_code == 403
+
+
+def test_auto_with_a_code_execution_participant_is_loopback_only(tmp_path: Path, monkeypatch) -> None:
+    from app.security import CODE_EXECUTION_HERE
+
+    app, _settings, project, store, sessions, _factory = auto_route_app(tmp_path, outputs=["One", "Two"])
+    config = store.load_session(sessions[1].id)
+    config.code_execution = True
+    store.save_session(config)
+    ids = [session.id for session in sessions]
+    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+        refused = lan.post(f"/projects/{project.id}/auto-runs", data=build_form(ids, kind="discussion"))
+        assert refused.status_code == 403
+        assert refused.json()["detail"] == CODE_EXECUTION_HERE
+        assert store.list_auto_runs() == []
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
+        started = local.post(f"/projects/{project.id}/auto-runs", data=build_form(ids, kind="discussion"))
+        assert started.status_code == 202
+        record = wait_for_auto(store, terminal=True)
+    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+        resumed = lan.post(
+            f"/projects/{project.id}/auto-runs/{record.number}/resume",
+            data={"additional_cycles": "1", "turn_timeout_seconds": "2"},
+        )
+        extended = lan.post(
+            f"/projects/{project.id}/auto-runs/{record.number}/cycles", data={"additional_cycles": "1"}
+        )
+
+    for response in (resumed, extended):
+        assert response.status_code == 403
+        assert response.json()["detail"] == CODE_EXECUTION_HERE

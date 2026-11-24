@@ -15,7 +15,8 @@ from app.auto import ACTIVE_AUTO_STATUSES
 from app.models import RunKey, SourceDescriptor
 from app.project_routing import request_project
 from app.routes.usage import usage_badge_context
-from app.security import validate_field, validate_pass_prompt_template_field
+from app.code_execution import any_code_execution
+from app.security import require_code_execution_local, validate_field, validate_pass_prompt_template_field
 from app.storage import ConflictError, NotFoundError, ProjectStore, validate_id
 from app.views import agent_views, round_dom_id
 
@@ -162,6 +163,8 @@ async def start_run_fragment(
     *,
     chat_view: bool,
 ):
+    project = request.app.state.registry.get(project_id)
+    require_code_execution_local(request, any_code_execution(ProjectStore(project), [session_id]))
     key = await request.app.state.manager.start(project_id, session_id, prompt)
     project = request.app.state.registry.get(project_id)
     store = ProjectStore(project)
@@ -286,6 +289,7 @@ async def pass_round(
         raise HTTPException(status_code=404, detail="source round not found")
     if source_record.status != "complete":
         raise ConflictError("only a complete round can be passed")
+    require_code_execution_local(request, [sessions[target_session_id].code_execution])
     descriptor = SourceDescriptor(
         type="pass",
         from_session=source_session_id,
@@ -330,6 +334,7 @@ async def retry_round(
         raise HTTPException(status_code=422, detail="Round must be positive")
     project = request_project(request, project_id)
     resolved_project_id = project.id
+    require_code_execution_local(request, any_code_execution(ProjectStore(project), [session_id]))
     key = await request.app.state.manager.retry(
         resolved_project_id,
         session_id,
