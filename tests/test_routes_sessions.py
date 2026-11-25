@@ -1144,3 +1144,22 @@ def test_a_network_client_cannot_change_code_execution_but_can_edit_the_rest(tmp
     assert kept.status_code == 303
     config = store.load_session(session_id)
     assert config.code_execution is True and config.model == "opus"
+
+
+
+def test_a_refused_agents_tab_form_keeps_the_code_execution_tick(tmp_path: Path) -> None:
+    client, project, store = seeded_client(tmp_path, local=True)
+    session_id = _code_agent(store, client, project.id)
+    with client:
+        created = client.post(f"/projects/{project.id}/sessions", data={
+            "name": "New", "agent": "claude", "model": "sonnet", "effort": "max", "return_to": "settings",
+            "writable_roots": "missing-dir", "code_execution": "true",
+        })
+        edited = client.post(f"/projects/{project.id}/sessions/{session_id}/edit", data={
+            "return_to": "settings", "writable_roots": "missing-dir", "code_execution": "true",
+        })
+
+    # R1-U6: the refusal re-renders the Agents tab with what was typed.
+    for response in (created, edited):
+        assert response.status_code == 422
+        assert 'name="code_execution" value="true" checked' in response.text

@@ -1789,7 +1789,8 @@ def test_enabling_coding_in_a_git_project_adds_local_excludes(tmp_path, monkeypa
         page = client.get(f"{prefix}/settings/coding").text
 
     text = exclude.read_text()
-    assert "/.delibra/\n" in text and "/envs/\n" in text
+    # R1-R5: refreshed once the environment is ready, so it names the recorded folder.
+    assert "/.delibra/\n" in text and "/.venv/\n" in text and "/envs/\n" not in text
     assert not (project_dir / ".gitignore").exists()
     assert ".git/info/exclude" in page
 
@@ -3654,7 +3655,7 @@ def test_project_code_roots_follow_the_global_list_until_saved_and_reset(tmp_pat
 def test_a_network_client_cannot_change_project_code_roots(tmp_path, monkeypatch) -> None:
     app, project, _dir, prefix = coding_project(tmp_path, monkeypatch)
     with TestClient(app, base_url="http://localhost", client=LAN) as client:
-        refused = client.post(f"{prefix}/code-roots", data={"code_roots_mode": "list", "code_roots": "figures"})
+        refused = client.post(f"{prefix}/code-roots", data={"code_roots": "figures"})
 
     assert refused.status_code == 403
     assert ProjectStore(project).code_roots_override() is None
@@ -3739,7 +3740,7 @@ def test_env_preparation_never_grants_delibras_home_or_other_projects(tmp_path, 
     other_dir.mkdir()
     seen: dict = {}
 
-    async def fake_prepare(root, *, environ, tool, folder, forbidden_reads):
+    async def fake_prepare(root, *, environ, tool, folder, forbidden_reads, previous_dir):
         seen["forbidden"] = list(forbidden_reads)
         return CodingEnvState(status="ready", tool="existing", dir=".venv", updated_at="t1")
 
@@ -3752,3 +3753,62 @@ def test_env_preparation_never_grants_delibras_home_or_other_projects(tmp_path, 
 
     assert home in seen["forbidden"] and other_dir.resolve() in seen["forbidden"]
     assert ProjectStore(project).project_path not in seen["forbidden"]
+
+
+
+# --- Review round 1 (2026-11-25) ---------------------------------------------
+
+
+def test_an_invalid_global_roots_list_pops_up_on_the_project_roots_form(tmp_path, monkeypatch) -> None:
+    app, project, _dir, prefix = coding_project(tmp_path, monkeypatch)
+    home = app.state.settings.home
+    (home / "config.json").write_text(json.dumps({"code_execution_roots": [".env"]}))
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        refused = client.post(f"{prefix}/code-roots", data={"code_roots": "figures"})
+
+    assert refused.status_code == 422  # R1-U4: the pop-up, not a bare JSON error
+    assert "<div hidden data-page-alert>Nothing was saved: " in refused.text
+    assert ">figures</textarea>" in refused.text
+
+
+def test_a_refused_switch_save_keeps_the_recorded_environment_folder(tmp_path, monkeypatch) -> None:
+    app, project, _dir, prefix = coding_project(tmp_path, monkeypatch)
+    store = ProjectStore(project)
+    store.set_coding_enabled(True)
+    store.set_coding_env(CodingEnvState(status="ready", tool="venv", dir="pyenv/py312"))
+
+    def active(_self) -> None:
+        raise ConflictError("an Auto run is active")
+
+    monkeypatch.setattr(ProjectStore, "require_auto_inactive", active)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        refused = client.post(f"{prefix}/coding", data={"enabled": "true"})
+
+    assert refused.status_code == 409
+    assert 'name="env_folder" value="pyenv/py312"' in refused.text  # R1-U3
+
+
+def test_a_refused_environment_form_keeps_the_folder_and_tool(tmp_path, monkeypatch) -> None:
+    app, project, _dir, prefix = coding_project(tmp_path, monkeypatch)
+    store = ProjectStore(project)
+    store.set_coding_enabled(True)
+    store.set_coding_env(CodingEnvState(status="ready", tool="venv", dir=".venv"))
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        refused = client.post(f"{prefix}/coding/env", data={"env_folder": ".claude/env", "env_tool": "uv"})
+        bad_tool = client.post(f"{prefix}/coding/env", data={"env_folder": "", "env_tool": "pip"})
+
+    assert refused.status_code == 422  # R1-U6
+    assert 'name="env_folder" value=".claude/env"' in refused.text
+    assert '<option value="uv" selected>' in refused.text
+    assert "choose conda, uv or venv" in bad_tool.text
+
+
+def test_interrupted_creation_keeps_the_folder_it_was_preparing(tmp_path, monkeypatch) -> None:
+    app, project, _dir, prefix = coding_project(tmp_path, monkeypatch)
+    store = ProjectStore(project)
+    store.set_coding_enabled(True)
+    store.set_coding_env(CodingEnvState(status="creating", updated_at="t0", dir="pyenv/py312"))
+    with TestClient(app, base_url="http://localhost", client=LOCAL):
+        state = ProjectStore(project).coding_policy().env
+
+    assert (state.status, state.dir) == ("error", "pyenv/py312")  # R1-C3

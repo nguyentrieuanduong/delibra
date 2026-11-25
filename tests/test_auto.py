@@ -7513,3 +7513,68 @@ async def test_a_discussion_without_code_participants_never_leases_docker(tmp_pa
 
     assert docker.events == []
     assert all(call["coding"] is None for call in factory.calls)
+
+
+
+@pytest.mark.asyncio
+async def test_a_network_create_or_resume_with_a_code_participant_is_refused_under_the_lock(
+    tmp_path, monkeypatch
+) -> None:
+    from app.runner import CodeExecutionLocalOnly
+
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    with pytest.raises(CodeExecutionLocalOnly):  # R1-R7
+        await manager.create(project_id, topic="Chart", participant_ids=session_ids,
+                             agreement_policy="all_agree", max_cycles=1, preparation_enabled=False, local=False)
+    assert store.list_auto_runs() == []
+    created = await start_discussion(manager, project_id, session_ids)
+    await wait_for_auto_terminal(manager, project_id, created.id)
+    with pytest.raises(CodeExecutionLocalOnly):
+        await manager.resume(project_id, created.id, max_cycles=2, turn_timeout_seconds=2, local=False)
+
+
+@pytest.mark.asyncio
+async def test_compaction_measures_the_code_turn_context_for_a_code_speaker(tmp_path, monkeypatch) -> None:
+    import app.auto as auto_module
+
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(tmp_path, [PlannedOutput("unused")])
+    enable_code(store, monkeypatch, session_ids[0])
+    record = seed_durable_auto(store, auto_id="4" * 32, status="discussing", publish=False)
+    record.context_policy = AutoContextPolicy(mode="compact", unit="context")
+    measured: list[int | None] = []
+
+    def due(_record, *, prompt_limit, rendered_bytes=None):
+        measured.append(rendered_bytes)
+        return False
+
+    monkeypatch.setattr(auto_module, "compaction_boundary_due", due)
+    monkeypatch.setattr(manager, "_discussion_turn_context", lambda _store, _record: b"p" * 10)
+    monkeypatch.setattr(manager, "_code_turn_context", lambda _store, _record: b"c" * 99)
+
+    record.next_participant = 1  # Agent 2: no code execution
+    plain = manager._compaction_decision(store, record)
+    record.next_participant = 0  # Agent 1: guidance and code skills travel in its context (R1-R8)
+    code = manager._compaction_decision(store, record)
+
+    assert measured == [10, 99]
+    assert plain == (False, b"p" * 10) and code == (False, None)
+
+
+@pytest.mark.asyncio
+async def test_auto_turns_keep_the_guidance_copies_next_to_the_code_skills(tmp_path, monkeypatch) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    guide = tmp_path / "guide.md"
+    guide.write_text("GUIDE\n")
+    store.set_build_guidance([str(guide)])
+
+    created = await start_discussion(manager, project_id, session_ids)
+    await wait_for_auto_terminal(manager, project_id, created.id)
+
+    # R1-R10: the Auto refresh copies them too, so a chat reply never loses them.
+    assert (store.root / "skills" / "build" / "guidance" / "01-guide.md").read_text() == "GUIDE\n"

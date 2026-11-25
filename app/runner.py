@@ -31,6 +31,7 @@ from app.agents.base import (
     build_command_environment,
     shell_only_environment,
 )
+from app.security import CODE_EXECUTION_HERE
 from app.agents.errors import CODEX_AUTH_MARKERS, classify_text, fold_categories
 from app.auto import parse_auto_verdict
 from app.coding_env import developer_tools_dir
@@ -64,6 +65,7 @@ from app.notes import chat_note_store, notes_prompt
 from app.skill_folders import chat_skills_note, refresh_skill_folder, skill_folder, skill_index_path
 from app.code_execution import (
     CODEX_RESUME_WITH_PROFILE,
+    CodeExecutionLocalOnly,
     GUIDANCE_DIR,
     CodeScope,
     code_execution_in_effect,
@@ -210,6 +212,9 @@ class RunRequest:
     expected_source_sha256: str | None = None
     auto: AutoRunRequest | None = None
     compact: bool = False
+    # False when a network client asked: checked again under the session lock
+    # against the agent's current flag (R1-R7; the route's check may be stale).
+    local: bool = True
 
 
 @dataclass(frozen=True)
@@ -300,6 +305,7 @@ class RunManager:
         prompt: str,
         *,
         source: SourceDescriptor | None = None,
+        local: bool = True,
     ) -> RunKey:
         session_ids = [session_id]
         if source is not None:
@@ -315,7 +321,7 @@ class RunManager:
             return await self._start_locked(
                 project_id,
                 session_id,
-                RunRequest(prompt=prompt, source=source),
+                RunRequest(prompt=prompt, source=source, local=local),
             )
 
     async def clear_context(self, project_id: str, session_id: str) -> SessionConfig:
@@ -505,6 +511,8 @@ class RunManager:
         project_id: str,
         session_id: str,
         round_n: int,
+        *,
+        local: bool = True,
     ) -> RunKey:
         async with self.locks.registry_project_sessions(project_id, [session_id]):
             project = self.registry.get(project_id)
@@ -552,6 +560,7 @@ class RunManager:
                     retry_of=round_n,
                     force_stateless=True,
                     expected_source_sha256=expected_source_sha256,
+                    local=local,
                 ),
             )
 
@@ -672,8 +681,11 @@ class RunManager:
         parts = []
         if snapshot is not None and snapshot.index:
             parts.append(chat_skills_note(skill_index_path(store.root, "build"), prompts=prompts))
-        if guidance:
-            parts.append(guidance_note(skill_folder(store.root, "build") / GUIDANCE_DIR))
+        folder = skill_folder(store.root, "build") / GUIDANCE_DIR
+        # Named only when the copies are there: a refresh skipped while another
+        # turn reads the folder leaves it as it was (R1-R10).
+        if guidance and folder.is_dir():
+            parts.append(guidance_note(folder))
         return " ".join(parts)
 
     async def _start_locked(
@@ -686,6 +698,8 @@ class RunManager:
         project = self.registry.get(project_id)
         store = ProjectStore(project)
         config = store.load_session(session_id)
+        if not request.local and config.code_execution:
+            raise CodeExecutionLocalOnly(CODE_EXECUTION_HERE)
         auto_request = request.auto
         auto_record = (
             self._validate_auto_request(store, config, auto_request)
@@ -1013,6 +1027,10 @@ class RunManager:
                     and round_n > 1
                     and strategy == "stateless"
                 )
+                else []
+            ) + (
+                [f"Default root for code execution skipped: {item}" for item in code_paths.skipped]
+                if code_paths is not None
                 else []
             ),
             agent=config.agent,

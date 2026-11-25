@@ -193,7 +193,7 @@ def test_developer_tools_dir_is_none_without_xcode_select(tmp_path: Path) -> Non
 def test_error_tail_is_bounded_in_bytes() -> None:
     from app.coding_env import STDERR_TAIL_BYTES, _error
 
-    state = _error("é" * STDERR_TAIL_BYTES, created=False)
+    state = _error("é" * STDERR_TAIL_BYTES, created=False, folder="envs")
     assert len((state.error or "").encode("utf-8")) <= STDERR_TAIL_BYTES
 
 
@@ -588,3 +588,13 @@ async def test_a_chosen_folder_through_a_symlink_is_refused(tmp_path: Path, proj
 
     assert state.status == "error"
     assert "symlink" in (state.error or "")
+
+
+
+@pytest.mark.asyncio
+async def test_an_error_keeps_the_folder_it_was_about(tmp_path: Path, project: Path) -> None:
+    (tmp_path / "bin").mkdir()
+
+    state = await prepare_env(project, environ=environ(tmp_path / "bin"), previous_dir="pyenv/py312")
+
+    assert (state.status, state.dir) == ("error", "pyenv/py312")  # R1-C3: never a made-up "envs"

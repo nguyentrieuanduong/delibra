@@ -3129,3 +3129,53 @@ async def test_a_shell_turn_leaves_no_background_process_behind(tmp_path, monkey
     # R1-S4: the CLI's process group is killed when a shell turn ends; a turn
     # without a shell keeps today's behaviour.
     assert marker.exists() is (not code)
+
+
+
+@pytest.mark.asyncio
+async def test_a_network_start_is_refused_under_the_lock_for_a_code_execution_agent(tmp_path, monkeypatch) -> None:
+    from app.runner import CodeExecutionLocalOnly
+
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    # R1-R7: the route checked an older flag; the runner checks again under the lock.
+    with pytest.raises(CodeExecutionLocalOnly):
+        await manager.start(project_id, session_id, "Plot it", local=False)
+    assert contexts == [] and store.load_session(session_id).rounds == []
+    config = store.load_session(session_id)
+    config.code_execution = False
+    store.save_session(config)
+    await manager.wait(await manager.start(project_id, session_id, "Hi", local=False))
+
+
+@pytest.mark.asyncio
+async def test_a_symlinked_default_root_is_skipped_with_a_turn_warning(tmp_path, monkeypatch) -> None:
+    from app.code_execution import set_global_code_roots
+
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (store.project_path / "data").symlink_to(outside)
+    set_global_code_roots(manager.settings.home, ["figures", "data"])
+
+    record = await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    assert contexts[0].coding is not None and store.project_path / "data" not in contexts[0].coding.write_dirs
+    assert any("data" in warning and "symlink" in warning for warning in record.warnings), record.warnings
+
+
+@pytest.mark.asyncio
+async def test_the_guidance_note_names_a_folder_that_holds_guidance(tmp_path, monkeypatch) -> None:
+    import app.runner as runner_module
+
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    guide = tmp_path / "guide.md"
+    guide.write_text("# Use pandas\n")
+    store.set_build_guidance([str(guide)])
+
+    def stale(*_args, **_kwargs):
+        return None  # another turn is reading the folder; nothing was copied
+
+    monkeypatch.setattr(runner_module, "refresh_skill_folder", stale)
+    await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    assert "guidance from the user" not in contexts[0].system_note  # R1-R10

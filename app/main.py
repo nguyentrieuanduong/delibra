@@ -44,7 +44,7 @@ from app.routes.questions import router as questions_router
 from app.routes.runs import router as runs_router
 from app.routes.sessions import router as sessions_router
 from app.routes.usage import router as usage_router
-from app.runner import AdapterFactory, RunManager
+from app.runner import AdapterFactory, CodeExecutionLocalOnly, RunManager
 from app.security import (
     AccessHolder,
     AccessPolicy,
@@ -98,15 +98,17 @@ class QuietPollFilter(logging.Filter):
 def _recover_interrupted_env(store: ProjectStore) -> None:
     """A "creating" state at startup means the server died mid-creation."""
 
-    if store.coding_policy().env.status == "creating":
+    current = store.coding_policy().env
+    if current.status == "creating":
         store.set_coding_env(
             CodingEnvState(
                 status="error",
                 error="Environment creation was interrupted; retry to continue",
-                # Whether a leftover ./envs is Delibra's is unknowable now,
+                # Whether a leftover folder is Delibra's is unknowable now,
                 # so Retry must never delete it.
                 created_by_delibra=False,
                 updated_at=utc_now(),
+                dir=current.dir,  # the folder it was preparing (R1-C3)
             )
         )
 
@@ -379,6 +381,10 @@ def create_app(
     @app.exception_handler(ConflictError)
     async def conflict(_: Request, exc: ConflictError):
         return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    @app.exception_handler(CodeExecutionLocalOnly)
+    async def code_execution_local_only(_: Request, exc: CodeExecutionLocalOnly):
+        return JSONResponse({"detail": str(exc)}, status_code=403)
 
     @app.exception_handler(StorageError)
     async def storage_error(_: Request, exc: StorageError):

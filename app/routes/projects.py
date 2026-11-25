@@ -183,20 +183,27 @@ async def _save_env_result(app, project_id: str, token: str, result: CodingEnvSt
         store = ProjectStore(app.state.registry.get(project_id))
         current = store.coding_policy().env
         if current.status == "creating" and current.updated_at == token:
+            if result.status == "ready":
+                # The folder may have changed: .git/info/exclude names it before the
+                # environment shows as ready (R1-R5).
+                await _refresh_local_excludes(store.project, replace(store.coding_policy(), env=result))
             store.set_coding_env(result)
 
 
 def _env_tool(value: str) -> EnvTool:
     if value not in ENV_TOOL_CHOICES:
-        raise StorageError("Create with: choose uv, conda or venv")
+        raise StorageError("Create with: choose conda, uv or venv")
     return value
 
 
 async def _create_env(app, project_id: str, token: str, tool: EnvTool, folder: str | None) -> None:
     store = ProjectStore(app.state.registry.get(project_id))
+    # The creating state's folder: the one typed, or the one recorded before (R1-C3).
+    previous = store.coding_policy().env.dir
     try:
         result = await prepare_env(
             store.project_path, environ=server_environment(), tool=tool, folder=folder,
+            previous_dir=previous,
             # Never granted as base-interpreter reads (R1-C1).
             forbidden_reads=(
                 app.state.settings.home,
@@ -211,13 +218,15 @@ async def _create_env(app, project_id: str, token: str, tool: EnvTool, folder: s
                 status="error",
                 error="Environment creation was cancelled; retry to continue",
                 updated_at=utc_now(),
+                dir=previous,
             ),
         )
         raise
     except Exception as exc:  # recorded for the user; never leave "creating"
         LOGGER.exception("Coding environment creation failed for project %s", project_id)
         result = CodingEnvState(
-            status="error", error=f"Environment creation failed: {exc}", updated_at=utc_now()
+            status="error", error=f"Environment creation failed: {exc}", updated_at=utc_now(),
+            dir=previous,
         )
     await _save_env_result(app, project_id, token, result)
 
@@ -557,10 +566,15 @@ async def save_coding_mode(
     env_folder: str = Form(""),
 ):
     require_loopback_client(request, CODING_ONLY_HERE)
+    sent = await request.form()
+    # Only what was submitted comes back: the environment form shows the
+    # recorded folder otherwise (R1-U3).
+    typed = {"enabled": "true" if enabled else ""} | {
+        key: str(sent[key]) for key in ("env_tool", "env_folder") if key in sent
+    }
     return await _save_coding_part(
         request, project_id, lambda current: replace(current, enabled=enabled),
-        locked=True, refresh_excludes=True,
-        typed={"enabled": "true" if enabled else "", "env_tool": env_tool, "env_folder": env_folder},
+        locked=True, refresh_excludes=True, typed=typed,
         env_tool=env_tool, env_folder=env_folder,
     )
 
@@ -589,12 +603,14 @@ async def save_code_roots(
     if action not in ("save", "reset"):
         raise HTTPException(status_code=422, detail="Unknown action")
     lines = [line.strip() for line in code_roots.splitlines() if line.strip()]
-    global_roots = global_code_roots(request.app.state.settings.home)
+    home = request.app.state.settings.home
 
     def change(current: CodingPolicy) -> CodingPolicy:
         if action == "reset":
             return replace(current, code_roots=None)
         roots = normalize_code_roots(lines)
+        # Inside the save, so an invalid global list pops up like any refusal (R1-U4).
+        global_roots = global_code_roots(home)
         # The global list saved unchanged keeps following it (documented choice).
         following = current.code_roots is None and roots == global_roots
         return replace(current, code_roots=None if following else roots)
