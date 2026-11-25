@@ -3582,8 +3582,6 @@ def test_download_settings_save_from_this_machine_only(tmp_path, monkeypatch) ->
     assert ProjectStore(project).coding_policy().downloads.enabled is False
 
 
-
-
 def test_general_shows_a_one_line_models_status_linking_to_settings(tmp_path, monkeypatch) -> None:
     app, _project, _dir, prefix = coding_project(tmp_path, monkeypatch)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
@@ -3659,7 +3657,6 @@ def test_a_network_client_cannot_change_project_code_roots(tmp_path, monkeypatch
 
     assert refused.status_code == 403
     assert ProjectStore(project).code_roots_override() is None
-
 
 
 # --- Environment folder (UI review 2026-11-24, A13) --------------------------
@@ -3753,7 +3750,6 @@ def test_env_preparation_never_grants_delibras_home_or_other_projects(tmp_path, 
 
     assert home in seen["forbidden"] and other_dir.resolve() in seen["forbidden"]
     assert ProjectStore(project).project_path not in seen["forbidden"]
-
 
 
 # --- Review round 1 (2026-11-25) ---------------------------------------------

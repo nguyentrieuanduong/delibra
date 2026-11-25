@@ -755,7 +755,6 @@ def test_chat_topic_header_omits_provider_app_versions(
     assert ".topic-health" not in stylesheet.text
 
 
-
 @pytest.mark.parametrize("available", [True, False])
 def test_footer_marks_only_an_available_build_verified_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, available: bool

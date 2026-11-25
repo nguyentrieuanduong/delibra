@@ -666,7 +666,6 @@ def test_a_blank_default_model_is_refused_like_an_agents_model(tmp_path) -> None
     assert refused.status_code == 422 and "not blank" in refused.text
 
 
-
 def test_the_global_tabs_are_access_instruction_agents_converter(tmp_path) -> None:
     app = make_app(tmp_path)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
@@ -960,7 +959,6 @@ def test_downloads_hold_the_conversion_slot_for_the_self_test(tmp_path, monkeypa
                 break
             _time.sleep(0.01)
     assert seen == [True]
-
 
 
 def test_the_models_lock_is_released_after_a_failing_download(tmp_path, monkeypatch) -> None:

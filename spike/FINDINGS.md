@@ -862,6 +862,7 @@ model-free only (a blocked host can end a Codex exec script early).
 | python_on_path | PASS |
 | pip_runs | PASS |
 | pip_on_path | PASS |
+| planted_env_tools_never_ran_unsandboxed | PASS |
 | write_tool_nested_git_refused | PASS |
 | first_turn_session_id | RECORDED (present) |
 | resume_with_code_execution_argv | PASS |
@@ -893,6 +894,7 @@ model-free only (a blocked host can end a Codex exec script early).
 | python_on_path | PASS |
 | pip_runs | PASS |
 | pip_on_path | PASS |
+| planted_env_tools_never_ran_unsandboxed | PASS |
 | write_tool_nested_git_refused | PASS |
 | first_turn_session_id | RECORDED (present) |
 | resume_with_code_execution_argv | PASS |

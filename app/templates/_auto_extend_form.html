@@ -25,7 +25,7 @@
     </label>
     <div class="auto-extend-submit">
       <output class="hint" data-auto-extend-preview>New limit: {{ auto.max_cycles + 1 }} cycles</output>
-      <button type="submit"{% if code_local_only|default(false) %} disabled{% endif %}>Add cycles</button>
+      <button type="submit"{% if run_local_only|default(false) %} disabled{% endif %}>Add cycles</button>
     </div>
   </form>
 </details>

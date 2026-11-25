@@ -29,10 +29,13 @@ from app.models import (
 from app.project_routing import request_project
 from app.questions import QuestionStore
 from app.code_execution import agents_have_code_execution
-from app.routes.guards import code_execution_allowed_here, require_local_for_agents, require_local_for_run
+from app.routes.guards import (
+    code_execution_allowed_here,
+    code_local_only,
+    require_local_for_agents,
+    require_local_for_run,
+)
 from app.security import (
-    CODING_ONLY_HERE,
-    require_loopback_client,
     validate_field,
 )
 from app.storage import ProjectStore, StorageError, parse_auto_reference
@@ -449,9 +452,10 @@ def auto_status_context(
         ),
         "auto_notes_open": notes["notes_open"],
         # A network client sees this run's turn-starting controls disabled (review U1).
-        "code_local_only": (
-            not code_execution_allowed_here(request)
-            and agents_have_code_execution(store, (item.session_id for item in record.participants))
+        "run_local_only": (
+            code_local_only(
+                request, agents_have_code_execution(store, (item.session_id for item in record.participants))
+            )
         ),
         "auto_notes": notes,
         "undelivered_notes": (
@@ -779,9 +783,7 @@ async def extend_auto_cycles(
     project = request_project(request, project_id)
     resolved_project_id = project.id
     record, _ = _load_auto_reference(ProjectStore(project), auto_id)
-    if record.kind == "build":
-        # More cycles is more shell time for build agents, as Continue Auto is.
-        require_loopback_client(request, CODING_ONLY_HERE)
+    # More cycles is more shell time, as Continue Auto is (build runs included).
     require_local_for_run(request, ProjectStore(project), record)
     record = await request.app.state.auto_manager.extend_cycles(
         resolved_project_id,
@@ -807,8 +809,6 @@ async def resume_auto(
     project = request_project(request, project_id)
     resolved_project_id = project.id
     record, _ = _load_auto_reference(ProjectStore(project), auto_id)
-    if record.kind == "build":
-        require_loopback_client(request, CODING_ONLY_HERE)
     require_local_for_run(request, ProjectStore(project), record)
     # The form asks for cycles to add; the manager stores a cumulative limit.
     # Translate here so the two never have to mean the same number.

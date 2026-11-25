@@ -44,7 +44,7 @@ from app.routes.questions import router as questions_router
 from app.routes.runs import router as runs_router
 from app.routes.sessions import router as sessions_router
 from app.routes.usage import router as usage_router
-from app.routes.guards import code_execution_allowed_here
+from app.routes.guards import code_local_only
 from app.runner import AdapterFactory, CodeExecutionLocalOnly, RunManager
 from app.security import (
     AccessHolder,
@@ -192,7 +192,7 @@ def create_app(
     templates.env.filters["model_label"] = lambda model: model or "CLI default"
     templates.env.globals["static_url"] = static_url
     templates.env.globals["is_loopback_client"] = is_loopback_client
-    templates.env.globals["code_execution_allowed_here"] = code_execution_allowed_here
+    templates.env.globals["code_local_only"] = code_local_only
     templates.env.globals["build_capable"] = build_capable
     templates.env.globals["cli_newer_than_verified"] = cli_newer_than_verified
     # The exact command a user can paste when a VM did not stop.

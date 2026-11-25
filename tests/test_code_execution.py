@@ -131,7 +131,6 @@ def test_the_note_names_every_path_absolutely(tmp_path: Path) -> None:
     assert "these places: nothing else." in empty and "reach only: no hosts;" in empty
 
 
-
 @pytest.mark.parametrize("bad", ["/abs", "../x", "a/../b", ".git/x", ".delibra/env", ".env", ".env.py",
                                  ".github/env", ".claude", "CLAUDE.md", "a*b", "a\nb"])
 def test_an_environment_folder_follows_the_project_path_rules(bad: str) -> None:
@@ -156,7 +155,6 @@ def test_the_environment_and_download_folders_never_overlap(env: str, downloads:
 
     policy = CodingPolicy(env=CodingEnvState(dir=env), downloads=DownloadPolicy(folder=downloads))
     assert (ce.folder_conflict(policy) is not None) is clash
-
 
 
 def test_scope_filters_request_only_entries_and_skips_symlinked_defaults(project_store: ProjectStore) -> None:

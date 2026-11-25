@@ -829,7 +829,9 @@ function syncAutoStartAvailability(form) {
   });
   const submit = form.querySelector("button[type=submit]");
   if (submit) {
-    submit.disabled = blocked;
+    // The server's own reason (too few agents) is kept (R2-Q2-1).
+    const serverDisabled = Boolean(submit.dataset && submit.dataset.serverDisabled === "true");
+    submit.disabled = blocked || serverDisabled;
   }
   const hint = form.querySelector("[data-code-local-hint]");
   if (hint) {

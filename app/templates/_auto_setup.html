@@ -9,7 +9,7 @@
     hx-post="{{ project_url(project.name, '/auto-runs') }}"
     hx-target="#auto-status-host"
     hx-swap="innerHTML"
-    {% if not code_execution_allowed_here(request) and sessions|selectattr('code_execution')|list %}data-code-local-only="true"{% endif %}
+    {% if code_local_only(request, sessions|selectattr('code_execution')|list) %}data-code-local-only="true"{% endif %}
   >
     <div class="auto-setup-heading">
       <h2>Start Auto discussion</h2>
@@ -151,6 +151,6 @@
       Maximum discussion calls at the default cycle limit: {{ sessions|length * 3 }};
       enabling preparation adds {{ sessions|length }} calls.
     </p>
-    <button type="submit"{% if sessions|length < 2 %} disabled{% endif %}>Start Auto</button>
+    <button type="submit"{% if sessions|length < 2 %} disabled data-server-disabled="true"{% endif %}>Start Auto</button>
   </form>
 </dialog>

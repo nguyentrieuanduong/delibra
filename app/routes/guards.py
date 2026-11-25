@@ -16,7 +16,7 @@ from app.code_execution import (
     project_has_code_execution,
 )
 from app.models import AutoRunRecord
-from app.security import is_loopback_client, require_code_execution_local
+from app.security import CODING_ONLY_HERE, is_loopback_client, require_code_execution_local, require_loopback_client
 from app.storage import ProjectStore
 
 
@@ -25,7 +25,20 @@ def code_execution_allowed_here(request: Request) -> bool:
     opt-in is on (R1-LAN-OPTIN, read at request time). Configuration (flags,
     switch, environment, roots, lists, the opt-in itself) stays loopback-only."""
 
-    return is_loopback_client(request) or lan_code_execution_allowed(request.app.state.settings.home)
+    if is_loopback_client(request):
+        return True
+    # Read once per request: every control on a page asks (review round 2).
+    cached = getattr(request.state, "lan_code_execution", None)
+    if cached is None:
+        cached = lan_code_execution_allowed(request.app.state.settings.home)
+        request.state.lan_code_execution = cached
+    return cached
+
+
+def code_local_only(request: Request, flagged: bool) -> bool:
+    """A code-execution control this client may not use: shown disabled (U1)."""
+
+    return bool(flagged) and not code_execution_allowed_here(request)
 
 
 def _require(request: Request, involved: bool) -> None:
@@ -37,6 +50,11 @@ def require_local_for_agents(request: Request, store: ProjectStore, session_ids:
 
 
 def require_local_for_run(request: Request, store: ProjectStore, record: AutoRunRecord) -> None:
+    """Build runs (being removed) stay this machine's; a run with an agent that
+    has code execution follows the code-execution rule."""
+
+    if record.kind == "build":
+        require_loopback_client(request, CODING_ONLY_HERE)
     require_local_for_agents(request, store, (item.session_id for item in record.participants))
 
 

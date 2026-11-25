@@ -90,3 +90,11 @@ test("Auto Start is disabled on a network client while a code-execution agent is
   assert.equal(syncAutoStartAvailability(local), false);
   assert.equal(local.submit.disabled, false);
 });
+
+test("Auto Start keeps the server's own disabled state (R2-Q2-1)", function () {
+  const tooFew = setupForm({ localOnly: false, checked: [false, false] });
+  tooFew.submit.disabled = true;
+  tooFew.submit.dataset = { serverDisabled: "true" };
+  assert.equal(syncAutoStartAvailability(tooFew), false);
+  assert.equal(tooFew.submit.disabled, true);
+});

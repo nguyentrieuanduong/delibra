@@ -7394,7 +7394,6 @@ async def test_a_project_prompt_edit_reaches_the_next_auto_turn(tmp_path: Path) 
     assert all("EDITED answers in" in call["prompt"] for call in factory.calls)
 
 
-
 # --- Code execution in Auto discussion runs (P1a Task 7) --------------------
 
 
@@ -7515,7 +7514,6 @@ async def test_a_discussion_without_code_participants_never_leases_docker(tmp_pa
     assert all(call["coding"] is None for call in factory.calls)
 
 
-
 @pytest.mark.asyncio
 async def test_a_network_create_or_resume_with_a_code_participant_is_refused_under_the_lock(
     tmp_path, monkeypatch
@@ -7578,3 +7576,21 @@ async def test_auto_turns_keep_the_guidance_copies_next_to_the_code_skills(tmp_p
 
     # R1-R10: the Auto refresh copies them too, so a chat reply never loses them.
     assert (store.root / "skills" / "build" / "guidance" / "01-guide.md").read_text() == "GUIDE\n"
+
+
+@pytest.mark.asyncio
+async def test_build_runs_never_copy_guidance_into_the_skills_folder(tmp_path, monkeypatch) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "continue"), PlannedOutput("B", "continue")]
+    )
+    enable_build(store, monkeypatch)
+    guide = tmp_path / "guide.md"
+    guide.write_text("GUIDE\\n")
+    store.set_build_guidance([str(guide)])
+
+    created = await start_build(manager, project_id, session_ids, max_cycles=1)
+    await wait_for_auto_terminal(manager, project_id, created.id)
+
+    # R2-Q2-4: build runs carry guidance in their context; only code-execution
+    # discussion speakers need the copies.
+    assert not (store.root / "skills" / "build" / "guidance").exists()
