@@ -825,9 +825,9 @@ def test_claude_code_execution_turn_has_bash_sandbox_and_resume(tmp_path: Path) 
     assert settings["filesystem"]["allowWrite"] == [temp, f"{project}/figures", f"{project}/pyproject.toml"]
     assert settings["filesystem"]["allowRead"] == [project, temp, (tmp_path / "base-python").as_posix()]
     assert settings["filesystem"]["denyRead"] == ["~/"]
-    assert settings["filesystem"]["denyWrite"] == [
-        f"{project}/.git", f"{project}/figures/**/.git", f"{project}/figures/**/.git/**",
-    ]
+    deny = settings["filesystem"]["denyWrite"]
+    assert deny[0] == f"{project}/.git" and f"{project}/figures/**/.git/**" in deny
+    assert not any(item.startswith(f"{project}/.delibra/") and "/**/" not in item for item in deny)
     assert settings["network"] == {"allowedDomains": ["pypi.org"], "strictAllowlist": True}
     assert settings["failIfUnavailable"] is True and settings["allowUnsandboxedCommands"] is False
     allowed = argv[argv.index("--allowedTools") + 1]
@@ -868,3 +868,17 @@ def test_claude_code_execution_denies_writes_into_nested_git_folders(tmp_path: P
     figures = (tmp_path / "project" / "figures").as_posix()
     # R1-S5: a hook planted in a nested repository inside a root would run later.
     assert f"{figures}/**/.git" in deny and f"{figures}/**/.git/**" in deny
+
+
+def test_claude_code_execution_keeps_nested_git_and_delibra_read_only_for_shell_and_tools(tmp_path: Path) -> None:
+    argv = ClaudeAdapter("claude").build_command(config(), _code_context(tmp_path)).argv
+    deny = json.loads(argv[argv.index("--settings") + 1])["sandbox"]["filesystem"]["denyWrite"]
+    project = (tmp_path / "project").as_posix()
+    bases = (f"{project}/figures", (tmp_path / "tmp").as_posix(), f"{project}/.delibra/sessions/A/workspace")
+    for base in bases:
+        for suffix in ("/**/.git", "/**/.git/**", "/**/.delibra", "/**/.delibra/**"):
+            assert f"{base}{suffix}" in deny, (base, suffix)
+    # The file tools follow permission rules, not the sandbox: deny them too.
+    disallowed = argv[argv.index("--disallowedTools") + 1].split(",")
+    for base in bases:
+        assert f"Edit(/{base}/**/.git/**)" in disallowed and f"Edit(/{base}/**/.delibra/**)" in disallowed

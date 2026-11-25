@@ -35,7 +35,7 @@ from app.agents.base import (
 from app.security import CODE_EXECUTION_HERE
 from app.agents.errors import CODEX_AUTH_MARKERS, classify_text, fold_categories
 from app.auto import parse_auto_verdict
-from app.coding_env import developer_tools_dir
+from app.coding_env import checked_grants, developer_tools_dir
 from app.docker_backend import write_cli_config
 from app.global_instruction import read_global_instruction
 from app.config import Settings
@@ -1033,7 +1033,7 @@ class RunManager:
                 [f"Default root for code execution skipped: {item}" for item in code_paths.skipped]
                 if code_paths is not None
                 else []
-            ),
+            ) + (list(coding_context.warnings) if coding_context is not None else []),
             agent=config.agent,
             model=config.model,
             effort=config.effort,
@@ -1485,7 +1485,12 @@ class RunManager:
             write_cli_config(temp_dir / "docker", docker.plugin_dirs)
         tools = await self.developer_tools()
         env_dir = store.project_path / policy.env.dir
-        uv_dir = Path(policy.env.uv_dir) if policy.env.uv_dir is not None else None
+        base_reads, uv_dir, grant_warnings = checked_grants(
+            policy.env, store.project_path,
+            (self.settings.home, *(
+                Path(item.path) for item in self.registry.list_projects() if item.id != store.project.id
+            )),
+        )
         return CodingContext(
             project_root=store.project_path,
             temp_dir=temp_dir,
@@ -1501,13 +1506,14 @@ class RunManager:
             # base interpreter and uv are read-only (Task 2b).
             read_roots=(
                 *((tools,) if tools is not None else ()),
-                *(Path(path) for path in policy.env.base_reads),
+                *base_reads,
                 *((uv_dir,) if uv_dir is not None else ()),
             ),
             docker=docker,
             downloads=downloads,
             convert=convert,
             uv_dir=uv_dir,
+            warnings=grant_warnings,
             base_path=inherited_environment().get("PATH", ""),
             scope="project" if scope_paths is None else "workspace",
             write_dirs=() if scope_paths is None else scope_paths.dirs,

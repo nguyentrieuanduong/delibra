@@ -21,6 +21,7 @@ from app.agents.errors import (
 from app.models import ContextReading, RateLimitReading, SessionConfig, TurnUsage
 from app.download_rules import CONVERT_DIR, CONVERT_SPOOL, DOWNLOAD_SPOOL, DOWNLOADS_DIR
 from app.questions import QUESTIONS_DIR, outbox_rule_expressible
+from app.agents.codex import NESTED_PRIVATE
 from app.storage import epoch_instant
 
 # Never visible to a sandboxed shell command (build and code-execution turns).
@@ -356,6 +357,7 @@ class ClaudeAdapter:
         temp = coding.temp_dir.as_posix()
         dirs = [path.as_posix() for path in coding.write_dirs]
         files = [path.as_posix() for path in coding.write_files]
+        private_bases = [*dirs, temp, context.workspace.as_posix()]
         network: dict[str, object] = {
             "allowedDomains": list(coding.network_allowlist),
             "strictAllowlist": True,
@@ -374,10 +376,10 @@ class ClaudeAdapter:
                 "allowRead": allow_read,
                 # The cwd (the workspace) is writable by default; these add the roots.
                 "allowWrite": [temp, *dirs, *files],
-                # Nested repositories inside a root: a planted hook would run later
-                # (R1-S5; glob support proven by the code-execution spike).
+                # No nested repository or Delibra folder anywhere the turn writes
+                # (R1-S5, R2-S2-1, R2-S2-4; glob support proven by the spike).
                 "denyWrite": [f"{project}/.git", *(
-                    pattern for path in dirs for pattern in (f"{path}/**/.git", f"{path}/**/.git/**")
+                    f"{path}{suffix}" for path in private_bases for suffix in NESTED_PRIVATE
                 )],
             },
             "credentials": {"envVars": [{"name": name, "mode": "deny"} for name in CREDENTIAL_VARS]},
@@ -396,6 +398,10 @@ class ClaudeAdapter:
             "--permission-mode", "dontAsk",
             "--tools", "Read,Write,Edit,Glob,Grep,Bash,WebSearch,WebFetch",
             "--allowedTools", rules,
+            # The file tools follow permission rules, not the sandbox (R2-S2-4).
+            "--disallowedTools", ",".join(
+                f"Edit(/{base}/**/{name}/**)" for base in private_bases for name in (".git", ".delibra")
+            ),
             "--settings", json.dumps(settings, separators=(",", ":")),
             "--safe-mode", "--setting-sources", "", "--strict-mcp-config",
             "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands", "--no-chrome",

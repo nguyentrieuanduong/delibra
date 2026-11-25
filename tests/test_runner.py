@@ -2154,6 +2154,10 @@ async def test_build_turn_uses_the_recorded_environment_and_its_base_reads(tmp_p
     ready_build_project(store)
     base = tmp_path / "pythons" / "cpython-3.12"
     uv_dir = tmp_path / "uv-bin"
+    # Real folders: stored grants are checked again at each turn (R2-S2-1).
+    (base / "bin").mkdir(parents=True)
+    (base / "bin" / "python3.12").write_text("")
+    uv_dir.mkdir()
     store.set_coding_env(CodingEnvState(
         status="ready", tool="uv", dir=".venv", base_reads=[str(base)], uv_dir=str(uv_dir),
     ))
@@ -3208,3 +3212,19 @@ async def test_a_cli_by_bare_name_is_found_on_the_servers_path_or_refused(tmp_pa
     manager.adapter_factory = lambda config: BareNameAdapter("delibra-missing-cli")
     with pytest.raises(StorageError, match="delibra-missing-cli was not found on this machine's PATH"):
         await manager.start(project_id, session_id, "Hi")
+
+
+@pytest.mark.asyncio
+async def test_stored_base_reads_are_checked_again_at_every_turn(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    home = Path.home()
+    store.set_coding_env(CodingEnvState(status="ready", tool="venv", dir=".venv",
+                                        base_reads=[str(home), str(manager.settings.home)], uv_dir=str(home)))
+
+    record = await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    coding = contexts[0].coding
+    # R2-S2-1(b): a planted or stale manifest never widens the sandbox's reads.
+    assert home not in coding.read_roots and manager.settings.home not in coding.read_roots
+    assert coding.uv_dir is None
+    assert any("not granted" in warning for warning in record.warnings), record.warnings

@@ -245,6 +245,9 @@ async def register_project(
     candidate = _project_path(path)
     async with request.app.state.locks.registry_lock:
         project = request.app.state.registry.register(name, candidate)
+        if not is_loopback_client(request):
+            # An adopted manifest may have been written by an agent (R2-S2-1).
+            ProjectStore(project).reset_code_execution()
     return RedirectResponse(project_url(project.name, "/chat"), status_code=303)
 
 
@@ -277,6 +280,9 @@ async def rebind_project(
             candidate_store,
             auto_migration.readable_records,
         )
+        if not is_loopback_client(request):
+            # The manifest at the new path may have been written by an agent (R2-S2-1).
+            candidate_store.reset_code_execution()
         rebound = registry.rebind(resolved_project_id, candidate_path)
     return RedirectResponse(
         project_url(rebound.name, "/chat"),

@@ -113,6 +113,31 @@ def _grantable_read(path: Path, project_root: Path, forbidden: Sequence[Path] = 
     )
 
 
+def checked_grants(
+    state: CodingEnvState, project_root: Path, forbidden: Sequence[Path]
+) -> tuple[tuple[Path, ...], Path | None, tuple[str, ...]]:
+    """The stored base reads and uv folder that still pass the grant rules, at
+    every turn (R2-S2-1): a planted or stale manifest never widens the sandbox.
+    Returns (base reads, uv folder, warnings for what was dropped)."""
+
+    reads: list[Path] = []
+    dropped: list[str] = []
+    for item in state.base_reads:
+        path = Path(item)
+        if _grantable_read(path, project_root, forbidden) and _holds_interpreter(path):
+            reads.append(path)
+        else:
+            dropped.append(item)
+    uv_dir = None
+    if state.uv_dir is not None:
+        if _grantable_read(Path(state.uv_dir), project_root, forbidden):
+            uv_dir = Path(state.uv_dir)
+        else:
+            dropped.append(state.uv_dir)
+    warnings = tuple(f"Environment read not granted: {item} (prepare the environment again)" for item in dropped)
+    return tuple(reads), uv_dir, warnings
+
+
 def _holds_interpreter(path: Path) -> bool:
     try:
         return any(name.startswith("python") for name in os.listdir(path / "bin"))

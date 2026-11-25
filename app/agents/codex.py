@@ -185,9 +185,13 @@ def codex_build_overrides(coding: CodingContext) -> list[str]:
     return overrides
 
 
-def codex_code_overrides(coding: CodingContext) -> list[str]:
+NESTED_PRIVATE = ("/**/.git", "/**/.git/**", "/**/.delibra", "/**/.delibra/**")
+
+
+def codex_code_overrides(coding: CodingContext, workspace: Path) -> list[str]:
     """Code-execution turns: cwd is the workspace; writes are the workspace, the temp
-    dir and the roots; the project is readable, so .delibra and .git stay read-only."""
+    dir and the roots; the project is readable, so .delibra and .git stay read-only.
+    `/tmp` is read-only (TMPDIR is the turn's temp dir)."""
 
     network, proxied = _codex_network(coding)
     reads = "".join(
@@ -198,15 +202,18 @@ def codex_code_overrides(coding: CodingContext) -> list[str]:
         f"{_toml_string(path.as_posix())}=\"write\", "
         for path in (coding.temp_dir, *coding.write_dirs, *coding.write_files)
     )
-    # Nested repositories inside a root (R1-S5): Codex accepts glob paths only as
-    # `deny`; both forms are needed for every depth (proven under `codex sandbox`).
+    # No nested repository or Delibra folder anywhere the turn writes (R1-S5,
+    # R2-S2-1, R2-S2-4): staged in the temp dir or workspace and moved into a root,
+    # a hook or a project manifest would act later. Codex accepts glob paths only
+    # as `deny`; both forms are needed for every depth (proven under `codex sandbox`).
     nested_git = "".join(
         f"{_toml_string(path.as_posix() + suffix)}=\"deny\", "
-        for path in coding.write_dirs for suffix in ("/**/.git", "/**/.git/**")
+        for path in (*coding.write_dirs, coding.temp_dir, workspace) for suffix in NESTED_PRIVATE
     )
     profile = (
         f"permissions={{{BUILD_PROFILE}={{extends=\":workspace\", "
-        "filesystem={\":root\"=\"deny\", \":minimal\"=\"read\", " + reads + writes + nested_git
+        "filesystem={\":root\"=\"deny\", \":minimal\"=\"read\", \":slash_tmp\"=\"read\", "
+        + reads + writes + nested_git
         + "\":workspace_roots\"={\".\"=\"write\"}}, " + f"{network}}}}}"
     )
     overrides = [f'default_permissions="{BUILD_PROFILE}"', profile, _codex_environment(coding)]
@@ -380,7 +387,7 @@ class CodexAdapter:
             "--config",
             _developer_instructions_config(system_instructions(config, context)),
         ]
-        for override in codex_code_overrides(coding):
+        for override in codex_code_overrides(coding, context.workspace):
             argv.extend(["--config", override])
         argv.extend(_disabled_shell_features())
         if context.resume_strategy == "native" and context.resume_id:
