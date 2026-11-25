@@ -3099,3 +3099,33 @@ def test_the_app_starts_clis_by_absolute_path(tmp_path, monkeypatch) -> None:
     with TestClient(app, base_url="http://localhost"):
         commands = app.state.auto_manager.provider_commands
     assert commands == {"claude": str(bin_dir / "claude"), "codex": str(bin_dir / "codex")}
+
+
+class LeavesAChildAdapter(FakeAdapter):
+    """A CLI that starts a background command (as a shell turn could) and exits."""
+
+    def __init__(self, marker: Path) -> None:
+        super().__init__("success")
+        self.marker = marker
+
+    def build_command(self, config: SessionConfig, context: RunContext) -> Command:
+        script = (f"(sleep 1; touch {shlex.quote(str(self.marker))}) >/dev/null 2>&1 </dev/null & "
+                  f"exec {shlex.quote(sys.executable)} {shlex.quote(str(FAKE_CLI))} --mode success")
+        return Command(["/bin/sh", "-c", script], context.user_prompt)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [True, False])
+async def test_a_shell_turn_leaves_no_background_process_behind(tmp_path, monkeypatch, code) -> None:
+    manager, project_id, session_id, store, _contexts = code_project(tmp_path, monkeypatch)
+    if not code:
+        store.set_coding_enabled(False)
+    marker = tmp_path / "background-wrote"
+    manager.adapter_factory = lambda config: LeavesAChildAdapter(marker)
+
+    await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+    await asyncio.sleep(2)
+
+    # R1-S4: the CLI's process group is killed when a shell turn ends; a turn
+    # without a shell keeps today's behaviour.
+    assert marker.exists() is (not code)

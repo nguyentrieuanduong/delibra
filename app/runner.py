@@ -162,6 +162,9 @@ class ActiveRun:
     start_roots: tuple[str, ...] | None = None
     # A chat reply's Delibra downloads turn; None when downloads are off.
     download_turn: DownloadTurn | None = None
+    # A turn with a shell (code execution or build): its process group is
+    # killed when the turn ends, so nothing it started outlives it (R1-S4).
+    shell: bool = False
     task: asyncio.Task[None] | None = None
     captured: bytearray = field(default_factory=bytearray)
     stderr_tail: bytearray = field(default_factory=bytearray)
@@ -1087,6 +1090,7 @@ class RunManager:
             resumed=resume_id is not None,
             warnings=list(record.warnings),
             start_roots=start_roots,
+            shell=context.coding is not None,
         )
         self._active[key] = active
         try:
@@ -1642,7 +1646,23 @@ class RunManager:
             active.errors.append(f"agent runner failed: {exc}")
             await self._terminate(active)
             returncode = process.returncode
+        if active.shell:
+            self._kill_leftovers(process.pid)
         await self._finalize(active, returncode)
+
+    @staticmethod
+    def _kill_leftovers(pgid: int) -> None:
+        """Kill whatever the turn's shell left in the CLI's process group.
+
+        The group outlives its reaped leader only while members remain, so the
+        id cannot belong to another group then; with none left this is a no-op.
+        A command that started its own session (setsid) escapes it (README).
+        """
+
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 
     async def _wait_for_process_or_deadline(
         self,

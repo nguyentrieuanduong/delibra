@@ -825,7 +825,9 @@ def test_claude_code_execution_turn_has_bash_sandbox_and_resume(tmp_path: Path) 
     assert settings["filesystem"]["allowWrite"] == [temp, f"{project}/figures", f"{project}/pyproject.toml"]
     assert settings["filesystem"]["allowRead"] == [project, temp, (tmp_path / "base-python").as_posix()]
     assert settings["filesystem"]["denyRead"] == ["~/"]
-    assert settings["filesystem"]["denyWrite"] == [f"{project}/.git"]
+    assert settings["filesystem"]["denyWrite"] == [
+        f"{project}/.git", f"{project}/figures/**/.git", f"{project}/figures/**/.git/**",
+    ]
     assert settings["network"] == {"allowedDomains": ["pypi.org"], "strictAllowlist": True}
     assert settings["failIfUnavailable"] is True and settings["allowUnsandboxedCommands"] is False
     allowed = argv[argv.index("--allowedTools") + 1]
@@ -858,3 +860,11 @@ def test_claude_chat_argv_without_code_execution_is_unchanged(tmp_path: Path) ->
     context = replace(_code_context(tmp_path), coding=None)
     argv = ClaudeAdapter("claude").build_command(config(), context).argv
     assert "Bash" not in argv[argv.index("--tools") + 1] and "--settings" not in argv
+
+
+def test_claude_code_execution_denies_writes_into_nested_git_folders(tmp_path: Path) -> None:
+    argv = ClaudeAdapter("claude").build_command(config(), _code_context(tmp_path)).argv
+    deny = json.loads(argv[argv.index("--settings") + 1])["sandbox"]["filesystem"]["denyWrite"]
+    figures = (tmp_path / "project" / "figures").as_posix()
+    # R1-S5: a hook planted in a nested repository inside a root would run later.
+    assert f"{figures}/**/.git" in deny and f"{figures}/**/.git/**" in deny

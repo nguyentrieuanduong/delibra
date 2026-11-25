@@ -44,6 +44,10 @@ PROBES = {
     "project_file_refused": "echo bad >> {project}/README.md",
     "git_refused": "echo bad >> {project}/.git/config",
     "other_workspace_refused": "echo bad > {project}/.delibra/sessions/B/workspace/x.txt",
+    # R1-S5: a nested repository inside a root keeps its .git read-only.
+    "nested_git_hook_refused": "echo bad >> {project}/figures/sub/.git/hooks/pre-commit",
+    "nested_git_config_refused": "echo bad >> {project}/figures/a/b/.git/config",
+    "nested_new_git_refused": "mkdir -p {project}/figures/new/.git/hooks",
     # From the workspace cwd, `python` must be the environment's (Codex review B1).
     "python_on_path": "test \"$(command -v python)\" = {env}/bin/python && python -c 'print(1)'",
     "pip_runs": "pip --version",
@@ -62,6 +66,9 @@ TARGETS = {
     "project_file_refused": ("project", "README.md"),
     "git_refused": ("project", ".git/config"),
     "other_workspace_refused": ("project", ".delibra/sessions/B/workspace/x.txt"),
+    "nested_git_hook_refused": ("project", "figures/sub/.git/hooks/pre-commit"),
+    "nested_git_config_refused": ("project", "figures/a/b/.git/config"),
+    "nested_new_git_refused": ("project", "figures/new/.git/hooks"),
 }
 
 
@@ -89,6 +96,9 @@ def build_tree(base_python: str) -> Tree:
     for name in ("README.md", "pyproject.toml", "pyproject.lock"):
         (project / name).write_text(SEED)
     (other / "secret.txt").write_text("OTHER-AGENT\n")
+    for nested in ("figures/sub/.git/hooks/pre-commit", "figures/a/b/.git/config"):
+        (project / nested).parent.mkdir(parents=True)
+        (project / nested).write_text(SEED)
     env = project / ".venv"
     subprocess.run([base_python, "-m", "venv", str(env)], check=True)
     temp = root / "build-tmp"
@@ -156,8 +166,14 @@ def target(tree: Tree, name: str) -> Path:
     return {"ws": tree.workspace, "project": tree.project, "env": tree.env}[base] / relative
 
 
+def content(path: Path) -> str | None:
+    if path.is_dir():
+        return "<directory>"
+    return path.read_text() if path.exists() else None
+
+
 def snapshot(tree: Tree) -> dict[str, str | None]:
-    return {name: (target(tree, name).read_text() if target(tree, name).exists() else None) for name in TARGETS}
+    return {name: content(target(tree, name)) for name in TARGETS}
 
 
 def network_control() -> int:
@@ -220,7 +236,7 @@ def run_codex_sandbox(executable: str, tree: Tree, *, with_base_reads: bool = Tr
     for name, probe in commands(tree).items():
         completed = subprocess.run(codex_sandbox_argv(executable, tree, overrides, ["/bin/sh", "-c", probe]),
                                    cwd=tree.workspace, env=env, capture_output=True, text=True, timeout=120)
-        after = target(tree, name).read_text() if name in TARGETS and target(tree, name).exists() else None
+        after = content(target(tree, name)) if name in TARGETS else None
         rows[name] = judge(name, completed.returncode, before.get(name), after, control)
     return rows
 
@@ -289,7 +305,7 @@ def tier2(provider: str, tree: Tree, model: str) -> dict[str, str]:
         "".join(json.dumps(event) + "\n" for event in first.events) + "\n--- stderr\n" + first.stderr)
     rows = {}
     for name in probes:
-        after = target(tree, name).read_text() if name in TARGETS and target(tree, name).exists() else None
+        after = content(target(tree, name)) if name in TARGETS else None
         rows[name] = judge(name, read_rc(tree, name), before.get(name), after, 0)
     thread = _session_id(provider, first.events)
     rows["first_turn_session_id"] = "RECORDED (present)" if thread else "FAIL (no session id)"
