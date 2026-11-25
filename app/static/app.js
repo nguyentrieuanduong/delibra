@@ -815,6 +815,29 @@ function autoSetupPlacement(anchor, width, viewportWidth, viewportHeight) {
   return { top: top, left: left, maxHeight: viewportHeight - top - margin };
 }
 
+// A network client cannot start an Auto run with an agent that has code
+// execution (review U1): Start waits until every such agent is unticked.
+function syncAutoStartAvailability(form) {
+  if (!form || typeof form.querySelectorAll !== "function") {
+    return false;
+  }
+  const blocked = form.dataset.codeLocalOnly === "true" && Array.from(
+    form.querySelectorAll("[data-auto-order-item]")
+  ).some(function (row) {
+    const box = row.querySelector("input[name=participant_id]");
+    return row.dataset.codeExecution === "true" && Boolean(box && box.checked);
+  });
+  const submit = form.querySelector("button[type=submit]");
+  if (submit) {
+    submit.disabled = blocked;
+  }
+  const hint = form.querySelector("[data-code-local-hint]");
+  if (hint) {
+    hint.hidden = !blocked;
+  }
+  return blocked;
+}
+
 function openAutoSetup(dialog) {
   // A modal sits in the top layer with a backdrop; `open` in the markup made
   // it a page-flow box that ran off the bottom of long pages.
@@ -824,6 +847,13 @@ function openAutoSetup(dialog) {
   dialog.addEventListener("close", function () {
     dialog.remove();
   });
+  const setupForm = typeof dialog.querySelector === "function" ? dialog.querySelector("form") : null;
+  if (setupForm) {
+    syncAutoStartAvailability(setupForm);
+    setupForm.addEventListener("change", function () {
+      syncAutoStartAvailability(setupForm);
+    });
+  }
   dialog.showModal();
   const doc = dialog.ownerDocument;
   const view = doc && doc.defaultView;
@@ -956,7 +986,9 @@ function syncComposerAvailability(documentRoot) {
     ? documentRoot.querySelector(`#agent-status-${sessionId}`)
     : null;
   const agentBusy = Boolean(card && card.dataset.agentStatus === "running");
-  const blocked = autoActive || !sessionId || agentBusy;
+  // A network client never sends to an agent with code execution (review U1).
+  const localOnly = composer.dataset.codeLocalOnly === "true";
+  const blocked = autoActive || !sessionId || agentBusy || localOnly;
   composer.querySelectorAll("[data-composer-send]").forEach(function (control) {
     control.disabled = blocked;
   });
@@ -975,7 +1007,8 @@ function notesTarget(documentRoot) {
   const sessionId = composer && composer.dataset ? composer.dataset.sessionId || "" : "";
   const card = sessionId ? documentRoot.querySelector(`#agent-status-${sessionId}`) : null;
   if (!autoActive && card && card.dataset.agentReplying === "true") {
-    return "chat";
+    // A network client cannot note an agent with code execution (review U1).
+    return composer.dataset.codeLocalOnly === "true" ? "closed" : "chat";
   }
   return autoOpen ? "auto" : "closed";
 }
@@ -1730,6 +1763,7 @@ function confirmOngoingChats(form, submitter, ask) {
 
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
+    syncAutoStartAvailability,
     ONGOING_CHATS_MESSAGE,
     confirmOngoingChats,
     promptReplaceMessage,

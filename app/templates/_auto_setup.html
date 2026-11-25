@@ -9,6 +9,7 @@
     hx-post="{{ project_url(project.name, '/auto-runs') }}"
     hx-target="#auto-status-host"
     hx-swap="innerHTML"
+    {% if not code_execution_allowed_here(request) and sessions|selectattr('code_execution')|list %}data-code-local-only="true"{% endif %}
   >
     <div class="auto-setup-heading">
       <h2>Start Auto discussion</h2>
@@ -28,9 +29,10 @@
       <legend>Agents · speaking order</legend>
       {% if sessions %}
         <p class="hint">Checked agents speak from top to bottom.</p>
+        <p class="hint warning" data-code-local-hint hidden>Only this machine can run agents with code execution. Untick them to start from here.</p>
         <ol class="auto-order" data-auto-order>
           {% for session in sessions %}
-            <li class="auto-order-item" data-auto-order-item>
+            <li class="auto-order-item" data-auto-order-item data-code-execution="{{ 'true' if session.code_execution else 'false' }}">
               <label class="auto-choice">
                 <input type="checkbox" name="participant_id" value="{{ session.id }}" checked>
                 {{ session.name }} · {{ session.agent }} · {{ session.model|model_label }}{% if session.code_execution %} · <span class="hint">code execution</span>{% endif %}

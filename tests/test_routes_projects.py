@@ -2750,7 +2750,7 @@ SETTINGS_TABS = {
     "general": ("Default message turn time limit", "Writable project directories",
                 "Use the global instruction in this project", "Skills for chat and discussion"),
     "prompts": ('id="prompts-heading"', 'id="prompt-pass"'),
-    "coding": ('id="coding-heading"', "Docker for build runs"),
+    "coding": ('id="coding-heading"', "Docker for code execution"),
     "agents": ("Create session",),
     "reset": ('id="reset-heading"',),
 }

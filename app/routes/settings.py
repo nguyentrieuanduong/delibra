@@ -14,7 +14,9 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from app.code_execution import (
     CONFIG_KEY as CODE_ROOTS_KEY,
     global_code_roots_view,
+    lan_code_execution_allowed,
     reset_global_code_roots,
+    set_lan_code_execution,
     set_global_code_roots,
 )
 from app.agent_defaults import EFFORT_LEVELS, AgentDefault, read_agent_defaults, save_agent_defaults, typed_model
@@ -265,6 +267,7 @@ def _settings_page(
     ongoing_chats: bool = True,
     instruction_refused: bool = False,
     code_roots_typed: str | None = None,
+    lan_code_typed: bool | None = None,
 ):
     if rows is None:
         # The Instruction tab carries the presets form: every rendering of it, a refused
@@ -311,6 +314,11 @@ def _settings_page(
                                   request.app.state.converter_models_lock.locked()) if tab == "converter" else {}),
             **(prompts_view or {}),
             **(_code_roots_context(request.app.state.settings.home, code_roots_typed) if tab == "agents" else {}),
+            "lan_code_execution": (
+                lan_code_typed
+                if lan_code_typed is not None
+                else lan_code_execution_allowed(request.app.state.settings.home)
+            ),
             "tab": tab,
             "tab_label": dict(GLOBAL_TABS_LABELS)[tab],
             "settings_tabs": GLOBAL_TABS,
@@ -684,6 +692,25 @@ def _code_roots_context(home: Path, typed: str | None) -> dict[str, object]:
         custom = True
         LOGGER.warning("default roots for code execution are invalid: %s", exc)
     return {"code_roots_text": typed if typed is not None else text, "code_roots_custom": custom}
+
+
+@router.post("/settings/lan-code-execution")
+async def save_lan_code_execution(request: Request, lan_code_execution: bool = Form(False)):
+    """R1-LAN-OPTIN: allowed LAN clients may run agents with code execution.
+    Changed from this machine only, like every global setting."""
+
+    _require_local(request)
+    async with request.app.state.global_settings_lock:
+        settings = request.app.state.settings
+        try:
+            await asyncio.to_thread(set_lan_code_execution, settings.home, lan_code_execution)
+        except (ValueError, OSError) as exc:
+            return _settings_page(
+                request, "access", None, settings.allowed_clients, settings.allowed_hosts,
+                error=f"Nothing was saved: {_sentence(str(exc))}", status_code=422,
+                lan_code_typed=lan_code_execution,
+            )
+    return RedirectResponse("/settings/access", status_code=303)
 
 
 @router.post("/settings/code-roots")

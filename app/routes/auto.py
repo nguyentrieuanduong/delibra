@@ -28,10 +28,10 @@ from app.models import (
 )
 from app.project_routing import request_project
 from app.questions import QuestionStore
-from app.routes.guards import require_local_for_agents, require_local_for_run
+from app.code_execution import agents_have_code_execution
+from app.routes.guards import code_execution_allowed_here, require_local_for_agents, require_local_for_run
 from app.security import (
     CODING_ONLY_HERE,
-    is_loopback_client,
     require_loopback_client,
     validate_field,
 )
@@ -448,6 +448,11 @@ def auto_status_context(
             _participant_cards(store, record) if refresh_agent_cards else []
         ),
         "auto_notes_open": notes["notes_open"],
+        # A network client sees this run's turn-starting controls disabled (review U1).
+        "code_local_only": (
+            not code_execution_allowed_here(request)
+            and agents_have_code_execution(store, (item.session_id for item in record.participants))
+        ),
         "auto_notes": notes,
         "undelivered_notes": (
             undelivered_notes(store, record)
@@ -628,7 +633,7 @@ async def start_auto(
         context_policy=context_policy,
         kind=kind,
         pause_on_blocking_questions=pause_on_blocking_questions,
-        local=is_loopback_client(request),
+        local=code_execution_allowed_here(request),
     )
     return _status_response(
         request,
@@ -827,7 +832,7 @@ async def resume_auto(
         max_cycles=max_cycles,
         turn_timeout_seconds=turn_timeout_seconds,
         pause_on_blocking_questions=pause_on_blocking_questions,
-        local=is_loopback_client(request),
+        local=code_execution_allowed_here(request),
     )
     return _status_response(
         request,

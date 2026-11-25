@@ -1,3 +1,4 @@
+{% set code_local_only = selected_session and selected_session.code_execution and not code_execution_allowed_here(request) %}
 <form
   id="chat-composer"
   method="post"
@@ -6,6 +7,7 @@
   hx-target=".chat-timeline"
   hx-swap="beforeend"
   data-session-id="{{ selected_session.id if selected_session else '' }}"
+  {% if code_local_only %}data-code-local-only="true"{% endif %}
   {% if composer_oob %}hx-swap-oob="outerHTML:#chat-composer"{% endif %}
 >
   {% if selected_session %}
@@ -21,13 +23,14 @@
         </span>
       {% endif %}
     </div>
-    <textarea name="prompt" id="chat-composer-prompt" maxlength="100000" required data-composer-send{% if selected_session %} aria-describedby="composer-agent"{% endif %}{% if not selected_session or auto_active or selected_session.status == 'running' %} disabled{% endif %}></textarea>
+    <textarea name="prompt" id="chat-composer-prompt" maxlength="100000" required data-composer-send{% if selected_session %} aria-describedby="composer-agent"{% endif %}{% if not selected_session or auto_active or selected_session.status == 'running' or code_local_only %} disabled{% endif %}></textarea>
+    {% if code_local_only %}<p class="hint">Only this machine can run agents with code execution.</p>{% endif %}
   </div>
   <div class="composer-actions">
     <button
       type="submit"
       data-composer-send
-      {% if not selected_session or auto_active or selected_session.status == 'running' %}disabled{% endif %}
+      {% if not selected_session or auto_active or selected_session.status == 'running' or code_local_only %}disabled{% endif %}
     >Send</button>
     <button
       type="button"

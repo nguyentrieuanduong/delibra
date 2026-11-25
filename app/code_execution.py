@@ -106,6 +106,25 @@ def folder_conflict(policy: CodingPolicy) -> str | None:
     return None
 
 
+LAN_CONFIG_KEY = "lan_code_execution"
+
+
+def lan_code_execution_allowed(home: Path) -> bool:
+    """Whether allowed LAN clients may run agents with code execution (R1-LAN-OPTIN).
+    Off unless config.json holds exactly `true`; an unreadable file means off."""
+
+    try:
+        return read_config_file(home).get(LAN_CONFIG_KEY) is True
+    except ValueError:
+        return False
+
+
+def set_lan_code_execution(home: Path, enabled: bool) -> None:
+    data = read_config_file(home)
+    data[LAN_CONFIG_KEY] = enabled
+    write_config_file(home, data)
+
+
 def global_code_roots(home: Path) -> list[str]:
     values = read_config_file(home).get(CONFIG_KEY)
     return normalize_code_roots(list(BUILT_IN_DEFAULT_ROOTS) if values is None else values)
