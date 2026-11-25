@@ -528,7 +528,6 @@ def test_old_records_default_to_envs() -> None:
             CodingEnvState.from_dict({"status": "ready", **bad})
 
 
-
 # --- A chosen environment folder (UI review 2026-11-24, A13) ---------------
 
 
@@ -588,7 +587,6 @@ async def test_a_chosen_folder_through_a_symlink_is_refused(tmp_path: Path, proj
 
     assert state.status == "error"
     assert "symlink" in (state.error or "")
-
 
 
 @pytest.mark.asyncio

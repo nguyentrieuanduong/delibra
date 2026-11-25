@@ -69,7 +69,7 @@ def seed_question(store: ProjectStore) -> str:
     return questions.load().questions[0].id
 
 
-@pytest.mark.parametrize("action", ["answer", "clear", "restore", "duplicate"])
+@pytest.mark.parametrize("action", ["answer", "clear", "restore", "duplicate", "dismiss"])
 def test_answering_questions_of_an_unfinished_code_run_is_this_machine_only(tmp_path, action) -> None:
     for code in (True, False):
         app, store, prefix = lan_app(tmp_path / str(code), code=code)
@@ -148,7 +148,6 @@ def test_a_network_client_keeps_research_controls_without_code_execution(tmp_pat
     assert "data-code-local-only" not in chat and CODE_EXECUTION_HERE not in status
     card = prompts[prompts.index(f'action="{prefix}/prompts/auto_discussion"'):]
     assert "readonly>" not in card[:card.index("</textarea>") + 1]
-
 
 
 def test_a_network_client_cannot_add_cycles_or_keep_going_on_a_code_run(tmp_path) -> None:
@@ -296,3 +295,50 @@ def test_rebinding_from_the_network_resets_the_adopted_code_execution(tmp_path, 
     assert response.status_code == 303
     rebound = ProjectStore(RegistryStore(home).get(store.project.id))
     assert disarmed(rebound) is (client == LAN)
+
+
+@pytest.mark.parametrize("client", [LAN, ("127.0.0.1", 5000)])
+def test_a_stray_unreadable_run_never_blocks_answers(tmp_path, client) -> None:
+    app, store, prefix = lan_app(tmp_path, code=False)
+    question_id = seed_question(store)
+    stray = store.root / "auto-runs" / "99"
+    stray.mkdir(parents=True)
+    (stray / "config.json").write_text("{not json")
+    with TestClient(app, base_url="http://localhost", client=client) as peer:
+        answered = peer.post(f"{prefix}/questions/{question_id}/answer", data={"answer": "SQLite"})
+
+    assert answered.status_code == 200, answered.text[:300]  # R2-Q2-2
+
+
+def test_keep_going_on_a_build_run_and_the_turn_time_limit_follow_the_rules(tmp_path) -> None:
+    from app.security import CODING_ONLY_HERE
+
+    app, store, prefix = lan_app(tmp_path / "build", code=False)
+    record = seed_durable_auto(store, auto_id="8" * 32, status="stopped", publish=False)
+    record.kind = "build"
+    store.save_auto_run(record)
+    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+        keep = lan.post(f"/projects/{store.project.id}/auto-runs/{record.number}/stop-after-turn/cancel")
+        plain_timeout = lan.post(f"{prefix}/turn-timeout", data={"turn_timeout_seconds": "600"},
+                                 follow_redirects=False)
+    assert keep.status_code == 403 and keep.json()["detail"] == CODING_ONLY_HERE  # R2 pre-existing
+    assert plain_timeout.status_code != 403
+
+    app, store, prefix = lan_app(tmp_path / "code", code=True)
+    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+        timeout = lan.post(f"{prefix}/turn-timeout", data={"turn_timeout_seconds": "600"})
+    assert refused(timeout)
+
+
+def test_the_opt_in_is_read_once_per_request(tmp_path, monkeypatch) -> None:
+    import app.routes.guards as guards
+
+    app, store, prefix = lan_app(tmp_path, code=True)
+    seed_durable_auto(store, auto_id="3" * 32, status="stopped", publish=False)
+    reads: list[Path] = []
+    real = guards.lan_code_execution_allowed
+    monkeypatch.setattr(guards, "lan_code_execution_allowed", lambda home: reads.append(home) or real(home))
+    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+        page = lan.get(f"{prefix}/chat?agent={ALPHA}")
+
+    assert page.status_code == 200 and len(reads) == 1  # R2 nit: one config read per request

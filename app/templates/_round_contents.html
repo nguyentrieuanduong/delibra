@@ -67,7 +67,7 @@
         hx-post="{{ project_url(project.name, '/sessions/' ~ session.id ~ '/rounds/' ~ round.n ~ '/retry' ~ ('?view=chat' if chat_view else '')) }}"
         hx-target="{{ '.chat-timeline' if chat_view else '.rounds' }}"
         hx-swap="beforeend">
-    {% set retry_local_only = session.code_execution and not code_execution_allowed_here(request) %}
+    {% set retry_local_only = code_local_only(request, session.code_execution) %}
     <button type="submit" data-disable-during-auto{% if auto_active %} disabled data-auto-disabled="true"{% elif retry_local_only %} disabled title="Only this machine can run agents with code execution."{% endif %}>Retry</button>
   </form>
 {% endif %}
@@ -92,11 +92,11 @@
         <label>Target session
           <select name="target_session_id" required>
             {% for target in sessions %}
-              {% if not chat_view or target.id != session_id %}<option value="{{ target.id }}"{% if target.code_execution and not code_execution_allowed_here(request) %} disabled{% endif %}>{{ target.name }}{% if target.code_execution and not code_execution_allowed_here(request) %} (this machine only){% endif %}</option>{% endif %}
+              {% if not chat_view or target.id != session_id %}<option value="{{ target.id }}"{% if code_local_only(request, target.code_execution) %} disabled{% endif %}>{{ target.name }}{% if code_local_only(request, target.code_execution) %} (this machine only){% endif %}</option>{% endif %}
             {% endfor %}
           </select>
         </label>
-        {% if not code_execution_allowed_here(request) and sessions|selectattr('code_execution')|list %}
+        {% if code_local_only(request, sessions|selectattr('code_execution')|list) %}
           <p class="hint">Agents with code execution are marked "this machine only": only this machine can run agents with code execution.</p>
         {% endif %}
         <label>Pass prompt

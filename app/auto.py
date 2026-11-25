@@ -3522,18 +3522,20 @@ class AutoManager:
             try:
                 # The build folder also holds the guidance copies chat replies
                 # read; refreshing without them would delete them (R1-R10).
+                # Only for a code-execution discussion speaker: build runs carry
+                # guidance in their context (R2-Q2-4). Read off the event loop.
                 extra = (
-                    guidance_entries(read_guidance_files(store.coding_policy().guidance_files))
-                    if mode == "build"
+                    guidance_entries(await asyncio.to_thread(
+                        read_guidance_files, store.coding_policy().guidance_files
+                    ))
+                    if mode == "build" and current.kind == "discussion"
                     else []
                 )
                 await asyncio.to_thread(
                     refresh_skill_folder, store.root, mode, skill_paths_for(store, mode),
                     rewrite=True, max_index_bytes=SKILLS_INDEX_MAX_BYTES, extra=extra,
                 )
-            except CodingPolicyError as exc:
-                return f"Skills were not refreshed: {exc}"
-            except StorageError as exc:
+            except (CodingPolicyError, StorageError) as exc:
                 return f"Skills were not refreshed: {exc}"
         return None
 

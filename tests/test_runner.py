@@ -3026,7 +3026,6 @@ async def test_unverified_cli_refuses_the_reply(tmp_path, monkeypatch) -> None:
     assert contexts == [] and store.load_session(session_id).rounds == []
 
 
-
 @pytest.mark.asyncio
 async def test_auto_request_flag_must_match_the_participant(tmp_path, monkeypatch) -> None:
     manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
@@ -3041,7 +3040,6 @@ async def test_auto_request_flag_must_match_the_participant(tmp_path, monkeypatc
 
     coding = contexts[0].coding
     assert coding is not None and coding.scope == "workspace"
-
 
 
 def assert_no_agent_writable_path(path: str, root: Path, workspace: Path, coding) -> None:
@@ -3136,7 +3134,6 @@ async def test_a_shell_turn_leaves_no_background_process_behind(tmp_path, monkey
     assert marker.exists() is (not code)
 
 
-
 @pytest.mark.asyncio
 async def test_a_network_start_is_refused_under_the_lock_for_a_code_execution_agent(tmp_path, monkeypatch) -> None:
     from app.runner import CodeExecutionLocalOnly
@@ -3228,3 +3225,28 @@ async def test_stored_base_reads_are_checked_again_at_every_turn(tmp_path, monke
     assert home not in coding.read_roots and manager.settings.home not in coding.read_roots
     assert coding.uv_dir is None
     assert any("not granted" in warning for warning in record.warnings), record.warnings
+
+
+@pytest.mark.asyncio
+async def test_a_network_retry_is_refused_under_the_lock_for_a_code_execution_agent(tmp_path, monkeypatch) -> None:
+    from app.runner import CodeExecutionLocalOnly
+
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    config = store.load_session(session_id)
+    config.code_execution = False
+    store.save_session(config)
+    manager.adapter_factory = lambda config: FakeAdapter("provider-error")
+    failed = await manager.wait(await manager.start(project_id, session_id, "Hi", local=False))
+    assert failed.status == "error"
+    config = store.load_session(session_id)
+    config.code_execution = True
+    store.save_session(config)
+
+    with pytest.raises(CodeExecutionLocalOnly):  # R2-Q2-3
+        await manager.retry(project_id, session_id, failed.n, local=False)
+    config = store.load_session(session_id)
+    config.code_execution = False
+    store.save_session(config)
+    manager.adapter_factory = lambda config: FakeAdapter("success")
+    retried = await manager.wait(await manager.retry(project_id, session_id, failed.n, local=False))
+    assert retried.status == "complete"

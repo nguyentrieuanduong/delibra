@@ -371,7 +371,6 @@ def test_the_default_ignore_list_is_delibras_own_copy() -> None:
     assert "__pycache__/" in DEFAULT_EXCLUDE_TEMPLATE.read_text(encoding="utf-8").splitlines()
 
 
-
 @pytest.mark.asyncio
 async def test_local_excludes_skip_a_project_outside_git(tmp_path) -> None:
     root = tmp_path / "plain"

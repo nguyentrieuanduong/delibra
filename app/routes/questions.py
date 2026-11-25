@@ -12,7 +12,7 @@ from app.project_routing import request_project
 from app.questions import ANSWER_MAX_CHARS, QUESTION_ID, Question, QuestionStore, render_view
 from app.security import validate_field
 from app.routes.auto import continue_cursor
-from app.routes.guards import require_local_for_run
+from app.routes.guards import code_execution_allowed_here, require_local_for_run
 from app.storage import TERMINAL_AUTO_STATUSES, NotFoundError, ProjectStore
 
 
@@ -73,12 +73,16 @@ def _require_local_for_answers(request: Request, project: Project, questions: Qu
     """An answer steers the run's next turns: this machine only while the asking
     run has an agent with code execution and can still continue (review round 1)."""
 
+    if code_execution_allowed_here(request):
+        return
     question = next((item for item in questions.load().questions if item.id == question_id), None)
     if question is None or question.auto_run is None:
         return
     store = ProjectStore(project)
-    record = next((item for item in store.list_auto_runs() if item.number == question.auto_run), None)
-    if record is None:
+    # Only the asking run: another unreadable record must not block answers (R2-Q2-2).
+    try:
+        record = store.load_auto_run_reference(str(question.auto_run))
+    except NotFoundError:
         return
     if record.status in TERMINAL_AUTO_STATUSES and continue_cursor(store, record) is None:
         return  # finished for good: nothing reads the answer any more
@@ -121,7 +125,8 @@ async def clear_answer(request: Request, project_id: str, question_id: str) -> H
 
 @router.post("/projects/{project_id}/questions/{question_id}/dismiss", response_class=HTMLResponse)
 async def dismiss_question(request: Request, project_id: str, question_id: str) -> HTMLResponse:
-    return await _act(request, project_id, question_id, lambda store, qid: store.dismiss(qid))
+    # Dismissing changes what the next turn sees, as answering does (R2-Q2-2).
+    return await _act(request, project_id, question_id, lambda store, qid: store.dismiss(qid), steers=True)
 
 
 @router.post("/projects/{project_id}/questions/{question_id}/restore", response_class=HTMLResponse)

@@ -1146,7 +1146,6 @@ def test_a_network_client_cannot_change_code_execution_but_can_edit_the_rest(tmp
     assert config.code_execution is True and config.model == "opus"
 
 
-
 def test_a_refused_agents_tab_form_keeps_the_code_execution_tick(tmp_path: Path) -> None:
     client, project, store = seeded_client(tmp_path, local=True)
     session_id = _code_agent(store, client, project.id)

@@ -14,8 +14,6 @@ from app.project_routing import request_project
 from app.routes.auto import continue_cursor, project_auto_record
 from app.routes.guards import require_local_for_agents, require_local_for_run
 from app.security import (
-    CODING_ONLY_HERE,
-    require_loopback_client,
     validate_field,
 )
 from app.storage import (
@@ -62,11 +60,9 @@ async def post_note(
         return await _post_chat_note(request, project, session_id or "", text)
     async with request.app.state.locks.project_lock(project.id):
         record = project_auto_record(request, project.id).record
-        if record is not None and record.kind == "build":
-            # Build agents have a shell and a note overrides the topic, so the
-            # rule that guards starting or continuing a build run applies.
-            require_loopback_client(request, CODING_ONLY_HERE)
         if record is not None:
+            # A note overrides the topic: the rule that guards starting or
+            # continuing the run applies (build runs and code execution).
             require_local_for_run(request, ProjectStore(project), record)
         if not accepts_notes(record):
             raise ConflictError("no Auto run accepts notes; start Auto first")
@@ -127,9 +123,6 @@ async def edit_note(
     project = request_project(request, project_id)
     async with _idle_project(request, project) as store:
         record = project_auto_record(request, project.id).record
-        if record is not None and record.kind == "build":
-            # The rule that guards posting a note to a build run.
-            require_loopback_client(request, CODING_ONLY_HERE)
         if record is not None:
             require_local_for_run(request, store, record)
         NoteStore(store.root).edit(note_id, text)

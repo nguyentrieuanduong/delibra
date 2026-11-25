@@ -1035,7 +1035,9 @@ its working directory, as for every agent), the agent's and the project's writab
 roots, the environment folder, and the default roots for code execution **that exist
 at turn start** (missing ones are neither created nor granted), plus a private temp
 folder outside the project. Every root is checked again each turn (no symlinks,
-inside the project, expressible in a permission rule). Folders and single files both
+inside the project, expressible in a permission rule): a default root that has become a
+symlink is skipped with a turn warning, while an explicit project or agent root that is
+one refuses the turn. Folders and single files both
 work: the sandbox spike of 2026-11-24 showed both CLIs enforce a single-file grant
 and refuse its siblings. The project is readable; `.git`, other agents' workspaces
 and everything else in the project stay read-only. The turn is told every path
@@ -1061,9 +1063,12 @@ absolutely in its **Code execution note** (an editable prompt).
   the shell variables through `shell_environment_policy.set`; Claude Code through
   `CLAUDE_ENV_FILE`, a file in Delibra's home (`code-env/<agent>.sh`) it reads before
   each Bash command.
-- **When a turn ends**, Delibra kills the CLI's process group, so background commands
-  a turn started do not outlive it. A command that starts its own session (`setsid`,
-  a daemon) can still escape.
+- **When a turn ends**, Delibra kills the CLI's process group. This does not stop
+  everything: both CLIs start shell commands in a session of their own (Claude Code
+  detaches them, Codex runs them in a terminal), so a command an agent leaves running
+  with `&` or `nohup` can outlive the turn. It keeps its sandbox (the same writable
+  places and command network list). Delibra cannot find such processes: macOS does not
+  show another process's environment, so a per-turn marker cannot be read back.
 - **Nested repositories**: writes into any `.git` folder below a root are refused for
   both CLIs (`<root>/**/.git`), so no hook can be planted in a nested repository.
   Build turns (being removed) still write nested `.git` folders inside the project.
@@ -1104,6 +1109,10 @@ LAN machine can then make these agents run commands as you, inside their sandbox
 Configuration stays this machine's even then: an agent's Code execution box, the
 project switch, the environment, writable roots, guidance and skills lists, the
 command network list and the setting itself.
+
+Project prompt overrides edited from an allowed LAN client while no agent had code
+execution keep applying when you tick an agent's Code execution box later. Review the
+project's **Prompts** tab when you turn code execution on for an agent.
 
 ### Build runs (being removed)
 

@@ -2110,7 +2110,6 @@ def test_the_status_panel_states_the_policy_its_summary_and_its_warnings(
     assert 'class="error"' not in status.text
 
 
-
 def test_a_terminal_auto_run_refreshes_participant_cards_out_of_band(
     tmp_path: Path,
 ) -> None:

@@ -942,7 +942,6 @@ async def test_cleanup_leaves_bare_uuid_files_of_other_apps(tmp_path) -> None:
         sips_like.unlink(missing_ok=True)
 
 
-
 @pytest.mark.asyncio
 async def test_the_worker_group_is_killed_only_while_the_worker_is_unreaped(monkeypatch) -> None:
     import asyncio
