@@ -84,7 +84,7 @@ async def _python_version(
     return match.group(1) if code == 0 and match else None
 
 
-def _error(message: str, *, created: bool, folder: str = "envs") -> CodingEnvState:
+def _error(message: str, *, created: bool, folder: str) -> CodingEnvState:
     return CodingEnvState(
         status="error",
         error=message.encode("utf-8")[-STDERR_TAIL_BYTES:].decode("utf-8", "ignore"),
@@ -244,6 +244,7 @@ async def prepare_env(
     tool: EnvTool = "auto",
     folder: str | None = None,
     forbidden_reads: Sequence[Path] = (),
+    previous_dir: str = "envs",
 ) -> CodingEnvState:
     """Adopt `folder` (a validated project-relative path) or, without one, the
     first of .venv, venv, envs; otherwise create the environment with `tool`."""
@@ -255,7 +256,7 @@ async def prepare_env(
         return adopted
     plan = _creation(project_root, environ, tool, folder)
     if isinstance(plan, str):
-        return _error(plan, created=False, folder=folder or "envs")
+        return _error(plan, created=False, folder=folder or previous_dir)
     chosen, folder, argv = plan
     target = project_root / folder
     python = target / "bin" / "python"

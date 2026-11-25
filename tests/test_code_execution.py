@@ -156,3 +156,25 @@ def test_the_environment_and_download_folders_never_overlap(env: str, downloads:
 
     policy = CodingPolicy(env=CodingEnvState(dir=env), downloads=DownloadPolicy(folder=downloads))
     assert (ce.folder_conflict(policy) is not None) is clash
+
+
+
+def test_scope_filters_request_only_entries_and_skips_symlinked_defaults(project_store: ProjectStore) -> None:
+    from app.coding import CodingPolicy
+
+    root = project_store.project_path
+    (root / "figures").mkdir()
+    (root / ".env").write_text("SECRET=1")
+    outside = root.parent / "outside"
+    outside.mkdir()
+    (root / "data").symlink_to(outside)
+    policy = project_store.coding_policy()
+    # A manifest edited by hand: never through the Settings form (R1-R9).
+    project_store.replace_coding_policy(CodingPolicy.from_manifest({"coding": {**policy.to_dict(),
+                                                                               "code_roots": [".env", "figures", "data"]}}))
+    config = project_store.load_session("a" * 32)
+
+    scope = ce.code_scope(project_store, config, [])
+
+    assert scope.dirs == (root / "figures",) and scope.files == ()
+    assert scope.skipped == ("data: code root 'data' is a symlink",)

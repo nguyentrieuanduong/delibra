@@ -27,9 +27,12 @@ from app.coding import (
     cli_newer_than_verified,
     docker_capable,
     read_guidance,
+    read_guidance_files,
 )
 from app.code_execution import (
+    CodeExecutionLocalOnly,
     CodeScope,
+    guidance_entries,
     code_execution_in_effect,
     code_scope,
     global_code_roots,
@@ -42,6 +45,7 @@ from app.download_rules import DOWNLOAD_SPOOL, DOWNLOADS_DIR
 from app.download_store import project_download_excludes
 from app.docker_backend import DockerController, DockerStopFailed, DockerUnavailable
 from app.health import probe_build_version
+from app.security import CODE_EXECUTION_HERE
 from app.live_questions import LiveQuestions, watch_spool
 from app.agents.base import DockerAccess
 from app.agents.errors import is_retryable
@@ -621,6 +625,7 @@ class AutoManager:
         context_policy: AutoContextPolicy | None = None,
         kind: str = "discussion",
         pause_on_blocking_questions: bool = True,
+        local: bool = True,
     ) -> AutoRunRecord:
         if self._quiescing:
             raise ConflictError("Auto manager is shutting down")
@@ -700,6 +705,9 @@ class AutoManager:
             by_id = {item.id: item for item in sessions}
             if any(session_id not in by_id for session_id in requested_ids):
                 raise StorageError("Auto participant does not belong to the project")
+            if not local and any(by_id[item].code_execution for item in requested_ids):
+                # The route's check may be stale; this one holds the locks (R1-R7).
+                raise CodeExecutionLocalOnly(CODE_EXECUTION_HERE)
             if (
                 context_policy is not None
                 and context_policy.summarizer != "next"
@@ -996,6 +1004,7 @@ class AutoManager:
         max_cycles: int,
         turn_timeout_seconds: int,
         pause_on_blocking_questions: bool | None = None,
+        local: bool = True,
     ) -> AutoRunRecord:
         """Return a terminal Auto run to its parked cursor and drive it again."""
 
@@ -1107,6 +1116,11 @@ class AutoManager:
             )
 
             by_id = {item.id: item for item in sessions}
+            if not local and any(
+                participant.session_id in by_id and by_id[participant.session_id].code_execution
+                for participant in record.participants
+            ):
+                raise CodeExecutionLocalOnly(CODE_EXECUTION_HERE)
             for participant in record.participants:
                 session = by_id.get(participant.session_id)
                 if session is None:
@@ -2718,13 +2732,22 @@ class AutoManager:
                 ),
                 None,
             )
-        frozen = self._discussion_turn_context(store, record)
+        # A code-execution speaker's context carries guidance and its own skills,
+        # so that is what is measured; it always re-renders, never frozen (R1-R8).
+        code_speaker = record.next_participant < len(record.participants) and code_on(
+            store, record, record.participants[record.next_participant].session_id
+        )
+        frozen = (
+            self._code_turn_context(store, record)
+            if code_speaker
+            else self._discussion_turn_context(store, record)
+        )
         due = compaction_boundary_due(
             record,
             prompt_limit=self.settings.stateless_history_limit,
             rendered_bytes=len(frozen),
         )
-        return due, None if due else frozen
+        return due, None if due or code_speaker else frozen
 
     async def _build_compaction_due(self, store: ProjectStore, record: AutoRunRecord) -> bool:
         """Build twin of _compaction_decision: it measures the build turn's own
@@ -3497,10 +3520,19 @@ class AutoManager:
             ):
                 mode = "build"
             try:
+                # The build folder also holds the guidance copies chat replies
+                # read; refreshing without them would delete them (R1-R10).
+                extra = (
+                    guidance_entries(read_guidance_files(store.coding_policy().guidance_files))
+                    if mode == "build"
+                    else []
+                )
                 await asyncio.to_thread(
                     refresh_skill_folder, store.root, mode, skill_paths_for(store, mode),
-                    rewrite=True, max_index_bytes=SKILLS_INDEX_MAX_BYTES,
+                    rewrite=True, max_index_bytes=SKILLS_INDEX_MAX_BYTES, extra=extra,
                 )
+            except CodingPolicyError as exc:
+                return f"Skills were not refreshed: {exc}"
             except StorageError as exc:
                 return f"Skills were not refreshed: {exc}"
         return None
@@ -3521,7 +3553,8 @@ class AutoManager:
             )
         mode = skill_mode(record.kind) if mode is None else mode
         index = read_skill_index(store.root, mode)
-        return (skill_folder(store.root, mode), index) if index is not None else None
+        # Empty when the folder holds only guidance copies: no skills to list.
+        return (skill_folder(store.root, mode), index) if index else None
 
     def _code_turn_context(self, store: ProjectStore, record: AutoRunRecord) -> bytes:
         """A code-execution participant's context: the project's guidance files

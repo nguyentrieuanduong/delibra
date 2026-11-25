@@ -16,7 +16,7 @@ from app.models import RunKey, SourceDescriptor
 from app.project_routing import request_project
 from app.routes.usage import usage_badge_context
 from app.routes.guards import require_local_for_agents, require_local_for_run
-from app.security import validate_field, validate_pass_prompt_template_field
+from app.security import is_loopback_client, validate_field, validate_pass_prompt_template_field
 from app.storage import ConflictError, NotFoundError, ProjectStore, validate_id
 from app.views import agent_views, round_dom_id
 
@@ -179,7 +179,9 @@ async def start_run_fragment(
 ):
     project = request.app.state.registry.get(project_id)
     require_local_for_agents(request, ProjectStore(project), [session_id])
-    key = await request.app.state.manager.start(project_id, session_id, prompt)
+    key = await request.app.state.manager.start(
+        project_id, session_id, prompt, local=is_loopback_client(request)
+    )
     project = request.app.state.registry.get(project_id)
     store = ProjectStore(project)
     session = store.load_session(session_id)
@@ -314,6 +316,7 @@ async def pass_round(
         target_session_id,
         pass_prompt_template,
         source=descriptor,
+        local=is_loopback_client(request),
     )
     return request.app.state.templates.TemplateResponse(
         request=request,
@@ -353,6 +356,7 @@ async def retry_round(
         resolved_project_id,
         session_id,
         round_n,
+        local=is_loopback_client(request),
     )
     project = request.app.state.registry.get(resolved_project_id)
     session = ProjectStore(project).load_session(session_id)

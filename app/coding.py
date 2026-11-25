@@ -43,6 +43,8 @@ def _canonical_project_path(value: object) -> bool:
         return "/".join(writable_root_parts(value)) == value
     except StorageError:
         return False
+
+
 # CLI versions that passed spikes S1 (claude) and S2 (codex), as
 # app/health.py reports them (spike/FINDINGS.md, 2026-10-16). Build runs
 # accept these or a newer release of the same major (user decision,

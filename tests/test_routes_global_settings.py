@@ -1038,3 +1038,13 @@ def test_a_network_client_cannot_change_global_code_roots(tmp_path) -> None:
 
     assert refused.status_code == 403
     assert not (tmp_path / "home" / "config.json").exists() or "code_execution_roots" not in config(tmp_path)
+
+
+def test_an_invalid_stored_roots_list_is_shown_one_per_line(tmp_path) -> None:
+    app = make_app(tmp_path)
+    (tmp_path / "home").mkdir(exist_ok=True)
+    (tmp_path / "home" / "config.json").write_text(json.dumps({"code_execution_roots": [".env", "figures"]}))
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get("/settings/agents").text
+
+    assert ">.env\nfigures</textarea>" in page  # R1 nit: never a Python list repr

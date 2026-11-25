@@ -679,7 +679,9 @@ def _code_roots_context(home: Path, typed: str | None) -> dict[str, object]:
         text, custom = global_code_roots_view(home)
     except (StorageError, ValueError) as exc:
         # Shown in the box as stored, with the reason; saving replaces it.
-        text, custom = str(read_config_file(home).get(CODE_ROOTS_KEY, "")), True
+        stored = read_config_file(home).get(CODE_ROOTS_KEY, "")
+        text = "\n".join(map(str, stored)) if isinstance(stored, list) else str(stored)
+        custom = True
         LOGGER.warning("default roots for code execution are invalid: %s", exc)
     return {"code_roots_text": typed if typed is not None else text, "code_roots_custom": custom}
 

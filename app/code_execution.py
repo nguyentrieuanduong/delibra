@@ -134,11 +134,18 @@ def global_code_roots_view(home: Path) -> tuple[str, bool]:
     return "\n".join(global_code_roots(home)), custom
 
 
+class CodeExecutionLocalOnly(StorageError):
+    """A network client asked for a turn of an agent with code execution (403)."""
+
+
 @dataclass(frozen=True)
 class CodeScope:
     dirs: tuple[Path, ...]
     files: tuple[Path, ...]
     missing: tuple[str, ...]
+    # Default roots not granted this turn, each with its reason (a symlink, for
+    # example); the turn shows them as warnings.
+    skipped: tuple[str, ...] = ()
 
 
 def code_scope(store: ProjectStore, config: SessionConfig, global_roots: list[str]) -> CodeScope:
@@ -152,8 +159,17 @@ def code_scope(store: ProjectStore, config: SessionConfig, global_roots: list[st
     files: list[Path] = []
     missing: list[str] = []
     covered = [path.as_posix() for path in base]
+    skipped: list[str] = []
     for relative in merge_writable_roots(defaults, []):
-        found = resolve_project_entry(store.project_path, relative)
+        if writable_root_parts(relative)[0].casefold() in RESERVED_SHARED_ROOTS or request_only(relative):
+            continue  # defence in depth: a hand-edited list never grants these (R1-R9)
+        try:
+            found = resolve_project_entry(store.project_path, relative)
+        except StorageError as exc:
+            # A default root is skipped like a missing one; an explicit project
+            # or agent root still refuses the turn (user decision, review round 1).
+            skipped.append(f"{relative}: {exc}")
+            continue
         if found is None:
             missing.append(relative)
             continue
@@ -166,7 +182,7 @@ def code_scope(store: ProjectStore, config: SessionConfig, global_roots: list[st
     env = resolve_project_entry(store.project_path, store.coding_policy().env.dir)
     if env is not None and env[1] == "dir" and env[0] not in dirs:
         dirs.append(env[0])
-    return CodeScope(tuple(sorted(dirs)), tuple(sorted(files)), tuple(missing))
+    return CodeScope(tuple(sorted(dirs)), tuple(sorted(files)), tuple(missing), tuple(skipped))
 
 
 def code_execution_reason(store: ProjectStore, config: SessionConfig) -> str | None:

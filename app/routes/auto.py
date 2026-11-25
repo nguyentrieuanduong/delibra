@@ -31,6 +31,7 @@ from app.questions import QuestionStore
 from app.routes.guards import require_local_for_agents, require_local_for_run
 from app.security import (
     CODING_ONLY_HERE,
+    is_loopback_client,
     require_loopback_client,
     validate_field,
 )
@@ -627,6 +628,7 @@ async def start_auto(
         context_policy=context_policy,
         kind=kind,
         pause_on_blocking_questions=pause_on_blocking_questions,
+        local=is_loopback_client(request),
     )
     return _status_response(
         request,
@@ -825,6 +827,7 @@ async def resume_auto(
         max_cycles=max_cycles,
         turn_timeout_seconds=turn_timeout_seconds,
         pause_on_blocking_questions=pause_on_blocking_questions,
+        local=is_loopback_client(request),
     )
     return _status_response(
         request,
