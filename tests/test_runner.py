@@ -2083,6 +2083,7 @@ def record_spawns(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
         temp = Path(env["TMPDIR"])
         spawned.append(
             {
+                "argv0": argv[0],
                 "cwd": Path(kwargs["cwd"]),
                 "env": env,
                 "tmp_entries": sorted(path.name for path in temp.iterdir()),
@@ -3179,3 +3180,31 @@ async def test_the_guidance_note_names_a_folder_that_holds_guidance(tmp_path, mo
     await manager.wait(await manager.start(project_id, session_id, "Plot it"))
 
     assert "guidance from the user" not in contexts[0].system_note  # R1-R10
+
+
+class BareNameAdapter(FakeAdapter):
+    def __init__(self, name: str) -> None:
+        super().__init__("success")
+        self.name = name
+
+    def build_command(self, config: SessionConfig, context: RunContext) -> Command:
+        command = super().build_command(config, context)
+        return Command([self.name, *command.argv[1:]], command.stdin)
+
+
+@pytest.mark.asyncio
+async def test_a_cli_by_bare_name_is_found_on_the_servers_path_or_refused(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store = setup_manager(tmp_path)
+    bin_dir = tmp_path / "server-bin"
+    bin_dir.mkdir()
+    (bin_dir / "fake-cli").symlink_to(sys.executable)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin")
+    spawned = record_spawns(monkeypatch)
+
+    manager.adapter_factory = lambda config: BareNameAdapter("fake-cli")
+    await manager.wait(await manager.start(project_id, session_id, "Hi"))
+    assert spawned[0]["argv0"] == str(bin_dir / "fake-cli")
+
+    manager.adapter_factory = lambda config: BareNameAdapter("delibra-missing-cli")
+    with pytest.raises(StorageError, match="delibra-missing-cli was not found on this machine's PATH"):
+        await manager.start(project_id, session_id, "Hi")
