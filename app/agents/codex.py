@@ -198,9 +198,15 @@ def codex_code_overrides(coding: CodingContext) -> list[str]:
         f"{_toml_string(path.as_posix())}=\"write\", "
         for path in (coding.temp_dir, *coding.write_dirs, *coding.write_files)
     )
+    # Nested repositories inside a root (R1-S5): Codex accepts glob paths only as
+    # `deny`; both forms are needed for every depth (proven under `codex sandbox`).
+    nested_git = "".join(
+        f"{_toml_string(path.as_posix() + suffix)}=\"deny\", "
+        for path in coding.write_dirs for suffix in ("/**/.git", "/**/.git/**")
+    )
     profile = (
         f"permissions={{{BUILD_PROFILE}={{extends=\":workspace\", "
-        "filesystem={\":root\"=\"deny\", \":minimal\"=\"read\", " + reads + writes
+        "filesystem={\":root\"=\"deny\", \":minimal\"=\"read\", " + reads + writes + nested_git
         + "\":workspace_roots\"={\".\"=\"write\"}}, " + f"{network}}}}}"
     )
     overrides = [f'default_permissions="{BUILD_PROFILE}"', profile, _codex_environment(coding)]

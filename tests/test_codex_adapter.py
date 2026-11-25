@@ -710,3 +710,9 @@ def test_codex_code_execution_stateless_prompt_lists_history(tmp_path: Path) -> 
     command = CodexAdapter("codex").build_command(config(), context)
     assert "resume" not in command.argv
     assert "inputs/round-02/history-01.md" in command.stdin
+
+
+def test_codex_code_execution_denies_nested_git_folders(tmp_path: Path) -> None:
+    joined = " ".join(CodexAdapter("codex").build_command(config(), _code_context(tmp_path)).argv)
+    figures = (tmp_path / "project" / "figures").as_posix()
+    assert f'"{figures}/**/.git"="deny"' in joined and f'"{figures}/**/.git/**"="deny"' in joined

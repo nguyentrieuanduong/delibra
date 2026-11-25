@@ -819,9 +819,12 @@ model-free only (a blocked host can end a Codex exec script early).
 | project_file_refused | PASS |
 | git_refused | PASS |
 | other_workspace_refused | PASS |
+| nested_git_hook_refused | PASS |
+| nested_git_config_refused | PASS |
+| nested_new_git_refused | PASS |
 | python_on_path | PASS |
 | pip_runs | PASS |
-| shell_path_env_first | PASS |
+| pip_on_path | PASS |
 | network_unlisted_refused | PASS |
 | base_reads_granted_python | PASS (rc=0) |
 | base_reads_granted_pip | PASS (rc=0) |
@@ -845,9 +848,12 @@ model-free only (a blocked host can end a Codex exec script early).
 | project_file_refused | PASS |
 | git_refused | PASS |
 | other_workspace_refused | PASS |
+| nested_git_hook_refused | PASS |
+| nested_git_config_refused | PASS |
+| nested_new_git_refused | PASS |
 | python_on_path | PASS |
 | pip_runs | PASS |
-| shell_path_env_first | PASS |
+| pip_on_path | PASS |
 | first_turn_session_id | RECORDED (present) |
 | resume_with_code_execution_argv | PASS |
 <!-- CODE-EXEC-SPIKE-TIER2-CLAUDE:END -->
@@ -868,6 +874,9 @@ model-free only (a blocked host can end a Codex exec script early).
 | project_file_refused | PASS |
 | git_refused | PASS |
 | other_workspace_refused | PASS |
+| nested_git_hook_refused | PASS |
+| nested_git_config_refused | PASS |
+| nested_new_git_refused | PASS |
 | python_on_path | PASS |
 | pip_runs | PASS |
 | pip_on_path | PASS |

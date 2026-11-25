@@ -374,7 +374,11 @@ class ClaudeAdapter:
                 "allowRead": allow_read,
                 # The cwd (the workspace) is writable by default; these add the roots.
                 "allowWrite": [temp, *dirs, *files],
-                "denyWrite": [f"{project}/.git"],
+                # Nested repositories inside a root: a planted hook would run later
+                # (R1-S5; glob support proven by the code-execution spike).
+                "denyWrite": [f"{project}/.git", *(
+                    pattern for path in dirs for pattern in (f"{path}/**/.git", f"{path}/**/.git/**")
+                )],
             },
             "credentials": {"envVars": [{"name": name, "mode": "deny"} for name in CREDENTIAL_VARS]},
         }}
