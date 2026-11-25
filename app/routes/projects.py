@@ -39,6 +39,7 @@ from app.code_execution import (
     normalize_env_folder,
     project_code_reason,
 )
+from app.routes.guards import require_local_for_project
 from app.coding_env import ENV_TOOL_CHOICES, EnvTool, prepare_env, server_environment
 from app.docker_backend import DockerUnavailable
 from app.download_store import written_folders
@@ -403,6 +404,9 @@ async def save_project_prompt(
     if not CATALOGUE[prompt_id].lan_editable:
         require_loopback_client(request, PROMPT_ONLY_HERE)
     project = request_project(request, project_id)
+    # Every LAN-editable prompt reaches code-execution turns too (discussion turns,
+    # the skills note, Pass, Compact): this machine only while an agent has the flag.
+    require_local_for_project(request, ProjectStore(project))
     resolved_project_id = project.id
     try:
         text = checked_template(prompt_id, template) if action == "save" else None

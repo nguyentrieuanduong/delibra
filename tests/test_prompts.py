@@ -415,7 +415,10 @@ def test_rendered_defaults_leave_no_declared_token_and_the_catalogue_is_read_onl
         CATALOGUE["extra"] = CATALOGUE["pass"]  # type: ignore[index]
 
 
-def test_only_chat_pass_and_discussion_only_prompts_are_lan_editable() -> None:
+def test_only_chat_pass_and_discussion_prompts_are_lan_editable() -> None:
+    """LAN-editable while no agent of the project has code execution; with one,
+    the project prompt routes ask for this machine (tests/test_code_execution_lan.py)."""
+
     from app.prompts import CATALOGUE
 
     assert {spec.id for spec in CATALOGUE.values() if spec.lan_editable} == {

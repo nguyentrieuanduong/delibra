@@ -1,0 +1,105 @@
+"""Review round 1 (2026-11-25): network clients and code execution.
+
+User decision: loopback-only applies only when code execution is involved; a pure
+research project keeps its LAN behaviour. Each route below is driven from an
+allowed LAN client twice: once with an agent that has the code execution flag
+(403 with the sentence) and once without (not refused for that reason).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from urllib.parse import quote
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.main import create_app
+from app.models import SessionConfig
+from app.notes import NoteStore, chat_note_store
+from app.questions import ProposedQuestion, QuestionStore
+from app.security import CODE_EXECUTION_HERE
+from app.storage import ProjectStore, RegistryStore
+from tests.test_auto import seed_durable_auto
+
+LAN = ("192.168.1.20", 5000)
+ALPHA, BETA = "1" * 32, "2" * 32
+
+
+def lan_app(tmp_path: Path, *, code: bool):
+    settings = Settings(home=tmp_path / "home", run_timeout=2, allowed_clients=("192.168.1.0/24",))
+    project_dir = tmp_path / "project"
+    project_dir.mkdir(parents=True)
+    store = ProjectStore(RegistryStore(settings.home).register("Lan", project_dir))
+    for session_id, name in ((ALPHA, "Alpha"), (BETA, "Beta")):
+        store.create_session(SessionConfig(
+            id=session_id, name=name, agent="claude", model="fake", effort="low", role_instructions="",
+            cli_session_id=None, status="idle", created_at="2026-11-25T00:00:00Z", rounds=[],
+            code_execution=code and session_id == ALPHA,
+        ))
+    app = create_app(settings_override=settings,
+                     provider_commands={"claude": "/missing/claude", "codex": "/missing/codex"})
+    return app, store, f"/projects/{quote(store.project.name, safe='')}"
+
+
+def refused(response) -> bool:
+    return response.status_code == 403 and response.json().get("detail") == CODE_EXECUTION_HERE
+
+
+@pytest.mark.parametrize("prompt_id", ["pass", "compact", "chat_skills", "auto_preparation", "auto_discussion"])
+def test_lan_editable_prompts_are_this_machine_only_while_an_agent_has_code_execution(tmp_path, prompt_id) -> None:
+    from app.prompts import CATALOGUE
+
+    for code in (True, False):
+        app, _store, prefix = lan_app(tmp_path / str(code), code=code)
+        template = CATALOGUE[prompt_id].default
+        with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+            saved = lan.post(f"{prefix}/prompts/{prompt_id}", data={"template": template}, follow_redirects=False)
+        assert refused(saved) is code, (code, saved.status_code)
+        if not code:
+            assert saved.status_code == 303
+
+
+def seed_question(store: ProjectStore) -> str:
+    seed_durable_auto(store, auto_id="5" * 32, status="stopped", publish=False)
+    questions = QuestionStore(store.root, 96 * 1024)
+    questions.add([ProposedQuestion("Which database?", "SQLite", False)], asked_by=ALPHA,
+                  asked_by_name="Alpha", auto_run=1, cycle=1, round_n=1)
+    return questions.load().questions[0].id
+
+
+@pytest.mark.parametrize("action", ["answer", "clear", "restore", "duplicate"])
+def test_answering_questions_of_an_unfinished_code_run_is_this_machine_only(tmp_path, action) -> None:
+    for code in (True, False):
+        app, store, prefix = lan_app(tmp_path / str(code), code=code)
+        question_id = seed_question(store)
+        data = {"answer": "SQLite"} if action == "answer" else {"duplicate_of": "Q1"} if action == "duplicate" else {}
+        with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+            response = lan.post(f"{prefix}/questions/{question_id}/{action}", data=data)
+        assert refused(response) is code, (code, response.status_code, response.text[:200])
+
+
+def test_keep_going_and_turn_time_limits_are_this_machine_only_with_code_execution(tmp_path) -> None:
+    for code in (True, False):
+        app, store, prefix = lan_app(tmp_path / str(code), code=code)
+        record = seed_durable_auto(store, auto_id="6" * 32, status="stopped", publish=False)
+        with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+            keep = lan.post(f"/projects/{store.project.id}/auto-runs/{record.number}/stop-after-turn/cancel")
+            extend = lan.post(f"/projects/{store.project.id}/sessions/{ALPHA}/rounds/1/timeout/extend",
+                              data={"minutes": "5", "scope": "turn", "expected_timeout_version": "0"})
+        assert refused(keep) is code, (code, keep.status_code)
+        assert refused(extend) is code, (code, extend.status_code)
+
+
+def test_editing_notes_for_code_execution_is_this_machine_only(tmp_path) -> None:
+    for code in (True, False):
+        app, store, prefix = lan_app(tmp_path / str(code), code=code)
+        seed_durable_auto(store, auto_id="7" * 32, status="stopped", publish=False)
+        auto_note = NoteStore(store.root).add("Prefer SQLite", auto_run=1)
+        chat_note = chat_note_store(store, ALPHA).add("Short", name="Alpha")
+        with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+            edited_auto = lan.post(f"{prefix}/auto-notes/{auto_note.id}/edit", data={"text": "x"})
+            edited_chat = lan.post(f"{prefix}/sessions/{ALPHA}/chat-notes/{chat_note.id}/edit", data={"text": "y"})
+        assert refused(edited_auto) is code, (code, edited_auto.status_code)
+        assert refused(edited_chat) is code, (code, edited_chat.status_code)

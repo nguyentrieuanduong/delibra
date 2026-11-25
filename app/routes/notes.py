@@ -12,10 +12,9 @@ from app.models import Project
 from app.notes import NOTE_ID, NOTE_MAX_CHARS, NoteStore, chat_note_store
 from app.project_routing import request_project
 from app.routes.auto import continue_cursor, project_auto_record
-from app.code_execution import any_code_execution
+from app.routes.guards import require_local_for_agents, require_local_for_run
 from app.security import (
     CODING_ONLY_HERE,
-    require_code_execution_local,
     require_loopback_client,
     validate_field,
 )
@@ -68,9 +67,7 @@ async def post_note(
             # rule that guards starting or continuing a build run applies.
             require_loopback_client(request, CODING_ONLY_HERE)
         if record is not None:
-            require_code_execution_local(request, any_code_execution(
-                ProjectStore(project), [participant.session_id for participant in record.participants]
-            ))
+            require_local_for_run(request, ProjectStore(project), record)
         if not accepts_notes(record):
             raise ConflictError("no Auto run accepts notes; start Auto first")
         store = ProjectStore(project)
@@ -134,9 +131,7 @@ async def edit_note(
             # The rule that guards posting a note to a build run.
             require_loopback_client(request, CODING_ONLY_HERE)
         if record is not None:
-            require_code_execution_local(request, any_code_execution(
-                store, [participant.session_id for participant in record.participants]
-            ))
+            require_local_for_run(request, store, record)
         NoteStore(store.root).edit(note_id, text)
     return _render_list(request, project)
 
@@ -170,7 +165,7 @@ async def _post_chat_note(
     async with request.app.state.locks.sessions(project.id, [session_id]):
         store = ProjectStore(project)
         session = store.load_session(session_id)
-        require_code_execution_local(request, [session.code_execution])
+        require_local_for_agents(request, store, [session.id])
         # The page sent "chat" because it showed a reply; if that reply has
         # ended, refuse rather than send the note somewhere else.
         if not request.app.state.manager.replying(project.id, session_id):
@@ -208,7 +203,7 @@ async def edit_chat_note(
     text = validate_field(text, "Note", maximum=NOTE_MAX_CHARS)
     project = request_project(request, project_id)
     async with _idle_project(request, project) as store:
-        # An unknown agent is a 404.
-        require_code_execution_local(request, [store.load_session(session_id).code_execution])
+        store.load_session(session_id)  # an unknown agent is a 404
+        require_local_for_agents(request, store, [session_id])
         chat_note_store(store, session_id).edit(note_id, text)
     return _render_chat_list(request, project, session_id)

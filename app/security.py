@@ -105,11 +105,12 @@ CODE_EXECUTION_HERE = "Only this machine can run agents with code execution."
 PROMPT_ONLY_HERE = "Only this machine can change this prompt"
 
 
-def require_code_execution_local(request: Request, flags: Iterable[bool]) -> None:
-    """Agents with code execution run commands as the operator: only this machine
-    may send them a message or note, or start or continue an Auto run with one."""
+def require_code_execution_local(request: Request, involved: bool) -> None:
+    """Agents with code execution run commands as the operator: when code execution
+    is involved, only this machine may act (user decision 2026-11-25: research-only
+    projects keep their LAN behaviour). Callers use app/routes/guards.py."""
 
-    if any(flags):
+    if involved:
         require_loopback_client(request, CODE_EXECUTION_HERE)
 
 
