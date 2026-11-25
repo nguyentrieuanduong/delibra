@@ -17,7 +17,8 @@ CREATE_TIMEOUT_SECONDS = 900
 PROBE_TIMEOUT_SECONDS = 10
 STDERR_TAIL_BYTES = 4_000
 SERVER_ENV_KEYS = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "CONDA_EXE")
-_PYTHON_VERSION = re.compile(r"Python (\d+\.\d+\.\d+\S*)")
+# Bounded and plain (R2-S2-2): the version is stored where agents can read it.
+_PYTHON_VERSION = re.compile(r"Python (\d+\.\d+\.\d+[0-9A-Za-z.+]{0,16})")
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 # R1-C1/S3: bin/python is agent-writable (a planted script, .pth files), so the one
 # probe that runs it does so under sandbox-exec: no writes, network, forks, Apple
@@ -69,16 +70,38 @@ async def _run(
     )
 
 
+def _sbpl(path: Path) -> str:
+    return '"' + str(path).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _probe_profile(readable: Sequence[Path]) -> str:
+    """No file contents under the home folder except the environment and its
+    granted base interpreter (R2-S2-2): a planted bin/python reads nothing private."""
+
+    home = Path(os.path.realpath(Path.home()))
+    allowed = " ".join(f"(subpath {_sbpl(Path(os.path.realpath(path)))})" for path in readable)
+    return (
+        _PROBE_PROFILE
+        + f"(deny file-read-data (subpath {_sbpl(home)}))"
+        + (f"(allow file-read-data {allowed})" if allowed else "")
+    )
+
+
 async def _python_version(
-    python: Path, environ: dict[str, str], timeout: float = CREATE_TIMEOUT_SECONDS
+    python: Path,
+    environ: dict[str, str],
+    timeout: float = CREATE_TIMEOUT_SECONDS,
+    *,
+    readable: Sequence[Path] = (),
 ) -> str | None:
     """`python --version`'s version number, run sandboxed; None unless it ran and
-    printed one (or sandbox-exec is missing: the probe never runs unsandboxed)."""
+    printed one (or sandbox-exec is missing: the probe never runs unsandboxed).
+    `readable`: the environment and its base folders, the only home reads."""
 
     if not os.path.exists(SANDBOX_EXEC):
         return None
     code, out, err = await _run(
-        [SANDBOX_EXEC, "-p", _PROBE_PROFILE, str(python), "-I", "-S", "--version"], environ, timeout
+        [SANDBOX_EXEC, "-p", _probe_profile(readable), str(python), "-I", "-S", "--version"], environ, timeout
     )
     match = _PYTHON_VERSION.fullmatch((out or err).strip())
     return match.group(1) if code == 0 and match else None
@@ -212,7 +235,8 @@ async def _adopt(
         # bin/python itself may be a symlink, as every venv's is; running it checks it.
         python = target / "bin" / "python"
         if python.exists():
-            version = await _python_version(python, environ)
+            bases = [Path(item) for item in _base_reads(target, project_root, forbidden)]
+            version = await _python_version(python, environ, readable=(target, *bases))
             if version is None:
                 return _error(
                     f"{python} does not answer --version; Delibra will not modify it",
@@ -296,7 +320,8 @@ async def prepare_env(
     created = target.exists()
     if code != 0 or not python.exists():
         return _error(err or f"{chosen} exited with status {code}", created=created, folder=folder)
-    version = await _python_version(python, environ)
+    bases = [Path(item) for item in _base_reads(target, project_root, forbidden_reads)]
+    version = await _python_version(python, environ, readable=(target, *bases))
     if version is None:
         return _error(
             f"{chosen} created {python}, but it does not answer --version", created=True, folder=folder
@@ -319,7 +344,8 @@ async def probe_env_python(
     python = target / "bin" / "python"
     if target.is_symlink() or (target / "bin").is_symlink() or not python.exists():
         return None
-    return await _python_version(python, environ, PROBE_TIMEOUT_SECONDS)
+    bases = [Path(item) for item in _base_reads(target, project_root, ())]
+    return await _python_version(python, environ, PROBE_TIMEOUT_SECONDS, readable=(target, *bases))
 
 
 def developer_tools_dir(environ: dict[str, str]) -> Path | None:

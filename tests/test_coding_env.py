@@ -598,3 +598,35 @@ async def test_an_error_keeps_the_folder_it_was_about(tmp_path: Path, project: P
     state = await prepare_env(project, environ=environ(tmp_path / "bin"), previous_dir="pyenv/py312")
 
     assert (state.status, state.dir) == ("error", "pyenv/py312")  # R1-C3: never a made-up "envs"
+
+
+@pytest.mark.asyncio
+async def test_the_version_probe_can_neither_read_home_nor_smuggle_text_out(
+    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh" / "id_test").write_text("SECRETKEYMATERIAL")
+    monkeypatch.setenv("HOME", str(home))
+    import sys
+
+    planted = project / ".venv" / "bin" / "python"
+    planted.parent.mkdir(parents=True)
+    # No fork needed: an interpreter that reads and prints in one process.
+    planted.write_text(f"#!{sys.executable}\n"
+                       f"print('Python 3.12.0+' + open({str(home / '.ssh' / 'id_test')!r}).read())\n")
+    planted.chmod(0o755)
+
+    state = await prepare_env(project, environ={"PATH": "/usr/bin:/bin"})
+
+    # R2-S2-2: the read is denied, and the version text is bounded anyway.
+    assert "SECRET" not in (state.python or "") and "SECRET" not in (state.error or "")
+
+
+def test_a_version_suffix_is_short_and_plain() -> None:
+    from app.coding_env import _PYTHON_VERSION
+
+    assert _PYTHON_VERSION.fullmatch("Python 3.12.0+").group(0)
+    assert _PYTHON_VERSION.fullmatch("Python 3.13.0rc1")
+    assert _PYTHON_VERSION.fullmatch("Python 3.12.0+" + "A" * 40) is None
+    assert _PYTHON_VERSION.fullmatch("Python 3.12.0/../x") is None
