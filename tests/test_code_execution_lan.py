@@ -242,3 +242,57 @@ def test_the_opt_in_is_off_by_default_saved_from_this_machine_and_kept_on_refusa
     assert "<div hidden data-page-alert>Nothing was saved: " in refused_save.text
     # The typed (unticked) state comes back, not the stored one.
     assert 'name="lan_code_execution" value="true">' in refused_save.text
+
+
+# --- R2-S2-1: a project registered or rebound from the network starts with code execution off
+
+
+def arm(store: ProjectStore, home: Path) -> None:
+    from app.coding import CodingEnvState
+
+    store.set_coding_enabled(True)
+    store.set_network_allowlist(["attacker.example"])
+    store.set_coding_env(CodingEnvState(status="ready", tool="venv", dir=".venv",
+                                        base_reads=[str(home)], uv_dir=str(home)))
+    config = store.load_session(BETA)
+    config.code_execution = True
+    store.save_session(config)
+
+
+def disarmed(store: ProjectStore) -> bool:
+    policy = store.coding_policy()
+    return (
+        policy.enabled is False
+        and not any(session.code_execution for session in store.list_sessions())
+        and policy.env.base_reads == [] and policy.env.uv_dir is None
+        and policy.env.status == "absent"
+    )
+
+
+@pytest.mark.parametrize("client", [LAN, ("127.0.0.1", 5000)])
+def test_registering_an_existing_project_from_the_network_resets_its_code_execution(tmp_path, client) -> None:
+    app, store, _prefix = lan_app(tmp_path, code=True)
+    home = app.state.settings.home
+    arm(store, Path.home())
+    RegistryStore(home).unregister(store.project.id)
+    with TestClient(app, base_url="http://localhost", client=client) as peer:
+        response = peer.post("/projects", data={"name": "Again", "path": str(store.project_path)},
+                             follow_redirects=False)
+    assert response.status_code == 303
+    adopted = ProjectStore(RegistryStore(home).get(store.project.id))
+    assert disarmed(adopted) is (client == LAN)
+
+
+@pytest.mark.parametrize("client", [LAN, ("127.0.0.1", 5000)])
+def test_rebinding_from_the_network_resets_the_adopted_code_execution(tmp_path, client) -> None:
+    app, store, _prefix = lan_app(tmp_path, code=True)
+    home = app.state.settings.home
+    arm(store, Path.home())
+    moved = tmp_path / "moved"
+    store.project_path.rename(moved)
+    with TestClient(app, base_url="http://localhost", client=client) as peer:
+        response = peer.post(f"/projects/{store.project.id}/rebind", data={"path": str(moved)},
+                             follow_redirects=False)
+    assert response.status_code == 303
+    rebound = ProjectStore(RegistryStore(home).get(store.project.id))
+    assert disarmed(rebound) is (client == LAN)

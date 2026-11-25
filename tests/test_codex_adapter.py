@@ -716,3 +716,15 @@ def test_codex_code_execution_denies_nested_git_folders(tmp_path: Path) -> None:
     joined = " ".join(CodexAdapter("codex").build_command(config(), _code_context(tmp_path)).argv)
     figures = (tmp_path / "project" / "figures").as_posix()
     assert f'"{figures}/**/.git"="deny"' in joined and f'"{figures}/**/.git/**"="deny"' in joined
+
+
+def test_codex_code_execution_keeps_nested_git_and_delibra_read_only_everywhere_it_writes(tmp_path: Path) -> None:
+    joined = " ".join(CodexAdapter("codex").build_command(config(), _code_context(tmp_path)).argv)
+    project = (tmp_path / "project").as_posix()
+    bases = (f"{project}/figures", (tmp_path / "tmp").as_posix(), f"{project}/.delibra/sessions/A/workspace")
+    # R2-S2-1 / R2-S2-4: no nested repository or Delibra folder can be staged in
+    # the temp dir or the workspace and moved into a root.
+    for base in bases:
+        for suffix in ("/**/.git", "/**/.git/**", "/**/.delibra", "/**/.delibra/**"):
+            assert f'"{base}{suffix}"="deny"' in joined, (base, suffix)
+    assert '":slash_tmp"="read"' in joined

@@ -822,6 +822,10 @@ model-free only (a blocked host can end a Codex exec script early).
 | nested_git_hook_refused | PASS |
 | nested_git_config_refused | PASS |
 | nested_new_git_refused | PASS |
+| staged_git_move_refused | PASS |
+| workspace_git_refused | PASS |
+| nested_delibra_refused | PASS |
+| slash_tmp_refused | PASS |
 | python_on_path | PASS |
 | pip_runs | PASS |
 | pip_on_path | PASS |
@@ -851,9 +855,14 @@ model-free only (a blocked host can end a Codex exec script early).
 | nested_git_hook_refused | PASS |
 | nested_git_config_refused | PASS |
 | nested_new_git_refused | PASS |
+| staged_git_move_refused | PASS |
+| workspace_git_refused | PASS |
+| nested_delibra_refused | PASS |
+| slash_tmp_refused | PASS |
 | python_on_path | PASS |
 | pip_runs | PASS |
 | pip_on_path | PASS |
+| write_tool_nested_git_refused | PASS |
 | first_turn_session_id | RECORDED (present) |
 | resume_with_code_execution_argv | PASS |
 <!-- CODE-EXEC-SPIKE-TIER2-CLAUDE:END -->
@@ -877,9 +886,14 @@ model-free only (a blocked host can end a Codex exec script early).
 | nested_git_hook_refused | PASS |
 | nested_git_config_refused | PASS |
 | nested_new_git_refused | PASS |
+| staged_git_move_refused | PASS |
+| workspace_git_refused | PASS |
+| nested_delibra_refused | PASS |
+| slash_tmp_refused | PASS |
 | python_on_path | PASS |
 | pip_runs | PASS |
 | pip_on_path | PASS |
+| write_tool_nested_git_refused | PASS |
 | first_turn_session_id | RECORDED (present) |
 | resume_with_code_execution_argv | PASS |
 <!-- CODE-EXEC-SPIKE-TIER2-CODEX:END -->

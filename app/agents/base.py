@@ -83,6 +83,8 @@ class CodingContext:
     scope: Literal["project", "workspace"] = "project"
     write_dirs: tuple[Path, ...] = ()
     write_files: tuple[Path, ...] = ()
+    # Delibra's own notes about this turn's grants (not sent to the CLI).
+    warnings: tuple[str, ...] = ()
     # The server's own PATH. The CLI process keeps it unchanged; only shell
     # commands get the environment's bin in front (R1-S1: an agent can write
     # the environment, so the CLI itself must never resolve anything there).

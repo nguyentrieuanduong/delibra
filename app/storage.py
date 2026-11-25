@@ -1922,6 +1922,24 @@ class ProjectStore:
         atomic_write_json_recovery_pair(self.manifest_path, manifest)
         return paths
 
+    def reset_code_execution(self) -> None:
+        """Code execution off for an adopted project (R2-S2-1): a manifest that
+        came with the folder, from a network client, could have been planted by
+        an agent. The switch, every agent's flag, the environment's grants and
+        readiness are reset; this machine turns them on again."""
+
+        policy = self.coding_policy()
+        policy.enabled = False
+        policy.env = CodingEnvState(status="absent", dir=policy.env.dir, updated_at=utc_now())
+        self._save_coding(policy)
+        for session in self.list_sessions():
+            if session.code_execution:
+                config = self.load_session(session.id)
+                config.code_execution = False
+                config.cli_session_id = None
+                config.context_observation = None
+                self.save_session(config, replace_recovery=True)
+
     def set_coding_env(self, state: CodingEnvState) -> CodingPolicy:
         policy = self.coding_policy()
         policy.env = state
