@@ -10,14 +10,30 @@ from collections.abc import Iterable
 
 from fastapi import Request
 
-from app.code_execution import agents_have_code_execution, project_has_code_execution
+from app.code_execution import (
+    agents_have_code_execution,
+    lan_code_execution_allowed,
+    project_has_code_execution,
+)
 from app.models import AutoRunRecord
-from app.security import require_code_execution_local
+from app.security import is_loopback_client, require_code_execution_local
 from app.storage import ProjectStore
 
 
+def code_execution_allowed_here(request: Request) -> bool:
+    """The one decision: this machine, or an allowed LAN client while the global
+    opt-in is on (R1-LAN-OPTIN, read at request time). Configuration (flags,
+    switch, environment, roots, lists, the opt-in itself) stays loopback-only."""
+
+    return is_loopback_client(request) or lan_code_execution_allowed(request.app.state.settings.home)
+
+
+def _require(request: Request, involved: bool) -> None:
+    require_code_execution_local(request, involved and not code_execution_allowed_here(request))
+
+
 def require_local_for_agents(request: Request, store: ProjectStore, session_ids: Iterable[str]) -> None:
-    require_code_execution_local(request, agents_have_code_execution(store, session_ids))
+    _require(request, agents_have_code_execution(store, session_ids))
 
 
 def require_local_for_run(request: Request, store: ProjectStore, record: AutoRunRecord) -> None:
@@ -25,4 +41,4 @@ def require_local_for_run(request: Request, store: ProjectStore, record: AutoRun
 
 
 def require_local_for_project(request: Request, store: ProjectStore) -> None:
-    require_code_execution_local(request, project_has_code_execution(store))
+    _require(request, project_has_code_execution(store))

@@ -45,11 +45,11 @@
     </form>
   {% endif %}
 
-  <h3 id="docker-heading">Docker for build runs</h3>
+  <h3 id="docker-heading">Docker for code execution</h3>
   <form method="post" action="{{ project_url(project.name, '/coding/docker') }}">
     <label class="auto-choice">
       <input type="checkbox" name="enabled" value="true"{% if coding.docker.enabled %} checked{% endif %}>
-      Let build agents use Docker (a Lima VM per project)
+      Let agents with code execution use Docker in Auto runs (a Lima VM per project)
     </label>
     <button type="submit" data-disable-during-auto{% if auto_active or not coding_local or not coding.enabled %} disabled{% endif %}{% if auto_active %} data-auto-disabled="true"{% endif %}>Save Docker setting</button>
   </form>

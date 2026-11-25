@@ -38,8 +38,9 @@ from app.code_execution import (
     normalize_code_roots,
     normalize_env_folder,
     project_code_reason,
+    project_has_code_execution,
 )
-from app.routes.guards import require_local_for_project
+from app.routes.guards import code_execution_allowed_here, require_local_for_project
 from app.coding_env import ENV_TOOL_CHOICES, EnvTool, prepare_env, server_environment
 from app.docker_backend import DockerUnavailable
 from app.download_store import written_folders
@@ -1225,6 +1226,11 @@ async def render_project_settings(
             ),
             "coding_local": is_loopback_client(request),
             "code_reason": project_code_reason(store),
+            # LAN-editable prompts lock for the network while an agent has code
+            # execution, unless the LAN opt-in lets this client run them.
+            "project_code_execution": (
+                project_has_code_execution(store) and not code_execution_allowed_here(request)
+            ),
             "global_code_roots": _global_code_roots_or_none(request.app.state.settings.home),
             "converter_models": models_state(request.app.state.settings.home),
             "guidance_presets": request.app.state.settings.guidance_presets,

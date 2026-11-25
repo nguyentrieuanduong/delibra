@@ -44,6 +44,7 @@ from app.routes.questions import router as questions_router
 from app.routes.runs import router as runs_router
 from app.routes.sessions import router as sessions_router
 from app.routes.usage import router as usage_router
+from app.routes.guards import code_execution_allowed_here
 from app.runner import AdapterFactory, CodeExecutionLocalOnly, RunManager
 from app.security import (
     AccessHolder,
@@ -141,9 +142,10 @@ def _recover_interrupted_docker(store: ProjectStore, controller: DockerControlle
 def resolve_commands(commands: dict[str, str]) -> dict[str, str]:
     """Each CLI by absolute path, found once on the server's own PATH (R1-S1).
 
-    A bare name would be looked up on the child's PATH at every spawn; no
-    agent-writable folder is on that PATH any more, but turns must not depend
-    on it. A name not found stays as given, so the health check reports it.
+    A bare name would be looked up on the child's PATH at every spawn. A name
+    not found now stays as given (the health check reports it); each turn then
+    looks it up on the server's own PATH and refuses if it is still missing
+    (`RunManager._resolved`).
     """
 
     return {
@@ -190,6 +192,7 @@ def create_app(
     templates.env.filters["model_label"] = lambda model: model or "CLI default"
     templates.env.globals["static_url"] = static_url
     templates.env.globals["is_loopback_client"] = is_loopback_client
+    templates.env.globals["code_execution_allowed_here"] = code_execution_allowed_here
     templates.env.globals["build_capable"] = build_capable
     templates.env.globals["cli_newer_than_verified"] = cli_newer_than_verified
     # The exact command a user can paste when a VM did not stop.

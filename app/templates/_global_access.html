@@ -16,3 +16,13 @@
   </section>
   <button type="submit">Save access</button>
 </form>
+<form method="post" action="/settings/lan-code-execution" class="global-settings">
+  <section aria-labelledby="lan-code-heading">
+    <h2 id="lan-code-heading">Code execution from the network</h2>
+    {{ takes_effect("now") }}
+    <label class="auto-choice"><input type="checkbox" name="lan_code_execution" value="true"{% if lan_code_execution %} checked{% endif %}> Let allowed LAN clients run agents with code execution (experimental)</label>
+    <p class="warning">Anyone on an allowed LAN machine can then make these agents run commands as you, inside their sandbox.</p>
+    <p class="hint">Off: only this machine can send to, start, continue or note agents with code execution. Changing an agent's Code execution box, the project switch, the environment, writable roots, guidance and skills lists, the command network list and this setting always stay this machine's.</p>
+  </section>
+  <button type="submit">Save</button>
+</form>

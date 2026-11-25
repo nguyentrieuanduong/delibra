@@ -103,3 +103,142 @@ def test_editing_notes_for_code_execution_is_this_machine_only(tmp_path) -> None
             edited_chat = lan.post(f"{prefix}/sessions/{ALPHA}/chat-notes/{chat_note.id}/edit", data={"text": "y"})
         assert refused(edited_auto) is code, (code, edited_auto.status_code)
         assert refused(edited_chat) is code, (code, edited_chat.status_code)
+
+
+# --- U1: the controls a network client sees -----------------------------------
+
+
+def test_a_network_client_sees_code_execution_controls_disabled(tmp_path) -> None:
+    from tests.test_routes_auto import add_completed_user_round
+
+    app, store, prefix = lan_app(tmp_path, code=True)
+    seed_durable_auto(store, auto_id="3" * 32, status="stopped", publish=False)
+    beta = store.load_session(BETA)
+    add_completed_user_round(store, beta, prompt="Q", output="Answer")
+    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+        chat = lan.get(f"{prefix}/chat?agent={ALPHA}").text
+        plain_chat = lan.get(f"{prefix}/chat?agent={BETA}").text
+        setup = lan.get(f"/projects/{store.project.id}/auto/setup").text
+        status = lan.get(f"{prefix}/auto-runs/1").text
+        prompts = lan.get(f"{prefix}/settings/prompts").text
+
+    composer = chat[chat.index('id="chat-composer"'):chat.index("</form>", chat.index('id="chat-composer"'))]
+    assert 'data-code-local-only="true"' in composer and CODE_EXECUTION_HERE in composer
+    plain = plain_chat[plain_chat.index('id="chat-composer"'):]
+    assert 'data-code-local-only' not in plain[:plain.index("</form>")]
+    # Pass to an agent with code execution is not offered from the network.
+    assert f'<option value="{ALPHA}" disabled>' in plain_chat
+    assert 'data-code-local-only="true"' in setup and 'data-code-execution="true"' in setup
+    assert CODE_EXECUTION_HERE in status
+    assert '<button type="submit" disabled>Continue Auto</button>' in status
+    assert 'data-auto-notes-open="false"' in status
+    # Project prompts are read-only for the network while an agent has code execution.
+    card = prompts[prompts.index(f'action="{prefix}/prompts/auto_discussion"'):]
+    assert card.index("readonly>") < card.index("</textarea>")
+
+
+def test_a_network_client_keeps_research_controls_without_code_execution(tmp_path) -> None:
+    app, store, prefix = lan_app(tmp_path, code=False)
+    seed_durable_auto(store, auto_id="3" * 32, status="stopped", publish=False)
+    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+        chat = lan.get(f"{prefix}/chat?agent={ALPHA}").text
+        status = lan.get(f"{prefix}/auto-runs/1").text
+        prompts = lan.get(f"{prefix}/settings/prompts").text
+
+    assert "data-code-local-only" not in chat and CODE_EXECUTION_HERE not in status
+    card = prompts[prompts.index(f'action="{prefix}/prompts/auto_discussion"'):]
+    assert "readonly>" not in card[:card.index("</textarea>") + 1]
+
+
+
+def test_a_network_client_cannot_add_cycles_or_keep_going_on_a_code_run(tmp_path) -> None:
+    app, store, prefix = lan_app(tmp_path, code=True)
+    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+        # Seeded after startup: startup recovery would mark it interrupted.
+        record = seed_durable_auto(store, auto_id="2" * 32, status="discussing", publish=True)
+        record.stop_after_turn = True
+        store.save_auto_run(record)
+        status = lan.get(f"{prefix}/auto-runs/{record.number}").text
+
+    assert '<button type="submit" disabled>Add cycles</button>' in status
+    assert '<button type="submit" disabled title="Only this machine can run agents with code execution.">Keep going</button>' in status
+
+
+# --- R1-LAN-OPTIN: a global setting lets allowed LAN clients run code agents ----
+
+
+def opt_in(app) -> None:
+    from app.code_execution import set_lan_code_execution
+
+    set_lan_code_execution(app.state.settings.home, True)
+
+
+def test_the_opt_in_lets_allowed_lan_clients_run_code_execution_agents(tmp_path) -> None:
+    from app.prompts import CATALOGUE
+
+    for enabled in (False, True):
+        app, store, prefix = lan_app(tmp_path / str(enabled), code=True)
+        if enabled:
+            opt_in(app)
+        question_id = seed_question(store)
+        with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+            app.state.manager.replying = lambda project_id, session_id: True
+            chat = lan.post(f"/projects/{store.project.id}/chat/run", data={"session_id": ALPHA, "prompt": "Plot"})
+            auto = lan.post(f"/projects/{store.project.id}/auto-runs", data={
+                "topic": "Chart", "participant_id": [ALPHA, BETA], "agreement_policy": "all_agree",
+                "max_cycles": "1", "turn_timeout_seconds": "2",
+            })
+            note = lan.post(f"{prefix}/auto-notes", data={"text": "x", "target": "chat", "session_id": ALPHA})
+            answer = lan.post(f"{prefix}/questions/{question_id}/answer", data={"answer": "SQLite"})
+            prompt = lan.post(f"{prefix}/prompts/pass", data={"template": CATALOGUE["pass"].default},
+                              follow_redirects=False)
+            page = lan.get(f"{prefix}/chat?agent={ALPHA}").text
+        for response in (chat, auto, note, answer, prompt):
+            assert refused(response) is not enabled, (enabled, response.status_code, response.text[:200])
+        # The network view follows the setting (U1 controls).
+        assert ('data-code-local-only="true"' in page) is not enabled
+
+
+def test_with_the_opt_in_configuration_stays_this_machines(tmp_path) -> None:
+    app, store, prefix = lan_app(tmp_path, code=True)
+    opt_in(app)
+    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+        responses = [
+            lan.post(f"{prefix}/sessions/{BETA}/edit", data={"writable_roots": "", "code_execution": "true"}),
+            lan.post(f"{prefix}/coding", data={"enabled": "true"}),
+            lan.post(f"{prefix}/coding/env", data={"env_folder": "pyenv"}),
+            lan.post(f"{prefix}/code-roots", data={"code_roots": "figures"}),
+            lan.post(f"{prefix}/writable-roots", data={"writable_roots": "figures"}),
+            lan.post(f"{prefix}/coding/guidance", data={"guidance_files": ""}),
+            lan.post(f"{prefix}/coding/network", data={"network_allowlist": "pypi.org"}),
+            lan.post("/settings/code-roots", data={"code_roots": "figures"}),
+            lan.post("/settings/lan-code-execution", data={"lan_code_execution": ""}),
+        ]
+    assert [response.status_code for response in responses] == [403] * len(responses)
+    assert not store.load_session(BETA).code_execution
+
+
+def test_the_opt_in_is_off_by_default_saved_from_this_machine_and_kept_on_refusal(tmp_path) -> None:
+    import json
+
+    from app.code_execution import lan_code_execution_allowed
+
+    app, _store, _prefix = lan_app(tmp_path, code=True)
+    home = app.state.settings.home
+    assert lan_code_execution_allowed(home) is False
+    (home / "config.json").write_text(json.dumps({"lan_code_execution": "yes"}))
+    assert lan_code_execution_allowed(home) is False  # invalid means off
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 5000)) as local:
+        saved = local.post("/settings/lan-code-execution", data={"lan_code_execution": "true"},
+                           follow_redirects=False)
+        assert lan_code_execution_allowed(home) is True
+        page = local.get("/settings/access").text
+        (home / "config.json").write_text("{not json")
+        refused_save = local.post("/settings/lan-code-execution", data={"lan_code_execution": ""})
+
+    assert saved.status_code == 303 and saved.headers["location"] == "/settings/access"
+    assert 'name="lan_code_execution" value="true" checked' in page
+    assert refused_save.status_code == 422
+    assert "<div hidden data-page-alert>Nothing was saved: " in refused_save.text
+    # The typed (unticked) state comes back, not the stored one.
+    assert 'name="lan_code_execution" value="true">' in refused_save.text

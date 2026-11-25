@@ -168,7 +168,7 @@ Auto runs from their next turn. A project can switch it off under
 64 KB or not UTF-8), turns in projects that use it are refused until it is
 fixed.
 
-On this machine, build guidance files, skills agents can read, Register and
+On this machine, guidance and skills for code execution, Register and
 Rebind have a **Browse…** button that lists this machine's folders, and
 writable-roots fields browse the project's own folders.
 
@@ -224,7 +224,7 @@ Each section says when a change takes effect:
 | Next turn | A running Auto run uses this from its next turn. | Every other prompt (global or project); writable project directories; command network access; skills for code execution; default writable roots for code execution; an agent's code execution checkbox |
 | Next check | Used from the next check. | The URL model check prompt |
 | Next commit | A running Auto run uses this from its next build commit. | Git ignore list |
-| Next run | A running Auto run keeps what it started with; new runs use this. | Guidance for code execution (Auto build runs; code-execution turns read it each turn) |
+| Next run | A running Auto run keeps what it started with; new runs use this. | Guidance for code execution in build runs (code-execution turns read it again at each turn) |
 | New agent | Allowed during Auto; a running Auto run keeps its participants. | Creating an agent (the new agent does not join a running Auto run) |
 | Locked | Locked while an Auto run is active. | The project switch and its environment; Docker (all actions); editing and deleting agents; Reset |
 
@@ -737,7 +737,8 @@ the limit at the end of each cycle, so it either uses the new one or has
 already ended; a request that lands after the end is refused ("use Continue
 Auto to add cycles"). Unlike Continue Auto, a raise is not recorded in
 `resumptions`; the run's `max_cycles` simply grows. Only this machine may add
-cycles to a build run. A status refresh keeps the form open with your number.
+cycles to a build run or to a run with an agent that has code execution. A status
+refresh keeps the form open with your number.
 
 When quota preflight pauses Auto, **Continue Auto** shows the responsible provider
 window, the observation and reset time before accepting the click. Continuing
@@ -918,9 +919,10 @@ setup dialog warns and names them. You can still send a note after a run has
 ended: it waits for **Continue Auto**, and the list marks it in red "waits for
 Continue Auto". If Continue Auto cannot resume the run (an inconsistent record
 or past the lifetime cycle cap), the note is kept but marked **undelivered** in
-red at once, without a pop-up. Build agents have a shell and notes override the
-topic, so only this machine (a loopback client) may post a note to a build
-run, as with starting or continuing one. Each turn records
+red at once, without a pop-up. Build agents and agents with code execution have a
+shell and notes override the topic, so only this machine (a loopback client) may
+post a note to a build run or to a run with such an agent, as with starting or
+continuing one. Each turn records
 the notes its view held at turn start. A note leaves the view once every
 available participant has completed a turn that started while it was there;
 a note posted mid-turn counts only from the next turn. Delete removes a
@@ -965,7 +967,10 @@ convergence works as in any discussion. Agents without it keep the capabilities 
   Empty: Delibra adopts the first of `.venv`, `venv`, `envs` that has `bin/python`,
   otherwise it creates one with **Create with** (the first available: conda
   `conda create -y -p ./envs python=3.12`, uv `uv venv --seed --python 3.12 .venv`,
-  venv `python3 -m venv .venv`) and records the folder it used. A folder you type
+  venv `python3 -m venv .venv`) and records the folder it used. Delibra checks an
+  environment with `bin/python -I -S --version` inside a macOS sandbox (no writes,
+  network or child processes), and finds the base interpreter from `pyvenv.cfg` and
+  the link of `bin/python` without running it, because both are agent-writable. A folder you type
   follows the writable-roots rules (inside the project, no `..`, no symlinked folder
   or `bin`; `bin/python` itself may be a link; `.git`, `.delibra` and request-only
   names refused); an environment already there is adopted, otherwise one is created
@@ -985,7 +990,10 @@ convergence works as in any discussion. Agents without it keep the capabilities 
   as its text), stored as the agent's `code_execution` flag; only this machine can
   change it. It is in effect only while the project switch is on and the environment
   is ready; otherwise the agent form says why. Changing it starts a fresh provider
-  session from staged history (the native resume id is cleared). Cards show
+  session from staged history (the native resume id is cleared). Turning the project
+  switch off or the environment becoming unready does not clear it: each turn's
+  sandbox comes from that turn's command, so the next reply simply runs without code
+  execution (user decision, review round 1). Cards show
   "code execution" next to model and effort.
 - **Default writable roots for code execution.** Global **Settings → Agents** holds a
   list of project-relative folders and files (built-in: `tmp spike tests docs .plans
@@ -1044,10 +1052,21 @@ absolutely in its **Code execution note** (an editable prompt).
 - **Codex**: a permission profile anchored on the workspace (`:root` denied, the
   project read, each root `write`) behind Codex's domain proxy, which refuses
   loopback and private destinations; its browser and computer-use features are off.
-- **Environment**: the environment's `bin` first on `PATH`, `VIRTUAL_ENV` (or
-  `CONDA_PREFIX`), `GIT_CONFIG_GLOBAL=/dev/null` and `PIP_USE_DEPRECATED=legacy-certs`
-  (inside the sandbox `~/.gitconfig` is unreadable and the macOS trust store is
-  blocked).
+- **Environment**: shell commands get the environment's `bin` first on `PATH` and
+  `VIRTUAL_ENV` (or `CONDA_PREFIX`), plus `GIT_CONFIG_GLOBAL=/dev/null` and
+  `PIP_USE_DEPRECATED=legacy-certs` (inside the sandbox `~/.gitconfig` is unreadable
+  and the macOS trust store is blocked). The CLI process itself keeps the server's
+  `PATH` and is started by the absolute path found at startup: nothing an agent can
+  write is ever on the path the CLI or its own helpers resolve from. Codex receives
+  the shell variables through `shell_environment_policy.set`; Claude Code through
+  `CLAUDE_ENV_FILE`, a file in Delibra's home (`code-env/<agent>.sh`) it reads before
+  each Bash command.
+- **When a turn ends**, Delibra kills the CLI's process group, so background commands
+  a turn started do not outlive it. A command that starts its own session (`setsid`,
+  a daemon) can still escape.
+- **Nested repositories**: writes into any `.git` folder below a root are refused for
+  both CLIs (`<root>/**/.git`), so no hook can be planted in a nested repository.
+  Build turns (being removed) still write nested `.git` folders inside the project.
 - **Chat replies** resume natively with this argv (the spike verified `--resume` and
   `codex exec resume` with the sandbox); the reply's system part gains the Code
   execution note and the code-execution skills note instead of the chat one.
@@ -1078,6 +1097,13 @@ that can still continue; and edit the LAN-editable project prompts while any age
 the project has the flag. Refusals say "Only this machine can run agents with code
 execution." A project without code-execution agents keeps its LAN behaviour (user
 decision 2026-11-25).
+
+Global **Settings → Access → Code execution from the network** (off by default, this
+machine only) lets allowed LAN clients do all of the above too: anyone on an allowed
+LAN machine can then make these agents run commands as you, inside their sandbox.
+Configuration stays this machine's even then: an agent's Code execution box, the
+project switch, the environment, writable roots, guidance and skills lists, the
+command network list and the setting itself.
 
 ### Build runs (being removed)
 
@@ -1141,7 +1167,7 @@ Known limits:
 
 ### Docker for code execution
 
-Settings → Code execution → **Docker** lets agents with code execution run
+Settings → Code execution → **Docker for code execution** lets agents with code execution run
 `docker` and `docker compose` in Auto runs (and existing build runs); chat
 replies get no Docker yet. Delibra prefers a per-project
 [Lima](https://lima-vm.io) VM (stable Lima ≥ 2.2.1, `vmType: vz`) and
@@ -1185,7 +1211,8 @@ Residual risks (the UI repeats them):
 
 ### Delibra downloads (every turn kind)
 
-Build agents reach only their allowlisted hosts from the shell, and research
+Agents with code execution (and build agents) reach only their allowlisted hosts
+from the shell, and research
 hosts are rarely known in advance. With project settings → General →
 **Downloads** → downloads on, an agent asks Delibra to fetch a
 file instead: Delibra checks the URL, waits for your approval (by default),
@@ -1430,7 +1457,8 @@ Delibra provides write isolation, not read confidentiality:
   project directories described above.
   Agents with code execution (see "Code execution (experimental)") also get a
   sandboxed shell with allowlisted command network and write the code-execution
-  roots and the environment folder; old build runs write the whole project except
+  roots and the environment folder. Only this machine may make them run, unless the
+  global LAN opt-in (Settings → Access) lets allowed LAN clients do so; old build runs write the whole project except
   `.delibra/` and `.git/`. With Docker on, their containers run in a VM with the
   risks listed under "Docker for code execution": on Lima 2.2.x and on local
   Docker, a container can reach Delibra's port.
