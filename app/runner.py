@@ -26,6 +26,7 @@ from app.agents.base import (
     AgentAdapter,
     AgentEvent,
     CodingContext,
+    Command,
     DockerAccess,
     RunContext,
     build_command_environment,
@@ -992,7 +993,7 @@ class RunManager:
         )
         try:
             adapter = self.adapter_factory(config)
-            command = adapter.build_command(config, context)
+            command = self._resolved(adapter.build_command(config, context))
         except Exception:
             self._cleanup_input_root(input_root)
             raise
@@ -1562,6 +1563,19 @@ class RunManager:
             if config.agent == "claude":
                 environment["CLAUDE_ENV_FILE"] = str(self._write_claude_env_file(config.id, coding))
         return environment
+
+    @staticmethod
+    def _resolved(command: Command) -> Command:
+        """The CLI by absolute path, looked up on the server's own PATH (never the
+        child's, which shell turns extend); refused when it is not there."""
+
+        executable = command.argv[0]
+        if os.path.isabs(executable):
+            return command
+        found = shutil.which(executable, path=os.environ.get("PATH", ""))
+        if found is None:
+            raise StorageError(f"{executable} was not found on this machine's PATH")
+        return Command([os.path.abspath(found), *command.argv[1:]], command.stdin)
 
     def _write_claude_env_file(self, session_id: str, coding: CodingContext) -> Path:
         """Claude sources this before each Bash command. It lives in Delibra's
