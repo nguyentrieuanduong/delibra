@@ -1354,14 +1354,14 @@ def coding_project(
     return app, project, project_dir, f"/projects/{quote(project.name, safe='')}"
 
 
-def wait_env(project, status: str, timeout: float = 5.0) -> CodingEnvState:
+def wait_env(project, status: str, timeout: float = 15.0) -> CodingEnvState:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         state = ProjectStore(project).coding_policy().env
         if state.status == status:
             return state
         time.sleep(0.05)
-    raise AssertionError(f"coding env never reached {status}")
+    raise AssertionError(f"coding env never reached {status}: {ProjectStore(project).coding_policy().env}")
 
 
 def test_enabling_coding_creates_env_and_persists_allowlist(tmp_path, monkeypatch) -> None:

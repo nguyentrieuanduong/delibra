@@ -11,7 +11,9 @@ from app.models import Project
 from app.project_routing import request_project
 from app.questions import ANSWER_MAX_CHARS, QUESTION_ID, Question, QuestionStore, render_view
 from app.security import validate_field
-from app.storage import NotFoundError, ProjectStore
+from app.routes.auto import continue_cursor
+from app.routes.guards import require_local_for_run
+from app.storage import TERMINAL_AUTO_STATUSES, NotFoundError, ProjectStore
 
 
 router = APIRouter()
@@ -67,15 +69,35 @@ async def new_questions(
     return _render(request, "_questions_new.html", context)
 
 
+def _require_local_for_answers(request: Request, project: Project, questions: QuestionStore, question_id: str) -> None:
+    """An answer steers the run's next turns: this machine only while the asking
+    run has an agent with code execution and can still continue (review round 1)."""
+
+    question = next((item for item in questions.load().questions if item.id == question_id), None)
+    if question is None or question.auto_run is None:
+        return
+    store = ProjectStore(project)
+    record = next((item for item in store.list_auto_runs() if item.number == question.auto_run), None)
+    if record is None:
+        return
+    if record.status in TERMINAL_AUTO_STATUSES and continue_cursor(store, record) is None:
+        return  # finished for good: nothing reads the answer any more
+    require_local_for_run(request, store, record)
+
+
 async def _act(
     request: Request,
     project_id: str,
     question_id: str,
     action: Callable[[QuestionStore, str], Question | None],
+    *,
+    steers: bool = False,
 ) -> HTMLResponse:
     project = request_project(request, project_id)
     question_id = _question_id(question_id)
     questions = question_store(request, project)
+    if steers:
+        _require_local_for_answers(request, project, questions, question_id)
     async with request.app.state.locks.project_lock(project.id):
         question = action(questions, question_id)
     context = questions_panel_context(request, project)
@@ -89,12 +111,12 @@ async def answer_question(
     request: Request, project_id: str, question_id: str, answer: str = Form(...)
 ) -> HTMLResponse:
     answer = validate_field(answer, "Answer", maximum=ANSWER_MAX_CHARS)
-    return await _act(request, project_id, question_id, lambda store, qid: store.answer(qid, answer))
+    return await _act(request, project_id, question_id, lambda store, qid: store.answer(qid, answer), steers=True)
 
 
 @router.post("/projects/{project_id}/questions/{question_id}/clear", response_class=HTMLResponse)
 async def clear_answer(request: Request, project_id: str, question_id: str) -> HTMLResponse:
-    return await _act(request, project_id, question_id, lambda store, qid: store.clear_answer(qid))
+    return await _act(request, project_id, question_id, lambda store, qid: store.clear_answer(qid), steers=True)
 
 
 @router.post("/projects/{project_id}/questions/{question_id}/dismiss", response_class=HTMLResponse)
@@ -104,7 +126,7 @@ async def dismiss_question(request: Request, project_id: str, question_id: str) 
 
 @router.post("/projects/{project_id}/questions/{question_id}/restore", response_class=HTMLResponse)
 async def restore_question(request: Request, project_id: str, question_id: str) -> HTMLResponse:
-    return await _act(request, project_id, question_id, lambda store, qid: store.restore(qid))
+    return await _act(request, project_id, question_id, lambda store, qid: store.restore(qid), steers=True)
 
 
 @router.post("/projects/{project_id}/questions/{question_id}/duplicate", response_class=HTMLResponse)
@@ -113,7 +135,7 @@ async def mark_duplicate(
 ) -> HTMLResponse:
     original = validate_field(duplicate_of, "Duplicate of", maximum=16).strip()
     return await _act(
-        request, project_id, question_id, lambda store, qid: store.mark_duplicate(qid, original)
+        request, project_id, question_id, lambda store, qid: store.mark_duplicate(qid, original), steers=True
     )
 
 

@@ -15,8 +15,8 @@ from app.auto import ACTIVE_AUTO_STATUSES
 from app.models import RunKey, SourceDescriptor
 from app.project_routing import request_project
 from app.routes.usage import usage_badge_context
-from app.code_execution import any_code_execution
-from app.security import require_code_execution_local, validate_field, validate_pass_prompt_template_field
+from app.routes.guards import require_local_for_agents, require_local_for_run
+from app.security import validate_field, validate_pass_prompt_template_field
 from app.storage import ConflictError, NotFoundError, ProjectStore, validate_id
 from app.views import agent_views, round_dom_id
 
@@ -120,6 +120,19 @@ async def timeout_fragment(
     return render_timeout_controls(request, key)
 
 
+def _require_local_for_round(request: Request, project_id: str, session_id: str, round_n: int) -> None:
+    """More time is more shell time: this machine only for an agent with code
+    execution, or a turn of an Auto run that has one (review round 1)."""
+
+    validate_id(session_id, "session id")
+    store = ProjectStore(request_project(request, project_id))
+    config = store.load_session(session_id)
+    require_local_for_agents(request, store, [session_id])
+    round_record = next((item for item in config.rounds if item.n == round_n), None)
+    if round_record is not None and round_record.auto is not None:
+        require_local_for_run(request, store, store.load_auto_run(round_record.auto.auto_id))
+
+
 @router.post(
     "/projects/{project_id}/sessions/{session_id}/rounds/{round_n}/timeout/extend",
     response_class=HTMLResponse,
@@ -133,6 +146,7 @@ async def extend_timeout(
     scope: str = Form(...),
     expected_timeout_version: int = Form(...),
 ) -> Response:
+    _require_local_for_round(request, project_id, session_id, round_n)
     key = validated_round_key(request, project_id, session_id, round_n)
     try:
         result = await request.app.state.manager.extend_timeout(
@@ -164,7 +178,7 @@ async def start_run_fragment(
     chat_view: bool,
 ):
     project = request.app.state.registry.get(project_id)
-    require_code_execution_local(request, any_code_execution(ProjectStore(project), [session_id]))
+    require_local_for_agents(request, ProjectStore(project), [session_id])
     key = await request.app.state.manager.start(project_id, session_id, prompt)
     project = request.app.state.registry.get(project_id)
     store = ProjectStore(project)
@@ -289,7 +303,7 @@ async def pass_round(
         raise HTTPException(status_code=404, detail="source round not found")
     if source_record.status != "complete":
         raise ConflictError("only a complete round can be passed")
-    require_code_execution_local(request, [sessions[target_session_id].code_execution])
+    require_local_for_agents(request, store, [target_session_id])
     descriptor = SourceDescriptor(
         type="pass",
         from_session=source_session_id,
@@ -334,7 +348,7 @@ async def retry_round(
         raise HTTPException(status_code=422, detail="Round must be positive")
     project = request_project(request, project_id)
     resolved_project_id = project.id
-    require_code_execution_local(request, any_code_execution(ProjectStore(project), [session_id]))
+    require_local_for_agents(request, ProjectStore(project), [session_id])
     key = await request.app.state.manager.retry(
         resolved_project_id,
         session_id,

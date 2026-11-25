@@ -203,8 +203,18 @@ def render_code_execution_note(
     )
 
 
-def any_code_execution(store: ProjectStore, session_ids: Iterable[str]) -> list[bool]:
-    """The code-execution flags of these agents (deleted ones are skipped)."""
+def agents_have_code_execution(store: ProjectStore, session_ids: Iterable[str]) -> bool:
+    """Whether any of these agents has the code execution flag (deleted ones are skipped)."""
 
     wanted = set(session_ids)
-    return [session.code_execution for session in store.list_sessions() if session.id in wanted]
+    return any(session.code_execution for session in store.list_sessions() if session.id in wanted)
+
+
+def project_has_code_execution(store: ProjectStore) -> bool:
+    return any(session.code_execution for session in store.list_sessions())
+
+
+def code_execution_in_effect(store: ProjectStore, config: SessionConfig) -> bool:
+    """The agent's flag, with the project switch on and the environment ready."""
+
+    return config.code_execution and code_execution_reason(store, config) is None

@@ -482,11 +482,13 @@ global instruction heading — 28 prompts in all.
 - **Who can edit.** Global prompts: this machine only. Project overrides: this
   machine, and allowed LAN clients only for the prompts that reach nothing but chat
   replies, the Pass dialog and Auto discussion runs — Pass prompt, Compact summary,
-  Chat skills note, Preparation turn (build runs never prepare) and Discussion turn
-  (LAN clients may already start those). Every prompt that reaches a build run (its
-  compaction and build turns, the stateless continuation they use, the notes they
-  carry), downloads, conversion or the model check is shown read-only to LAN clients ("Only
-  this machine can change this prompt.").
+  Chat skills note, Preparation turn and Discussion turn — and only while no agent of
+  the project has code execution: those prompts reach code-execution turns too, so
+  with such an agent they are this machine's ("Only this machine can run agents with
+  code execution."). Every prompt that reaches a build run (its compaction and build
+  turns, the stateless continuation they use, the notes they carry), the Code
+  execution note, downloads, conversion or the model check is shown read-only to LAN
+  clients ("Only this machine can change this prompt.").
 - **Not editable.** The `UNTRUSTED MATERIAL` headings in Auto context files, the
   header of converted documents and the downloads `index.md` heading mark data
   as untrusted; they are framing, not wording.
@@ -1067,10 +1069,15 @@ absolutely in its **Code execution note** (an editable prompt).
 
 ### Who may start what
 
-Code-execution agents run commands as you. Only this machine (loopback) may send a
-chat message, a Pass, a Retry or a note to a code-execution agent, or start,
-continue, add cycles to or note an Auto run in which any participant has code
-execution: "Only this machine can run agents with code execution."
+Code-execution agents run commands as you. Only this machine (loopback) may, when code
+execution is involved: send a chat message, a Pass, a Retry or a note to an agent with
+the code execution flag, or edit its notes; start, continue, add cycles to, Keep going
+on, or note an Auto run in which any participant has the flag; extend the time limit
+of such a turn; answer, clear, restore or mark as duplicate a question of such a run
+that can still continue; and edit the LAN-editable project prompts while any agent of
+the project has the flag. Refusals say "Only this machine can run agents with code
+execution." A project without code-execution agents keeps its LAN behaviour (user
+decision 2026-11-25).
 
 ### Build runs (being removed)
 

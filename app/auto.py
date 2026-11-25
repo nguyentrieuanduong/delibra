@@ -30,7 +30,7 @@ from app.coding import (
 )
 from app.code_execution import (
     CodeScope,
-    code_execution_reason,
+    code_execution_in_effect,
     code_scope,
     global_code_roots,
     render_code_execution_note,
@@ -179,8 +179,7 @@ def code_on(store: ProjectStore, record: AutoRunRecord, session_id: str) -> bool
 
     if record.kind != "discussion":
         return False
-    config = store.load_session(session_id)
-    return config.code_execution and code_execution_reason(store, config) is None
+    return code_execution_in_effect(store, store.load_session(session_id))
 
 
 def code_sessions(store: ProjectStore, kind: str, sessions: Sequence[SessionConfig]) -> list[SessionConfig]:
@@ -188,10 +187,7 @@ def code_sessions(store: ProjectStore, kind: str, sessions: Sequence[SessionConf
 
     if kind != "discussion":
         return []
-    return [
-        session for session in sessions
-        if session.code_execution and code_execution_reason(store, session) is None
-    ]
+    return [session for session in sessions if code_execution_in_effect(store, session)]
 
 
 def guidance_gate_note(can_ask: bool, *, prompts: Prompts = BUILT_IN) -> str:

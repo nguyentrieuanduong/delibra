@@ -66,7 +66,7 @@ from app.code_execution import (
     CODEX_RESUME_WITH_PROFILE,
     GUIDANCE_DIR,
     CodeScope,
-    code_execution_reason,
+    code_execution_in_effect,
     code_scope,
     files_supported,
     global_code_roots,
@@ -421,8 +421,7 @@ class RunManager:
         code_on = (
             record.kind == "discussion"
             and request.phase == "discussion"
-            and config.code_execution
-            and code_execution_reason(store, config) is None
+            and code_execution_in_effect(store, config)
         )
         if request.code_execution != code_on:
             raise StorageError("Auto code execution flag does not match the participant")
@@ -637,7 +636,7 @@ class RunManager:
         """This agent's write scope when its code execution is in effect; None when the
         project or environment does not allow it (the agent card says why)."""
 
-        if code_execution_reason(store, config) is not None:
+        if not code_execution_in_effect(store, config):
             return None
         version = await self._cli_version(config.agent)
         if not build_capable(config.agent, version):
