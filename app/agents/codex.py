@@ -9,6 +9,7 @@ from app.agents.base import (
     AgentEvent,
     CodingContext,
     Command,
+    NESTED_PRIVATE,
     build_command_environment,
     shell_only_environment,
     build_system_instructions,
@@ -185,13 +186,10 @@ def codex_build_overrides(coding: CodingContext) -> list[str]:
     return overrides
 
 
-NESTED_PRIVATE = ("/**/.git", "/**/.git/**", "/**/.delibra", "/**/.delibra/**")
-
-
 def codex_code_overrides(coding: CodingContext, workspace: Path) -> list[str]:
     """Code-execution turns: cwd is the workspace; writes are the workspace, the temp
     dir and the roots; the project is readable, so .delibra and .git stay read-only.
-    `/tmp` is read-only (TMPDIR is the turn's temp dir)."""
+    `/tmp` and `/var/tmp` are read-only (TMPDIR is the turn's temp dir)."""
 
     network, proxied = _codex_network(coding)
     reads = "".join(
@@ -213,6 +211,8 @@ def codex_code_overrides(coding: CodingContext, workspace: Path) -> list[str]:
     profile = (
         f"permissions={{{BUILD_PROFILE}={{extends=\":workspace\", "
         "filesystem={\":root\"=\"deny\", \":minimal\"=\"read\", \":slash_tmp\"=\"read\", "
+        # /var/tmp is world-writable like /tmp: a second staging place (R3-S2-4).
+        "\"/private/var/tmp\"=\"read\", \"/var/tmp\"=\"read\", "
         + reads + writes + nested_git
         + "\":workspace_roots\"={\".\"=\"write\"}}, " + f"{network}}}}}"
     )
