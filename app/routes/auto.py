@@ -303,6 +303,11 @@ def _resume_context(
         }
     return {
         "auto_resumable": resumable,
+        # A network client sees this run's turn-starting controls disabled (review
+        # U1), wherever the status or history is rendered (R3-Q3-1).
+        "run_local_only": code_local_only(
+            request, agents_have_code_execution(store, (item.session_id for item in record.participants))
+        ),
         "quota_resume": quota_resume,
         "resume_cycle": max(cursor.current_cycle, 1) if resumable else None,
         "resume_max_additional_cycles": (
@@ -451,12 +456,6 @@ def auto_status_context(
             _participant_cards(store, record) if refresh_agent_cards else []
         ),
         "auto_notes_open": notes["notes_open"],
-        # A network client sees this run's turn-starting controls disabled (review U1).
-        "run_local_only": (
-            code_local_only(
-                request, agents_have_code_execution(store, (item.session_id for item in record.participants))
-            )
-        ),
         "auto_notes": notes,
         "undelivered_notes": (
             undelivered_notes(store, record)

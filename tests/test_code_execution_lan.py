@@ -163,6 +163,26 @@ def test_a_network_client_cannot_add_cycles_or_keep_going_on_a_code_run(tmp_path
     assert '<button type="submit" disabled title="Only this machine can run agents with code execution.">Keep going</button>' in status
 
 
+def test_the_full_chat_page_and_the_history_view_disable_code_run_controls(tmp_path) -> None:
+    app, store, prefix = lan_app(tmp_path, code=True)
+    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+        record = seed_durable_auto(store, auto_id="2" * 32, status="discussing", publish=True)
+        record.stop_after_turn = True
+        store.save_auto_run(record)
+        chat = lan.get(f"{prefix}/chat").text
+    app, store, prefix = lan_app(tmp_path / "stopped", code=True)
+    stopped = seed_durable_auto(store, auto_id="4" * 32, status="stopped", publish=False)
+    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+        history = lan.get(f"{prefix}/auto-runs/{stopped.number}/history").text
+
+    # R3-Q3-1: the full page and the history view carry the same rule as the status swap.
+    status = chat[chat.index('id="auto-status-host"'):chat.index('id="auto-history-view"')]
+    assert '<button type="submit" disabled>Add cycles</button>' in status
+    assert '<button type="submit" disabled title="Only this machine can run agents with code execution.">Keep going</button>' in status
+    assert 'data-auto-notes-open="false"' in status
+    assert '<button type="submit" disabled>Continue Auto</button>' in history
+
+
 # --- R1-LAN-OPTIN: a global setting lets allowed LAN clients run code agents ----
 
 
@@ -265,6 +285,10 @@ def disarmed(store: ProjectStore) -> bool:
         and not any(session.code_execution for session in store.list_sessions())
         and policy.env.base_reads == [] and policy.env.uv_dir is None
         and policy.env.status == "absent"
+        # The network list is the user's configuration and survives the reset; it
+        # only applies while code execution is on, which stays off until this
+        # machine turns it on again (the README says to review it then).
+        and policy.network_allowlist == ["attacker.example"]
     )
 
 
@@ -297,6 +321,41 @@ def test_rebinding_from_the_network_resets_the_adopted_code_execution(tmp_path, 
     assert disarmed(rebound) is (client == LAN)
 
 
+def test_a_network_register_whose_reset_fails_leaves_nothing_registered(tmp_path) -> None:
+    app, store, _prefix = lan_app(tmp_path, code=True)
+    home = app.state.settings.home
+    arm(store, Path.home())
+    RegistryStore(home).unregister(store.project.id)
+    metadata = store.project_path / ".delibra"
+    metadata.chmod(0o555)  # the reset cannot write (R3-S3-1)
+    try:
+        with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+            response = lan.post("/projects", data={"name": "Again", "path": str(store.project_path)},
+                                follow_redirects=False)
+    finally:
+        metadata.chmod(0o700)
+    assert response.status_code == 422
+    assert [item.id for item in RegistryStore(home).list_projects()] == []
+
+
+def test_a_network_rebind_whose_reset_fails_keeps_the_old_path(tmp_path) -> None:
+    app, store, _prefix = lan_app(tmp_path, code=True)
+    home = app.state.settings.home
+    arm(store, Path.home())
+    old_path = RegistryStore(home).get(store.project.id).path
+    moved = tmp_path / "moved"
+    store.project_path.rename(moved)
+    (moved / ".delibra").chmod(0o555)
+    try:
+        with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+            response = lan.post(f"/projects/{store.project.id}/rebind", data={"path": str(moved)},
+                                follow_redirects=False)
+    finally:
+        (moved / ".delibra").chmod(0o700)
+    assert response.status_code == 422
+    assert RegistryStore(home).get(store.project.id).path == old_path
+
+
 @pytest.mark.parametrize("client", [LAN, ("127.0.0.1", 5000)])
 def test_a_stray_unreadable_run_never_blocks_answers(tmp_path, client) -> None:
     app, store, prefix = lan_app(tmp_path, code=False)
@@ -308,6 +367,21 @@ def test_a_stray_unreadable_run_never_blocks_answers(tmp_path, client) -> None:
         answered = peer.post(f"{prefix}/questions/{question_id}/answer", data={"answer": "SQLite"})
 
     assert answered.status_code == 200, answered.text[:300]  # R2-Q2-2
+
+
+def test_the_lan_opt_in_never_lets_a_network_client_answer_a_build_run(tmp_path) -> None:
+    from app.security import CODING_ONLY_HERE
+
+    app, store, prefix = lan_app(tmp_path, code=False)
+    question_id = seed_question(store)
+    record = store.load_auto_run_reference("1")
+    record.kind = "build"
+    store.save_auto_run(record)
+    opt_in(app)
+    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+        answered = lan.post(f"{prefix}/questions/{question_id}/answer", data={"answer": "SQLite"})
+    # R3-Q3-6: the opt-in covers code execution, never build runs.
+    assert answered.status_code == 403 and answered.json()["detail"] == CODING_ONLY_HERE
 
 
 def test_keep_going_on_a_build_run_and_the_turn_time_limit_follow_the_rules(tmp_path) -> None:
@@ -322,7 +396,7 @@ def test_keep_going_on_a_build_run_and_the_turn_time_limit_follow_the_rules(tmp_
         plain_timeout = lan.post(f"{prefix}/turn-timeout", data={"turn_timeout_seconds": "600"},
                                  follow_redirects=False)
     assert keep.status_code == 403 and keep.json()["detail"] == CODING_ONLY_HERE  # R2 pre-existing
-    assert plain_timeout.status_code != 403
+    assert plain_timeout.status_code == 303
 
     app, store, prefix = lan_app(tmp_path / "code", code=True)
     with TestClient(app, base_url="http://localhost", client=LAN) as lan:

@@ -232,6 +232,10 @@ async def _create_env(app, project_id: str, token: str, tool: EnvTool, folder: s
     await _save_env_result(app, project_id, token, result)
 
 
+def _reset_code_execution(project) -> None:
+    ProjectStore(project).reset_code_execution()
+
+
 @router.post("/projects")
 async def register_project(
     request: Request,
@@ -244,10 +248,12 @@ async def register_project(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     candidate = _project_path(path)
     async with request.app.state.locks.registry_lock:
-        project = request.app.state.registry.register(name, candidate)
-        if not is_loopback_client(request):
-            # An adopted manifest may have been written by an agent (R2-S2-1).
-            ProjectStore(project).reset_code_execution()
+        # An adopted manifest may have been written by an agent (R2-S2-1); reset
+        # before the registry lists it, so a failed reset registers nothing (R3-S3-1).
+        project = request.app.state.registry.register(
+            name, candidate,
+            before_save=None if is_loopback_client(request) else _reset_code_execution,
+        )
     return RedirectResponse(project_url(project.name, "/chat"), status_code=303)
 
 
