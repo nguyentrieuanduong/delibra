@@ -1066,12 +1066,34 @@ absolutely in its **Code execution note** (an editable prompt).
 - **When a turn ends**, Delibra kills the CLI's process group. This does not stop
   everything: both CLIs start shell commands in a session of their own (Claude Code
   detaches them, Codex runs them in a terminal), so a command an agent leaves running
-  with `&` or `nohup` can outlive the turn. It keeps its sandbox (the same writable
-  places and command network list). Delibra cannot find such processes: macOS does not
-  show another process's environment, so a per-turn marker cannot be read back.
-- **Nested repositories**: writes into any `.git` folder below a root are refused for
-  both CLIs (`<root>/**/.git`), so no hook can be planted in a nested repository.
-  Build turns (being removed) still write nested `.git` folders inside the project.
+  with `&`, `nohup` or `setsid` can outlive its turn, even after you turn code
+  execution off, and can go on changing files in that turn's write scope. It stays in
+  its sandbox: it can write only what the turn could write. Its network access
+  probably ends with the CLI (the Codex domain proxy and Claude's network proxy appear
+  to run in the CLI process), but this is not verified. Delibra cannot find such processes: macOS
+  does not show another process's environment, so a per-turn marker cannot be read
+  back. Look for leftover processes yourself (for example with `ps`) if that matters.
+- **Nested repositories and Delibra folders**: a `.git` or `.delibra` (at any depth)
+  below a root, the turn's temp folder or the workspace cannot be written by shell
+  commands for both CLIs (`<place>/**/.git`, `<place>/**/.delibra` and everything in
+  them), so no hook or project manifest can be planted or staged and moved in. Under
+  Codex `/tmp` and `/var/tmp` are read-only too (the turn's own temp folder is
+  `TMPDIR`); Claude's sandbox denies writes to `/var/tmp` as well, and its file tools
+  are denied the same `.git` and `.delibra` folders (`--disallowedTools`). A side
+  effect under Codex: a whole folder cannot be moved from the temp folder into a root
+  (copy it instead). As a second line that does not depend on listing every writable
+  place, Delibra notes every `.git` and `.delibra` entry (any letter case; folders,
+  files and symlinks, never followed) below the roots and the workspace before each
+  code-execution turn (and below the project for a build turn), and after it renames
+  each new one to `<name>.quarantined-<UTC time>` with a turn warning naming it;
+  nothing is deleted, and nested repositories that were there before (a git submodule,
+  say) are left alone. The project's own top-level `.git` and `.delibra` are not
+  checked. The walk stops after 200,000 entries or 64 folder levels per root (roughly
+  0.4 s on an SSD); a root it could not finish gets a warning and is not renamed in.
+  A command left running after its turn (above) is not watched: what it creates later
+  counts as already there at the next turn.
+  Build turns (being removed) may still write nested `.git` folders inside the
+  project; the check renames those too.
 - **Chat replies** resume natively with this argv (the spike verified `--resume` and
   `codex exec resume` with the sandbox); the reply's system part gains the Code
   execution note and the code-execution skills note instead of the chat one.
@@ -1097,9 +1119,10 @@ Code-execution agents run commands as you. Only this machine (loopback) may, whe
 execution is involved: send a chat message, a Pass, a Retry or a note to an agent with
 the code execution flag, or edit its notes; start, continue, add cycles to, Keep going
 on, or note an Auto run in which any participant has the flag; extend the time limit
-of such a turn; answer, clear, restore or mark as duplicate a question of such a run
-that can still continue; and edit the LAN-editable project prompts while any agent of
-the project has the flag. Refusals say "Only this machine can run agents with code
+of such a turn; answer, clear, dismiss, restore or mark as duplicate a question of
+such a run that can still continue; and, while any agent of the project has the flag,
+edit the LAN-editable project prompts or change the project's default turn time
+limit. Build runs (being removed) are this machine's whatever the setting below. Refusals say "Only this machine can run agents with code
 execution." A project without code-execution agents keeps its LAN behaviour (user
 decision 2026-11-25).
 
@@ -1113,6 +1136,18 @@ command network list and the setting itself.
 Project prompt overrides edited from an allowed LAN client while no agent had code
 execution keep applying when you tick an agent's Code execution box later. Review the
 project's **Prompts** tab when you turn code execution on for an agent.
+
+A project registered or rebound from a network client may come with a `.delibra`
+written by someone else (an agent, for one). Delibra then turns its code execution
+off before listing it: the project switch, every agent's flag (with its native
+session cleared) and the environment (back to not prepared, with no granted reads);
+if that fails, the project is not registered or rebound. This machine turns them on
+again. The command network list, guidance and skills lists, writable roots and
+Prompts survive the reset: review them all before turning code execution back on.
+Independently, every turn checks the environment's stored base-interpreter reads and
+`uv` folder again with the same rules as when they were granted (never Delibra's
+home, another project or a credentials folder); one that fails is not granted and the
+turn shows "Environment read not granted: <path> (prepare the environment again)".
 
 ### Build runs (being removed)
 
