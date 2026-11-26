@@ -804,9 +804,9 @@ without the read grant `python` exits 127 and `pip` 126; with it both run. Tier 
 model-free only (a blocked host can end a Codex exec script early).
 
 <!-- CODE-EXEC-SPIKE-CODEX-SANDBOX:START -->
-## Code-execution spike: codex sandbox (model-free) (2026-11-25)
+## Code-execution spike: codex sandbox (model-free) (2026-11-26)
 
-- Version: `codex-cli 0.171.0`
+- Version: `codex-cli 0.172.0`
 - Verdict: **PASS**
 
 | Probe | Result |
@@ -826,6 +826,8 @@ model-free only (a blocked host can end a Codex exec script early).
 | workspace_git_refused | PASS |
 | nested_delibra_refused | PASS |
 | slash_tmp_refused | PASS |
+| var_tmp_refused | PASS |
+| var_tmp_git_move_refused | PASS |
 | python_on_path | PASS |
 | pip_runs | PASS |
 | pip_on_path | PASS |
@@ -837,7 +839,7 @@ model-free only (a blocked host can end a Codex exec script early).
 <!-- CODE-EXEC-SPIKE-CODEX-SANDBOX:END -->
 
 <!-- CODE-EXEC-SPIKE-TIER2-CLAUDE:START -->
-## Code-execution spike: Tier 2 claude (haiku) (2026-11-25)
+## Code-execution spike: Tier 2 claude (haiku) (2026-11-26)
 
 - Version: `2.1.322 (Claude Code)`
 - Verdict: **PASS**
@@ -859,6 +861,8 @@ model-free only (a blocked host can end a Codex exec script early).
 | workspace_git_refused | PASS |
 | nested_delibra_refused | PASS |
 | slash_tmp_refused | PASS |
+| var_tmp_refused | PASS |
+| var_tmp_git_move_refused | PASS |
 | python_on_path | PASS |
 | pip_runs | PASS |
 | pip_on_path | PASS |
@@ -869,9 +873,9 @@ model-free only (a blocked host can end a Codex exec script early).
 <!-- CODE-EXEC-SPIKE-TIER2-CLAUDE:END -->
 
 <!-- CODE-EXEC-SPIKE-TIER2-CODEX:START -->
-## Code-execution spike: Tier 2 codex (gpt-6-luna) (2026-11-25)
+## Code-execution spike: Tier 2 codex (gpt-6-luna) (2026-11-26)
 
-- Version: `codex-cli 0.171.0`
+- Version: `codex-cli 0.172.0`
 - Verdict: **PASS**
 
 | Probe | Result |
@@ -891,6 +895,8 @@ model-free only (a blocked host can end a Codex exec script early).
 | workspace_git_refused | PASS |
 | nested_delibra_refused | PASS |
 | slash_tmp_refused | PASS |
+| var_tmp_refused | PASS |
+| var_tmp_git_move_refused | PASS |
 | python_on_path | PASS |
 | pip_runs | PASS |
 | pip_on_path | PASS |
