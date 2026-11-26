@@ -80,3 +80,31 @@ def test_start_auto_has_no_build_choice_and_marks_code_execution_agents(
     rows = dialog.locator("[data-auto-order-item]")
     texts = [rows.nth(index).inner_text() for index in range(rows.count())]
     assert [("code execution" in text) for text in texts] == [True, False], texts
+
+
+@pytest.mark.browser
+def test_with_one_agent_start_stays_disabled_after_a_change(
+    live_server: LiveServer,
+    page: Any,
+    tmp_path: Path,
+) -> None:
+    app = live_server(["success"], tmp_path)
+    page.set_viewport_size({"width": 1400, "height": 900})
+    page.goto(f"{app['base_url']}/projects/Verify/chat")
+    # Another tab deletes Beta: this page still offers Auto, and the dialog the
+    # server sends now has one agent, so its Start comes disabled.
+    app["store"].delete_session(app["session_ids"][1])
+    page.click("[data-auto-open]")
+    dialog = page.locator(AUTO_DIALOG)
+    expect(dialog).to_be_visible(timeout=10_000)
+    start = dialog.get_by_role("button", name="Start Auto", exact=True)
+    expect(start).to_be_disabled()
+
+    # R2-Q2-1 / R3-Q3-4: the dialog's change handler keeps the server's own reason.
+    dialog.locator("[name=topic]").fill("One agent")
+    dialog.locator("form").evaluate("form => form.dispatchEvent(new Event('change', {bubbles: true}))")
+    for box in dialog.locator("input[name=participant_id]").all():
+        box.click()
+        box.click()
+
+    expect(start).to_be_disabled()
