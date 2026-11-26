@@ -3134,6 +3134,46 @@ async def test_a_shell_turn_leaves_no_background_process_behind(tmp_path, monkey
     assert marker.exists() is (not code)
 
 
+class PlantsNestedFoldersAdapter(FakeAdapter):
+    """A CLI whose shell turn leaves a nested .git and .delibra behind (R3-S2-4)."""
+
+    def __init__(self, plant: str) -> None:
+        super().__init__("success")
+        self.plant = plant
+
+    def build_command(self, config: SessionConfig, context: RunContext) -> Command:
+        script = f"{self.plant} && exec {shlex.quote(sys.executable)} {shlex.quote(str(FAKE_CLI))} --mode success"
+        return Command(["/bin/sh", "-c", script], context.user_prompt)
+
+
+@pytest.mark.asyncio
+async def test_nested_git_and_delibra_left_by_a_code_turn_are_quarantined(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, _contexts = code_project(tmp_path, monkeypatch)
+    root = store.project_path
+    workspace = store.workspace_dir(session_id)
+    (root / "figures" / "lib").mkdir()
+    (root / "figures" / "lib" / ".git").write_text("gitdir: ../../.git/modules/lib\n")  # a submodule
+    plant = " && ".join((
+        f"mkdir -p {shlex.quote(str(root / 'figures' / 'repo' / '.git' / 'hooks'))}",
+        f"mkdir -p {shlex.quote(str(root / '.venv' / 'x' / '.Delibra'))}",
+        f"mkdir -p {shlex.quote(str(workspace / 'w' / '.git'))}",
+    ))
+    manager.adapter_factory = lambda config: PlantsNestedFoldersAdapter(plant)
+
+    await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    [record] = store.load_session(session_id).rounds
+    for folder, name in ((root / "figures" / "repo", ".git"), (root / ".venv" / "x", ".Delibra"),
+                         (workspace / "w", ".git")):
+        assert not (folder / name).exists(), folder
+        [moved] = [item.name for item in folder.iterdir()]
+        assert moved.startswith(f"{name}.quarantined-"), moved
+        assert any(f"{name} appeared during this turn and was quarantined" in item and moved in item
+                   for item in record.warnings), record.warnings
+    assert (root / "figures" / "lib" / ".git").read_text() == "gitdir: ../../.git/modules/lib\n"
+    assert (root / ".delibra").is_dir()
+
+
 @pytest.mark.asyncio
 async def test_a_network_start_is_refused_under_the_lock_for_a_code_execution_agent(tmp_path, monkeypatch) -> None:
     from app.runner import CodeExecutionLocalOnly

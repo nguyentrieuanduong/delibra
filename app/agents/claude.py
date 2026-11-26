@@ -8,6 +8,7 @@ from typing import Any
 from app.agents.base import (
     AgentEvent,
     Command,
+    NESTED_PRIVATE,
     RunContext,
     build_system_instructions,
     system_instructions,
@@ -21,7 +22,6 @@ from app.agents.errors import (
 from app.models import ContextReading, RateLimitReading, SessionConfig, TurnUsage
 from app.download_rules import CONVERT_DIR, CONVERT_SPOOL, DOWNLOAD_SPOOL, DOWNLOADS_DIR
 from app.questions import QUESTIONS_DIR, outbox_rule_expressible
-from app.agents.codex import NESTED_PRIVATE
 from app.storage import epoch_instant
 
 # Never visible to a sandboxed shell command (build and code-execution turns).
@@ -378,7 +378,8 @@ class ClaudeAdapter:
                 "allowWrite": [temp, *dirs, *files],
                 # No nested repository or Delibra folder anywhere the turn writes
                 # (R1-S5, R2-S2-1, R2-S2-4; glob support proven by the spike).
-                "denyWrite": [f"{project}/.git", *(
+                # /var/tmp is a second world-writable staging place (R3-S2-4).
+                "denyWrite": [f"{project}/.git", "/private/var/tmp", "/var/tmp", *(
                     f"{path}{suffix}" for path in private_bases for suffix in NESTED_PRIVATE
                 )],
             },

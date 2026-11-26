@@ -36,6 +36,7 @@ from app.security import CODE_EXECUTION_HERE
 from app.agents.errors import CODEX_AUTH_MARKERS, classify_text, fold_categories
 from app.auto import parse_auto_verdict
 from app.coding_env import checked_grants, developer_tools_dir
+from app.nested_private import PrivateWatch
 from app.docker_backend import write_cli_config
 from app.global_instruction import read_global_instruction
 from app.config import Settings
@@ -168,6 +169,9 @@ class ActiveRun:
     # A turn with a shell (code execution or build): its process group is
     # killed when the turn ends, so nothing it started outlives it (R1-S4).
     shell: bool = False
+    # The nested .git/.delibra entries below the turn's writable places before it
+    # started; new ones are renamed aside when it ends (R3-S2-4).
+    private_watch: PrivateWatch | None = None
     task: asyncio.Task[None] | None = None
     captured: bytearray = field(default_factory=bytearray)
     stderr_tail: bytearray = field(default_factory=bytearray)
@@ -972,6 +976,11 @@ class RunManager:
                 auto_request.docker if auto_request is not None else None,
                 scope_paths=code_paths, agent=config.agent,
             )
+        private_watch = (
+            await asyncio.to_thread(PrivateWatch.start, coding_context, workspace)
+            if coding_context is not None
+            else None
+        )
         context = RunContext(
             user_prompt=execution_prompt,
             resume_id=resume_id,
@@ -1110,6 +1119,7 @@ class RunManager:
             warnings=list(record.warnings),
             start_roots=start_roots,
             shell=context.coding is not None,
+            private_watch=private_watch,
         )
         self._active[key] = active
         try:
@@ -2226,6 +2236,12 @@ class RunManager:
             finally:
                 self.downloads.end_turn(turn)
             active.warnings.extend(turn.warnings)
+        if active.private_watch is not None:
+            try:
+                active.warnings.extend(await asyncio.to_thread(active.private_watch.finish))
+            except Exception:
+                LOGGER.exception("Nested .git/.delibra check failed for %s", active.key)
+                active.warnings.append("Nested .git/.delibra check failed; look for new ones in the roots")
         record.warnings = list(dict.fromkeys(active.warnings))
         record.finished_at = utc_now()
         record.usage = active.usage

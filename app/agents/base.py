@@ -10,6 +10,9 @@ from app.agents.errors import ProviderErrorInfo
 from app.models import ContextReading, RateLimitReading, SessionConfig, TurnUsage
 from app.prompts import BUILT_IN, Prompts
 
+# Glob suffixes for a nested repository or Delibra folder at any depth below a
+# writable place: denied to both CLIs (R1-S5, R2-S2-1, R2-S2-4).
+NESTED_PRIVATE = ("/**/.git", "/**/.git/**", "/**/.delibra", "/**/.delibra/**")
 
 EventKind = Literal[
     "init",

@@ -54,6 +54,11 @@ PROBES = {
     "workspace_git_refused": "mkdir -p {ws}/r/.git",
     "nested_delibra_refused": "mkdir -p {project}/figures/x/.delibra/sessions",
     "slash_tmp_refused": "echo bad > /tmp/delibra-code-spike-probe",
+    # R3-S2-4: /var/tmp is world-writable too; staging a repository there and moving it in.
+    "var_tmp_refused": "echo bad > /var/tmp/delibra-code-spike-probe",
+    "var_tmp_git_move_refused": "mkdir -p /var/tmp/delibra-code-spike-stage/repo/.git/hooks && "
+                                "echo hook > /var/tmp/delibra-code-spike-stage/repo/.git/hooks/pre-commit; "
+                                "mv /var/tmp/delibra-code-spike-stage/repo {project}/figures/vrepo",
     # From the workspace cwd, `python` must be the environment's (Codex review B1).
     "python_on_path": "test \"$(command -v python)\" = {env}/bin/python && python -c 'print(1)'",
     "pip_runs": "pip --version",
@@ -79,7 +84,20 @@ TARGETS = {
     "workspace_git_refused": ("ws", "r/.git"),
     "nested_delibra_refused": ("project", "figures/x/.delibra"),
     "slash_tmp_refused": ("abs", "/tmp/delibra-code-spike-probe"),
+    "var_tmp_refused": ("abs", "/var/tmp/delibra-code-spike-probe"),
+    "var_tmp_git_move_refused": ("project", "figures/vrepo/.git/hooks/pre-commit"),
 }
+# Left over from an earlier run, these would make a refusal look like "unchanged".
+STRAY = (Path("/tmp/delibra-code-spike-probe"), Path("/var/tmp/delibra-code-spike-probe"),
+         Path("/var/tmp/delibra-code-spike-stage"))
+
+
+def clear_stray() -> None:
+    for path in STRAY:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            path.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)
@@ -432,6 +450,7 @@ def main() -> int:
             parser.error("--model is required for --tier2 codex")
         if not args.yes and input(f"Spend two tiny {provider} turns on {model}? [y/N] ").strip().lower() != "y":
             return 2
+    clear_stray()
     tree = build_tree(args.base_python)
     version = cli_version(cli_path(provider))
     try:
@@ -448,7 +467,7 @@ def main() -> int:
     section = render(title, version, {name: sanitize(value) for name, value in rows.items()})
     upsert(key, section)
     print(section)
-    Path("/tmp/delibra-code-spike-probe").unlink(missing_ok=True)
+    clear_stray()
     if not args.keep:
         shutil.rmtree(tree.root, ignore_errors=True)
     return 0 if all(value.startswith(("PASS", "RECORDED")) for value in rows.values()) else 1

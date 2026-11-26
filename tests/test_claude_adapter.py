@@ -882,3 +882,10 @@ def test_claude_code_execution_keeps_nested_git_and_delibra_read_only_for_shell_
     disallowed = argv[argv.index("--disallowedTools") + 1].split(",")
     for base in bases:
         assert f"Edit(/{base}/**/.git/**)" in disallowed and f"Edit(/{base}/**/.delibra/**)" in disallowed
+
+
+def test_claude_code_execution_keeps_var_tmp_read_only(tmp_path: Path) -> None:
+    argv = ClaudeAdapter("claude").build_command(config(), _code_context(tmp_path)).argv
+    deny = json.loads(argv[argv.index("--settings") + 1])["sandbox"]["filesystem"]["denyWrite"]
+    # R3-S2-4: /var/tmp was a second staging place for a nested .git or .delibra.
+    assert "/private/var/tmp" in deny and "/var/tmp" in deny

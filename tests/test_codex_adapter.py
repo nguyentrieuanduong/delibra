@@ -728,3 +728,9 @@ def test_codex_code_execution_keeps_nested_git_and_delibra_read_only_everywhere_
         for suffix in ("/**/.git", "/**/.git/**", "/**/.delibra", "/**/.delibra/**"):
             assert f'"{base}{suffix}"="deny"' in joined, (base, suffix)
     assert '":slash_tmp"="read"' in joined
+
+
+def test_codex_code_execution_keeps_var_tmp_read_only(tmp_path: Path) -> None:
+    joined = " ".join(CodexAdapter("codex").build_command(config(), _code_context(tmp_path)).argv)
+    # R3-S2-4: /var/tmp was a second staging place for a nested .git or .delibra.
+    assert '"/private/var/tmp"="read"' in joined and '"/var/tmp"="read"' in joined
