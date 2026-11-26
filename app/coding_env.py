@@ -18,7 +18,7 @@ PROBE_TIMEOUT_SECONDS = 10
 STDERR_TAIL_BYTES = 4_000
 SERVER_ENV_KEYS = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "CONDA_EXE")
 # Bounded and plain (R2-S2-2): the version is stored where agents can read it.
-_PYTHON_VERSION = re.compile(r"Python (\d+\.\d+\.\d+[0-9A-Za-z.+]{0,16})")
+_PYTHON_VERSION = re.compile(r"Python (\d{1,3}\.\d{1,3}\.\d{1,4}[0-9A-Za-z.+]{0,16})", re.ASCII)
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 # R1-C1/S3: bin/python is agent-writable (a planted script, .pth files), so the one
 # probe that runs it does so under sandbox-exec: no writes, network, forks, Apple
@@ -105,6 +105,20 @@ async def _python_version(
     )
     match = _PYTHON_VERSION.fullmatch((out or err).strip())
     return match.group(1) if code == 0 and match else None
+
+
+async def _probe_version(
+    env_dir: Path,
+    project_root: Path,
+    environ: dict[str, str],
+    forbidden: Sequence[Path],
+    timeout: float = CREATE_TIMEOUT_SECONDS,
+) -> str | None:
+    """The environment's bin/python version, with the environment and its granted
+    base folders as the only home reads (computed first, without running anything)."""
+
+    bases = [Path(item) for item in _base_reads(env_dir, project_root, forbidden)]
+    return await _python_version(env_dir / "bin" / "python", environ, timeout, readable=(env_dir, *bases))
 
 
 def _error(message: str, *, created: bool, folder: str) -> CodingEnvState:
@@ -235,8 +249,7 @@ async def _adopt(
         # bin/python itself may be a symlink, as every venv's is; running it checks it.
         python = target / "bin" / "python"
         if python.exists():
-            bases = [Path(item) for item in _base_reads(target, project_root, forbidden)]
-            version = await _python_version(python, environ, readable=(target, *bases))
+            version = await _probe_version(target, project_root, environ, forbidden)
             if version is None:
                 return _error(
                     f"{python} does not answer --version; Delibra will not modify it",
@@ -320,8 +333,7 @@ async def prepare_env(
     created = target.exists()
     if code != 0 or not python.exists():
         return _error(err or f"{chosen} exited with status {code}", created=created, folder=folder)
-    bases = [Path(item) for item in _base_reads(target, project_root, forbidden_reads)]
-    version = await _python_version(python, environ, readable=(target, *bases))
+    version = await _probe_version(target, project_root, environ, forbidden_reads)
     if version is None:
         return _error(
             f"{chosen} created {python}, but it does not answer --version", created=True, folder=folder
@@ -344,8 +356,7 @@ async def probe_env_python(
     python = target / "bin" / "python"
     if target.is_symlink() or (target / "bin").is_symlink() or not python.exists():
         return None
-    bases = [Path(item) for item in _base_reads(target, project_root, ())]
-    return await _python_version(python, environ, PROBE_TIMEOUT_SECONDS, readable=(target, *bases))
+    return await _probe_version(target, project_root, environ, (), PROBE_TIMEOUT_SECONDS)
 
 
 def developer_tools_dir(environ: dict[str, str]) -> Path | None:

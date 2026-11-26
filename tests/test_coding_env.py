@@ -604,7 +604,7 @@ async def test_the_version_probe_can_neither_read_home_nor_smuggle_text_out(
 ) -> None:
     home = tmp_path / "home"
     (home / ".ssh").mkdir(parents=True)
-    (home / ".ssh" / "id_test").write_text("SECRETKEYMATERIAL")
+    (home / ".ssh" / "id_test").write_text("SECRETKEY")
     monkeypatch.setenv("HOME", str(home))
     import sys
 
@@ -628,3 +628,22 @@ def test_a_version_suffix_is_short_and_plain() -> None:
     assert _PYTHON_VERSION.fullmatch("Python 3.13.0rc1")
     assert _PYTHON_VERSION.fullmatch("Python 3.12.0+" + "A" * 40) is None
     assert _PYTHON_VERSION.fullmatch("Python 3.12.0/../x") is None
+
+
+def test_a_version_number_is_bounded_and_ascii() -> None:
+    from app.coding_env import _PYTHON_VERSION
+
+    # R3-S3-2: no long digit runs carrying data, and no non-ASCII digits.
+    assert _PYTHON_VERSION.fullmatch("Python 3.12.1234")
+    assert _PYTHON_VERSION.fullmatch("Python 3.12." + "7" * 60) is None
+    assert _PYTHON_VERSION.fullmatch("Python " + "1" * 40 + ".12.0") is None
+    assert _PYTHON_VERSION.fullmatch("Python \u0663.\u0661\u0662.\u0660") is None
+    import random
+
+    rng = random.Random(20261126)
+    alphabet = "0123456789.+-/ aZ\u0663\u0660\u00e9\n"
+    for _ in range(3000):
+        text = "Python " + "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 40)))
+        match = _PYTHON_VERSION.fullmatch(text)
+        if match:
+            assert match.group(1).isascii() and len(match.group(1)) <= 3 + 3 + 4 + 2 + 16

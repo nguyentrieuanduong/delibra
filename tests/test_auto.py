@@ -7585,7 +7585,7 @@ async def test_build_runs_never_copy_guidance_into_the_skills_folder(tmp_path, m
     )
     enable_build(store, monkeypatch)
     guide = tmp_path / "guide.md"
-    guide.write_text("GUIDE\\n")
+    guide.write_text("GUIDE\n")
     store.set_build_guidance([str(guide)])
 
     created = await start_build(manager, project_id, session_ids, max_cycles=1)
