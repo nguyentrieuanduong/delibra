@@ -92,7 +92,7 @@
         <label>Target session
           <select name="target_session_id" required>
             {% for target in sessions %}
-              {% if not chat_view or target.id != session_id %}<option value="{{ target.id }}"{% if code_local_only(request, target.code_execution) %} disabled{% endif %}>{{ target.name }}{% if code_local_only(request, target.code_execution) %} (this machine only){% endif %}</option>{% endif %}
+              {% if not chat_view or target.id != session_id %}{% set target_local_only = code_local_only(request, target.code_execution) %}<option value="{{ target.id }}"{% if target_local_only %} disabled{% endif %}>{{ target.name }}{% if target_local_only %} (this machine only){% endif %}</option>{% endif %}
             {% endfor %}
           </select>
         </label>

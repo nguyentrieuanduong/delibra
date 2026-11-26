@@ -22,7 +22,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
-from typing import Any, AsyncIterator, Iterable, Iterator, Literal
+from typing import Any, AsyncIterator, Callable, Iterable, Iterator, Literal
 import unicodedata
 from uuid import uuid4
 
@@ -1536,7 +1536,12 @@ class RegistryStore:
                 return rebound
         raise NotFoundError(f"project not found: {project_id}")
 
-    def register(self, name: str, path: Path) -> Project:
+    def register(
+        self, name: str, path: Path, *, before_save: Callable[[Project], None] | None = None
+    ) -> Project:
+        """`before_save` runs on the adopted project before the registry lists it:
+        if it raises, nothing is registered (R3-S3-1)."""
+
         requested_name = normalize_project_name(name)
         resolved = _canonical_project_directory(path)
 
@@ -1591,6 +1596,8 @@ class RegistryStore:
             created_at=created_at,
         )
         ProjectStore(project).sync_manifest_name(selected_name)
+        if before_save is not None:
+            before_save(project)
         projects.append(project)
         self._save(projects)
         return project
