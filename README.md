@@ -1085,11 +1085,14 @@ absolutely in its **Code execution note** (an editable prompt).
   place, Delibra notes every `.git` and `.delibra` entry (any letter case; folders,
   files and symlinks, never followed) below the roots and the workspace before each
   code-execution turn (and below the project for a build turn), and after it renames
-  each new one to `<name>.quarantined-<UTC time>` with a turn warning naming it;
-  nothing is deleted, and nested repositories that were there before (a git submodule,
-  say) are left alone. The project's own top-level `.git` and `.delibra` are not
-  checked. The walk stops after 200,000 entries or 64 folder levels per root (roughly
-  0.4 s on an SSD); a root it could not finish gets a warning and is not renamed in.
+  each entry it can identify as new to `<name>.quarantined-<UTC time>` and names it
+  in a turn warning. Nothing is deleted. Existing nested repositories, including git
+  submodules, stay in place. If a private file moves and new hard links make it
+  impossible to tell which name belongs to the moved file, Delibra preserves all
+  the candidate names and lists them in a warning for manual review. The project's
+  own top-level `.git` and `.delibra` are not checked. The walk stops after
+  200,000 entries or 64 folder levels per root (roughly 0.4 s on an SSD). If the
+  walk stops early, Delibra leaves that root alone and issues a warning.
   A command left running after its turn (above) is not watched: what it creates later
   counts as already there at the next turn.
   Build turns (being removed) may still write nested `.git` folders inside the
