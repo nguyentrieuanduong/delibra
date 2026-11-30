@@ -4,12 +4,13 @@ The sandboxes deny writing such entries below every place a turn writes, but
 that depends on listing every writable place (`/var/tmp` was missed once). This
 is the defence that does not: before a turn, Delibra notes every entry named
 `.git` or `.delibra` (any letter case; folders, files and symlinks) below the
-turn's writable roots and the agent's workspace; after it, each one that was not
-there before is renamed to `<name>.quarantined-<UTC time>`, so git never treats
-it as a repository, and the turn gets a warning naming it. Nothing is deleted.
+turn's writable roots and the agent's workspace. After the turn, it renames each
+entry it can identify as new to `<name>.quarantined-<UTC time>` and names it in
+a warning. Nothing is deleted.
 
-Entries are compared by directory name and identity (device and inode), so a
-moved repository can be recognized separately from additional hard links.
+Entries are compared by directory name and identity (device and inode). If a
+moved entry and additional hard links are indistinguishable, Delibra leaves
+those names in place and lists them in a warning for manual review.
 
 The walk uses `os.scandir`, never follows symlinks and never descends into a
 `.git` or `.delibra` it finds. It stops after `SCAN_MAX_ENTRIES` entries or
@@ -37,6 +38,11 @@ if TYPE_CHECKING:
 PRIVATE_NAMES = frozenset({".git", ".delibra"})
 SCAN_MAX_ENTRIES = 200_000
 SCAN_MAX_DEPTH = 64
+if sys.platform == "darwin":
+    # Python may omit O_SEARCH, defined as O_EXEC | O_DIRECTORY in sys/fcntl.h.
+    _SEARCH_MODE = getattr(os, "O_SEARCH", 0x40000000 | os.O_DIRECTORY)
+else:
+    _SEARCH_MODE = getattr(os, "O_PATH", os.O_RDONLY)
 
 Identity = tuple[int, int]
 
@@ -68,7 +74,7 @@ def _private(name: str) -> bool:
 def _distinct_roots(roots: Iterable[Path]) -> list[Path]:
     """Each root once, and none inside another (the outer walk covers it)."""
 
-    ordered = sorted({Path(os.path.abspath(root)) for root in roots}, key=lambda path: len(path.parts))
+    ordered = sorted({Path(os.path.abspath(root)) for root in roots}, key=lambda path: (len(path.parts), path))
     kept: list[Path] = []
     for root in ordered:
         if not any(root.is_relative_to(outer) for outer in kept):
@@ -81,8 +87,8 @@ def _identity(info: os.stat_result) -> Identity:
 
 
 @contextmanager
-def _directory(name: str, parent: int | None = None) -> Iterator[int]:
-    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+def _directory(name: str, parent: int | None = None, *, mode: int = os.O_RDONLY) -> Iterator[int]:
+    fd = os.open(name, mode | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
     try:
         yield fd
     finally:
@@ -92,10 +98,10 @@ def _directory(name: str, parent: int | None = None) -> Iterator[int]:
 def _open_chain(stack: ExitStack, path: Path) -> tuple[int, list[tuple[int, str, Identity]]]:
     """Pin every component from the filesystem root, refusing symbolic links."""
 
-    fd = stack.enter_context(_directory(path.anchor))
+    fd = stack.enter_context(_directory(path.anchor, mode=_SEARCH_MODE))
     chain = [(fd, ".", _identity(os.fstat(fd)))]
     for name in path.parts[1:]:
-        child = stack.enter_context(_directory(name, fd))
+        child = stack.enter_context(_directory(name, fd, mode=_SEARCH_MODE))
         chain.append((fd, name, _identity(os.fstat(child))))
         fd = child
     return fd, chain
@@ -131,7 +137,8 @@ def _scan_root(root: Path, excluded: frozenset[Path], max_entries: int, max_dept
 
     try:
         with ExitStack() as stack:
-            root_fd, _ = _open_chain(stack, root)
+            root_handle, _ = _open_chain(stack, root)
+            root_fd = stack.enter_context(_directory(".", root_handle))
             scan.identity = _identity(os.fstat(root_fd))
             walk(root_fd, root, (scan.identity,))
     except OSError as exc:
@@ -159,7 +166,7 @@ def _label(path: Path, project_root: Path) -> str:
     return path.relative_to(project_root).as_posix() if path.is_relative_to(project_root) else path.as_posix()
 
 
-def _new_paths(before: RootScan, after: RootScan) -> list[Path]:
+def _new_paths(before: RootScan, after: RootScan) -> tuple[list[Path], list[list[Path]]]:
     # A directory can move with its original entry intact. Match directory names
     # first so an additional link to the same file never consumes that exemption.
     names = {(entry.identity, entry.parents[-1], path.name) for path, entry in before.found.items()}
@@ -171,13 +178,16 @@ def _new_paths(before: RootScan, after: RootScan) -> list[Path]:
         else:
             unmatched[entry.identity].append(path)
 
-    new = []
+    new: list[Path] = []
+    ambiguous: list[list[Path]] = []
     for identity, paths in unmatched.items():
         # A move across directories is unambiguous if every remaining name can
         # be accounted for. With additional aliases no particular name is proven.
-        if len(paths) > remaining[identity]:
+        if remaining[identity] == 0:
             new.extend(paths)
-    return sorted(new)
+        elif len(paths) > remaining[identity]:
+            ambiguous.append(sorted(paths))
+    return sorted(new), sorted(ambiguous)
 
 
 def _rename_exclusive(parent: int, source: str, target: str) -> None:
@@ -256,7 +266,14 @@ def quarantine_new_entries(
             )
             continue
         assert earlier is not None
-        for path in _new_paths(earlier, scan):
+        new, ambiguous = _new_paths(earlier, scan)
+        for paths in ambiguous:
+            labels = ", ".join(_label(path, project_root) for path in paths)
+            warnings.append(
+                "Nested .git/.delibra check could not distinguish a moved entry from new hard links. "
+                f"Preserved these paths for manual review: {labels}"
+            )
+        for path in new:
             label = _label(path, project_root)
             try:
                 moved = _quarantine(path, scan.found[path], stamp)

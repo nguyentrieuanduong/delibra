@@ -84,6 +84,27 @@ def test_nested_repositories_present_before_the_turn_are_left_alone(tree) -> Non
     assert (tree["figures"] / "renamed" / ".git").is_dir()
 
 
+def test_scan_and_quarantine_through_a_search_only_ancestor(tmp_path: Path) -> None:
+    ancestor = tmp_path / "shared"
+    project = ancestor / "project"
+    project.mkdir(parents=True)
+    existing = project / ".git"
+    existing.mkdir()
+    original_mode = ancestor.stat().st_mode
+    ancestor.chmod(0o111)
+    try:
+        before = scan_private_entries((project,), ())
+        assert before.roots[project].incomplete is None
+        assert set(before.roots[project].found) == {existing}
+        (project / ".delibra").mkdir()
+        warnings = quarantine_new_entries(before, (project,), (), project, stamp="test")
+        assert len(warnings) == 1
+        assert (project / ".delibra.quarantined-test").is_dir()
+        assert existing.is_dir()
+    finally:
+        ancestor.chmod(original_mode)
+
+
 def test_each_added_link_is_quarantined_and_moved_original_is_preserved(tree) -> None:
     figures = tree["figures"]
     original = figures / "old" / ".git"
@@ -101,6 +122,26 @@ def test_each_added_link_is_quarantined_and_moved_original_is_preserved(tree) ->
     assert (figures / "moved" / ".git").read_text() == "fixture"
     for folder in ("a", "b"):
         assert (figures / folder / ".git.quarantined-20261126T120000Z").read_text() == "fixture"
+
+
+def test_a_moved_file_and_an_indistinguishable_new_alias_are_preserved(tree) -> None:
+    figures = tree["figures"]
+    original = figures / "old" / ".git"
+    moved = figures / "z" / ".git"
+    alias = figures / "a" / ".git"
+    for path in (original, moved, alias):
+        path.parent.mkdir()
+    original.write_text("fixture")
+
+    def move_and_link() -> None:
+        original.rename(moved)
+        alias.hardlink_to(moved)
+
+    warnings = turn(tree, move_and_link)
+    assert moved.samefile(alias)
+    assert len(warnings) == 1
+    assert "manual review" in warnings[0]
+    assert warnings[0].index("figures/a/.git") < warnings[0].index("figures/z/.git")
 
 
 def test_change_in_watched_root_identity_skips_quarantine(tree) -> None:
