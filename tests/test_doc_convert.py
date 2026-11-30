@@ -941,3 +941,34 @@ async def test_cleanup_leaves_bare_uuid_files_of_other_apps(tmp_path) -> None:
         other.unlink(missing_ok=True)
         sips_like.unlink(missing_ok=True)
 
+
+@pytest.mark.asyncio
+async def test_the_worker_group_is_killed_only_while_the_worker_is_unreaped(monkeypatch) -> None:
+    import asyncio
+    import os
+    import sys
+
+    from app import doc_convert
+
+    calls: list[int] = []
+    monkeypatch.setattr(doc_convert.os, "killpg", lambda pgid, sig: calls.append(pgid))
+    done = await asyncio.create_subprocess_exec(sys.executable, "-c", "pass", start_new_session=True)
+    await done.wait()
+    doc_convert._kill_group(done)  # reaped: its id may already name another group
+    running = await asyncio.create_subprocess_exec(sys.executable, "-c", "import time; time.sleep(5)",
+                                                   start_new_session=True)
+    doc_convert._kill_group(running)
+    running.kill()
+    await running.wait()
+
+    assert calls == [running.pid]
+
+    def refuse(pgid, sig):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(doc_convert.os, "killpg", refuse)
+    again = await asyncio.create_subprocess_exec(sys.executable, "-c", "import time; time.sleep(5)",
+                                                 start_new_session=True)
+    doc_convert._kill_group(again)  # tolerated
+    again.kill()
+    await again.wait()

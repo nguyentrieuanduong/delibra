@@ -1372,6 +1372,10 @@ class SessionConfig:
     # Delibra creates this agent's missing writable roots on save and before
     # each turn (design 2026-11-09). Absent on older records.
     create_missing_writable_roots: bool = False
+    # Shell, the project's Python environment and its command network in chat
+    # replies and Auto discussion turns (design 2026-11-24). Absent on older
+    # records; only a loopback client may change it.
+    code_execution: bool = False
     # Latest wins, and invalidated to None wherever Delibra deliberately
     # discards the provider-side context this describes. Absent on legacy
     # records.
@@ -1405,6 +1409,7 @@ class SessionConfig:
             create_missing_writable_roots=_strict_bool(
                 data, "create_missing_writable_roots", default=False
             ),
+            code_execution=_strict_bool(data, "code_execution", default=False),
             context_observation=(
                 ContextObservation.from_dict(data["context_observation"])
                 if data.get("context_observation") is not None
@@ -1742,8 +1747,10 @@ class AutoRunRecord:
             payload["guidance"] = self.guidance.to_dict() if self.guidance is not None else None
             if self.cli_notes:
                 payload["cli_notes"] = list(self.cli_notes)
-            if self.docker is not None:
-                payload["docker"] = self.docker.to_dict()
+        # Either kind: discussion runs lease Docker for code-execution
+        # participants (design 2026-11-24); a record without it keeps its shape.
+        if self.docker is not None:
+            payload["docker"] = self.docker.to_dict()
         # Either kind; a record without skills keeps its exact on-disk shape.
         if self.skills is not None:
             payload["skills"] = self.skills.to_dict()

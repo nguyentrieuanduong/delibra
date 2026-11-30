@@ -755,7 +755,6 @@ def test_chat_topic_header_omits_provider_app_versions(
     assert ".topic-health" not in stylesheet.text
 
 
-
 @pytest.mark.parametrize("available", [True, False])
 def test_footer_marks_only_an_available_build_verified_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, available: bool
@@ -2012,3 +2011,40 @@ def test_a_running_round_header_shows_its_start(tmp_path: Path) -> None:
     ) in live
     done = _header(page.text, f"round-{alpha.id}-1")
     assert f'data-start="{begun.started_at}" data-finish="{begun.finished_at}"' in done
+
+
+# --- Only this machine runs code-execution agents (P1a Task 9) ---------------
+
+
+def _code_flag(store, session_id: str) -> None:
+    config = store.load_session(session_id)
+    config.code_execution = True
+    store.save_session(config)
+
+
+def test_a_network_client_cannot_start_a_turn_of_a_code_execution_agent(tmp_path: Path) -> None:
+    from app.security import CODE_EXECUTION_HERE
+    from tests.test_routes_auto import LAN, add_completed_user_round, auto_route_app
+
+    app, _settings, project, store, sessions, _factory = auto_route_app(tmp_path, outputs=["One"])
+    beta, alpha = sessions
+    add_completed_user_round(store, beta, prompt="Q", output="Answer")
+    _code_flag(store, alpha.id)
+    prefix = f"/projects/{project.id}"
+
+    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+        refused = [
+            lan.post(f"{prefix}/chat/run", data={"session_id": alpha.id, "prompt": "Plot"}),
+            lan.post(f"{prefix}/sessions/{alpha.id}/run", data={"prompt": "Plot"}),
+            lan.post(f"{prefix}/sessions/{beta.id}/pass", data={
+                "source_round": "1", "target_session_id": alpha.id, "pass_prompt_template": "{source_path}",
+            }),
+            lan.post(f"{prefix}/sessions/{alpha.id}/rounds/1/retry"),
+        ]
+        allowed = lan.post(f"{prefix}/chat/run", data={"session_id": beta.id, "prompt": "Hi"})
+
+    for response in refused:
+        assert response.status_code == 403, response.text
+        assert response.json()["detail"] == CODE_EXECUTION_HERE
+    assert allowed.status_code == 202
+    assert store.load_session(alpha.id).rounds == []

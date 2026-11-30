@@ -70,6 +70,7 @@
       Continues at discussion cycle {{ resume_cycle }}. One additional cycle runs
       through cycle {{ resume_cycle }}.
     </p>
-    <button type="submit">{% if quota_resume|default(none) is not none %}Continue and spend quota{% else %}Continue Auto{% endif %}</button>
+    {% if run_local_only|default(false) %}<p class="hint warning">Only this machine can run agents with code execution.</p>{% endif %}
+    <button type="submit"{% if run_local_only|default(false) %} disabled{% endif %}>{% if quota_resume|default(none) is not none %}Continue and spend quota{% else %}Continue Auto{% endif %}</button>
   </form>
 </details>

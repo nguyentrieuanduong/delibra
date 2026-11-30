@@ -1,4 +1,4 @@
-{% from "_path_picker_macros.html" import writable_roots_field %}
+{% from "_path_picker_macros.html" import code_execution_field, writable_roots_field %}
 {% from "_form_macros.html" import effort_options %}
 <aside
   id="agent-sidebar"
@@ -39,6 +39,7 @@
         <textarea name="role_instructions" maxlength="20000"></textarea>
       </label>
       {{ writable_roots_field("Additional writable roots", "", coding_local, false) }}
+      {{ code_execution_field(false, coding_local, none) }}
       <button type="submit">Create agent</button>
     </form>
   </details>

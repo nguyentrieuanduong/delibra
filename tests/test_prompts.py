@@ -68,7 +68,7 @@ def test_validation_on_generated_text_returns_it_or_raises_prompt_error() -> Non
 
 IDS = (
     "pass", "compact", "stateless_claude", "stateless_codex", "chat_skills", "auto_preparation",
-    "auto_discussion", "auto_compaction", "build_turn", "docker_lima", "docker_local",
+    "auto_discussion", "auto_compaction", "build_turn", "code_execution", "docker_lima", "docker_local",
     "build_handover", "skills_turn", "guidance_gate", "disagreement", "questions_read",
     "questions_ask", "notes", "notes_reading_live", "notes_reading_copy", "downloads",
     "downloads_manual", "downloads_reread", "convert", "convert_reread", "model_check", "global_header",
@@ -231,6 +231,8 @@ def test_saving_refuses_unknown_ids_and_bad_templates(tmp_path) -> None:
 def _call_sites(prompts, w):
     """Each catalogued prompt's real call site, rendered with `prompts`."""
 
+    from app.code_execution import CodeScope, render_code_execution_note
+
     from pathlib import Path
 
     from app.agents.base import RunContext
@@ -262,6 +264,8 @@ def _call_sites(prompts, w):
         "auto_discussion": discussion_prompt("c.md", prompts=prompts),
         "auto_compaction": compaction_prompt("c.md", prompts=prompts),
         "build_turn": build_turn_prompt("c.md", prompts=prompts),
+        "code_execution": render_code_execution_note(
+            prompts, project=w, env=w / ".venv", scope=CodeScope((w / "figures",), (), ()), hosts=()),
         "docker_lima": docker_note("lima", prompts=prompts),
         "docker_local": docker_note("local", prompts=prompts),
         "build_handover": render_handover("A", "r", b"", [], prompts=prompts).decode(),
@@ -411,9 +415,22 @@ def test_rendered_defaults_leave_no_declared_token_and_the_catalogue_is_read_onl
         CATALOGUE["extra"] = CATALOGUE["pass"]  # type: ignore[index]
 
 
-def test_only_chat_pass_and_discussion_only_prompts_are_lan_editable() -> None:
+def test_only_chat_pass_and_discussion_prompts_are_lan_editable() -> None:
+    """LAN-editable while no agent of the project has code execution; with one,
+    the project prompt routes ask for this machine (tests/test_code_execution_lan.py)."""
+
     from app.prompts import CATALOGUE
 
     assert {spec.id for spec in CATALOGUE.values() if spec.lan_editable} == {
         "pass", "compact", "chat_skills", "auto_preparation", "auto_discussion",
     }
+
+
+def test_code_execution_prompt_renders_roots_hosts_and_requests() -> None:
+    from app.prompts import BUILT_IN
+
+    text = BUILT_IN.render("code_execution", project="/p", env="/p/.venv",
+                           roots="/p/figures, /p/data", hosts="pypi.org", requests="")
+    assert "/p/figures, /p/data" in text and "(/p/.venv)" in text and "pypi.org" in text
+    assert "the project is at /p." in text
+    assert "Do not run git commands that write." in text

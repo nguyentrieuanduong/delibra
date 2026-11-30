@@ -334,9 +334,18 @@ def _tree_size(root: Path) -> int:
 
 
 def _kill_group(process: asyncio.subprocess.Process) -> None:
+    """Kill the worker's group while the worker is still unreaped.
+
+    Once reaped, its id may name another process group (EPERM, or worse, a
+    stranger's group). The sandbox denies process-fork, so after an exit there
+    is nothing left in the group to kill.
+    """
+
+    if process.returncode is not None:
+        return
     try:
         os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
 
 
@@ -446,8 +455,8 @@ async def _step_bytes(
         try:
             failure = await _watch(process, scratch, run, limit)
         finally:
-            # Timeout, scratch overuse or cancellation (review B5); after a normal exit
-            # too, so nothing the worker started outlives it (review round 1).
+            # Timeout, scratch overuse or cancellation (review B5). After an exit the
+            # group is empty: the sandbox denies the worker any fork (review round 1).
             _kill_group(process)
             await process.wait()
         if failure is not None:

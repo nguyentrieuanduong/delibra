@@ -10,6 +10,9 @@ from app.agents.errors import ProviderErrorInfo
 from app.models import ContextReading, RateLimitReading, SessionConfig, TurnUsage
 from app.prompts import BUILT_IN, Prompts
 
+# Glob suffixes for a nested repository or Delibra folder at any depth below a
+# writable place: denied to both CLIs (R1-S5, R2-S2-1, R2-S2-4).
+NESTED_PRIVATE = ("/**/.git", "/**/.git/**", "/**/.delibra", "/**/.delibra/**")
 
 EventKind = Literal[
     "init",
@@ -59,12 +62,12 @@ class DockerAccess:
 
 @dataclass(frozen=True)
 class CodingContext:
-    """Build-turn capabilities. Present only on Auto build turns."""
+    """Shell capabilities: Auto build turns, and code-execution turns (chat and Auto)."""
 
     project_root: Path
     temp_dir: Path
     env_dir: Path
-    env_tool: Literal["conda", "venv", "existing"]
+    env_tool: Literal["conda", "venv", "uv", "existing"]
     network_allowlist: tuple[str, ...]
     # System directories commands must read, granted read-only. Codex denies
     # `:root` reads, which hides the macOS developer tools that /usr/bin/git
@@ -76,6 +79,19 @@ class CodingContext:
     downloads: bool = False
     # Delibra conversions: the convert request spool exists this turn.
     convert: bool = False
+    # Real directory of the server's `uv`, after the environment's bin on PATH.
+    uv_dir: Path | None = None
+    # "project": build turns (cwd = project root, write all but .delibra/.git).
+    # "workspace": code execution (cwd = the agent workspace; writes = these roots).
+    scope: Literal["project", "workspace"] = "project"
+    write_dirs: tuple[Path, ...] = ()
+    write_files: tuple[Path, ...] = ()
+    # Delibra's own notes about this turn's grants (not sent to the CLI).
+    warnings: tuple[str, ...] = ()
+    # The server's own PATH. The CLI process keeps it unchanged; only shell
+    # commands get the environment's bin in front (R1-S1: an agent can write
+    # the environment, so the CLI itself must never resolve anything there).
+    base_path: str = ""
 
 
 def model_option(model: str) -> list[str]:
@@ -85,30 +101,61 @@ def model_option(model: str) -> list[str]:
 
 
 def build_command_environment(coding: CodingContext) -> dict[str, str]:
-    """Variables every build-turn command gets, for both providers.
+    """Variables the CLI process and its shell commands get, for both providers.
 
-    PATH is not here: the runner prepends ``envs/bin`` to the inherited one.
+    Nothing here points into an agent-writable folder the CLI process would run
+    from: the environment's PATH and prefix are `shell_only_environment`.
     The git and pip entries come from spike S1: with HOME unreadable, git
     aborts on ``~/.gitconfig`` (EPERM rather than EACCES) and pip's macOS
     trust-store lookup fails, while pip's bundled CA list works.
     """
 
     temp = coding.temp_dir.as_posix()
-    prefix = "CONDA_PREFIX" if coding.env_tool == "conda" else "VIRTUAL_ENV"
     environment = {
-        prefix: coding.env_dir.as_posix(),
         "TMPDIR": temp,
         "PIP_CACHE_DIR": f"{temp}/pip-cache",
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "XDG_CONFIG_HOME": f"{temp}/xdg",
         "PIP_USE_DEPRECATED": "legacy-certs",
     }
+    if coding.uv_dir is not None:
+        # HOME is unreadable, so uv's cache lives in the turn's temp dir, and a
+        # missing interpreter must fail rather than download outside the list.
+        environment["UV_CACHE_DIR"] = f"{temp}/uv-cache"
+        environment["UV_PYTHON_DOWNLOADS"] = "never"
     if coding.docker is not None:
         # HOME is unreadable in the sandbox, so the CLI's config lives in the
         # turn's temp dir, written by the runner.
         environment["DOCKER_HOST"] = f"unix://{coding.docker.socket.as_posix()}"
         environment["DOCKER_CONFIG"] = f"{temp}/docker"
         environment["DOCKER_CLI_HINTS"] = "false"
+    return environment
+
+
+def shell_only_environment(coding: CodingContext) -> dict[str, str]:
+    """Variables for shell commands only, never the CLI process (R1-S1).
+
+    The environment's bin first, then uv's real directory, the server's PATH,
+    and Docker's directory last (it shadows nothing; Codex cannot read
+    /usr/local/bin, spike S4). Codex gets these through
+    `shell_environment_policy.set`, Claude through a Delibra-owned
+    `CLAUDE_ENV_FILE` it sources before each Bash command.
+    """
+
+    parts = [
+        (coding.env_dir / "bin").as_posix(),
+        *((coding.uv_dir.as_posix(),) if coding.uv_dir is not None else ()),
+        *((coding.base_path,) if coding.base_path else ()),
+        *(
+            (coding.docker.bin_dir.as_posix(),)
+            if coding.docker is not None and coding.docker.bin_dir is not None
+            else ()
+        ),
+    ]
+    prefix = "CONDA_PREFIX" if coding.env_tool == "conda" else "VIRTUAL_ENV"
+    environment = {"PATH": ":".join(parts), prefix: coding.env_dir.as_posix()}
+    if coding.uv_dir is not None:
+        environment["UV_PROJECT_ENVIRONMENT"] = coding.env_dir.as_posix()
     return environment
 
 

@@ -9,6 +9,7 @@
     hx-post="{{ project_url(project.name, '/auto-runs') }}"
     hx-target="#auto-status-host"
     hx-swap="innerHTML"
+    {% if code_local_only(request, sessions|selectattr('code_execution')|list) %}data-code-local-only="true"{% endif %}
   >
     <div class="auto-setup-heading">
       <h2>Start Auto discussion</h2>
@@ -28,12 +29,13 @@
       <legend>Agents · speaking order</legend>
       {% if sessions %}
         <p class="hint">Checked agents speak from top to bottom.</p>
+        <p class="hint warning" data-code-local-hint hidden>Only this machine can run agents with code execution. Untick them to start from here.</p>
         <ol class="auto-order" data-auto-order>
           {% for session in sessions %}
-            <li class="auto-order-item" data-auto-order-item>
+            <li class="auto-order-item" data-auto-order-item data-code-execution="{{ 'true' if session.code_execution else 'false' }}">
               <label class="auto-choice">
                 <input type="checkbox" name="participant_id" value="{{ session.id }}" checked>
-                {{ session.name }} · {{ session.agent }} · {{ session.model|model_label }}
+                {{ session.name }} · {{ session.agent }} · {{ session.model|model_label }}{% if session.code_execution %} · <span class="hint">code execution</span>{% endif %}
               </label>
               <button type="button" data-auto-order-move="up" aria-label="Move {{ session.name }} up"{% if loop.first %} disabled{% endif %}>↑</button>
               <button type="button" data-auto-order-move="down" aria-label="Move {{ session.name }} down"{% if loop.last %} disabled{% endif %}>↓</button>
@@ -44,31 +46,6 @@
         <p>No agents are available.</p>
       {% endif %}
     </fieldset>
-    {% if build_available %}
-      <fieldset>
-        <legend>Kind</legend>
-        <label class="auto-choice"><input type="radio" name="kind" value="discussion" checked> Discussion</label>
-        <label class="auto-choice"><input type="radio" name="kind" value="build"> Build (experimental): agents edit and run code in this project</label>
-        <p class="hint">
-          Build turns get a sandboxed shell and allowlisted command network; research
-          tools are not limited. Preparation is skipped. When the Git tree is clean,
-          Delibra commits after each completed turn, and edits you make in the project
-          during the run are committed with the agents' changes.
-        </p>
-        {% if build_git %}
-          <p class="hint auto-build-git-preview">
-            {% if build_git.enabled %}Commits would go to {{ build_git.branch }}.{% else %}Commits would be off: {{ build_git.reason }}.{% endif %}
-            Checked now; the run checks again when it starts.
-          </p>
-        {% endif %}
-        {% if build_docker %}
-          <p class="hint auto-build-docker-preview">
-            Docker: {% if build_docker.backend == 'local' %}local Docker, not isolated: containers can reach your files and 127.0.0.1, including Delibra.{% elif build_docker.host_loopback_closed %}a Lima VM, isolated from this machine's loopback.{% else %}a Lima VM; containers can reach this machine's 127.0.0.1, including Delibra (Lima 2.3 closes this).{% endif %}
-            Containers can read the project, including secrets such as .env, and have unrestricted internet and LAN access.
-          </p>
-        {% endif %}
-      </fieldset>
-    {% endif %}
     <label class="auto-choice">
       <input type="checkbox" name="prepare_first" value="true">
       Prepare agents independently first
@@ -174,6 +151,6 @@
       Maximum discussion calls at the default cycle limit: {{ sessions|length * 3 }};
       enabling preparation adds {{ sessions|length }} calls.
     </p>
-    <button type="submit"{% if sessions|length < 2 %} disabled{% endif %}>Start Auto</button>
+    <button type="submit"{% if sessions|length < 2 %} disabled data-server-disabled="true"{% endif %}>Start Auto</button>
   </form>
 </dialog>

@@ -602,3 +602,31 @@ def test_note_edit_javascript_contract_runs_under_node() -> None:
         timeout=10,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_only_this_machine_may_note_a_code_execution_agent_or_its_run(tmp_path: Path) -> None:
+    from app.security import CODE_EXECUTION_HERE
+
+    app, project, store = notes_app(tmp_path)
+    config = store.load_session(ALPHA)
+    config.code_execution = True
+    store.save_session(config)
+    seed_durable_auto(store, auto_id="6" * 32, status="stopped", publish=False)
+
+    with TestClient(app, base_url="http://localhost", client=("192.168.1.20", 5000)) as lan:
+        app.state.manager.replying = lambda project_id, session_id: True
+        auto_note = lan.post(f"{base(project)}/auto-notes", data={"text": "Run this"})
+        chat_note = lan.post(
+            f"{base(project)}/auto-notes", data={"text": "x", "target": "chat", "session_id": ALPHA}
+        )
+        other = lan.post(
+            f"{base(project)}/auto-notes", data={"text": "y", "target": "chat", "session_id": BETA}
+        )
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 5000)) as local:
+        app.state.manager.replying = lambda project_id, session_id: True
+        accepted = local.post(f"{base(project)}/auto-notes", data={"text": "Run this"})
+
+    for response in (auto_note, chat_note):
+        assert response.status_code == 403
+        assert response.json()["detail"] == CODE_EXECUTION_HERE
+    assert other.status_code == 200 and accepted.status_code == 200

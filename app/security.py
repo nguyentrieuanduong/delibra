@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from http import HTTPStatus
 import ipaddress
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
@@ -100,8 +100,18 @@ def is_loopback_client(request: Request) -> bool:
 
 
 CODING_ONLY_HERE = "Only this machine may enable coding or start build runs"
+CODE_EXECUTION_HERE = "Only this machine can run agents with code execution."
 # Prompts that reach build runs, downloads or the model check (PromptSpec.lan_editable).
 PROMPT_ONLY_HERE = "Only this machine can change this prompt"
+
+
+def require_code_execution_local(request: Request, involved: bool) -> None:
+    """Agents with code execution run commands as the operator: when code execution
+    is involved, only this machine may act (user decision 2026-11-25: research-only
+    projects keep their LAN behaviour). Callers use app/routes/guards.py."""
+
+    if involved:
+        require_loopback_client(request, CODE_EXECUTION_HERE)
 
 
 def require_loopback_client(

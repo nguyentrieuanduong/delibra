@@ -27,6 +27,16 @@ from app.coding import (
     cli_newer_than_verified,
     docker_capable,
     read_guidance,
+    read_guidance_files,
+)
+from app.code_execution import (
+    CodeExecutionLocalOnly,
+    CodeScope,
+    guidance_entries,
+    code_execution_in_effect,
+    code_scope,
+    global_code_roots,
+    render_code_execution_note,
 )
 from app.coding_env import probe_env_python, server_environment
 from app.config import Settings
@@ -35,6 +45,7 @@ from app.download_rules import DOWNLOAD_SPOOL, DOWNLOADS_DIR
 from app.download_store import project_download_excludes
 from app.docker_backend import DockerController, DockerStopFailed, DockerUnavailable
 from app.health import probe_build_version
+from app.security import CODE_EXECUTION_HERE
 from app.live_questions import LiveQuestions, watch_spool
 from app.agents.base import DockerAccess
 from app.agents.errors import is_retryable
@@ -158,7 +169,29 @@ def skill_mode(kind: str) -> SkillMode:
 def skill_paths(store: ProjectStore, kind: str) -> list[str]:
     """The saved skill list a run of this kind reads (build or chat)."""
 
-    return store.coding_policy().guidance_skills if kind == "build" else store.chat_skills()
+    return skill_paths_for(store, skill_mode(kind))
+
+
+def skill_paths_for(store: ProjectStore, mode: SkillMode) -> list[str]:
+    """Code-execution agents read the build list; every other turn chat's."""
+
+    return store.coding_policy().guidance_skills if mode == "build" else store.chat_skills()
+
+
+def code_on(store: ProjectStore, record: AutoRunRecord, session_id: str) -> bool:
+    """Whether this participant's discussion turns run with code execution."""
+
+    if record.kind != "discussion":
+        return False
+    return code_execution_in_effect(store, store.load_session(session_id))
+
+
+def code_sessions(store: ProjectStore, kind: str, sessions: Sequence[SessionConfig]) -> list[SessionConfig]:
+    """The discussion participants whose code execution is in effect."""
+
+    if kind != "discussion":
+        return []
+    return [session for session in sessions if code_execution_in_effect(store, session)]
 
 
 def guidance_gate_note(can_ask: bool, *, prompts: Prompts = BUILT_IN) -> str:
@@ -207,10 +240,11 @@ def docker_note(backend: str, *, prompts: Prompts = BUILT_IN) -> str:
     return " " + prompts.render(f"docker_{backend}")
 
 
-ENV_BROKEN_ERROR = (
-    "envs/bin/python no longer runs --version; fix ./envs, then press "
-    "Retry environment in Settings"
-)
+def env_broken_error(env_dir: str) -> str:
+    return (
+        f"{env_dir}/bin/python no longer runs --version; fix ./{env_dir}, then press "
+        "Retry environment in Settings"
+    )
 
 
 @dataclass(frozen=True)
@@ -591,6 +625,7 @@ class AutoManager:
         context_policy: AutoContextPolicy | None = None,
         kind: str = "discussion",
         pause_on_blocking_questions: bool = True,
+        local: bool = True,
     ) -> AutoRunRecord:
         if self._quiescing:
             raise ConflictError("Auto manager is shutting down")
@@ -633,20 +668,26 @@ class AutoManager:
             else None
         )
         discovered = ProjectStore(project).list_sessions()
+        # Discussion runs whose code-execution participants may get Docker.
+        coders = code_sessions(
+            ProjectStore(project), kind, [session for session in discovered if session.id in requested_ids]
+        )
         build_versions = (
             await self._build_versions(
                 [session.agent for session in discovered if session.id in requested_ids]
             )
             if kind == "build"
+            else await self._build_versions([session.agent for session in coders])
+            if coders
             else {}
         )
         env_python = (
-            await self._env_python(ProjectStore(project).project_path)
+            await self._env_python(ProjectStore(project))
             if kind == "build"
             else None
         )
         docker_checked = (
-            ProjectStore(project).coding_policy().docker if kind == "build" else None
+            ProjectStore(project).coding_policy().docker if kind == "build" or coders else None
         )
         docker_refusal = (
             await self.docker.backend_refusal(docker_checked)
@@ -664,6 +705,9 @@ class AutoManager:
             by_id = {item.id: item for item in sessions}
             if any(session_id not in by_id for session_id in requested_ids):
                 raise StorageError("Auto participant does not belong to the project")
+            if not local and any(by_id[item].code_execution for item in requested_ids):
+                # The route's check may be stale; this one holds the locks (R1-R7).
+                raise CodeExecutionLocalOnly(CODE_EXECUTION_HERE)
             if (
                 context_policy is not None
                 and context_policy.summarizer != "next"
@@ -706,6 +750,15 @@ class AutoManager:
                         raise StorageError(
                             f"Guidance file changed or is unavailable: {exc}"
                         ) from exc
+            elif coders := code_sessions(store, kind, [by_id[item] for item in requested_ids]):
+                # Leased for the run as build runs do; offered only to code turns.
+                docker_state = self._require_docker_ready(
+                    store,
+                    [(session.name, session.agent) for session in coders],
+                    build_versions,
+                    docker_checked,
+                    docker_refusal,
+                )
             if any(session.status == "running" for session in sessions) or any(
                 self.runner.active_key(project_id, session.id) is not None
                 for session in sessions
@@ -832,14 +885,16 @@ class AutoManager:
         found = await asyncio.gather(*(self._build_version(agent) for agent in unique))
         return dict(zip(unique, found))
 
-    async def _env_python(self, project_path: Path) -> str | None:
-        """A fresh `envs/bin/python --version`; None if it failed.
+    async def _env_python(self, store: ProjectStore) -> str | None:
+        """A fresh `<env>/bin/python --version`; None if it failed.
 
         The saved "ready" status only records what setup saw. Like the CLI
         probe, this runs before any lock is held.
         """
 
-        return await probe_env_python(project_path, environ=server_environment())
+        return await probe_env_python(
+            store.project_path, environ=server_environment(), env_dir=store.coding_policy().env.dir
+        )
 
     async def _build_turn_refusal(self, record: AutoRunRecord) -> str | None:
         participant = record.participants[record.next_participant]
@@ -922,10 +977,11 @@ class AutoManager:
         if env_python is None:
             store.set_coding_env(
                 replace(
-                    policy.env, status="error", error=ENV_BROKEN_ERROR, updated_at=utc_now()
+                    policy.env, status="error", error=env_broken_error(policy.env.dir),
+                    updated_at=utc_now(),
                 )
             )
-            raise StorageError(ENV_BROKEN_ERROR)
+            raise StorageError(env_broken_error(policy.env.dir))
         if first_unsafe_writable_root_character(str(store.project_path)) is not None:
             raise StorageError("project path cannot be expressed in a sandbox rule")
         for name, agent in participants:
@@ -948,6 +1004,7 @@ class AutoManager:
         max_cycles: int,
         turn_timeout_seconds: int,
         pause_on_blocking_questions: bool | None = None,
+        local: bool = True,
     ) -> AutoRunRecord:
         """Return a terminal Auto run to its parked cursor and drive it again."""
 
@@ -982,21 +1039,29 @@ class AutoManager:
                 pass
 
         pending = self.get(project_id, auto_id)
+        pending_store = ProjectStore(self.registry.get(project_id))
+        participant_ids = {participant.session_id for participant in pending.participants}
+        pending_coders = code_sessions(
+            pending_store, pending.kind,
+            [session for session in pending_store.list_sessions() if session.id in participant_ids],
+        )
         build_versions = (
             await self._build_versions(
                 [participant.agent for participant in pending.participants]
             )
             if pending.kind == "build"
+            else await self._build_versions([session.agent for session in pending_coders])
+            if pending_coders
             else {}
         )
         env_python = (
-            await self._env_python(ProjectStore(self.registry.get(project_id)).project_path)
+            await self._env_python(ProjectStore(self.registry.get(project_id)))
             if pending.kind == "build"
             else None
         )
         docker_checked = (
             ProjectStore(self.registry.get(project_id)).coding_policy().docker
-            if pending.kind == "build"
+            if pending.kind == "build" or pending_coders
             else None
         )
         docker_refusal = (
@@ -1051,6 +1116,11 @@ class AutoManager:
             )
 
             by_id = {item.id: item for item in sessions}
+            if not local and any(
+                participant.session_id in by_id and by_id[participant.session_id].code_execution
+                for participant in record.participants
+            ):
+                raise CodeExecutionLocalOnly(CODE_EXECUTION_HERE)
             for participant in record.participants:
                 session = by_id.get(participant.session_id)
                 if session is None:
@@ -1077,6 +1147,19 @@ class AutoManager:
                     build_versions,
                     docker_checked,
                     docker_refusal,
+                )
+            elif record.kind == "discussion":
+                coders = code_sessions(
+                    store, record.kind,
+                    [by_id[participant.session_id] for participant in record.participants],
+                )
+                record.docker = (
+                    self._require_docker_ready(
+                        store, [(session.name, session.agent) for session in coders],
+                        build_versions, docker_checked, docker_refusal,
+                    )
+                    if coders
+                    else None
                 )
 
             # Every session is idle (checked above), so the folder can be
@@ -1406,8 +1489,7 @@ class AutoManager:
                     continue
                 if record.status == "discussing":
                     if (
-                        record.kind == "build"
-                        and record.docker is not None
+                        record.docker is not None
                         and (project_id, auto_id) not in self._docker_leases
                     ):
                         if not await self._acquire_docker(record):
@@ -2254,6 +2336,16 @@ class AutoManager:
             # Prime the cache outside the session lock; the call inside
             # _build_coding_context then reads it.
             await self.runner.developer_tools()
+        coding_turn = code_on(store, record, record.participants[record.next_participant].session_id)
+        if coding_turn:
+            lease = self._docker_leases.get((record.project_id, record.id))
+            refusal = await self._code_turn_refusal(record, docker=lease is not None)
+            if refusal is None and record.docker is not None and lease is None:
+                refusal = "Docker lease is missing for this code-execution turn"
+            if refusal is not None:
+                await self._transition_terminal(record.project_id, record.id, "error", refusal)
+                return "done"
+            await self.runner.developer_tools()
         prompts = await self._turn_prompts(store, record)
         if prompts is None:
             return "done"
@@ -2261,6 +2353,9 @@ class AutoManager:
             # Build turns add guidance/handover sections, so a frozen
             # compaction rendering made without them is never reused.
             context = await self._build_turn_context(store, record, prompts=prompts)
+        elif coding_turn:
+            # Guidance and the code-execution skills: never the frozen rendering.
+            context = self._code_turn_context(store, record)
         else:
             context = (
                 frozen_context
@@ -2307,7 +2402,26 @@ class AutoManager:
                     marks_path = (
                         spool_dir.with_name(MARKS_NAME) if spool_dir is not None else None
                     )
-                    turn_skills = self._turn_skills(store, current)
+                    turn_skills = self._turn_skills(
+                        store, current, "build" if coding_turn else None
+                    )
+                    code_paths: CodeScope | None = None
+                    code_note = ""
+                    if coding_turn:
+                        policy = store.coding_policy()
+                        code_paths = code_scope(
+                            store, store.load_session(participant.session_id),
+                            global_code_roots(self.settings.home),
+                        )
+                        code_note = " " + render_code_execution_note(
+                            prompts, project=store.project_path,
+                            env=store.project_path / policy.env.dir, scope=code_paths,
+                            hosts=policy.network_allowlist,
+                        ) + (
+                            docker_note(current.docker.backend, prompts=prompts)
+                            if current.docker is not None
+                            else ""
+                        )
                     round_n = store.allocate_round(participant.session_id)
                     staged = Path("inputs") / f"round-{round_n:02d}" / "auto-context.md"
                     skills_note = (
@@ -2350,9 +2464,12 @@ class AutoManager:
                             if current.kind == "build"
                             else (
                                 discussion_prompt(staged.as_posix(), prompts=prompts)
+                                + code_note
+                                + skills_note
                                 + (
-                                    skills_note + guidance_gate_note(spool_dir is not None, prompts=prompts)
+                                    guidance_gate_note(spool_dir is not None, prompts=prompts)
                                     if turn_skills is not None
+                                    or (coding_turn and store.coding_policy().guidance_files)
                                     else ""
                                 )
                                 + disagreement_note(spool_dir is not None, prompts=prompts)
@@ -2366,6 +2483,8 @@ class AutoManager:
                         docker=lease[0] if lease is not None else None,
                         downloads=downloads_on,
                         convert=convert_on,
+                        code_execution=coding_turn,
+                        code_scope=code_paths,
                         initial_timeout_seconds=current.future_turn_timeout_seconds,
                         preserve_native_session=False,
                         ignore_returned_session=True,
@@ -2613,13 +2732,22 @@ class AutoManager:
                 ),
                 None,
             )
-        frozen = self._discussion_turn_context(store, record)
+        # A code-execution speaker's context carries guidance and its own skills,
+        # so that is what is measured; it always re-renders, never frozen (R1-R8).
+        code_speaker = record.next_participant < len(record.participants) and code_on(
+            store, record, record.participants[record.next_participant].session_id
+        )
+        frozen = (
+            self._code_turn_context(store, record)
+            if code_speaker
+            else self._discussion_turn_context(store, record)
+        )
         due = compaction_boundary_due(
             record,
             prompt_limit=self.settings.stateless_history_limit,
             rendered_bytes=len(frozen),
         )
-        return due, None if due else frozen
+        return due, None if due or code_speaker else frozen
 
     async def _build_compaction_due(self, store: ProjectStore, record: AutoRunRecord) -> bool:
         """Build twin of _compaction_decision: it measures the build turn's own
@@ -3332,7 +3460,10 @@ class AutoManager:
             except NotFoundError:
                 partial = b""
         files = (
-            await asyncio.to_thread(modified_files_since, store.project_path, latest.started_epoch)
+            await asyncio.to_thread(
+                modified_files_since, store.project_path, latest.started_epoch,
+                env_dir=store.coding_policy().env.dir,
+            )
             if latest.started_epoch is not None
             else []
         )
@@ -3381,21 +3512,39 @@ class AutoManager:
                 or current.stop_requested
             ):
                 return None
+            mode = skill_mode(current.kind)
+            if (
+                current.status == "discussing"
+                and current.next_participant < len(current.participants)
+                and code_on(store, current, current.participants[current.next_participant].session_id)
+            ):
+                mode = "build"
             try:
-                await asyncio.to_thread(
-                    refresh_skill_folder, store.root, skill_mode(current.kind),
-                    skill_paths(store, current.kind),
-                    rewrite=True, max_index_bytes=SKILLS_INDEX_MAX_BYTES,
+                # The build folder also holds the guidance copies chat replies
+                # read; refreshing without them would delete them (R1-R10).
+                # Only for a code-execution discussion speaker: build runs carry
+                # guidance in their context (R2-Q2-4). Read off the event loop.
+                extra = (
+                    guidance_entries(await asyncio.to_thread(
+                        read_guidance_files, store.coding_policy().guidance_files
+                    ))
+                    if mode == "build" and current.kind == "discussion"
+                    else []
                 )
-            except StorageError as exc:
+                await asyncio.to_thread(
+                    refresh_skill_folder, store.root, mode, skill_paths_for(store, mode),
+                    rewrite=True, max_index_bytes=SKILLS_INDEX_MAX_BYTES, extra=extra,
+                )
+            except (CodingPolicyError, StorageError) as exc:
                 return f"Skills were not refreshed: {exc}"
         return None
 
     def _turn_skills(
-        self, store: ProjectStore, record: AutoRunRecord
+        self, store: ProjectStore, record: AutoRunRecord, mode: SkillMode | None = None
     ) -> tuple[Path, bytes] | None:
         """The folder and index a turn reads: a run made before the shared
-        folders keeps its own copy; every other run reads its mode's folder."""
+        folders keeps its own copy; every other run reads its mode's folder
+        (`mode`, when given: code-execution participants read the build one)."""
 
         legacy = store.skills_dir(record.id)
         if legacy.is_dir():
@@ -3404,9 +3553,40 @@ class AutoManager:
             return legacy, store.load_auto_artifact(
                 record.id, record.skills, SKILLS_INDEX_MAX_BYTES
             )
-        mode = skill_mode(record.kind)
+        mode = skill_mode(record.kind) if mode is None else mode
         index = read_skill_index(store.root, mode)
-        return (skill_folder(store.root, mode), index) if index is not None else None
+        # Empty when the folder holds only guidance copies: no skills to list.
+        return (skill_folder(store.root, mode), index) if index else None
+
+    def _code_turn_context(self, store: ProjectStore, record: AutoRunRecord) -> bytes:
+        """A code-execution participant's context: the project's guidance files
+        read now, the code-execution skills, then the discussion."""
+
+        guidance_files = store.coding_policy().guidance_files
+        try:
+            guidance = read_guidance(guidance_files) if guidance_files else b""
+        except CodingPolicyError as exc:
+            raise StorageError(f"Guidance file changed or is unavailable: {exc}") from exc
+        before = _untrusted_section("Guidance", guidance) if guidance else b""
+        skills = self._turn_skills(store, record, "build")
+        if skills is not None:
+            before += _untrusted_section("Skills", skills[1])
+        return before + self._discussion_context(store, record, reserve=len(before))
+
+    async def _code_turn_refusal(self, record: AutoRunRecord, *, docker: bool) -> str | None:
+        """The next participant's CLI must be verified for code execution (and Docker)."""
+
+        participant = record.participants[record.next_participant]
+        version = await self._build_version(participant.agent)
+        if build_capable(participant.agent, version) and (
+            not docker or docker_capable(participant.agent, version)
+        ):
+            return None
+        found = version if version is not None else "(version probe failed)"
+        return (
+            f"{participant.name}: code execution is not in effect "
+            f"({participant.agent} CLI {found} is not verified for code execution)."
+        )
 
     async def _build_turn_context(
         self, store: ProjectStore, record: AutoRunRecord, *, prompts: Prompts = BUILT_IN

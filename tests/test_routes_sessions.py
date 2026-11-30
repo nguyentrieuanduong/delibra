@@ -689,20 +689,20 @@ def test_session_writable_root_create_and_edit_reject_unavailable_candidates(
     assert config_path.read_bytes() == before
 
 
-def test_session_writable_root_create_rejects_seventeenth_effective_root(
+def test_session_writable_root_create_rejects_sixty_fifth_effective_root(
     tmp_path: Path,
 ) -> None:
     client, project, store = seeded_client(tmp_path, local=True)
-    roots = [f"root-{index:02d}" for index in range(17)]
+    roots = [f"root-{index:02d}" for index in range(65)]
     for root in roots:
         (store.project_path / root).mkdir()
-    store.set_writable_roots(roots[:16])
+    store.set_writable_roots(roots[:64])
 
     with client:
         response = create_session(
             client,
             project.id,
-            writable_roots=roots[16],
+            writable_roots=roots[64],
         )
 
     assert response.status_code == 422
@@ -1070,3 +1070,95 @@ def test_a_refused_create_keeps_the_typed_model_as_the_users_choice(tmp_path) ->
     form = refused.text[refused.text.index('data-agent-defaults="'):]
     model_input = form[form.index('name="model"') - 10: form.index('name="model"') + 160]
     assert 'value="-x"' in model_input and 'data-edited="true"' in model_input
+
+
+# --- Code execution flag (P1a Task 8) ---------------------------------------
+
+CODE_ONLY_HERE = "Only this machine can run agents with code execution."
+
+
+def _code_agent(store: ProjectStore, client: TestClient, project_id: str) -> str:
+    with client:
+        session_id = created_session_id(create_session(client, project_id))
+    config = store.load_session(session_id)
+    config.cli_session_id = "native-x"
+    store.save_session(config)
+    return session_id
+
+
+def test_toggling_code_execution_clears_the_native_session(tmp_path: Path) -> None:
+    client, project, store = seeded_client(tmp_path, local=True)
+    session_id = _code_agent(store, client, project.id)
+    edit = f"/projects/{project.id}/sessions/{session_id}/edit"
+
+    with client:
+        on = client.post(edit, data={"writable_roots": "", "code_execution": "true"}, follow_redirects=False)
+    config = store.load_session(session_id)
+    assert on.status_code == 303
+    assert config.code_execution is True and config.cli_session_id is None
+
+    config.cli_session_id = "native-y"
+    store.save_session(config)
+    with client:
+        same = client.post(edit, data={"writable_roots": "", "code_execution": "true"}, follow_redirects=False)
+        model_only = client.post(edit, data={"model": "opus"}, follow_redirects=False)
+    config = store.load_session(session_id)
+    assert same.status_code == model_only.status_code == 303
+    assert config.code_execution is True and config.cli_session_id == "native-y"
+
+    with client:
+        client.post(edit, data={"writable_roots": ""}, follow_redirects=False)
+    config = store.load_session(session_id)
+    assert config.code_execution is False and config.cli_session_id is None
+
+
+def test_creating_an_agent_with_code_execution_is_for_this_machine(tmp_path: Path) -> None:
+    client, project, store = seeded_client(tmp_path, local=True)
+    with client:
+        session_id = created_session_id(create_session(client, project.id, code_execution="true"))
+    assert store.load_session(session_id).code_execution is True
+
+    (tmp_path / "lan").mkdir()
+    lan, lan_project, lan_store = seeded_client(tmp_path / "lan")
+    with lan:
+        refused = create_session(lan, lan_project.id, code_execution="true")
+    assert refused.status_code == 403
+    assert refused.json()["detail"] == CODE_ONLY_HERE
+    assert lan_store.list_sessions() == []
+
+
+def test_a_network_client_cannot_change_code_execution_but_can_edit_the_rest(tmp_path: Path) -> None:
+    local, project, store = seeded_client(tmp_path, local=True)
+    session_id = _code_agent(store, local, project.id)
+    with local:
+        local.post(f"/projects/{project.id}/sessions/{session_id}/edit",
+                   data={"writable_roots": "", "code_execution": "true"})
+    lan = TestClient(local.app, base_url="http://localhost")
+    edit = f"/projects/{project.id}/sessions/{session_id}/edit"
+
+    with lan:
+        refused = lan.post(edit, data={"code_execution": "true", "writable_roots": ""})
+        kept = lan.post(edit, data={"model": "opus", "writable_roots": ""}, follow_redirects=False)
+
+    assert refused.status_code == 403 and refused.json()["detail"] == CODE_ONLY_HERE
+    assert kept.status_code == 303
+    config = store.load_session(session_id)
+    assert config.code_execution is True and config.model == "opus"
+
+
+def test_a_refused_agents_tab_form_keeps_the_code_execution_tick(tmp_path: Path) -> None:
+    client, project, store = seeded_client(tmp_path, local=True)
+    session_id = _code_agent(store, client, project.id)
+    with client:
+        created = client.post(f"/projects/{project.id}/sessions", data={
+            "name": "New", "agent": "claude", "model": "sonnet", "effort": "max", "return_to": "settings",
+            "writable_roots": "missing-dir", "code_execution": "true",
+        })
+        edited = client.post(f"/projects/{project.id}/sessions/{session_id}/edit", data={
+            "return_to": "settings", "writable_roots": "missing-dir", "code_execution": "true",
+        })
+
+    # R1-U6: the refusal re-renders the Agents tab with what was typed.
+    for response in (created, edited):
+        assert response.status_code == 422
+        assert 'name="code_execution" value="true" checked' in response.text

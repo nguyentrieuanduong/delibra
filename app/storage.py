@@ -22,7 +22,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
-from typing import Any, AsyncIterator, Iterable, Iterator, Literal
+from typing import Any, AsyncIterator, Callable, Iterable, Iterator, Literal
 import unicodedata
 from uuid import uuid4
 
@@ -70,7 +70,7 @@ RESERVED_SHARED_ROOTS = frozenset({".delibra", ".git", ".hg", ".svn"})
 # character occurs above the registered project directory, because the provider
 # receives the resolved absolute path. Reject by name instead.
 UNSAFE_WRITABLE_ROOT_CHARACTERS = frozenset(",*?[]!#\\")
-MAX_WRITABLE_ROOTS = 16
+MAX_WRITABLE_ROOTS = 64
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 AUTO_STATUSES = frozenset(
     {
@@ -392,6 +392,36 @@ def resolve_project_subdirectory(root: Path, relative_path: str) -> Path:
             f"writable root {canonical!r} has unsafe resolved character {unsafe!r}"
         )
     return resolved
+
+
+def resolve_project_entry(
+    root: Path, relative_path: str
+) -> tuple[Path, Literal["dir", "file"]] | None:
+    """An existing project directory or regular file for a code-execution root;
+    None when it does not exist. Symlinks anywhere on the path are refused."""
+
+    parts = writable_root_parts(relative_path)
+    try:
+        with _open_project_directory(root, parts[:-1]) as parent:
+            try:
+                info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return None
+    except ProjectFileSecurityError as exc:
+        raise StorageError(f"code root {relative_path!r} is unavailable: {exc}") from exc
+    except ProjectFileDisplayError:
+        return None  # a missing (or non-directory) parent
+    if stat.S_ISLNK(info.st_mode):
+        raise StorageError(f"code root {relative_path!r} is a symlink")
+    path = root.joinpath(*parts)
+    unsafe = first_unsafe_writable_root_character(str(path))
+    if unsafe is not None:
+        raise StorageError(f"code root {relative_path!r} has unsafe resolved character {unsafe!r}")
+    if stat.S_ISDIR(info.st_mode):
+        return path, "dir"
+    if stat.S_ISREG(info.st_mode):
+        return path, "file"
+    raise StorageError(f"code root {relative_path!r} is not a directory or regular file")
 
 
 def ensure_project_subdirectory(root: Path, relative_path: str) -> Path:
@@ -1506,7 +1536,12 @@ class RegistryStore:
                 return rebound
         raise NotFoundError(f"project not found: {project_id}")
 
-    def register(self, name: str, path: Path) -> Project:
+    def register(
+        self, name: str, path: Path, *, before_save: Callable[[Project], None] | None = None
+    ) -> Project:
+        """`before_save` runs on the adopted project before the registry lists it:
+        if it raises, nothing is registered (R3-S3-1)."""
+
         requested_name = normalize_project_name(name)
         resolved = _canonical_project_directory(path)
 
@@ -1561,6 +1596,8 @@ class RegistryStore:
             created_at=created_at,
         )
         ProjectStore(project).sync_manifest_name(selected_name)
+        if before_save is not None:
+            before_save(project)
         projects.append(project)
         self._save(projects)
         return project
@@ -1829,6 +1866,16 @@ class ProjectStore:
         policy.enabled = enabled
         return self._save_coding(policy)
 
+    def code_roots_override(self) -> list[str] | None:
+        """This project's default roots for code execution; None uses the global list."""
+
+        return self.coding_policy().code_roots
+
+    def set_code_roots_override(self, values: list[str] | None) -> CodingPolicy:
+        policy = self.coding_policy()
+        policy.code_roots = None if values is None else list(values)
+        return self.replace_coding_policy(policy)
+
     def set_network_allowlist(
         self, values: object, *, warnings: list[str] | None = None
     ) -> CodingPolicy:
@@ -1881,6 +1928,24 @@ class ProjectStore:
         manifest["chat_skills"] = paths
         atomic_write_json_recovery_pair(self.manifest_path, manifest)
         return paths
+
+    def reset_code_execution(self) -> None:
+        """Code execution off for an adopted project (R2-S2-1): a manifest that
+        came with the folder, from a network client, could have been planted by
+        an agent. The switch, every agent's flag, the environment's grants and
+        readiness are reset; this machine turns them on again."""
+
+        policy = self.coding_policy()
+        policy.enabled = False
+        policy.env = CodingEnvState(status="absent", dir=policy.env.dir, updated_at=utc_now())
+        self._save_coding(policy)
+        for session in self.list_sessions():
+            if session.code_execution:
+                config = self.load_session(session.id)
+                config.code_execution = False
+                config.cli_session_id = None
+                config.context_observation = None
+                self.save_session(config, replace_recovery=True)
 
     def set_coding_env(self, state: CodingEnvState) -> CodingPolicy:
         policy = self.coding_policy()

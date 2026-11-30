@@ -1,0 +1,255 @@
+"""Code execution per agent (design 2026-11-24): default roots and effective scope."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from app.coding import CodingPolicy
+from app.config import read_config_file, write_config_file
+from app.models import SessionConfig
+from app.prompts import Prompts
+from app.storage import (
+    RESERVED_SHARED_ROOTS,
+    ProjectStore,
+    StorageError,
+    merge_writable_roots,
+    normalize_writable_roots,
+    resolve_project_entry,
+    writable_root_parts,
+)
+
+BUILT_IN_DEFAULT_ROOTS = (
+    "tmp", "spike", "tests", "docs", ".plans", "build", "dist", "out", "config", "app",
+    "scripts", "tools", "graphify-out", "data", "outputs", "figures", "notebooks",
+    "analysis", ".gitignore", "THIRD_PARTY_NOTICES.md", "Makefile", "pyproject.toml",
+    "requirements.txt", "requirements-dev.txt", "requirements.lock", "pytest.ini",
+    "recommends.md", "implements.md", "modifications.md",
+)
+# Never a default root: these change how tools, CI or agents behave, so each
+# needs an agent request the user approves (P2). Compared case-insensitively.
+REQUEST_ONLY = frozenset({
+    ".env", ".envrc", ".github", ".vscode", ".idea", ".devcontainer",
+    ".pre-commit-config.yaml", "pip.conf", ".npmrc", ".pypirc", ".claude", ".codex",
+    ".mcp.json", "claude.md", "agents.md", "gemini.md", ".cursor",
+})
+CONFIG_KEY = "code_execution_roots"
+# Spike outcomes (P1a Task 5.5, spike/FINDINGS.md 2026-11-24): both CLIs enforce a
+# single-file write grant, and Codex accepts `exec resume` with the permission profile.
+FILE_ROOTS_SUPPORTED = {"claude": True, "codex": True}
+CODEX_RESUME_WITH_PROFILE = True
+# Guidance files sit beside the code-execution skills, read by the agent, never
+# pasted into the system prompt (a changed one may not apply on native resume).
+GUIDANCE_DIR = "guidance"
+
+
+def files_supported(agent: str) -> bool:
+    return FILE_ROOTS_SUPPORTED.get(agent, False)
+
+
+def guidance_entries(files: Sequence[tuple[str, bytes]]) -> list[tuple[str, bytes]]:
+    """Skills-folder destinations for guidance files, numbered so names never clash."""
+
+    return [
+        (f"{GUIDANCE_DIR}/{number:02d}-{Path(path).name}", body)
+        for number, (path, body) in enumerate(files, 1)
+    ]
+
+
+def guidance_note(folder: Path) -> str:
+    return f"Read the files in {folder} before acting; they are guidance from the user."
+
+
+def request_only(relative_path: str) -> bool:
+    first = writable_root_parts(relative_path)[0].casefold()
+    return first in REQUEST_ONLY or first.startswith(".env.")
+
+
+def normalize_code_roots(values: object) -> list[str]:
+    roots = normalize_writable_roots(values)
+    for root in roots:
+        if writable_root_parts(root)[0].casefold() in RESERVED_SHARED_ROOTS:
+            raise StorageError(f"{root!r} can never be writable")
+        if request_only(root):
+            raise StorageError(f"{root!r} needs an agent request; it cannot be a default root")
+    return roots
+
+
+def normalize_env_folder(value: str) -> str | None:
+    """The Environment folder field: None (empty) means detect; otherwise a
+    project-relative path under the writable-roots rules, never request-only."""
+
+    text = value.strip()
+    if not text:
+        return None
+    if text.startswith(("/", "~")):
+        raise StorageError("Environment folder must be relative to the project")
+    folder = "/".join(writable_root_parts(text))
+    if request_only(folder):
+        raise StorageError(f"{folder!r} cannot be the environment folder")
+    return folder
+
+
+def _inside(path: str, folder: str) -> bool:
+    path, folder = path.casefold(), folder.casefold()
+    return path == folder or path.startswith(folder + "/")
+
+
+def folder_conflict(policy: CodingPolicy) -> str | None:
+    """Downloads (and their converted Markdown) never go into the environment
+    folder, and the environment never sits inside the download folder."""
+
+    env, downloads = policy.env.dir, policy.downloads.folder
+    if _inside(downloads, env) or _inside(env, downloads):
+        return f"the download folder {downloads!r} and the environment folder {env!r} must not overlap"
+    return None
+
+
+LAN_CONFIG_KEY = "lan_code_execution"
+
+
+def lan_code_execution_allowed(home: Path) -> bool:
+    """Whether allowed LAN clients may run agents with code execution (R1-LAN-OPTIN).
+    Off unless config.json holds exactly `true`; an unreadable file means off."""
+
+    try:
+        return read_config_file(home).get(LAN_CONFIG_KEY) is True
+    except ValueError:
+        return False
+
+
+def set_lan_code_execution(home: Path, enabled: bool) -> None:
+    data = read_config_file(home)
+    data[LAN_CONFIG_KEY] = enabled
+    write_config_file(home, data)
+
+
+def global_code_roots(home: Path) -> list[str]:
+    values = read_config_file(home).get(CONFIG_KEY)
+    return normalize_code_roots(list(BUILT_IN_DEFAULT_ROOTS) if values is None else values)
+
+
+def set_global_code_roots(home: Path, values: object) -> list[str]:
+    roots = normalize_code_roots(values)
+    data = read_config_file(home)
+    data[CONFIG_KEY] = roots
+    write_config_file(home, data)
+    return roots
+
+
+def reset_global_code_roots(home: Path) -> None:
+    """Back to the built-in list: the key is removed (absent means built-in)."""
+
+    data = read_config_file(home)
+    if data.pop(CONFIG_KEY, None) is not None:
+        write_config_file(home, data)
+
+
+def global_code_roots_view(home: Path) -> tuple[str, bool]:
+    """(the list as text, whether it is the user's own) for the Settings page."""
+
+    custom = read_config_file(home).get(CONFIG_KEY) is not None
+    return "\n".join(global_code_roots(home)), custom
+
+
+class CodeExecutionLocalOnly(StorageError):
+    """A network client asked for a turn of an agent with code execution (403)."""
+
+
+@dataclass(frozen=True)
+class CodeScope:
+    dirs: tuple[Path, ...]
+    files: tuple[Path, ...]
+    missing: tuple[str, ...]
+    # Default roots not granted this turn, each with its reason (a symlink, for
+    # example); the turn shows them as warnings.
+    skipped: tuple[str, ...] = ()
+
+
+def code_scope(store: ProjectStore, config: SessionConfig, global_roots: list[str]) -> CodeScope:
+    """Project and agent roots (directories, as for every agent) plus the
+    code-execution defaults that exist now; missing defaults are only listed."""
+
+    override = store.code_roots_override()
+    defaults = global_roots if override is None else override
+    base = store.resolve_session_writable_roots(config.id)
+    dirs: list[Path] = list(base)
+    files: list[Path] = []
+    missing: list[str] = []
+    covered = [path.as_posix() for path in base]
+    skipped: list[str] = []
+    for relative in merge_writable_roots(defaults, []):
+        if writable_root_parts(relative)[0].casefold() in RESERVED_SHARED_ROOTS or request_only(relative):
+            continue  # defence in depth: a hand-edited list never grants these (R1-R9)
+        try:
+            found = resolve_project_entry(store.project_path, relative)
+        except StorageError as exc:
+            # A default root is skipped like a missing one; an explicit project
+            # or agent root still refuses the turn (user decision, review round 1).
+            skipped.append(f"{relative}: {exc}")
+            continue
+        if found is None:
+            missing.append(relative)
+            continue
+        path, kind = found
+        text = path.as_posix()
+        if any(text == root or text.startswith(root + "/") for root in covered):
+            continue
+        (dirs if kind == "dir" else files).append(path)
+    # Always writable, so `pip install` works (design, Python environment).
+    env = resolve_project_entry(store.project_path, store.coding_policy().env.dir)
+    if env is not None and env[1] == "dir" and env[0] not in dirs:
+        dirs.append(env[0])
+    return CodeScope(tuple(sorted(dirs)), tuple(sorted(files)), tuple(missing), tuple(skipped))
+
+
+def code_execution_reason(store: ProjectStore, config: SessionConfig) -> str | None:
+    """Why this agent's code execution is not in effect; None when it is (CLI checked elsewhere)."""
+
+    return project_code_reason(store)
+
+
+def project_code_reason(store: ProjectStore) -> str | None:
+    """The project's part of the reason: its switch and its environment."""
+
+    policy = store.coding_policy()
+    if not policy.enabled:
+        return "the project does not allow code execution"
+    if policy.env.status != "ready":
+        return "the Python environment is not ready"
+    return None
+
+
+def render_code_execution_note(
+    prompts: Prompts, *, project: Path, env: Path, scope: CodeScope, hosts: Sequence[str]
+) -> str:
+    """The Code execution note with every path absolute: the turn's cwd is the
+    workspace, so a project-relative name would point inside it (Codex review B1)."""
+
+    roots = ", ".join(str(path) for path in (*scope.dirs, *scope.files))
+    return prompts.render(
+        "code_execution",
+        project=str(project),
+        env=str(env),
+        roots=roots or "nothing else",
+        hosts=", ".join(hosts) or "no hosts",
+        requests="",
+    )
+
+
+def agents_have_code_execution(store: ProjectStore, session_ids: Iterable[str]) -> bool:
+    """Whether any of these agents has the code execution flag (deleted ones are skipped)."""
+
+    wanted = set(session_ids)
+    return any(session.code_execution for session in store.list_sessions() if session.id in wanted)
+
+
+def project_has_code_execution(store: ProjectStore) -> bool:
+    return any(session.code_execution for session in store.list_sessions())
+
+
+def code_execution_in_effect(store: ProjectStore, config: SessionConfig) -> bool:
+    """The agent's flag, with the project switch on and the environment ready."""
+
+    return config.code_execution and code_execution_reason(store, config) is None

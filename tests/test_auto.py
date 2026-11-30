@@ -497,8 +497,11 @@ class RecordingAutoAdapter:
             if context.staged_source is not None
             else b""
         )
+        # Build turns spool in their temp dir; code-execution turns in the workspace.
         outbox_root = (
-            context.coding.temp_dir if context.coding is not None else context.workspace
+            context.coding.temp_dir
+            if context.coding is not None and context.coding.scope == "project"
+            else context.workspace
         )
         if self.output.outbox is not None:
             (outbox_root / "questions" / "outbox" / "q1.json").write_text(
@@ -531,6 +534,7 @@ class RecordingAutoAdapter:
             {
                 "prompt": context.user_prompt,
                 "docker": context.coding.docker if context.coding is not None else None,
+                "coding": context.coding,
                 "material": material,
             }
         )
@@ -7388,3 +7392,205 @@ async def test_a_project_prompt_edit_reaches_the_next_auto_turn(tmp_path: Path) 
 
     assert terminal.status == "limit_reached"
     assert all("EDITED answers in" in call["prompt"] for call in factory.calls)
+
+
+# --- Code execution in Auto discussion runs (P1a Task 7) --------------------
+
+
+def enable_code(store: ProjectStore, monkeypatch: pytest.MonkeyPatch, session_id: str) -> None:
+    store.set_coding_enabled(True)
+    store.set_coding_env(CodingEnvState(status="ready", tool="existing", dir=".venv"))
+    (store.project_path / ".venv" / "bin").mkdir(parents=True)
+    (store.project_path / "figures").mkdir()
+    config = store.load_session(session_id)
+    config.code_execution = True
+    store.save_session(config)
+    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "fake", "1")
+    monkeypatch.setattr(AutoManager, "_build_version", fake_build_version(lambda agent: "1"))
+
+
+async def start_discussion(manager, project_id, session_ids, *, max_cycles: int = 1):
+    return await manager.create(
+        project_id, topic="Chart the data", participant_ids=session_ids,
+        agreement_policy="all_agree", max_cycles=max_cycles, preparation_enabled=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_discussion_run_gives_code_execution_only_to_marked_participants(tmp_path, monkeypatch) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+
+    created = await start_discussion(manager, project_id, session_ids)
+    record = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert record.status == "converged"
+    alpha, beta = factory.calls
+    assert alpha["coding"] is not None and alpha["coding"].scope == "workspace"
+    assert alpha["coding"].write_dirs == (store.project_path / ".venv", store.project_path / "figures")
+    assert beta["coding"] is None
+    assert "You can run shell commands in a sandbox." in alpha["prompt"]
+    assert f"{store.project_path / 'figures'}" in alpha["prompt"]
+    assert "one coherent increment" not in alpha["prompt"]
+    assert "sandbox" not in beta["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_code_participants_read_guidance_and_the_code_skills(tmp_path, monkeypatch) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    guide = tmp_path / "guide.md"
+    guide.write_text("GUIDE-TEXT\n")
+    store.set_build_guidance([str(guide)])
+    skill = tmp_path / "skills" / "plot" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: plot\ndescription: Plot data\n---\n")
+    store.set_build_skills([str(skill)])
+
+    created = await start_discussion(manager, project_id, session_ids)
+    await wait_for_auto_terminal(manager, project_id, created.id)
+
+    alpha, beta = factory.calls
+    assert b"GUIDE-TEXT" in alpha["material"] and b"GUIDE-TEXT" not in beta["material"]
+    assert b"Plot data" in alpha["material"] and b"Plot data" not in beta["material"]
+    assert str(store.root / "skills" / "build") in alpha["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_unverified_cli_stops_a_code_participant_turn(tmp_path, monkeypatch) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("unused")]
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    monkeypatch.setattr(AutoManager, "_build_version", fake_build_version(lambda agent: "9.0.0"))
+
+    created = await start_discussion(manager, project_id, session_ids)
+    record = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert record.status == "error"
+    assert "Agent 1: code execution is not in effect (fake CLI 9.0.0 is not verified" in (
+        record.terminal_reason or ""
+    )
+    assert factory.calls == []
+
+
+@pytest.mark.asyncio
+async def test_docker_is_leased_for_a_discussion_with_code_and_offered_only_to_code_turns(
+    tmp_path, monkeypatch
+) -> None:
+    docker = FakeDocker()
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker
+    )
+    enable_docker(store, monkeypatch)
+    enable_code(store, monkeypatch, session_ids[0])
+
+    created = await start_discussion(manager, project_id, session_ids)
+    record = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert record.status == "converged"
+    assert docker.events == ["acquire", "release"]
+    alpha, beta = factory.calls
+    assert alpha["docker"] is not None and beta["docker"] is None
+    assert "Docker is available" in alpha["prompt"] and "Docker is available" not in beta["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_a_discussion_without_code_participants_never_leases_docker(tmp_path, monkeypatch) -> None:
+    docker = FakeDocker()
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker
+    )
+    enable_docker(store, monkeypatch)
+
+    created = await start_discussion(manager, project_id, session_ids)
+    await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert docker.events == []
+    assert all(call["coding"] is None for call in factory.calls)
+
+
+@pytest.mark.asyncio
+async def test_a_network_create_or_resume_with_a_code_participant_is_refused_under_the_lock(
+    tmp_path, monkeypatch
+) -> None:
+    from app.runner import CodeExecutionLocalOnly
+
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    with pytest.raises(CodeExecutionLocalOnly):  # R1-R7
+        await manager.create(project_id, topic="Chart", participant_ids=session_ids,
+                             agreement_policy="all_agree", max_cycles=1, preparation_enabled=False, local=False)
+    assert store.list_auto_runs() == []
+    created = await start_discussion(manager, project_id, session_ids)
+    await wait_for_auto_terminal(manager, project_id, created.id)
+    with pytest.raises(CodeExecutionLocalOnly):
+        await manager.resume(project_id, created.id, max_cycles=2, turn_timeout_seconds=2, local=False)
+
+
+@pytest.mark.asyncio
+async def test_compaction_measures_the_code_turn_context_for_a_code_speaker(tmp_path, monkeypatch) -> None:
+    import app.auto as auto_module
+
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(tmp_path, [PlannedOutput("unused")])
+    enable_code(store, monkeypatch, session_ids[0])
+    record = seed_durable_auto(store, auto_id="4" * 32, status="discussing", publish=False)
+    record.context_policy = AutoContextPolicy(mode="compact", unit="context")
+    measured: list[int | None] = []
+
+    def due(_record, *, prompt_limit, rendered_bytes=None):
+        measured.append(rendered_bytes)
+        return False
+
+    monkeypatch.setattr(auto_module, "compaction_boundary_due", due)
+    monkeypatch.setattr(manager, "_discussion_turn_context", lambda _store, _record: b"p" * 10)
+    monkeypatch.setattr(manager, "_code_turn_context", lambda _store, _record: b"c" * 99)
+
+    record.next_participant = 1  # Agent 2: no code execution
+    plain = manager._compaction_decision(store, record)
+    record.next_participant = 0  # Agent 1: guidance and code skills travel in its context (R1-R8)
+    code = manager._compaction_decision(store, record)
+
+    assert measured == [10, 99]
+    assert plain == (False, b"p" * 10) and code == (False, None)
+
+
+@pytest.mark.asyncio
+async def test_auto_turns_keep_the_guidance_copies_next_to_the_code_skills(tmp_path, monkeypatch) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    guide = tmp_path / "guide.md"
+    guide.write_text("GUIDE\n")
+    store.set_build_guidance([str(guide)])
+
+    created = await start_discussion(manager, project_id, session_ids)
+    await wait_for_auto_terminal(manager, project_id, created.id)
+
+    # R1-R10: the Auto refresh copies them too, so a chat reply never loses them.
+    assert (store.root / "skills" / "build" / "guidance" / "01-guide.md").read_text() == "GUIDE\n"
+
+
+@pytest.mark.asyncio
+async def test_build_runs_never_copy_guidance_into_the_skills_folder(tmp_path, monkeypatch) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "continue"), PlannedOutput("B", "continue")]
+    )
+    enable_build(store, monkeypatch)
+    guide = tmp_path / "guide.md"
+    guide.write_text("GUIDE\n")
+    store.set_build_guidance([str(guide)])
+
+    created = await start_build(manager, project_id, session_ids, max_cycles=1)
+    await wait_for_auto_terminal(manager, project_id, created.id)
+
+    # R2-Q2-4: build runs carry guidance in their context; only code-execution
+    # discussion speakers need the copies.
+    assert not (store.root / "skills" / "build" / "guidance").exists()

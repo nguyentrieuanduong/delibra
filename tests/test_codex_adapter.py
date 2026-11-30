@@ -7,7 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from app.agents.base import CodingContext, DockerAccess, RunContext, build_command_environment
+from app.agents.base import (
+    CodingContext, DockerAccess, RunContext, build_command_environment, shell_only_environment,
+)
 from app.agents.codex import BUILD_DISABLED_FEATURES, CodexAdapter, codex_build_overrides
 from app.models import SessionConfig
 
@@ -433,6 +435,7 @@ def coding(allowlist: tuple[str, ...] = ("pypi.org",)) -> CodingContext:
         env_dir=Path("/project/envs"),
         env_tool="venv",
         network_allowlist=allowlist,
+        base_path="/usr/bin:/bin",
     )
 
 
@@ -489,6 +492,8 @@ def test_build_overrides_allow_only_listed_hosts_through_the_proxy() -> None:
     command_env = next(item for item in overrides if item.startswith("shell_environment_policy="))
     assert '"PIP_CACHE_DIR"="/home/.delibra/build-tmp/' in command_env
     assert '"VIRTUAL_ENV"="/project/envs"' in command_env
+    # R1-S1: the environment's bin reaches shell commands only, never the CLI process.
+    assert '"PATH"="/project/envs/bin:/usr/bin:/bin"' in command_env
 
 
 def test_build_turn_never_resumes_even_with_a_resume_id() -> None:
@@ -556,7 +561,6 @@ def test_build_command_environment_fixes_git_and_pip_under_the_sandbox() -> None
     # both working without widening the sandbox.
     environment = build_command_environment(coding())
     assert environment == {
-        "VIRTUAL_ENV": "/project/envs",
         "TMPDIR": "/home/.delibra/build-tmp/" + "b" * 32,
         "PIP_CACHE_DIR": "/home/.delibra/build-tmp/" + "b" * 32 + "/pip-cache",
         "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -631,3 +635,102 @@ def test_an_empty_model_leaves_the_choice_to_the_cli() -> None:
     for run_context in (context("Hi."), build_context()):
         argv = CodexAdapter(executable="codex").build_command(replace(config(), model=""), run_context).argv
         assert "--model" not in argv and "-m" not in argv
+
+
+def test_command_environment_points_uv_at_the_turn_temp_and_the_environment() -> None:
+    base = coding()
+    assert not any(key.startswith("UV_") for key in build_command_environment(base))
+    with_uv = replace(base, env_dir=Path("/project/.venv"), env_tool="uv", uv_dir=Path("/opt/uv/bin"))
+    environment = build_command_environment(with_uv)
+    assert environment["UV_CACHE_DIR"] == "/home/.delibra/build-tmp/" + "b" * 32 + "/uv-cache"
+    assert environment["UV_PYTHON_DOWNLOADS"] == "never"
+    shell = shell_only_environment(with_uv)
+    assert shell["UV_PROJECT_ENVIRONMENT"] == "/project/.venv"
+    assert shell["VIRTUAL_ENV"] == "/project/.venv"
+    assert shell["PATH"] == "/project/.venv/bin:/opt/uv/bin:/usr/bin:/bin"
+    assert not {"PATH", "VIRTUAL_ENV", "CONDA_PREFIX", "UV_PROJECT_ENVIRONMENT"} & set(environment)
+
+
+def test_docker_bin_is_last_on_the_shell_path_only() -> None:
+    base = docker_coding()
+    with_bin = replace(base, docker=replace(base.docker, bin_dir=Path("/Applications/Docker.app/Contents/Resources/bin")))
+    shell = shell_only_environment(with_bin)
+    assert shell["PATH"].endswith(":/Applications/Docker.app/Contents/Resources/bin")
+
+
+def _code_context(tmp_path: Path, *, resume: str | None = None, docker: DockerAccess | None = None) -> RunContext:
+    project = tmp_path / "project"
+    workspace = project / ".delibra/sessions/A/workspace"
+    return RunContext(
+        user_prompt="Hi", resume_id=resume, resume_strategy="native", staged_history=[],
+        staged_source=None, workspace=workspace, writable_roots=(project / "figures",),
+        project_root=project, system_note="NOTE",
+        coding=CodingContext(
+            project_root=project, temp_dir=tmp_path / "tmp", env_dir=project / "envs",
+            env_tool="venv", network_allowlist=("pypi.org",), scope="workspace",
+            read_roots=(tmp_path / "base-python",),
+            write_dirs=(project / "figures",), write_files=(project / "pyproject.toml",),
+            docker=docker,
+        ),
+    )
+
+
+def test_codex_code_execution_profile_and_resume(tmp_path: Path) -> None:
+    argv = CodexAdapter("codex").build_command(config(), _code_context(tmp_path, resume="t1")).argv
+    joined = " ".join(argv)
+    project = (tmp_path / "project").as_posix()
+    assert f'"{project}"="read"' in joined
+    assert f'"{(tmp_path / "base-python").as_posix()}"="read"' in joined
+    assert f'"{project}/figures"="write"' in joined and f'"{project}/pyproject.toml"="write"' in joined
+    assert f'"{(tmp_path / "tmp").as_posix()}"="write"' in joined
+    assert '":workspace_roots"={"."="write"}' in joined
+    assert '":root"="deny"' in joined
+    assert argv[argv.index("--cd") + 1] == (tmp_path / "project/.delibra/sessions/A/workspace").as_posix()
+    assert argv[-9:] == ["exec", "resume", "--json", "--skip-git-repo-check", "--ignore-user-config",
+                         "--ignore-rules", "--strict-config", "t1", "-"]
+    assert "--sandbox" not in argv and "--add-dir" not in argv
+    assert "NOTE" in joined
+    for feature in BUILD_DISABLED_FEATURES:
+        assert ["--disable", feature] == argv[argv.index(feature) - 1: argv.index(feature) + 1]
+
+
+def test_codex_code_execution_fresh_turn_and_docker_socket(tmp_path: Path) -> None:
+    docker = DockerAccess(socket=tmp_path / "docker.sock", cli_read_roots=(tmp_path / "docker-bin",))
+    argv = CodexAdapter("codex").build_command(config(), _code_context(tmp_path, docker=docker)).argv
+    joined = " ".join(argv)
+    assert "resume" not in argv and argv[-1] == "-"
+    assert argv[argv.index("--cd") + 1] == (tmp_path / "project/.delibra/sessions/A/workspace").as_posix()
+    assert f'unix_sockets={{"{(tmp_path / "docker.sock").as_posix()}"="allow"}}' in joined
+    assert f'"{(tmp_path / "docker-bin").as_posix()}"="read"' in joined
+
+
+def test_codex_code_execution_stateless_prompt_lists_history(tmp_path: Path) -> None:
+    context = replace(_code_context(tmp_path), resume_strategy="stateless",
+                      staged_history=[Path("inputs/round-02/history-01.md")])
+    command = CodexAdapter("codex").build_command(config(), context)
+    assert "resume" not in command.argv
+    assert "inputs/round-02/history-01.md" in command.stdin
+
+
+def test_codex_code_execution_denies_nested_git_folders(tmp_path: Path) -> None:
+    joined = " ".join(CodexAdapter("codex").build_command(config(), _code_context(tmp_path)).argv)
+    figures = (tmp_path / "project" / "figures").as_posix()
+    assert f'"{figures}/**/.git"="deny"' in joined and f'"{figures}/**/.git/**"="deny"' in joined
+
+
+def test_codex_code_execution_keeps_nested_git_and_delibra_read_only_everywhere_it_writes(tmp_path: Path) -> None:
+    joined = " ".join(CodexAdapter("codex").build_command(config(), _code_context(tmp_path)).argv)
+    project = (tmp_path / "project").as_posix()
+    bases = (f"{project}/figures", (tmp_path / "tmp").as_posix(), f"{project}/.delibra/sessions/A/workspace")
+    # R2-S2-1 / R2-S2-4: no nested repository or Delibra folder can be staged in
+    # the temp dir or the workspace and moved into a root.
+    for base in bases:
+        for suffix in ("/**/.git", "/**/.git/**", "/**/.delibra", "/**/.delibra/**"):
+            assert f'"{base}{suffix}"="deny"' in joined, (base, suffix)
+    assert '":slash_tmp"="read"' in joined
+
+
+def test_codex_code_execution_keeps_var_tmp_read_only(tmp_path: Path) -> None:
+    joined = " ".join(CodexAdapter("codex").build_command(config(), _code_context(tmp_path)).argv)
+    # R3-S2-4: /var/tmp was a second staging place for a nested .git or .delibra.
+    assert '"/private/var/tmp"="read"' in joined and '"/var/tmp"="read"' in joined

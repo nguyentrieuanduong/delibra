@@ -797,3 +797,95 @@ def test_an_empty_model_leaves_the_choice_to_the_cli() -> None:
     for context in (chat, build_context()):
         argv = ClaudeAdapter(executable="claude").build_command(replace(config(), model=""), context).argv
         assert "--model" not in argv and "-m" not in argv
+
+
+def _code_context(tmp_path: Path, *, resume: str | None = None, docker: DockerAccess | None = None) -> RunContext:
+    project = tmp_path / "project"
+    workspace = project / ".delibra/sessions/A/workspace"
+    return RunContext(
+        user_prompt="Hi", resume_id=resume, resume_strategy="native", staged_history=[],
+        staged_source=None, workspace=workspace, writable_roots=(project / "figures",),
+        project_root=project, system_note="NOTE",
+        coding=CodingContext(
+            project_root=project, temp_dir=tmp_path / "tmp", env_dir=project / "envs",
+            env_tool="venv", network_allowlist=("pypi.org",), scope="workspace",
+            read_roots=(tmp_path / "base-python",),
+            write_dirs=(project / "figures",), write_files=(project / "pyproject.toml",),
+            docker=docker,
+        ),
+    )
+
+
+def test_claude_code_execution_turn_has_bash_sandbox_and_resume(tmp_path: Path) -> None:
+    argv = ClaudeAdapter("claude").build_command(config(), _code_context(tmp_path, resume="r1")).argv
+    assert argv[argv.index("--tools") + 1] == "Read,Write,Edit,Glob,Grep,Bash,WebSearch,WebFetch"
+    settings = json.loads(argv[argv.index("--settings") + 1])["sandbox"]
+    project = (tmp_path / "project").as_posix()
+    temp = (tmp_path / "tmp").as_posix()
+    assert settings["filesystem"]["allowWrite"] == [temp, f"{project}/figures", f"{project}/pyproject.toml"]
+    assert settings["filesystem"]["allowRead"] == [project, temp, (tmp_path / "base-python").as_posix()]
+    assert settings["filesystem"]["denyRead"] == ["~/"]
+    deny = settings["filesystem"]["denyWrite"]
+    assert deny[0] == f"{project}/.git" and f"{project}/figures/**/.git/**" in deny
+    assert not any(item.startswith(f"{project}/.delibra/") and "/**/" not in item for item in deny)
+    assert settings["network"] == {"allowedDomains": ["pypi.org"], "strictAllowlist": True}
+    assert settings["failIfUnavailable"] is True and settings["allowUnsandboxedCommands"] is False
+    allowed = argv[argv.index("--allowedTools") + 1]
+    assert f"Edit(/{project}/pyproject.toml)" in allowed and f"Edit(/{project}/figures/**)" in allowed
+    assert f"Read(/{project}/**)" in allowed
+    assert argv[argv.index("--add-dir") + 1] == f"{project}/figures"
+    assert argv[-2:] == ["--resume", "r1"]
+    assert "NOTE" in argv[argv.index("--append-system-prompt") + 1]
+
+
+def test_claude_code_execution_turn_without_resume_and_stateless(tmp_path: Path) -> None:
+    fresh = ClaudeAdapter("claude").build_command(config(), _code_context(tmp_path)).argv
+    assert "--resume" not in fresh
+    stateless = replace(_code_context(tmp_path), resume_strategy="stateless",
+                        staged_history=[Path("inputs/round-02/history-01.md")])
+    command = ClaudeAdapter("claude").build_command(config(), stateless)
+    assert "--resume" not in command.argv
+    assert "inputs/round-02/history-01.md" in command.stdin
+
+
+def test_claude_code_execution_turn_offers_only_the_docker_socket(tmp_path: Path) -> None:
+    docker = DockerAccess(socket=tmp_path / "docker.sock", cli_read_roots=(tmp_path / "docker-bin",))
+    argv = ClaudeAdapter("claude").build_command(config(), _code_context(tmp_path, docker=docker)).argv
+    settings = json.loads(argv[argv.index("--settings") + 1])["sandbox"]
+    assert settings["network"]["allowUnixSockets"] == [(tmp_path / "docker.sock").as_posix()]
+    assert (tmp_path / "docker-bin").as_posix() in settings["filesystem"]["allowRead"]
+
+
+def test_claude_chat_argv_without_code_execution_is_unchanged(tmp_path: Path) -> None:
+    context = replace(_code_context(tmp_path), coding=None)
+    argv = ClaudeAdapter("claude").build_command(config(), context).argv
+    assert "Bash" not in argv[argv.index("--tools") + 1] and "--settings" not in argv
+
+
+def test_claude_code_execution_denies_writes_into_nested_git_folders(tmp_path: Path) -> None:
+    argv = ClaudeAdapter("claude").build_command(config(), _code_context(tmp_path)).argv
+    deny = json.loads(argv[argv.index("--settings") + 1])["sandbox"]["filesystem"]["denyWrite"]
+    figures = (tmp_path / "project" / "figures").as_posix()
+    # R1-S5: a hook planted in a nested repository inside a root would run later.
+    assert f"{figures}/**/.git" in deny and f"{figures}/**/.git/**" in deny
+
+
+def test_claude_code_execution_keeps_nested_git_and_delibra_read_only_for_shell_and_tools(tmp_path: Path) -> None:
+    argv = ClaudeAdapter("claude").build_command(config(), _code_context(tmp_path)).argv
+    deny = json.loads(argv[argv.index("--settings") + 1])["sandbox"]["filesystem"]["denyWrite"]
+    project = (tmp_path / "project").as_posix()
+    bases = (f"{project}/figures", (tmp_path / "tmp").as_posix(), f"{project}/.delibra/sessions/A/workspace")
+    for base in bases:
+        for suffix in ("/**/.git", "/**/.git/**", "/**/.delibra", "/**/.delibra/**"):
+            assert f"{base}{suffix}" in deny, (base, suffix)
+    # The file tools follow permission rules, not the sandbox: deny them too.
+    disallowed = argv[argv.index("--disallowedTools") + 1].split(",")
+    for base in bases:
+        assert f"Edit(/{base}/**/.git/**)" in disallowed and f"Edit(/{base}/**/.delibra/**)" in disallowed
+
+
+def test_claude_code_execution_keeps_var_tmp_read_only(tmp_path: Path) -> None:
+    argv = ClaudeAdapter("claude").build_command(config(), _code_context(tmp_path)).argv
+    deny = json.loads(argv[argv.index("--settings") + 1])["sandbox"]["filesystem"]["denyWrite"]
+    # R3-S2-4: /var/tmp was a second staging place for a nested .git or .delibra.
+    assert "/private/var/tmp" in deny and "/var/tmp" in deny

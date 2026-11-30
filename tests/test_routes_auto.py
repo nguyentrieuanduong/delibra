@@ -2110,7 +2110,6 @@ def test_the_status_panel_states_the_policy_its_summary_and_its_warnings(
     assert 'class="error"' not in status.text
 
 
-
 def test_a_terminal_auto_run_refreshes_participant_cards_out_of_band(
     tmp_path: Path,
 ) -> None:
@@ -2219,7 +2218,20 @@ def build_form(session_ids: list[str], *, kind: str = "build") -> dict:
     }
 
 
-def test_build_start_is_loopback_only(tmp_path: Path, monkeypatch) -> None:
+def start_build_run(client: TestClient, project_id: str, ids: list[str], *, max_cycles: int = 1):
+    """A build run, created the way only the manager still can (P1a removed the
+    dialog choice and refuses kind=build at the route; P1b removes build runs)."""
+
+    return client.portal.call(functools.partial(
+        client.app.state.auto_manager.create, project_id, topic="Build it", participant_ids=ids,
+        agreement_policy="first_agree", max_cycles=max_cycles, preparation_enabled=False, kind="build",
+    ))
+
+
+BUILD_REMOVED = "Build runs were removed; give agents code execution instead."
+
+
+def test_build_runs_cannot_be_started_from_any_client(tmp_path: Path, monkeypatch) -> None:
     app, _settings, project, store, sessions, _factory = auto_route_app(tmp_path, outputs=["One", "Two"])
     build_ready(store, monkeypatch)
     ids = [session.id for session in sessions]
@@ -2227,28 +2239,24 @@ def test_build_start_is_loopback_only(tmp_path: Path, monkeypatch) -> None:
     # event loop. A second client used inside another's block would run its
     # requests on a short-lived loop that strands the Auto task and its locks.
     with TestClient(app, base_url="http://localhost", client=LAN) as lan:
-        refused = lan.post(f"/projects/{project.id}/auto-runs", data=build_form(ids))
-        assert refused.status_code == 403
-        assert refused.json()["detail"] == CODING_ONLY_HERE
-        assert store.list_auto_runs() == []
+        refused_lan = lan.post(f"/projects/{project.id}/auto-runs", data=build_form(ids))
         discussion = lan.post(f"/projects/{project.id}/auto-runs", data=build_form(ids, kind="discussion"))
         assert discussion.status_code == 202
         wait_for_auto(store, terminal=True)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
-        started = local.post(f"/projects/{project.id}/auto-runs", data=build_form(ids))
-        assert started.status_code == 202
-        record = wait_for_auto(store, terminal=True)
+        refused_local = local.post(f"/projects/{project.id}/auto-runs", data=build_form(ids))
 
-    assert record.kind == "build"
+    for refused in (refused_lan, refused_local):
+        assert refused.status_code == 422
+        assert BUILD_REMOVED in refused.text
+    assert [record.kind for record in store.list_auto_runs()] == ["discussion"]
 
 
 def test_build_resume_is_loopback_only(tmp_path: Path, monkeypatch) -> None:
     app, _settings, project, store, sessions, _factory = auto_route_app(tmp_path, outputs=["One", "Two"])
     build_ready(store, monkeypatch)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
-        assert local.post(
-            f"/projects/{project.id}/auto-runs", data=build_form([s.id for s in sessions])
-        ).status_code == 202
+        start_build_run(local, project.id, [s.id for s in sessions])
         record = wait_for_auto(store, terminal=True)
     with TestClient(app, base_url="http://localhost", client=LAN) as lan:
         resumed = lan.post(
@@ -2261,30 +2269,17 @@ def test_build_resume_is_loopback_only(tmp_path: Path, monkeypatch) -> None:
     assert resumed.json()["detail"] == CODING_ONLY_HERE
 
 
-def test_build_choice_only_for_a_local_client_with_a_ready_project(tmp_path: Path, monkeypatch) -> None:
-    app, _settings, project, store, _sessions, _factory = auto_route_app(tmp_path)
-    url = f"/projects/{project.id}/auto/setup"
-    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
-        before = local.get(url).text
-        build_ready(store, monkeypatch)
-        ready_local = local.get(url).text
-    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
-        ready_lan = lan.get(url).text
-
-    assert 'name="kind" value="build"' not in before
-    assert 'name="kind" value="build"' in ready_local
-    assert 'name="kind" value="build"' not in ready_lan
-
-
-def test_chat_page_setup_dialog_offers_build_when_ready(tmp_path: Path, monkeypatch) -> None:
-    # The chat page passes setup values through a `{% with %}` block, so a
-    # value it does not list never reaches _auto_setup.html.
+def test_no_build_choice_even_for_a_local_client_with_a_ready_project(tmp_path: Path, monkeypatch) -> None:
     app, _settings, project, store, _sessions, _factory = auto_route_app(tmp_path)
     build_ready(store, monkeypatch)
+    name = quote(project.name, safe="")
     with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
-        page = local.get(f"/projects/{quote(project.name, safe='')}/chat?auto_setup=1").text
+        dialog = local.get(f"/projects/{project.id}/auto/setup").text
+        page = local.get(f"/projects/{name}/chat?auto_setup=1").text
 
-    assert 'name="kind" value="build"' in page
+    for html in (dialog, page):
+        assert 'name="kind" value="build"' not in html
+        assert "Commits would be" not in html
 
 
 def _finished_run(tmp_path: Path):
@@ -2416,7 +2411,7 @@ def test_build_acceptance_enable_handover_commit_and_lan_guard(tmp_path: Path, m
     # One client per peer, sequentially (amendment A4).
     with TestClient(app, base_url="http://localhost", client=LAN) as lan:
         assert lan.post(f"{prefix}/coding", data={"enabled": "true"}).status_code == 403
-        assert lan.post(f"/projects/{project.id}/auto-runs", data=form).status_code == 403
+        assert lan.post(f"/projects/{project.id}/auto-runs", data=form).status_code == 422
     assert store.coding_policy().enabled is False
     with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
         assert local.post(
@@ -2429,7 +2424,7 @@ def test_build_acceptance_enable_handover_commit_and_lan_guard(tmp_path: Path, m
                 break
             time.sleep(0.05)
         assert store.coding_policy().env.tool == "existing"
-        assert local.post(f"/projects/{project.id}/auto-runs", data=form).status_code == 202
+        start_build_run(local, project.id, [alpha.id, beta.id], max_cycles=2)
         wait_for_auto(store, terminal=True)
 
     on_disk = json.loads((root / ".delibra" / "auto-runs" / "1" / "config.json").read_text())
@@ -2457,21 +2452,6 @@ def test_app_gives_the_auto_manager_the_cli_commands(tmp_path: Path) -> None:
     )
     with TestClient(app, base_url="http://localhost"):
         assert app.state.auto_manager.provider_commands == commands
-
-
-def test_setup_dialog_previews_why_commits_would_be_off(tmp_path: Path, monkeypatch) -> None:
-    app, _settings, project, store, _sessions, _factory = auto_route_app(tmp_path)
-    build_ready(store, monkeypatch)
-    name = quote(project.name, safe="")
-    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
-        dialog = local.get(f"/projects/{project.id}/auto/setup").text
-        page = local.get(f"/projects/{name}/chat?auto_setup=1").text
-    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
-        remote = lan.get(f"/projects/{project.id}/auto/setup").text
-
-    for html in (dialog, page):
-        assert "Commits would be off: project is not a git repository" in html
-    assert "Commits would be" not in remote
 
 
 def test_build_stop_works_from_a_lan_client(tmp_path: Path, monkeypatch) -> None:
@@ -2617,9 +2597,7 @@ def test_adding_cycles_to_a_build_run_is_loopback_only(tmp_path: Path, monkeypat
     app, _settings, project, store, sessions, _factory = auto_route_app(tmp_path, outputs=["One", "Two"])
     build_ready(store, monkeypatch)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
-        assert local.post(
-            f"/projects/{project.id}/auto-runs", data=build_form([s.id for s in sessions])
-        ).status_code == 202
+        start_build_run(local, project.id, [s.id for s in sessions])
         record = wait_for_auto(store, terminal=True)
     with TestClient(app, base_url="http://localhost", client=LAN) as lan:
         refused = lan.post(
@@ -2628,3 +2606,34 @@ def test_adding_cycles_to_a_build_run_is_loopback_only(tmp_path: Path, monkeypat
         )
 
     assert refused.status_code == 403
+
+
+def test_auto_with_a_code_execution_participant_is_loopback_only(tmp_path: Path, monkeypatch) -> None:
+    from app.security import CODE_EXECUTION_HERE
+
+    app, _settings, project, store, sessions, _factory = auto_route_app(tmp_path, outputs=["One", "Two"])
+    config = store.load_session(sessions[1].id)
+    config.code_execution = True
+    store.save_session(config)
+    ids = [session.id for session in sessions]
+    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+        refused = lan.post(f"/projects/{project.id}/auto-runs", data=build_form(ids, kind="discussion"))
+        assert refused.status_code == 403
+        assert refused.json()["detail"] == CODE_EXECUTION_HERE
+        assert store.list_auto_runs() == []
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
+        started = local.post(f"/projects/{project.id}/auto-runs", data=build_form(ids, kind="discussion"))
+        assert started.status_code == 202
+        record = wait_for_auto(store, terminal=True)
+    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+        resumed = lan.post(
+            f"/projects/{project.id}/auto-runs/{record.number}/resume",
+            data={"additional_cycles": "1", "turn_timeout_seconds": "2"},
+        )
+        extended = lan.post(
+            f"/projects/{project.id}/auto-runs/{record.number}/cycles", data={"additional_cycles": "1"}
+        )
+
+    for response in (resumed, extended):
+        assert response.status_code == 403
+        assert response.json()["detail"] == CODE_EXECUTION_HERE
