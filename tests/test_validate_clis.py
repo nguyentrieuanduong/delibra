@@ -261,3 +261,15 @@ def test_the_codex_tier2_model_is_never_a_silent_account_default() -> None:
         v.resolve_codex_model(None, broken)
     with pytest.raises(v.ModelChoiceError, match="no listed Codex model is described as affordable, fast or efficient"):
         v.resolve_codex_model(None, lambda: {"models": []})
+
+
+def test_argv_variants_include_code_execution_turns(tmp_path) -> None:
+    from scripts.validate_clis import argv_variants
+
+    claude = argv_variants("claude", "claude", tmp_path)
+    assert "--settings" in claude["code execution"] and "--resume" not in claude["code execution"]
+    assert claude["code execution resume"][-2] == "--resume"
+    codex = argv_variants("codex", "codex", tmp_path)
+    assert codex["code execution"][codex["code execution"].index("--cd") + 1].endswith("workspace")
+    assert "resume" in codex["code execution resume"]
+    assert (tmp_path / "project" / "figures").is_dir() and (tmp_path / "project" / "pyproject.toml").is_file()

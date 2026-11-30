@@ -19,8 +19,6 @@ from app.auto import (
     TERMINAL_AUTO_STATUSES,
     reconstruct_resume_cursor,
 )
-from app.build_git import guarded_preflight
-from app.download_store import project_download_excludes
 from app.models import (
     AutoContextPolicy,
     AutoRunRecord,
@@ -30,7 +28,16 @@ from app.models import (
 )
 from app.project_routing import request_project
 from app.questions import QuestionStore
-from app.security import CODING_ONLY_HERE, is_loopback_client, require_loopback_client, validate_field
+from app.code_execution import agents_have_code_execution
+from app.routes.guards import (
+    code_execution_allowed_here,
+    code_local_only,
+    require_local_for_agents,
+    require_local_for_run,
+)
+from app.security import (
+    validate_field,
+)
 from app.storage import ProjectStore, StorageError, parse_auto_reference
 from app.urls import project_url
 from app.views import agent_views, auto_notes_context, auto_run_usage, undelivered_notes
@@ -258,9 +265,16 @@ def _run_questions(request: Request, store: ProjectStore, record: AutoRunRecord)
 
 
 def continue_cursor(store: ProjectStore, record: AutoRunRecord) -> ResumeCursor | None:
-    """Where Continue Auto would resume this ended run, or None if it cannot."""
+    """Where the Continue control can resume this run in the current project."""
 
-    if record.status not in TERMINAL_AUTO_STATUSES or store.active_auto_run_id() is not None:
+    cursor = ended_run_cursor(record)
+    return cursor if cursor is not None and store.active_auto_run_id() is None else None
+
+
+def ended_run_cursor(record: AutoRunRecord) -> ResumeCursor | None:
+    """The ended run's durable resume point, independent of project occupancy."""
+
+    if record.status not in TERMINAL_AUTO_STATUSES:
         return None
     try:
         cursor = reconstruct_resume_cursor(record)
@@ -296,6 +310,11 @@ def _resume_context(
         }
     return {
         "auto_resumable": resumable,
+        # A network client sees this run's turn-starting controls disabled (review
+        # U1), wherever the status or history is rendered (R3-Q3-1).
+        "run_local_only": code_local_only(
+            request, agents_have_code_execution(store, (item.session_id for item in record.participants))
+        ),
         "quota_resume": quota_resume,
         "resume_cycle": max(cursor.current_cycle, 1) if resumable else None,
         "resume_max_additional_cycles": (
@@ -507,7 +526,6 @@ def projected_auto_setup_context(
         default=None,
     )
     settings = request.app.state.settings
-    coding = store.coding_policy()
     return {
         "project": project,
         "sessions": ordered_sessions,
@@ -521,12 +539,6 @@ def projected_auto_setup_context(
         "context_interval": AutoContextPolicy.interval,
         "context_threshold_percent": settings.auto_context_trigger_percent,
         "stateless_history_limit": settings.stateless_history_limit,
-        "build_available": (
-            is_loopback_client(request)
-            and coding.enabled
-            and coding.env.status == "ready"
-        ),
-        "build_docker": coding.docker if coding.docker.enabled else None,
         "pending_notes": undelivered_notes(store, latest),
         "pending_notes_run": latest.number if latest is not None else None,
     }
@@ -545,32 +557,12 @@ def auto_setup_context(request: Request, project_id: str) -> dict:
     )
 
 
-async def with_build_git_preview(context: dict, store: ProjectStore) -> dict:
-    """D§5: the setup form shows why commits would be off.
-
-    Only with the Build choice, and only when the dialog renders, never on
-    status refreshes. A preview: the run records its own preflight when it
-    starts, and the status box shows that one.
-    """
-
-    context["build_git"] = (
-        await guarded_preflight(store.project_path, project_download_excludes(store))
-        if context["build_available"]
-        else None
-    )
-    return context
-
-
 @router.get("/projects/{project_id}/auto/setup", response_class=HTMLResponse)
 async def auto_setup(request: Request, project_id: str) -> HTMLResponse:
-    project = request_project(request, project_id)
-    context = await with_build_git_preview(
-        auto_setup_context(request, project_id), ProjectStore(project)
-    )
     return request.app.state.templates.TemplateResponse(
         request=request,
         name="_auto_setup.html",
-        context=context,
+        context=auto_setup_context(request, project_id),
     )
 
 
@@ -624,10 +616,12 @@ async def start_auto(
     pause_on_blocking_questions: bool = Form(False),
 ) -> HTMLResponse:
     if kind == "build":
-        require_loopback_client(request, CODING_ONLY_HERE)
+        # P1a: the Build choice is gone; agents get code execution instead.
+        raise StorageError("Build runs were removed; give agents code execution instead.")
     topic = validate_field(topic, "Topic", maximum=100_000)
     project = request_project(request, project_id)
     resolved_project_id = project.id
+    require_local_for_agents(request, ProjectStore(project), participant_id)
     try:
         context_policy = AutoContextPolicy(
             mode=context_mode,
@@ -649,6 +643,7 @@ async def start_auto(
         context_policy=context_policy,
         kind=kind,
         pause_on_blocking_questions=pause_on_blocking_questions,
+        local=code_execution_allowed_here(request),
     )
     return _status_response(
         request,
@@ -772,6 +767,8 @@ async def cancel_stop_auto_after_turn(
     project = request_project(request, project_id)
     resolved_project_id = project.id
     record, _ = _load_auto_reference(ProjectStore(project), auto_id)
+    # Keep going is more turns, as Continue Auto is (review round 1).
+    require_local_for_run(request, ProjectStore(project), record)
     record = await request.app.state.auto_manager.withdraw_stop_after_turn(
         resolved_project_id,
         record.id,
@@ -792,9 +789,8 @@ async def extend_auto_cycles(
     project = request_project(request, project_id)
     resolved_project_id = project.id
     record, _ = _load_auto_reference(ProjectStore(project), auto_id)
-    if record.kind == "build":
-        # More cycles is more shell time for build agents, as Continue Auto is.
-        require_loopback_client(request, CODING_ONLY_HERE)
+    # More cycles is more shell time, as Continue Auto is (build runs included).
+    require_local_for_run(request, ProjectStore(project), record)
     record = await request.app.state.auto_manager.extend_cycles(
         resolved_project_id,
         record.id,
@@ -819,8 +815,7 @@ async def resume_auto(
     project = request_project(request, project_id)
     resolved_project_id = project.id
     record, _ = _load_auto_reference(ProjectStore(project), auto_id)
-    if record.kind == "build":
-        require_loopback_client(request, CODING_ONLY_HERE)
+    require_local_for_run(request, ProjectStore(project), record)
     # The form asks for cycles to add; the manager stores a cumulative limit.
     # Translate here so the two never have to mean the same number.
     cursor = reconstruct_resume_cursor(record)
@@ -843,6 +838,7 @@ async def resume_auto(
         max_cycles=max_cycles,
         turn_timeout_seconds=turn_timeout_seconds,
         pause_on_blocking_questions=pause_on_blocking_questions,
+        local=code_execution_allowed_here(request),
     )
     return _status_response(
         request,

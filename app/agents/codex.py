@@ -9,7 +9,9 @@ from app.agents.base import (
     AgentEvent,
     CodingContext,
     Command,
+    NESTED_PRIVATE,
     build_command_environment,
+    shell_only_environment,
     build_system_instructions,
     RunContext,
     system_instructions,
@@ -115,15 +117,9 @@ BUILD_DISABLED_FEATURES = (
 )
 
 
-def codex_build_overrides(coding: CodingContext) -> list[str]:
-    """`-c` overrides for a build turn's permission profile.
+def _codex_network(coding: CodingContext) -> tuple[str, bool]:
+    """The profile's network table, and whether it runs through the domain proxy."""
 
-    `--ignore-user-config` means no config.toml applies, so the whole profile
-    travels as inline tables. Profiles do not compose with `--sandbox` or
-    `sandbox_workspace_write.*`, which build turns therefore omit.
-    """
-
-    temp = _toml_string(coding.temp_dir.as_posix())
     sockets = (
         ", unix_sockets={" + _toml_string(coding.docker.socket.as_posix()) + '="allow"}'
         if coding.docker is not None
@@ -140,34 +136,109 @@ def codex_build_overrides(coding: CodingContext) -> list[str]:
         if proxied
         else "network={enabled=false}"
     )
-    read_roots = (
+    return network, proxied
+
+
+def _codex_environment(coding: CodingContext) -> str:
+    return (
+        "shell_environment_policy={inherit=\"core\", set={"
+        + ", ".join(
+            f"{_toml_string(key)}={_toml_string(value)}"
+            for key, value in {**build_command_environment(coding), **shell_only_environment(coding)}.items()
+        )
+        + "}}"
+    )
+
+
+def _codex_read_roots(coding: CodingContext) -> tuple:
+    return (
         *coding.read_roots,
         *(coding.docker.cli_read_roots if coding.docker is not None else ()),
     )
+
+
+PROXY_FEATURE = (
+    "features.network_proxy={enabled=true, allow_local_binding=false, allow_upstream_proxy=false}"
+)
+
+
+def codex_build_overrides(coding: CodingContext) -> list[str]:
+    """`-c` overrides for a build turn's permission profile.
+
+    `--ignore-user-config` means no config.toml applies, so the whole profile
+    travels as inline tables. Profiles do not compose with `--sandbox` or
+    `sandbox_workspace_write.*`, which build turns therefore omit.
+    """
+
+    temp = _toml_string(coding.temp_dir.as_posix())
+    network, proxied = _codex_network(coding)
     profile = (
         f"permissions={{{BUILD_PROFILE}={{extends=\":workspace\", "
         "filesystem={\":root\"=\"deny\", \":minimal\"=\"read\", "
-        + "".join(f"{_toml_string(root.as_posix())}=\"read\", " for root in read_roots)
+        + "".join(f"{_toml_string(root.as_posix())}=\"read\", " for root in _codex_read_roots(coding))
         + f"{temp}=\"write\", "
         "\":workspace_roots\"={\".\"=\"write\", \".delibra\"=\"read\", \".git\"=\"read\"}}, "
         f"{network}}}}}"
     )
-    overrides = [
-        f'default_permissions="{BUILD_PROFILE}"',
-        profile,
-        "shell_environment_policy={inherit=\"core\", set={"
-        + ", ".join(
-            f"{_toml_string(key)}={_toml_string(value)}"
-            for key, value in build_command_environment(coding).items()
-        )
-        + "}}",
-    ]
+    overrides = [f'default_permissions="{BUILD_PROFILE}"', profile, _codex_environment(coding)]
     if proxied:
-        overrides.append(
-            "features.network_proxy={enabled=true, allow_local_binding=false, "
-            "allow_upstream_proxy=false}"
-        )
+        overrides.append(PROXY_FEATURE)
     return overrides
+
+
+def codex_code_overrides(coding: CodingContext, workspace: Path) -> list[str]:
+    """Code-execution turns: cwd is the workspace; writes are the workspace, the temp
+    dir and the roots; the project is readable, so .delibra and .git stay read-only.
+    `/tmp` and `/var/tmp` are read-only (TMPDIR is the turn's temp dir)."""
+
+    network, proxied = _codex_network(coding)
+    reads = "".join(
+        f"{_toml_string(path.as_posix())}=\"read\", "
+        for path in (coding.project_root, *_codex_read_roots(coding))
+    )
+    writes = "".join(
+        f"{_toml_string(path.as_posix())}=\"write\", "
+        for path in (coding.temp_dir, *coding.write_dirs, *coding.write_files)
+    )
+    # No nested repository or Delibra folder anywhere the turn writes (R1-S5,
+    # R2-S2-1, R2-S2-4): staged in the temp dir or workspace and moved into a root,
+    # a hook or a project manifest would act later. Codex accepts glob paths only
+    # as `deny`; both forms are needed for every depth (proven under `codex sandbox`).
+    nested_git = "".join(
+        f"{_toml_string(path.as_posix() + suffix)}=\"deny\", "
+        for path in (*coding.write_dirs, coding.temp_dir, workspace) for suffix in NESTED_PRIVATE
+    )
+    profile = (
+        f"permissions={{{BUILD_PROFILE}={{extends=\":workspace\", "
+        "filesystem={\":root\"=\"deny\", \":minimal\"=\"read\", \":slash_tmp\"=\"read\", "
+        # /var/tmp is world-writable like /tmp: a second staging place (R3-S2-4).
+        "\"/private/var/tmp\"=\"read\", \"/var/tmp\"=\"read\", "
+        + reads + writes + nested_git
+        + "\":workspace_roots\"={\".\"=\"write\"}}, " + f"{network}}}}}"
+    )
+    overrides = [f'default_permissions="{BUILD_PROFILE}"', profile, _codex_environment(coding)]
+    if proxied:
+        overrides.append(PROXY_FEATURE)
+    return overrides
+
+
+COMMON_EXEC = (
+    "--json",
+    "--skip-git-repo-check",
+    "--ignore-user-config",
+    "--ignore-rules",
+    "--strict-config",
+)
+
+
+def _disabled_shell_features() -> list[str]:
+    """The features chat turns disable, plus the build-only ones."""
+
+    return [
+        token
+        for feature in ("hooks", "plugins", "apps", "memories", "goals", "multi_agent", *BUILD_DISABLED_FEATURES)
+        for token in ("--disable", feature)
+    ]
 
 
 class CodexAdapter:
@@ -183,13 +254,20 @@ class CodexAdapter:
     def build_command(self, config: SessionConfig, context: RunContext) -> Command:
         if config.effort not in self.EFFORT_LEVELS:
             raise ValueError(f"unsupported Codex effort: {config.effort}")
-        if context.coding is not None:
+        if context.coding is not None and context.coding.scope == "project":
             return Command(
                 argv=self._build_turn_argv(
                     config, context.coding, build_system_instructions(config, context)
                 ),
                 stdin=context.user_prompt,
             )
+        prompt = (
+            self._stateless_prompt(context)
+            if context.resume_strategy == "stateless"
+            else context.user_prompt
+        )
+        if context.coding is not None:
+            return Command(argv=self._code_turn_argv(config, context), stdin=prompt)
         global_options = [
             self.executable,
             *model_option(config.model),
@@ -249,11 +327,6 @@ class CodexAdapter:
             ]
         else:
             argv = [*global_options, "exec", *common_exec, "-"]
-        prompt = (
-            self._stateless_prompt(context)
-            if context.resume_strategy == "stateless"
-            else context.user_prompt
-        )
         return Command(argv=argv, stdin=prompt)
 
     def _build_turn_argv(
@@ -287,29 +360,39 @@ class CodexAdapter:
         ]
         for override in codex_build_overrides(coding):
             argv.extend(["--config", override])
-        # The same features chat turns disable, plus the build-only ones.
-        for feature in (
-            "hooks",
-            "plugins",
-            "apps",
-            "memories",
-            "goals",
-            "multi_agent",
-            *BUILD_DISABLED_FEATURES,
-        ):
-            argv.extend(["--disable", feature])
-        argv.extend(
-            [
-                "exec",
-                "--json",
-                "--skip-git-repo-check",
-                "--ignore-user-config",
-                "--ignore-rules",
-                "--strict-config",
-                "-",
-            ]
-        )
+        argv.extend(_disabled_shell_features())
+        argv.extend(["exec", *COMMON_EXEC, "-"])
         return argv
+
+    def _code_turn_argv(self, config: SessionConfig, context: RunContext) -> list[str]:
+        """Code execution: the build profile re-anchored on the workspace (the
+        chat cwd), with the chat's system instructions and native resume."""
+
+        coding = context.coding
+        assert coding is not None and coding.scope == "workspace"
+        argv = [
+            self.executable,
+            *model_option(config.model),
+            "--ask-for-approval",
+            "never",
+            "--search",
+            "--cd",
+            str(context.workspace),
+            "--config",
+            f'model_reasoning_effort="{config.effort}"',
+            "--config",
+            "project_root_markers=[]",
+            "--config",
+            "project_doc_max_bytes=0",
+            "--config",
+            _developer_instructions_config(system_instructions(config, context)),
+        ]
+        for override in codex_code_overrides(coding, context.workspace):
+            argv.extend(["--config", override])
+        argv.extend(_disabled_shell_features())
+        if context.resume_strategy == "native" and context.resume_id:
+            return [*argv, "exec", "resume", *COMMON_EXEC, context.resume_id, "-"]
+        return [*argv, "exec", *COMMON_EXEC, "-"]
 
     @staticmethod
     def _stateless_prompt(context: RunContext) -> str:

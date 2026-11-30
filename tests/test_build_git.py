@@ -371,7 +371,6 @@ def test_the_default_ignore_list_is_delibras_own_copy() -> None:
     assert "__pycache__/" in DEFAULT_EXCLUDE_TEMPLATE.read_text(encoding="utf-8").splitlines()
 
 
-
 @pytest.mark.asyncio
 async def test_local_excludes_skip_a_project_outside_git(tmp_path) -> None:
     root = tmp_path / "plain"
@@ -389,6 +388,15 @@ async def test_local_excludes_write_a_projects_own_list(tmp_path) -> None:
 
     assert lines == ["/.delibra/", "/envs/", "only-this/", "*.tmp"]
     assert "__pycache__/" not in (root / ".git" / "info" / "exclude").read_text()
+
+
+@pytest.mark.asyncio
+async def test_local_excludes_name_the_recorded_environment_folder(tmp_path) -> None:
+    root = make_repo(tmp_path)
+
+    lines = await ensure_local_excludes(root, ["only-this/"], env_dir=".venv")
+
+    assert lines == ["/.delibra/", "/.venv/", "only-this/"]
 
 
 @pytest.mark.asyncio

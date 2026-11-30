@@ -234,3 +234,17 @@ def test_an_os_error_while_swapping_raises_storage_error_and_keeps_the_old_folde
         k: v for k, v in before.items() if k != "build.sha256"
     }
     assert sorted(p.name for p in (root / "skills").iterdir() if p.name.startswith(".")) == []
+
+
+def test_extra_files_are_copied_beside_the_skills_and_kept_out_of_the_index(tmp_path) -> None:
+    from app.skill_folders import refresh_skill_folder, skill_folder
+
+    root = tmp_path / ".delibra"
+    root.mkdir()
+    snapshot = refresh_skill_folder(root, "build", [], extra=[("guidance/01-guide.md", b"# Guide\n")])
+    assert snapshot is not None and snapshot.index == b""
+    assert (skill_folder(root, "build") / "guidance" / "01-guide.md").read_bytes() == b"# Guide\n"
+    changed = refresh_skill_folder(root, "build", [], extra=[("guidance/01-guide.md", b"# New\n")])
+    assert changed is not None and changed.digest != snapshot.digest
+    assert refresh_skill_folder(root, "build", []) is None
+    assert not skill_folder(root, "build").exists()

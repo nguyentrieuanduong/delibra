@@ -10,7 +10,7 @@
       hx-target="#auto-status"
       hx-swap="outerHTML"
     >
-      <button type="submit">Keep going</button>
+      <button type="submit"{% if run_local_only|default(false) %} disabled title="Only this machine can run agents with code execution."{% endif %}>Keep going</button>
     </form>
     <form
       method="post"

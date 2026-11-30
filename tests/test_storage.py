@@ -42,6 +42,7 @@ from app.storage import (
     normalize_project_name,
     normalize_writable_roots,
     ensure_project_subdirectory,
+    resolve_project_entry,
     resolve_project_subdirectory,
     safe_copy_file,
     sanitize_name,
@@ -642,9 +643,38 @@ def test_merge_writable_roots_normalizes_the_effective_union() -> None:
     ) == ["shared", "src", "tests"]
 
 
-def test_normalize_writable_roots_rejects_more_than_sixteen_roots() -> None:
-    with pytest.raises(StorageError, match="16"):
-        normalize_writable_roots([f"root-{index:02d}" for index in range(17)])
+def test_writable_roots_allow_64(tmp_path: Path) -> None:
+    assert len(normalize_writable_roots([f"r{n}" for n in range(64)])) == 64
+    with pytest.raises(StorageError, match="at most 64"):
+        normalize_writable_roots([f"r{n}" for n in range(65)])
+
+
+def test_code_execution_defaults_to_false_and_round_trips() -> None:
+    data = make_session().to_dict()
+    data.pop("code_execution", None)
+    assert SessionConfig.from_dict(data).code_execution is False
+    data["code_execution"] = True
+    assert SessionConfig.from_dict(data).to_dict()["code_execution"] is True
+    data["code_execution"] = "yes"
+    with pytest.raises(TypeError, match="code_execution"):
+        SessionConfig.from_dict(data)
+
+
+def test_resolve_project_entry_accepts_files_and_dirs_refuses_links(tmp_path: Path) -> None:
+    (tmp_path / "d").mkdir()
+    (tmp_path / "f.toml").write_text("x")
+    (tmp_path / "l").symlink_to(tmp_path / "d")
+    (tmp_path / "d" / "inner").mkdir()
+    assert resolve_project_entry(tmp_path, "d") == (tmp_path / "d", "dir")
+    assert resolve_project_entry(tmp_path, "f.toml") == (tmp_path / "f.toml", "file")
+    assert resolve_project_entry(tmp_path, "missing") is None
+    assert resolve_project_entry(tmp_path, "missing/deeper") is None
+    with pytest.raises(StorageError):
+        resolve_project_entry(tmp_path, "l")
+    with pytest.raises(StorageError):
+        resolve_project_entry(tmp_path, "l/inner")
+    with pytest.raises(StorageError):
+        resolve_project_entry(tmp_path, ".git")
 
 
 def test_session_writable_roots_are_backward_compatible_strict_and_round_trip() -> None:
@@ -831,14 +861,14 @@ def test_validate_session_writable_roots_caps_the_effective_union(
     tmp_path: Path,
 ) -> None:
     project_dir = tmp_path / "project"
-    defaults = [f"root-{index:02d}" for index in range(16)]
+    defaults = [f"root-{index:02d}" for index in range(64)]
     for name in [*defaults, "extra"]:
         (project_dir / name).mkdir(parents=True)
     project = RegistryStore(tmp_path / "home").register("Alpha", project_dir)
     store = ProjectStore(project)
     store.set_writable_roots(defaults)
 
-    with pytest.raises(StorageError, match="16"):
+    with pytest.raises(StorageError, match="64"):
         store.validate_session_writable_roots(["extra"])
 
 

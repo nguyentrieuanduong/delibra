@@ -7,6 +7,7 @@ would spend the operator's subscription.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import threading
@@ -166,7 +167,10 @@ def live_server() -> Iterator[LiveServer]:
         if not server.started:
             raise AssertionError("the live server did not start")
         port = server.servers[0].sockets[0].getsockname()[1]
+        loop = server.servers[0].get_loop()
         return {
+            # Runs a coroutine on the server's own event loop (its locks live there).
+            "run": lambda coroutine, timeout=30: asyncio.run_coroutine_threadsafe(coroutine, loop).result(timeout),
             "base_url": f"http://127.0.0.1:{port}",
             "app": app,
             "session_ids": session_ids,

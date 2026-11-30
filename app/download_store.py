@@ -276,7 +276,9 @@ def project_download_excludes(store: ProjectStore) -> tuple[str, ...] | None:
         used = written_folders(store.root, policy.downloads.folder)
     except StorageError:
         return None
-    return download_excludes(policy, used)
+    # `envs` is in build_git.PATHSPEC already; another recorded folder is added.
+    env = () if policy.env.dir == "envs" else (policy.env.dir,)
+    return (*download_excludes(policy, used), *env)
 
 
 def render_status(records: list[DownloadRecord], requests: dict[str, str] | None = None) -> bytes:

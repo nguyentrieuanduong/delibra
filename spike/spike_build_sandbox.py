@@ -292,14 +292,17 @@ def context(tree: Tree, prompt: str, allowlist: tuple[str, ...]) -> RunContext:
             network_allowlist=allowlist,
             # The runner grants the same (amendment A2); git needs it under Codex.
             read_roots=tuple(path for path in (developer_tools_dir(dict(os.environ)),) if path is not None),
+            # The runner's server PATH: shell commands get envs/bin in front of it.
+            base_path=os.environ.get("PATH", ""),
         ),
     )
 
 
 def environment(provider: str, tree: Tree) -> dict[str, str]:
-    # Mirrors RunManager._subprocess_environment for build turns (Task 12).
+    # Mirrors RunManager._subprocess_environment for build turns (Task 12):
+    # since P1a R1-S1 the CLI process keeps the server's PATH; the probes call
+    # envs/bin/python by path.
     env = inherited_environment()
-    env["PATH"] = f"{tree.project / 'envs' / 'bin'}{os.pathsep}{env.get('PATH', '')}"
     coding = context(tree, "", ()).coding
     assert coding is not None
     env.update(build_command_environment(coding))

@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from app.agent_defaults import EFFORT_LEVELS
+from app.code_execution import code_execution_reason
 from app.models import (
     AutoParticipant,
     AutoRunRecord,
@@ -275,6 +276,10 @@ def agent_views(
                 "latest_round": latest.n if latest is not None else None,
                 "context_occupancy": context_occupancy(session),
                 "replying": chat_reply_running(session),
+                # Why a ticked agent's code execution is not in effect, if it is not.
+                "code_reason": (
+                    code_execution_reason(store, session) if session.code_execution else None
+                ),
             }
         )
     return views

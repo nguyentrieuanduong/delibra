@@ -1,0 +1,62 @@
+"""Who may act when code execution is involved (review round 1, 2026-11-25).
+
+One place for the rule "only this machine, when an agent with code execution is
+involved"; a research-only project keeps its LAN behaviour.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+
+from fastapi import Request
+
+from app.code_execution import (
+    agents_have_code_execution,
+    lan_code_execution_allowed,
+    project_has_code_execution,
+)
+from app.models import AutoRunRecord
+from app.security import CODING_ONLY_HERE, is_loopback_client, require_code_execution_local, require_loopback_client
+from app.storage import ProjectStore
+
+
+def code_execution_allowed_here(request: Request) -> bool:
+    """The one decision: this machine, or an allowed LAN client while the global
+    opt-in is on (R1-LAN-OPTIN, read at request time). Configuration (flags,
+    switch, environment, roots, lists, the opt-in itself) stays loopback-only."""
+
+    if is_loopback_client(request):
+        return True
+    # Read once per request: every control on a page asks (review round 2).
+    cached = getattr(request.state, "lan_code_execution", None)
+    if cached is None:
+        cached = lan_code_execution_allowed(request.app.state.settings.home)
+        request.state.lan_code_execution = cached
+    return cached
+
+
+def code_local_only(request: Request, flagged: bool) -> bool:
+    """A code-execution control this client may not use: shown disabled (U1)."""
+
+    return bool(flagged) and not code_execution_allowed_here(request)
+
+
+def _require(request: Request, involved: bool) -> None:
+    require_code_execution_local(request, involved and not code_execution_allowed_here(request))
+
+
+def require_local_for_agents(request: Request, store: ProjectStore, session_ids: Iterable[str]) -> None:
+    _require(request, agents_have_code_execution(store, session_ids))
+
+
+def require_local_for_run(request: Request, store: ProjectStore, record: AutoRunRecord) -> None:
+    """Build runs (being removed) stay this machine's; a run with an agent that
+    has code execution follows the code-execution rule."""
+
+    if record.kind == "build":
+        require_loopback_client(request, CODING_ONLY_HERE)
+    require_local_for_agents(request, store, (item.session_id for item in record.participants))
+
+
+def require_local_for_project(request: Request, store: ProjectStore) -> None:
+    _require(request, project_has_code_execution(store))

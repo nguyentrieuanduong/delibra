@@ -25,7 +25,26 @@ DEFAULT_NETWORK_ALLOWLIST = (
 )
 MAX_ALLOWLIST_HOSTS = 64
 ENV_STATUSES = frozenset({"absent", "creating", "ready", "error"})
-ENV_TOOLS = frozenset({"conda", "venv", "existing"})
+ENV_TOOLS = frozenset({"conda", "venv", "uv", "existing"})
+# Adopted in this order when one has bin/python; conda creates `envs`, uv and
+# venv create `.venv` (design 2026-11-24; order conda, uv, venv from the UI review).
+ENV_CANDIDATES = (".venv", "venv", "envs")
+
+
+def _canonical_project_path(value: object) -> bool:
+    """A stored project-relative path in its canonical form (the environment folder)."""
+
+    # Local import: storage imports this module.
+    from app.storage import StorageError, writable_root_parts
+
+    if type(value) is not str:
+        return False
+    try:
+        return "/".join(writable_root_parts(value)) == value
+    except StorageError:
+        return False
+
+
 # CLI versions that passed spikes S1 (claude) and S2 (codex), as
 # app/health.py reports them (spike/FINDINGS.md, 2026-10-16). Build runs
 # accept these or a newer release of the same major (user decision,
@@ -295,11 +314,12 @@ def normalize_git_exclude(values: object) -> list[str]:
 
 
 
-def read_guidance(paths: list[str]) -> bytes:
-    """Read a bounded snapshot from regular files at run creation."""
+def read_guidance_files(paths: list[str]) -> list[tuple[str, bytes]]:
+    """(path, contents) of each regular file, read now; together within the limit."""
 
     normalize_guidance_paths(paths)
-    parts: list[bytes] = []
+    files: list[tuple[str, bytes]] = []
+    total = 0
     for path in paths:
         try:
             fd = open_without_symlinks(Path(path))
@@ -309,7 +329,20 @@ def read_guidance(paths: list[str]) -> bytes:
                 body = source.read(GUIDANCE_MAX_BYTES + 1)
         except OSError as exc:
             raise CodingPolicyError(f"{path!r} changed or is unavailable") from exc
-        parts.append(f"### {path}\n\n".encode() + body.rstrip() + b"\n")
+        total += len(body)
+        if total > GUIDANCE_MAX_BYTES:
+            raise CodingPolicyError(f"guidance exceeds {GUIDANCE_MAX_BYTES} bytes")
+        files.append((path, body))
+    return files
+
+
+def read_guidance(paths: list[str]) -> bytes:
+    """Read a bounded snapshot from regular files at run creation."""
+
+    parts = [
+        f"### {path}\n\n".encode() + body.rstrip() + b"\n"
+        for path, body in read_guidance_files(paths)
+    ]
     snapshot = b"\n".join(parts)
     if len(snapshot) > GUIDANCE_MAX_BYTES:
         raise CodingPolicyError(f"guidance snapshot exceeds {GUIDANCE_MAX_BYTES} bytes")
@@ -545,17 +578,33 @@ class CodingEnvState:
     error: str | None = None
     created_by_delibra: bool = False
     updated_at: str | None = None
+    # The project-relative environment folder; records before 2026-11-24 used `envs`.
+    dir: str = "envs"
+    # The base interpreter's directories outside the project, granted read-only
+    # to code-execution turns (a venv links to them; `denyRead ~/` hides them).
+    base_reads: list[str] = field(default_factory=list)
+    # The real directory of `uv` on the server's PATH, when found.
+    uv_dir: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "CodingEnvState":
         if not isinstance(data, dict):
             raise CodingPolicyError("coding environment is invalid")
-        for key in ("tool", "python", "error", "updated_at"):
+        for key in ("tool", "python", "error", "updated_at", "uv_dir"):
             value = data.get(key)
             if value is not None and type(value) is not str:
                 raise CodingPolicyError(f"coding environment {key} is invalid")
         if type(data.get("created_by_delibra", False)) is not bool:
             raise CodingPolicyError("coding environment ownership is invalid")
+        if not _canonical_project_path(data.get("dir", "envs")):
+            raise CodingPolicyError("coding environment folder is invalid")
+        base_reads = data.get("base_reads", [])
+        if not isinstance(base_reads, list) or any(
+            type(item) is not str or not Path(item).is_absolute() for item in base_reads
+        ):
+            raise CodingPolicyError("coding environment base reads are invalid")
+        if data.get("uv_dir") is not None and not Path(data["uv_dir"]).is_absolute():
+            raise CodingPolicyError("coding environment uv_dir is invalid")
         state = cls(
             status=str(data.get("status", "absent")),
             tool=data.get("tool"),
@@ -563,6 +612,9 @@ class CodingEnvState:
             error=data.get("error"),
             created_by_delibra=data.get("created_by_delibra", False),
             updated_at=data.get("updated_at"),
+            dir=data.get("dir", "envs"),
+            base_reads=list(base_reads),
+            uv_dir=data.get("uv_dir"),
         )
         if type(data.get("status", "absent")) is not str or state.status not in ENV_STATUSES:
             raise CodingPolicyError("coding environment status is invalid")
@@ -667,8 +719,10 @@ def normalize_download_folder(value: object) -> str:
         parts = writable_root_parts(value.strip())
     except ProjectFileSecurityError as exc:
         raise CodingPolicyError(f"Download folder: {exc}") from exc
-    if parts[0].casefold() == "envs":
-        raise CodingPolicyError("Download folder: must not be inside envs")
+    # Every candidate, not only the recorded one: the environment can be
+    # re-created in another candidate folder later.
+    if parts[0].casefold() in ENV_CANDIDATES:
+        raise CodingPolicyError(f"Download folder: must not be inside {parts[0]}")
     return "/".join(parts)
 
 
@@ -754,6 +808,8 @@ class CodingPolicy:
     git_exclude: list[str] | None = None
     docker: DockerPolicy = field(default_factory=DockerPolicy)
     downloads: DownloadPolicy = field(default_factory=DownloadPolicy)
+    # Default roots for code execution; None follows the global list (Settings).
+    code_roots: list[str] | None = None
 
     @classmethod
     def from_manifest(cls, manifest: dict[str, Any]) -> "CodingPolicy":
@@ -795,6 +851,7 @@ class CodingPolicy:
             ),
             docker=DockerPolicy.from_dict(data.get("docker", {})),
             downloads=DownloadPolicy.from_dict(data.get("downloads", {})),
+            code_roots=_code_roots(data.get("code_roots")),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -808,7 +865,20 @@ class CodingPolicy:
             "git_exclude": None if self.git_exclude is None else list(self.git_exclude),
             "docker": self.docker.to_dict(),
             "downloads": self.downloads.to_dict(),
+            "code_roots": None if self.code_roots is None else list(self.code_roots),
         }
+
+
+def _code_roots(value: object) -> list[str] | None:
+    # Local import: storage imports this module.
+    from app.storage import StorageError, normalize_writable_roots
+
+    if value is None:
+        return None
+    try:
+        return normalize_writable_roots(value)
+    except StorageError as exc:
+        raise CodingPolicyError(f"code execution roots are invalid: {exc}") from exc
 
 
 def download_excludes(policy: CodingPolicy, used_folders: Iterable[str] = ()) -> tuple[str, ...]:

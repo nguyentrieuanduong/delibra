@@ -666,7 +666,6 @@ def test_a_blank_default_model_is_refused_like_an_agents_model(tmp_path) -> None
     assert refused.status_code == 422 and "not blank" in refused.text
 
 
-
 def test_the_global_tabs_are_access_instruction_agents_converter(tmp_path) -> None:
     app = make_app(tmp_path)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
@@ -962,7 +961,6 @@ def test_downloads_hold_the_conversion_slot_for_the_self_test(tmp_path, monkeypa
     assert seen == [True]
 
 
-
 def test_the_models_lock_is_released_after_a_failing_download(tmp_path, monkeypatch) -> None:
     import time as _time
 
@@ -1003,3 +1001,48 @@ def test_remove_waits_for_the_conversion_slot(tmp_path, monkeypatch) -> None:
         _converter_home(app)
         client.post("/settings/converter-models/remove", follow_redirects=False)
     assert held == [True] and models_dir(app.state.settings.home).exists()
+
+
+# --- Default writable roots for code execution (P1a Task 11) ----------------
+
+
+def test_global_code_roots_save_normalized_refuse_request_only_and_reset(tmp_path) -> None:
+    from app.code_execution import BUILT_IN_DEFAULT_ROOTS, global_code_roots
+
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        saved = client.post("/settings/code-roots", data={"code_roots": " figures \n\ndata/raw\nfigures/x\n"},
+                            follow_redirects=False)
+        stored = config(tmp_path)["code_execution_roots"]
+        refused = client.post("/settings/code-roots", data={"code_roots": "figures\n.env"})
+        after_refusal = config(tmp_path)["code_execution_roots"]
+        reset = client.post("/settings/code-roots", data={"action": "reset"}, follow_redirects=False)
+
+    assert saved.status_code == 303 and saved.headers["location"] == "/settings/agents"
+    assert stored == ["data/raw", "figures"]
+    assert refused.status_code == 422
+    assert "needs an agent request; it cannot be a default root" in refused.text
+    assert "figures\n.env</textarea>" in refused.text
+    assert after_refusal == stored
+    assert reset.status_code == 303
+    assert "code_execution_roots" not in config(tmp_path)
+    assert global_code_roots(tmp_path / "home") == sorted(BUILT_IN_DEFAULT_ROOTS)
+
+
+def test_a_network_client_cannot_change_global_code_roots(tmp_path) -> None:
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LAN) as client:
+        refused = client.post("/settings/code-roots", data={"code_roots": "figures"})
+
+    assert refused.status_code == 403
+    assert not (tmp_path / "home" / "config.json").exists() or "code_execution_roots" not in config(tmp_path)
+
+
+def test_an_invalid_stored_roots_list_is_shown_one_per_line(tmp_path) -> None:
+    app = make_app(tmp_path)
+    (tmp_path / "home").mkdir(exist_ok=True)
+    (tmp_path / "home" / "config.json").write_text(json.dumps({"code_execution_roots": [".env", "figures"]}))
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get("/settings/agents").text
+
+    assert ">.env\nfigures</textarea>" in page  # R1 nit: never a Python list repr

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import shutil
 from contextlib import asynccontextmanager
 from dataclasses import replace
 import logging
@@ -42,7 +44,8 @@ from app.routes.questions import router as questions_router
 from app.routes.runs import router as runs_router
 from app.routes.sessions import router as sessions_router
 from app.routes.usage import router as usage_router
-from app.runner import AdapterFactory, RunManager
+from app.routes.guards import code_local_only
+from app.runner import AdapterFactory, CodeExecutionLocalOnly, RunManager
 from app.security import (
     AccessHolder,
     AccessPolicy,
@@ -96,15 +99,17 @@ class QuietPollFilter(logging.Filter):
 def _recover_interrupted_env(store: ProjectStore) -> None:
     """A "creating" state at startup means the server died mid-creation."""
 
-    if store.coding_policy().env.status == "creating":
+    current = store.coding_policy().env
+    if current.status == "creating":
         store.set_coding_env(
             CodingEnvState(
                 status="error",
                 error="Environment creation was interrupted; retry to continue",
-                # Whether a leftover ./envs is Delibra's is unknowable now,
+                # Whether a leftover folder is Delibra's is unknowable now,
                 # so Retry must never delete it.
                 created_by_delibra=False,
                 updated_at=utc_now(),
+                dir=current.dir,  # the folder it was preparing (R1-C3)
             )
         )
 
@@ -134,6 +139,21 @@ def _recover_interrupted_docker(store: ProjectStore, controller: DockerControlle
     )
 
 
+def resolve_commands(commands: dict[str, str]) -> dict[str, str]:
+    """Each CLI by absolute path, found once on the server's own PATH (R1-S1).
+
+    A bare name would be looked up on the child's PATH at every spawn. A name
+    not found now stays as given (the health check reports it); each turn then
+    looks it up on the server's own PATH and refuses if it is still missing
+    (`RunManager._resolved`).
+    """
+
+    return {
+        name: command if os.path.isabs(command) else shutil.which(command) or command
+        for name, command in commands.items()
+    }
+
+
 def create_app(
     *,
     settings_override: Settings | None = None,
@@ -145,7 +165,7 @@ def create_app(
     # must fail the server that would have used it, not every import of this
     # package.
     app_settings = settings_override or Settings.from_env()
-    commands = provider_commands or {"claude": "claude", "codex": "codex"}
+    commands = resolve_commands(provider_commands or {"claude": "claude", "codex": "codex"})
 
     def built_in_adapter(config):
         if config.agent == "claude":
@@ -172,6 +192,7 @@ def create_app(
     templates.env.filters["model_label"] = lambda model: model or "CLI default"
     templates.env.globals["static_url"] = static_url
     templates.env.globals["is_loopback_client"] = is_loopback_client
+    templates.env.globals["code_local_only"] = code_local_only
     templates.env.globals["build_capable"] = build_capable
     templates.env.globals["cli_newer_than_verified"] = cli_newer_than_verified
     # The exact command a user can paste when a VM did not stop.
@@ -200,6 +221,7 @@ def create_app(
                 # The account quota read is a Codex CLI invocation like any other,
                 # so it resolves through the same command.
                 codex_executable=commands["codex"],
+                provider_commands=commands,
             )
             docker_controller = docker_controller_override or DockerController(app_settings)
             mark_interrupted(app_settings.home)  # a models download cut by the last stop
@@ -362,6 +384,10 @@ def create_app(
     @app.exception_handler(ConflictError)
     async def conflict(_: Request, exc: ConflictError):
         return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    @app.exception_handler(CodeExecutionLocalOnly)
+    async def code_execution_local_only(_: Request, exc: CodeExecutionLocalOnly):
+        return JSONResponse({"detail": str(exc)}, status_code=403)
 
     @app.exception_handler(StorageError)
     async def storage_error(_: Request, exc: StorageError):

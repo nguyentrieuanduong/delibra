@@ -16,7 +16,7 @@ from typing import Callable
 
 import pytest
 
-from app.agents.base import AgentEvent, Command, DockerAccess, RunContext
+from app.agents.base import AgentEvent, Command, DockerAccess, RunContext, shell_only_environment
 from app.coding import CodingEnvState, DownloadPolicy
 from app.coding_env import developer_tools_dir
 from app.global_instruction import GlobalInstructionError, save_global_instruction
@@ -40,6 +40,7 @@ from app.runner import (
     AutoRunRequest,
     RunManager,
     SessionBusy,
+    inherited_environment,
 )
 from app.storage import (
     CodexRolloutState,
@@ -2082,6 +2083,7 @@ def record_spawns(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
         temp = Path(env["TMPDIR"])
         spawned.append(
             {
+                "argv0": argv[0],
                 "cwd": Path(kwargs["cwd"]),
                 "env": env,
                 "tmp_entries": sorted(path.name for path in temp.iterdir()),
@@ -2124,8 +2126,10 @@ async def test_build_turn_runs_from_the_project_root_with_coding_context(tmp_pat
     [spawn] = spawned
     assert spawn["cwd"] == store.project_path
     env = spawn["env"]
-    assert env["PATH"].startswith(f"{store.project_path / 'envs' / 'bin'}{os.pathsep}")
-    assert env["VIRTUAL_ENV"] == str(store.project_path / "envs")
+    # R1-S1: the CLI process keeps the server's PATH; the env's bin is for shell commands.
+    assert env["PATH"] == inherited_environment()["PATH"]
+    assert "VIRTUAL_ENV" not in env
+    assert coding.base_path == inherited_environment()["PATH"]
     assert "CONDA_PREFIX" not in env
     assert env["TMPDIR"] == str(stale)
     assert env["PIP_CACHE_DIR"] == str(stale / "pip-cache")
@@ -2141,6 +2145,38 @@ async def test_build_turn_runs_from_the_project_root_with_coding_context(tmp_pat
     # Amendment A2: the macOS developer tools are readable for /usr/bin/git.
     tools = developer_tools_dir({"PATH": os.environ.get("PATH", "")})
     assert coding.read_roots == ((tools,) if tools is not None else ())
+
+
+@pytest.mark.asyncio
+async def test_build_turn_uses_the_recorded_environment_and_its_base_reads(tmp_path, monkeypatch) -> None:
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
+    ready_build_project(store)
+    base = tmp_path / "pythons" / "cpython-3.12"
+    uv_dir = tmp_path / "uv-bin"
+    # Real folders: stored grants are checked again at each turn (R2-S2-1).
+    (base / "bin").mkdir(parents=True)
+    (base / "bin" / "python3.12").write_text("")
+    uv_dir.mkdir()
+    store.set_coding_env(CodingEnvState(
+        status="ready", tool="uv", dir=".venv", base_reads=[str(base)], uv_dir=str(uv_dir),
+    ))
+    spawned = record_spawns(monkeypatch)
+
+    await run_auto_turn(manager, project_id, session_id, store, kind="build", build=True)
+
+    coding = contexts[0].coding
+    assert coding is not None
+    assert coding.env_dir == store.project_path / ".venv"
+    assert coding.env_tool == "uv"
+    assert base in coding.read_roots and uv_dir in coding.read_roots
+    env = spawned[0]["env"]
+    venv_bin = store.project_path / ".venv" / "bin"
+    assert env["PATH"] == inherited_environment()["PATH"]
+    shell = shell_only_environment(coding)
+    assert shell["PATH"].startswith(f"{venv_bin}{os.pathsep}{uv_dir}{os.pathsep}")
+    assert shell["VIRTUAL_ENV"] == str(store.project_path / ".venv")
+    assert env["UV_PYTHON_DOWNLOADS"] == "never"
 
 
 @pytest.mark.asyncio
@@ -2170,8 +2206,11 @@ async def test_docker_build_turn_gets_the_socket_and_a_private_cli_config(tmp_pa
     temp = manager.settings.build_tmp_root / session_id
     assert spawn["tmp_entries"] == ["docker", "questions"]
     assert spawn["env"]["DOCKER_HOST"] == f"unix://{tmp_path / 'docker.sock'}"
-    # Last on PATH: found when /usr/local/bin is unreadable, shadows nothing.
-    assert spawn["env"]["PATH"].endswith(f"{os.pathsep}/Applications/Docker.app/Contents/Resources/bin")
+    # Last on the shell PATH: found when /usr/local/bin is unreadable, shadows nothing.
+    assert shell_only_environment(coding)["PATH"].endswith(
+        f"{os.pathsep}/Applications/Docker.app/Contents/Resources/bin"
+    )
+    assert spawn["env"]["PATH"] == inherited_environment()["PATH"]
     assert json.loads((temp / "docker" / "config.json").read_text()) == {
         "auths": {"delibra.invalid": {}},
         "cliPluginsExtraDirs": ["/Applications/Docker.app/Contents/Resources/cli-plugins"],
@@ -2287,18 +2326,18 @@ async def test_an_unexpected_finalization_failure_ends_the_round(tmp_path, monke
 
 @pytest.mark.asyncio
 async def test_an_adopted_conda_env_is_activated_as_conda(tmp_path, monkeypatch) -> None:
-    manager, project_id, session_id, store = setup_manager(tmp_path)
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
     store.set_coding_enabled(True)
     store.set_network_allowlist(["pypi.org"])
     store.set_coding_env(CodingEnvState(status="ready", tool="existing"))
     (store.project_path / "envs" / "conda-meta").mkdir(parents=True)
-    spawned = record_spawns(monkeypatch)
 
     await run_auto_turn(manager, project_id, session_id, store, kind="build", build=True)
 
-    env = spawned[-1]["env"]
-    assert env["CONDA_PREFIX"] == str(store.project_path / "envs")
-    assert "VIRTUAL_ENV" not in env
+    shell = shell_only_environment(contexts[-1].coding)
+    assert shell["CONDA_PREFIX"] == str(store.project_path / "envs")
+    assert "VIRTUAL_ENV" not in shell
 
 
 def _chat_skill(tmp_path: Path, description: str = "Viết tự nhiên.") -> Path:
@@ -2898,3 +2937,356 @@ async def test_an_invalid_stored_prompt_refuses_the_chat_turn_before_a_round(tmp
         await manager.start(project_id, session_id, "Question")
     assert store.load_session(session_id).rounds == []
     assert contexts == []
+
+
+# --- Code execution in chat replies (P1a Task 6) ----------------------------
+
+
+def code_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, version: str = "1"):
+    from app.coding import BUILD_VERIFIED_VERSIONS
+
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
+    store.set_coding_enabled(True)
+    store.set_network_allowlist(["pypi.org"])
+    store.set_coding_env(CodingEnvState(status="ready", tool="venv", dir=".venv"))
+    (store.project_path / ".venv" / "bin").mkdir(parents=True)
+    (store.project_path / "figures").mkdir()
+    config = store.load_session(session_id)
+    config.code_execution = True
+    store.save_session(config)
+    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "fake", "1")
+
+    async def cli_version(agent: str) -> str | None:
+        return version
+
+    monkeypatch.setattr(manager, "_cli_version", cli_version)
+    return manager, project_id, session_id, store, contexts
+
+
+@pytest.mark.asyncio
+async def test_chat_reply_of_a_code_execution_agent_gets_the_code_context(tmp_path, monkeypatch) -> None:
+    from app.agents.claude import ClaudeAdapter
+
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    spawned = record_spawns(monkeypatch)
+
+    await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    [context] = contexts
+    root = store.project_path
+    coding = context.coding
+    assert coding is not None and coding.scope == "workspace"
+    assert coding.write_dirs == (root / ".venv", root / "figures")
+    assert coding.env_dir == root / ".venv"
+    assert "You can run shell commands in a sandbox." in context.system_note
+    assert f"{root / 'figures'}" in context.system_note
+    assert f"({root / '.venv'})" in context.system_note
+    [spawn] = spawned
+    assert spawn["cwd"] == store.workspace_dir(session_id)
+    assert shell_only_environment(coding)["PATH"].split(os.pathsep)[0] == str(root / ".venv" / "bin")
+    assert_no_agent_writable_path(spawn["env"]["PATH"], root, store.workspace_dir(session_id), coding)
+    config = store.load_session(session_id)
+    argv = ClaudeAdapter("claude").build_command(replace(config, agent="claude", effort="low"), context).argv
+    assert "Bash" in argv[argv.index("--tools") + 1]
+
+
+@pytest.mark.asyncio
+async def test_code_execution_replies_read_guidance_beside_the_code_skills(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    guide = tmp_path / "guide.md"
+    guide.write_text("# Use pandas\n")
+    store.set_build_guidance([str(guide)])
+
+    await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    copied = store.root / "skills" / "build" / "guidance" / "01-guide.md"
+    assert copied.read_text() == "# Use pandas\n"
+    assert f"Read the files in {copied.parent} before acting" in contexts[0].system_note
+
+
+@pytest.mark.asyncio
+async def test_without_project_switch_the_agent_replies_without_code(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    store.set_coding_enabled(False)
+
+    await manager.wait(await manager.start(project_id, session_id, "Hi"))
+
+    assert contexts[0].coding is None
+    assert "sandbox" not in contexts[0].system_note
+
+
+@pytest.mark.asyncio
+async def test_unverified_cli_refuses_the_reply(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch, version="9.0.0")
+
+    with pytest.raises(StorageError, match=r"code execution is not in effect \(fake CLI 9.0.0 is not verified"):
+        await manager.start(project_id, session_id, "Hi")
+
+    assert contexts == [] and store.load_session(session_id).rounds == []
+
+
+@pytest.mark.asyncio
+async def test_auto_request_flag_must_match_the_participant(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    record = create_runner_auto_record(store, session_id, status="discussing")
+    store.save_auto_run(record)
+    request = auto_run_request(store, record, phase="discussion")
+    async with manager.locks.registry_project_sessions(project_id, [session_id]):
+        with pytest.raises(StorageError, match="code execution flag"):
+            await manager.start_auto_locked(project_id, session_id, request)
+        key = await manager.start_auto_locked(project_id, session_id, replace(request, code_execution=True))
+    await manager.wait(key)
+
+    coding = contexts[0].coding
+    assert coding is not None and coding.scope == "workspace"
+
+
+def assert_no_agent_writable_path(path: str, root: Path, workspace: Path, coding) -> None:
+    """R1-S1: nothing an agent can write is on the CLI process's own PATH."""
+
+    writable = [coding.env_dir, *coding.write_dirs, workspace, coding.temp_dir, root]
+    for entry in path.split(os.pathsep):
+        if not entry:
+            continue
+        resolved = Path(entry).resolve()
+        assert not any(resolved == item.resolve() or resolved.is_relative_to(item.resolve()) for item in writable), entry
+
+
+@pytest.mark.asyncio
+async def test_a_claude_code_turn_gets_the_env_path_through_a_delibra_owned_env_file(tmp_path, monkeypatch) -> None:
+    from app.coding import BUILD_VERIFIED_VERSIONS
+
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts, agent="claude")
+    store.set_coding_enabled(True)
+    store.set_coding_env(CodingEnvState(status="ready", tool="venv", dir=".venv"))
+    (store.project_path / ".venv" / "bin").mkdir(parents=True)
+    config = store.load_session(session_id)
+    config.code_execution = True
+    store.save_session(config)
+    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "claude", "1")
+
+    async def cli_version(agent: str) -> str | None:
+        return "1"
+
+    monkeypatch.setattr(manager, "_cli_version", cli_version)
+    spawned = record_spawns(monkeypatch)
+
+    await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    env = spawned[0]["env"]
+    coding = contexts[0].coding
+    assert_no_agent_writable_path(env["PATH"], store.project_path, store.workspace_dir(session_id), coding)
+    env_file = Path(env["CLAUDE_ENV_FILE"])
+    # Outside everything the agent may write: Delibra's home, mode 0600.
+    assert env_file.is_relative_to(manager.settings.home) and not env_file.is_relative_to(coding.temp_dir)
+    assert env_file.stat().st_mode & 0o777 == 0o600
+    script = env_file.read_text()
+    assert f"export PATH={shlex.quote(shell_only_environment(coding)['PATH'])}" in script
+    assert f"export VIRTUAL_ENV={shlex.quote(str(store.project_path / '.venv'))}" in script
+
+
+def test_the_app_starts_clis_by_absolute_path(tmp_path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("claude", "codex"):
+        (bin_dir / name).write_text("#!/bin/sh\nexit 1\n")
+        (bin_dir / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin")
+    app = create_app(settings_override=Settings(home=tmp_path / "home"))
+    with TestClient(app, base_url="http://localhost"):
+        commands = app.state.auto_manager.provider_commands
+    assert commands == {"claude": str(bin_dir / "claude"), "codex": str(bin_dir / "codex")}
+
+
+class LeavesAChildAdapter(FakeAdapter):
+    """A CLI that starts a background command (as a shell turn could) and exits."""
+
+    def __init__(self, marker: Path) -> None:
+        super().__init__("success")
+        self.marker = marker
+
+    def build_command(self, config: SessionConfig, context: RunContext) -> Command:
+        script = (f"(sleep 1; touch {shlex.quote(str(self.marker))}) >/dev/null 2>&1 </dev/null & "
+                  f"exec {shlex.quote(sys.executable)} {shlex.quote(str(FAKE_CLI))} --mode success")
+        return Command(["/bin/sh", "-c", script], context.user_prompt)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [True, False])
+async def test_a_shell_turn_leaves_no_background_process_behind(tmp_path, monkeypatch, code) -> None:
+    manager, project_id, session_id, store, _contexts = code_project(tmp_path, monkeypatch)
+    if not code:
+        store.set_coding_enabled(False)
+    marker = tmp_path / "background-wrote"
+    manager.adapter_factory = lambda config: LeavesAChildAdapter(marker)
+
+    await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+    await asyncio.sleep(2)
+
+    # R1-S4: the CLI's process group is killed when a shell turn ends; a turn
+    # without a shell keeps today's behaviour.
+    assert marker.exists() is (not code)
+
+
+class PlantsNestedFoldersAdapter(FakeAdapter):
+    """A CLI whose shell turn leaves a nested .git and .delibra behind (R3-S2-4)."""
+
+    def __init__(self, plant: str) -> None:
+        super().__init__("success")
+        self.plant = plant
+
+    def build_command(self, config: SessionConfig, context: RunContext) -> Command:
+        script = f"{self.plant} && exec {shlex.quote(sys.executable)} {shlex.quote(str(FAKE_CLI))} --mode success"
+        return Command(["/bin/sh", "-c", script], context.user_prompt)
+
+
+@pytest.mark.asyncio
+async def test_nested_git_and_delibra_left_by_a_code_turn_are_quarantined(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, _contexts = code_project(tmp_path, monkeypatch)
+    root = store.project_path
+    workspace = store.workspace_dir(session_id)
+    (root / "figures" / "lib").mkdir()
+    (root / "figures" / "lib" / ".git").write_text("gitdir: ../../.git/modules/lib\n")  # a submodule
+    plant = " && ".join((
+        f"mkdir -p {shlex.quote(str(root / 'figures' / 'repo' / '.git' / 'hooks'))}",
+        f"mkdir -p {shlex.quote(str(root / '.venv' / 'x' / '.Delibra'))}",
+        f"mkdir -p {shlex.quote(str(workspace / 'w' / '.git'))}",
+    ))
+    manager.adapter_factory = lambda config: PlantsNestedFoldersAdapter(plant)
+
+    await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    [record] = store.load_session(session_id).rounds
+    for folder, name in ((root / "figures" / "repo", ".git"), (root / ".venv" / "x", ".Delibra"),
+                         (workspace / "w", ".git")):
+        assert not (folder / name).exists(), folder
+        [moved] = [item.name for item in folder.iterdir()]
+        assert moved.startswith(f"{name}.quarantined-"), moved
+        assert any(f"{name} appeared during this turn and was quarantined" in item and moved in item
+                   for item in record.warnings), record.warnings
+    assert (root / "figures" / "lib" / ".git").read_text() == "gitdir: ../../.git/modules/lib\n"
+    assert (root / ".delibra").is_dir()
+
+
+@pytest.mark.asyncio
+async def test_a_network_start_is_refused_under_the_lock_for_a_code_execution_agent(tmp_path, monkeypatch) -> None:
+    from app.runner import CodeExecutionLocalOnly
+
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    # R1-R7: the route checked an older flag; the runner checks again under the lock.
+    with pytest.raises(CodeExecutionLocalOnly):
+        await manager.start(project_id, session_id, "Plot it", local=False)
+    assert contexts == [] and store.load_session(session_id).rounds == []
+    config = store.load_session(session_id)
+    config.code_execution = False
+    store.save_session(config)
+    await manager.wait(await manager.start(project_id, session_id, "Hi", local=False))
+
+
+@pytest.mark.asyncio
+async def test_a_symlinked_default_root_is_skipped_with_a_turn_warning(tmp_path, monkeypatch) -> None:
+    from app.code_execution import set_global_code_roots
+
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (store.project_path / "data").symlink_to(outside)
+    set_global_code_roots(manager.settings.home, ["figures", "data"])
+
+    record = await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    assert contexts[0].coding is not None and store.project_path / "data" not in contexts[0].coding.write_dirs
+    assert any("data" in warning and "symlink" in warning for warning in record.warnings), record.warnings
+
+
+@pytest.mark.asyncio
+async def test_the_guidance_note_names_a_folder_that_holds_guidance(tmp_path, monkeypatch) -> None:
+    import app.runner as runner_module
+
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    guide = tmp_path / "guide.md"
+    guide.write_text("# Use pandas\n")
+    store.set_build_guidance([str(guide)])
+
+    def stale(*_args, **_kwargs):
+        return None  # another turn is reading the folder; nothing was copied
+
+    monkeypatch.setattr(runner_module, "refresh_skill_folder", stale)
+    await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    assert "guidance from the user" not in contexts[0].system_note  # R1-R10
+
+
+class BareNameAdapter(FakeAdapter):
+    def __init__(self, name: str) -> None:
+        super().__init__("success")
+        self.name = name
+
+    def build_command(self, config: SessionConfig, context: RunContext) -> Command:
+        command = super().build_command(config, context)
+        return Command([self.name, *command.argv[1:]], command.stdin)
+
+
+@pytest.mark.asyncio
+async def test_a_cli_by_bare_name_is_found_on_the_servers_path_or_refused(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store = setup_manager(tmp_path)
+    bin_dir = tmp_path / "server-bin"
+    bin_dir.mkdir()
+    (bin_dir / "fake-cli").symlink_to(sys.executable)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin")
+    spawned = record_spawns(monkeypatch)
+
+    manager.adapter_factory = lambda config: BareNameAdapter("fake-cli")
+    await manager.wait(await manager.start(project_id, session_id, "Hi"))
+    assert spawned[0]["argv0"] == str(bin_dir / "fake-cli")
+
+    manager.adapter_factory = lambda config: BareNameAdapter("delibra-missing-cli")
+    with pytest.raises(StorageError, match="delibra-missing-cli was not found on this machine's PATH"):
+        await manager.start(project_id, session_id, "Hi")
+
+
+@pytest.mark.asyncio
+async def test_stored_base_reads_are_checked_again_at_every_turn(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    home = Path.home()
+    store.set_coding_env(CodingEnvState(status="ready", tool="venv", dir=".venv",
+                                        base_reads=[str(home), str(manager.settings.home)], uv_dir=str(home)))
+
+    record = await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    coding = contexts[0].coding
+    # R2-S2-1(b): a planted or stale manifest never widens the sandbox's reads.
+    assert home not in coding.read_roots and manager.settings.home not in coding.read_roots
+    assert coding.uv_dir is None
+    assert any("not granted" in warning for warning in record.warnings), record.warnings
+
+
+@pytest.mark.asyncio
+async def test_a_network_retry_is_refused_under_the_lock_for_a_code_execution_agent(tmp_path, monkeypatch) -> None:
+    from app.runner import CodeExecutionLocalOnly
+
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    config = store.load_session(session_id)
+    config.code_execution = False
+    store.save_session(config)
+    manager.adapter_factory = lambda config: FakeAdapter("provider-error")
+    failed = await manager.wait(await manager.start(project_id, session_id, "Hi", local=False))
+    assert failed.status == "error"
+    config = store.load_session(session_id)
+    config.code_execution = True
+    store.save_session(config)
+
+    with pytest.raises(CodeExecutionLocalOnly):  # R2-Q2-3
+        await manager.retry(project_id, session_id, failed.n, local=False)
+    config = store.load_session(session_id)
+    config.code_execution = False
+    store.save_session(config)
+    manager.adapter_factory = lambda config: FakeAdapter("success")
+    retried = await manager.wait(await manager.retry(project_id, session_id, failed.n, local=False))
+    assert retried.status == "complete"

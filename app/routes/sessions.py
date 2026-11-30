@@ -18,6 +18,7 @@ from app.routes.auto import project_auto_record
 from app.routes.chat import sidebar_response
 from app.routes.projects import _writable_roots_field, render_refusal, settings_tab_url
 from app.security import (
+    CODE_EXECUTION_HERE,
     is_loopback_client,
     validate_agent_name,
     validate_field,
@@ -84,6 +85,10 @@ AGENT_ROOTS_HERE = "Only this machine can change an agent's writable roots"
 
 def _refuse_agent_roots() -> None:
     raise HTTPException(status_code=403, detail=AGENT_ROOTS_HERE)
+
+
+def _refuse_code_execution() -> None:
+    raise HTTPException(status_code=403, detail=CODE_EXECUTION_HERE)
 
 
 def _typed_roots(request: Request, roots: str, create_missing: bool) -> dict[str, str]:
@@ -153,16 +158,19 @@ async def create_session(
     role_instructions: str = Form(""),
     writable_roots: str = Form(""),
     create_missing_writable_roots: bool = Form(False),
+    code_execution: bool = Form(False),
     # Only "settings" changes the redirect (to the Agents tab); anything else is ignored.
     return_to: str = Form(""),
 ):
     typed = {
         "form": "create", "name": name, "agent": agent, "model": model, "effort": effort,
         "role_instructions": role_instructions,
-    } | _typed_roots(request, writable_roots, create_missing_writable_roots)
+    } | _typed_roots(request, writable_roots, create_missing_writable_roots) | (
+        {"code_execution": "true" if code_execution else ""} if is_loopback_client(request) else {}
+    )
     return await _on_agents_tab(request, project_id, return_to, typed, _create_session(
         request, project_id, name, agent, model, effort, role_instructions,
-        writable_roots, create_missing_writable_roots, return_to,
+        writable_roots, create_missing_writable_roots, return_to, code_execution,
     ))
 
 
@@ -177,9 +185,12 @@ async def _create_session(
     writable_roots: str,
     create_missing_writable_roots: bool,
     return_to: str,
+    code_execution: bool,
 ):
     if (writable_roots.strip() or create_missing_writable_roots) and not is_loopback_client(request):
         _refuse_agent_roots()
+    if code_execution and not is_loopback_client(request):
+        _refuse_code_execution()
     name = validate_agent_name(name)
     agent, model, effort, role_instructions = _validated_configuration(
         agent, model, effort, role_instructions
@@ -214,6 +225,7 @@ async def _create_session(
             rounds=[],
             writable_roots=validated_writable_roots,
             create_missing_writable_roots=create_missing_writable_roots,
+            code_execution=code_execution,
         )
         store.create_session(config)
     if request.headers.get("HX-Request") == "true":
@@ -251,6 +263,8 @@ async def edit_session(
     # Read only with the roots it governs: an unticked box sends nothing, so
     # a form without the roots field must leave the tick alone.
     create_missing_writable_roots: bool = Form(False),
+    # Read only with the roots box it sits under, like the create-missing tick.
+    code_execution: bool = Form(False),
     return_to: str = Form(""),
     selected_agent: str | None = Query(None, alias="agent"),
 ):
@@ -263,11 +277,17 @@ async def edit_session(
     }
     if "writable_roots" in sent:
         typed |= _typed_roots(request, str(sent["writable_roots"]), create_missing_writable_roots)
+        if is_loopback_client(request):
+            typed["code_execution"] = "true" if code_execution else ""
     if "model" in sent:
         model = str(sent["model"])  # an emptied box is a choice: the CLI default (review round 1)
+    # An unticked box sends nothing: only a form with the roots box decides it.
+    # A network form's box is disabled, so it sends nothing and changes nothing.
+    wanted_code = code_execution if "writable_roots" in sent and is_loopback_client(request) else None
     return await _on_agents_tab(request, project_id, return_to, typed, _edit_session(
         request, project_id, session_id, name, agent, model, effort, role_instructions,
         writable_roots, create_missing_writable_roots, return_to, selected_agent,
+        wanted_code, refuse_code="code_execution" in sent and not is_loopback_client(request),
     ))
 
 
@@ -284,6 +304,9 @@ async def _edit_session(
     create_missing_writable_roots: bool,
     return_to: str,
     selected_agent: str | None,
+    code_execution: bool | None = None,
+    *,
+    refuse_code: bool = False,
 ):
     if writable_roots is None:
         submitted_form = await request.form()
@@ -311,6 +334,8 @@ async def _edit_session(
         config = store.load_session(session_id)
         if config.status == "running":
             raise ConflictError("cannot edit a running session")
+        if refuse_code:
+            _refuse_code_execution()
         if not is_loopback_client(request) and (
             create_missing_writable_roots or writable_roots is not None
         ):
@@ -387,7 +412,14 @@ async def _edit_session(
         )
         if writable_roots_changed:
             config.cli_session_id = None
-        store.save_session(config, replace_recovery=writable_roots_changed)
+        code_changed = code_execution is not None and code_execution != config.code_execution
+        if code_changed:
+            # The tools and sandbox change, so the next reply starts a fresh
+            # provider session from staged history (design, Native resume).
+            config.code_execution = code_execution
+            config.cli_session_id = None
+            config.context_observation = None
+        store.save_session(config, replace_recovery=writable_roots_changed or code_changed)
     if request.headers.get("HX-Request") == "true":
         return sidebar_response(
             request,
