@@ -336,6 +336,12 @@ class NoteStore:
         atomic_write_bytes(self.view_path, render_view(book, 0).data)
         return count
 
+    def drop_runs(self, numbers: set[int], next_run: int) -> None:
+        book = self.load()
+        book.notes = [item for item in book.notes if item.auto_run not in numbers]
+        atomic_write_json_recovery_pair(self.history_path, book.to_dict())
+        atomic_write_bytes(self.view_path, render_view(book, next_run).data)
+
     def record_delivery(
         self,
         auto_run: int,

@@ -172,6 +172,20 @@ class DownloadStore:
                 return updated
         raise StorageError(f"Unknown download {rid}")
 
+    def drop_runs(self, numbers: set[int], rounds: set[tuple[str, int]]) -> None:
+        book = self.load()
+        removed = [r for r in book.requests if r.auto_run in numbers or (r.agent, r.round_n) in rounds]
+        removed_ids = {r.id for r in removed}
+        keys = {str(n) for n in numbers} | {r.budget_key for r in removed}
+        if not removed and not keys.intersection(book.run_bytes):
+            return
+        book.requests = [r for r in book.requests if r.id not in removed_ids]
+        for rid in removed_ids:
+            book.reservations.pop(rid, None)
+        for key in keys - {r.budget_key for r in book.requests}:
+            book.run_bytes.pop(key, None)
+        self._save(book)
+
     def for_run(self, auto_run: int) -> list[DownloadRecord]:
         return [r for r in self.load().requests if r.auto_run == auto_run]
 
