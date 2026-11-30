@@ -183,6 +183,80 @@ def test_moved_parent_between_roots_identifies_original_among_links(tree) -> Non
     assert (moved / ".git").samefile(alias.with_name(".git.quarantined-20261126T120000Z"))
 
 
+def with_root_spelling(scan, root: Path, spelling: Path, *, observed: bool = True, incomplete: str | None = None):
+    """Model a second traversal without requiring a case-insensitive filesystem."""
+    from app.nested_private import PrivateScan, RootScan
+
+    original = scan.roots[root]
+    found = {spelling / path.relative_to(root): entry for path, entry in original.found.items()} if observed else {}
+    return PrivateScan({spelling: RootScan(original.identity, found, incomplete), root: original})
+
+
+@pytest.mark.parametrize("duplicate_before, duplicate_after, extra_link", [
+    (True, False, True),   # One original cannot account for two different names.
+    (False, True, False),  # Two spellings of one moved name need no review.
+    (True, True, True),    # A review reports every observed spelling.
+])
+def test_move_accounting_counts_each_physical_name_once(
+    tree, monkeypatch, duplicate_before, duplicate_after, extra_link,
+) -> None:
+    from app import nested_private
+
+    root = tree["figures"]
+    spelling = root.with_name("FIGURES")
+    old = root / ".git"
+    old.write_text("fixture")
+    before = with_root_spelling(scan_private_entries((root,), ()), root, spelling, observed=duplicate_before)
+    moved = root / "moved" / ".git"
+    moved.parent.mkdir()
+    old.rename(moved)
+    candidates = [moved]
+    if extra_link:
+        link = root / ".delibra"
+        link.hardlink_to(moved)
+        candidates.append(link)
+    after = with_root_spelling(scan_private_entries((root,), ()), root, spelling, observed=duplicate_after)
+    monkeypatch.setattr(nested_private, "scan_private_entries", lambda *args, **kwargs: after)
+
+    warnings = quarantine_new_entries(before, (spelling, root), (), tree["project"], stamp="test")
+    assert all(path.samefile(moved) for path in candidates)
+    if extra_link:
+        if duplicate_after:
+            candidates += [spelling / path.relative_to(root) for path in candidates]
+        labels = ", ".join(path.relative_to(tree["project"]).as_posix() for path in sorted(candidates))
+        assert len(warnings) == 1 and warnings[0].endswith(f"Preserved these paths for manual review: {labels}")
+    else:
+        assert warnings == []
+
+
+@pytest.mark.parametrize("incomplete", [None, "scan limit"])
+def test_each_new_link_uses_one_eligible_spelling(tree, monkeypatch, incomplete) -> None:
+    from unittest.mock import Mock
+    from app import nested_private
+
+    root = tree["figures"]
+    spelling = root.with_name("FIGURES")
+    old = root / "old" / ".git"
+    old.parent.mkdir()
+    old.write_text("fixture")
+    before = with_root_spelling(scan_private_entries((root,), ()), root, spelling)
+    old.parent.rename(root / "moved")
+    added = root / ".delibra"
+    added.hardlink_to(root / "moved" / ".git")
+    after = with_root_spelling(scan_private_entries((root,), ()), root, spelling, incomplete=incomplete)
+    monkeypatch.setattr(nested_private, "scan_private_entries", lambda *args, **kwargs: after)
+    quarantine = Mock(return_value=".delibra.quarantined-test")
+    monkeypatch.setattr(nested_private, "_quarantine", quarantine)
+
+    warnings = quarantine_new_entries(before, (spelling, root), (), tree["project"], stamp="test")
+    quarantine.assert_called_once()
+    chosen, entry, stamp = quarantine.call_args.args
+    assert chosen in ({added} if incomplete else {added, spelling / added.name})
+    assert entry == after.roots[root].found[added] and stamp == "test"
+    assert sum("was quarantined" in warning for warning in warnings) == 1
+    assert sum("not checked" in warning for warning in warnings) == int(incomplete is not None)
+
+
 def test_observed_names_in_replaced_root_still_inform_comparison(tree) -> None:
     root = tree["figures"]
     original = root / ".git"
