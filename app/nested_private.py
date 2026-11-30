@@ -8,8 +8,8 @@ turn's writable roots and the agent's workspace; after it, each one that was not
 there before is renamed to `<name>.quarantined-<UTC time>`, so git never treats
 it as a repository, and the turn gets a warning naming it. Nothing is deleted.
 
-Entries are compared by identity (device and inode), so a nested repository
-that was already inside a root and is only moved within it stays as it is.
+Entries are compared by directory name and identity (device and inode), so a
+moved repository can be recognized separately from additional hard links.
 
 The walk uses `os.scandir`, never follows symlinks and never descends into a
 `.git` or `.delibra` it finds. It stops after `SCAN_MAX_ENTRIES` entries or
@@ -19,27 +19,39 @@ The walk uses `os.scandir`, never follows symlinks and never descends into a
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import os
+import sys
 import unicodedata
+from collections import Counter, defaultdict
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterable, Sequence
+from typing import TYPE_CHECKING, Iterable, Iterator, Sequence
 
 if TYPE_CHECKING:
     from app.agents.base import CodingContext
 
 PRIVATE_NAMES = frozenset({".git", ".delibra"})
-# 200,000 entries take about 0.4 s warm on an SSD (a 63,000-entry conda env: 0.13 s).
 SCAN_MAX_ENTRIES = 200_000
 SCAN_MAX_DEPTH = 64
 
 Identity = tuple[int, int]
 
 
+@dataclass(frozen=True)
+class ScannedEntry:
+    identity: Identity
+    # From the watched root through the parent, inclusive.
+    parents: tuple[Identity, ...]
+
+
 @dataclass
 class RootScan:
-    found: dict[Identity, Path] = field(default_factory=dict)
+    identity: Identity | None = None
+    found: dict[Path, ScannedEntry] = field(default_factory=dict)
     # Why the walk did not cover the whole root; None when it did.
     incomplete: str | None = None
 
@@ -64,40 +76,66 @@ def _distinct_roots(roots: Iterable[Path]) -> list[Path]:
     return kept
 
 
-def _scan_root(root: Path, excluded: frozenset[str], max_entries: int, max_depth: int) -> RootScan:
-    scan = RootScan()
+def _identity(info: os.stat_result) -> Identity:
+    return info.st_dev, info.st_ino
+
+
+@contextmanager
+def _directory(name: str, parent: int | None = None) -> Iterator[int]:
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
     try:
-        if not os.path.isdir(root) or os.path.islink(root):
-            scan.incomplete = "is no longer a folder"
-            return scan
-    except OSError:
-        scan.incomplete = "could not be read"
-        return scan
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _open_chain(stack: ExitStack, path: Path) -> tuple[int, list[tuple[int, str, Identity]]]:
+    """Pin every component from the filesystem root, refusing symbolic links."""
+
+    fd = stack.enter_context(_directory(path.anchor))
+    chain = [(fd, ".", _identity(os.fstat(fd)))]
+    for name in path.parts[1:]:
+        child = stack.enter_context(_directory(name, fd))
+        chain.append((fd, name, _identity(os.fstat(child))))
+        fd = child
+    return fd, chain
+
+
+def _scan_root(root: Path, excluded: frozenset[Path], max_entries: int, max_depth: int) -> RootScan:
+    scan = RootScan()
     seen = 0
-    stack: list[tuple[str, int]] = [(str(root), 0)]
-    while stack:
-        directory, depth = stack.pop()
-        try:
-            with os.scandir(directory) as entries:
-                for entry in entries:
-                    seen += 1
-                    if seen > max_entries:
-                        scan.incomplete = f"stopped after {max_entries} entries"
-                        return scan
-                    if entry.path in excluded:
-                        continue
-                    if _private(entry.name):
-                        stat = entry.stat(follow_symlinks=False)
-                        scan.found[(stat.st_dev, stat.st_ino)] = Path(entry.path)
-                        continue  # never descend: it is either known or renamed whole
-                    if entry.is_dir(follow_symlinks=False):
-                        if depth + 1 >= max_depth:
-                            scan.incomplete = f"stopped at {max_depth} folder levels"
-                            continue
-                        stack.append((entry.path, depth + 1))
-        except OSError:
-            # A folder the agent made unreadable is not compared (and was not before).
-            scan.incomplete = scan.incomplete or f"could not read {directory}"
+
+    def walk(fd: int, directory: Path, parents: tuple[Identity, ...]) -> None:
+        nonlocal seen
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                seen += 1
+                if seen > max_entries:
+                    raise OSError(f"stopped after {max_entries} entries")
+                private = _private(entry.name)
+                if not private and not entry.is_dir(follow_symlinks=False):
+                    continue
+                path = directory / entry.name
+                if path in excluded:
+                    continue
+                identity = _identity(entry.stat(follow_symlinks=False))
+                if private:
+                    scan.found[path] = ScannedEntry(identity, parents)
+                    continue
+                if len(parents) >= max_depth:
+                    raise OSError(f"stopped at {max_depth} folder levels")
+                with _directory(entry.name, fd) as child:
+                    if _identity(os.fstat(child)) != identity:
+                        raise OSError("directory changed during scan")
+                    walk(child, path, (*parents, identity))
+
+    try:
+        with ExitStack() as stack:
+            root_fd, _ = _open_chain(stack, root)
+            scan.identity = _identity(os.fstat(root_fd))
+            walk(root_fd, root, (scan.identity,))
+    except OSError as exc:
+        scan.incomplete = exc.strerror or str(exc)
     return scan
 
 
@@ -111,7 +149,7 @@ def scan_private_entries(
     """Every `.git`/`.delibra` entry below `roots`, except the `excluded` paths
     (the project's own top-level ones). Blocking: run it off the event loop."""
 
-    skip = frozenset(os.path.abspath(path) for path in excluded)
+    skip = frozenset(Path(os.path.abspath(path)) for path in excluded)
     return PrivateScan({
         root: _scan_root(root, skip, max_entries, max_depth) for root in _distinct_roots(roots)
     })
@@ -121,15 +159,76 @@ def _label(path: Path, project_root: Path) -> str:
     return path.relative_to(project_root).as_posix() if path.is_relative_to(project_root) else path.as_posix()
 
 
-def _quarantine(path: Path, stamp: str) -> Path:
-    base = f"{path.name}.quarantined-{stamp}"
-    target = path.with_name(base)
-    counter = 2
-    while os.path.lexists(target):
-        target = path.with_name(f"{base}-{counter}")
-        counter += 1
-    os.rename(path, target)  # renames a symlink itself, never its target
-    return target
+def _new_paths(before: RootScan, after: RootScan) -> list[Path]:
+    # A directory can move with its original entry intact. Match directory names
+    # first so an additional link to the same file never consumes that exemption.
+    names = {(entry.identity, entry.parents[-1], path.name) for path, entry in before.found.items()}
+    remaining = Counter(entry.identity for entry in before.found.values())
+    unmatched: dict[Identity, list[Path]] = defaultdict(list)
+    for path, entry in after.found.items():
+        if (entry.identity, entry.parents[-1], path.name) in names:
+            remaining[entry.identity] -= 1
+        else:
+            unmatched[entry.identity].append(path)
+
+    new = []
+    for identity, paths in unmatched.items():
+        # A move across directories is unambiguous if every remaining name can
+        # be accounted for. With additional aliases no particular name is proven.
+        if len(paths) > remaining[identity]:
+            new.extend(paths)
+    return sorted(new)
+
+
+def _rename_exclusive(parent: int, source: str, target: str) -> None:
+    # Public libc entry points. Python's os.rename replaces an existing target.
+    if sys.platform == "darwin":
+        symbol, flags = "renameatx_np", 0x4  # RENAME_EXCL in sys/stdio.h
+    elif sys.platform.startswith("linux"):
+        symbol, flags = "renameat2", 1  # RENAME_NOREPLACE in linux/fs.h
+    else:
+        raise OSError(errno.ENOTSUP, "exclusive rename unavailable")
+    rename = getattr(ctypes.CDLL(None, use_errno=True), symbol, None)
+    if rename is None:
+        raise OSError(errno.ENOTSUP, "exclusive rename unavailable")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(parent, os.fsencode(source), parent, os.fsencode(target), flags) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def _verify_entry(chain: list[tuple[int, str, Identity]], parent: int, name: str, identity: Identity) -> None:
+    for directory, component, expected in chain:
+        if _identity(os.stat(component, dir_fd=directory, follow_symlinks=False)) != expected:
+            raise OSError("parent changed since scan")
+    if _identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != identity:
+        raise OSError("entry changed since scan")
+
+
+def _quarantine(path: Path, entry: ScannedEntry, stamp: str) -> str:
+    if "/" in stamp or "\x00" in stamp:
+        raise OSError("invalid quarantine suffix")
+    with ExitStack() as stack:
+        parent, chain = _open_chain(stack, path.parent)
+        # The tail of the pinned chain covers the scan root and each descendant.
+        if tuple(identity for _, _, identity in chain[-len(entry.parents):]) != entry.parents:
+            raise OSError("parent changed since scan")
+        base = f"{path.name}.quarantined-{stamp}"
+        counter = 1
+        while True:
+            target = base if counter == 1 else f"{base}-{counter}"
+            _verify_entry(chain, parent, path.name, entry.identity)
+            try:
+                _rename_exclusive(parent, path.name, target)
+            except FileExistsError:
+                counter += 1
+                continue
+            try:
+                _verify_entry(chain, parent, target, entry.identity)
+            except OSError as exc:
+                raise OSError(f"could not confirm rename to {target} ({exc.strerror or exc})") from exc
+            return target
 
 
 def quarantine_new_entries(
@@ -149,24 +248,23 @@ def quarantine_new_entries(
     for root, scan in after.roots.items():
         earlier = before.roots.get(root)
         incomplete = scan.incomplete or (earlier.incomplete if earlier is not None else "was not scanned before")
+        if earlier is not None and earlier.identity != scan.identity:
+            incomplete = incomplete or "root changed since scan"
         if incomplete:
             warnings.append(
                 f"Nested .git/.delibra check: {_label(root, project_root)} not checked ({incomplete})"
             )
             continue
         assert earlier is not None
-        for identity, path in sorted(scan.found.items(), key=lambda item: str(item[1])):
-            if identity in earlier.found:
-                continue
+        for path in _new_paths(earlier, scan):
             label = _label(path, project_root)
             try:
-                moved = _quarantine(path, stamp)
+                moved = _quarantine(path, scan.found[path], stamp)
             except OSError as exc:
-                warnings.append(f"Nested {path.name} appeared during this turn and could not be renamed: "
-                                f"{label} ({exc.strerror or exc})")
+                warnings.append(f"Nested {path.name} quarantine warning: {label} ({exc.strerror or exc})")
                 continue
             warnings.append(f"Nested {path.name} appeared during this turn and was quarantined: "
-                            f"{label} renamed to {moved.name}")
+                            f"{label} renamed to {moved}")
     return warnings
 
 

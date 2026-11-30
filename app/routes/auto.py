@@ -265,9 +265,16 @@ def _run_questions(request: Request, store: ProjectStore, record: AutoRunRecord)
 
 
 def continue_cursor(store: ProjectStore, record: AutoRunRecord) -> ResumeCursor | None:
-    """Where Continue Auto would resume this ended run, or None if it cannot."""
+    """Where the Continue control can resume this run in the current project."""
 
-    if record.status not in TERMINAL_AUTO_STATUSES or store.active_auto_run_id() is not None:
+    cursor = ended_run_cursor(record)
+    return cursor if cursor is not None and store.active_auto_run_id() is None else None
+
+
+def ended_run_cursor(record: AutoRunRecord) -> ResumeCursor | None:
+    """The ended run's durable resume point, independent of project occupancy."""
+
+    if record.status not in TERMINAL_AUTO_STATUSES:
         return None
     try:
         cursor = reconstruct_resume_cursor(record)

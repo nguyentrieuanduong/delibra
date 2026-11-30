@@ -11,7 +11,7 @@ from app.models import Project
 from app.project_routing import request_project
 from app.questions import ANSWER_MAX_CHARS, QUESTION_ID, Question, QuestionStore, render_view
 from app.security import is_loopback_client, validate_field
-from app.routes.auto import continue_cursor
+from app.routes.auto import ended_run_cursor
 from app.routes.guards import code_execution_allowed_here, require_local_for_run
 from app.storage import TERMINAL_AUTO_STATUSES, NotFoundError, ProjectStore
 
@@ -86,7 +86,7 @@ def _require_local_for_answers(request: Request, project: Project, questions: Qu
         return
     if record.kind != "build" and code_execution_allowed_here(request):
         return  # the LAN opt-in covers code execution, never build runs (R3-Q3-6)
-    if record.status in TERMINAL_AUTO_STATUSES and continue_cursor(store, record) is None:
+    if record.status in TERMINAL_AUTO_STATUSES and ended_run_cursor(record) is None:
         return  # finished for good: nothing reads the answer any more
     require_local_for_run(request, store, record)
 

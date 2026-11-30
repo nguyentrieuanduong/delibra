@@ -84,6 +84,74 @@ def test_nested_repositories_present_before_the_turn_are_left_alone(tree) -> Non
     assert (tree["figures"] / "renamed" / ".git").is_dir()
 
 
+def test_each_added_link_is_quarantined_and_moved_original_is_preserved(tree) -> None:
+    figures = tree["figures"]
+    original = figures / "old" / ".git"
+    original.parent.mkdir()
+    original.write_text("fixture")
+
+    def add_links() -> None:
+        original.parent.rename(figures / "moved")
+        for folder in ("a", "b"):
+            (figures / folder).mkdir()
+            (figures / folder / ".git").hardlink_to(figures / "moved" / ".git")
+
+    warnings = turn(tree, add_links)
+    assert len(warnings) == 2
+    assert (figures / "moved" / ".git").read_text() == "fixture"
+    for folder in ("a", "b"):
+        assert (figures / folder / ".git.quarantined-20261126T120000Z").read_text() == "fixture"
+
+
+def test_change_in_watched_root_identity_skips_quarantine(tree) -> None:
+    root = tree["figures"]
+    before = scan_private_entries((root,), ())
+    root.rename(tree["project"] / "previous")
+    root.mkdir()
+    marker = root / ".git"
+    marker.write_text("fixture")
+
+    [warning] = quarantine_new_entries(before, (root,), (), tree["project"], stamp="test")
+    assert "not checked" in warning
+    assert marker.read_text() == "fixture"
+
+
+@pytest.mark.parametrize("changed", ["parent", "entry"])
+def test_stale_snapshot_identity_is_reported_before_rename(tree, monkeypatch, changed) -> None:
+    from dataclasses import replace
+    from app import nested_private
+
+    root = tree["figures"]
+    before = scan_private_entries((root,), ())
+    marker = root / "folder" / ".git"
+    marker.parent.mkdir()
+    marker.write_text("fixture")
+    after = scan_private_entries((root,), ())
+    entry = after.roots[root].found[marker]
+    if changed == "parent":
+        entry = replace(entry, parents=(*entry.parents[:-1], (0, 0)))
+    else:
+        entry = replace(entry, identity=(0, 0))
+    after.roots[root].found[marker] = entry
+    monkeypatch.setattr(nested_private, "scan_private_entries", lambda *args, **kwargs: after)
+
+    [warning] = quarantine_new_entries(before, (root,), (), tree["project"], stamp="test")
+    assert f"{changed} changed" in warning
+    assert marker.read_text() == "fixture"
+
+
+def test_unconfirmed_destination_is_reported_without_a_second_mutation(tree, monkeypatch) -> None:
+    from unittest.mock import Mock
+    from app import nested_private
+
+    rename = Mock()
+    monkeypatch.setattr(nested_private, "_rename_exclusive", rename)
+    marker = tree["figures"] / ".git"
+    [warning] = turn(tree, lambda: marker.write_text("fixture"))
+    assert "could not confirm" in warning and ".git.quarantined-" in warning
+    rename.assert_called_once()
+
+
 def test_the_projects_own_git_and_delibra_are_excluded(tree) -> None:
     roots = (tree["project"],)
     excluded = (tree["project"] / ".git", tree["project"] / ".delibra")
@@ -117,6 +185,7 @@ def test_a_name_already_taken_gets_a_numbered_quarantine(tree) -> None:
 
     turn(tree, plant)
 
+    assert (tree["figures"] / "r" / ".git.quarantined-20261126T120000Z").is_dir()
     assert (tree["figures"] / "r" / ".git.quarantined-20261126T120000Z-2").is_dir()
     assert not (tree["figures"] / "r" / ".git").exists()
 

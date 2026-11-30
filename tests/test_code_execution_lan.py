@@ -69,6 +69,32 @@ def seed_question(store: ProjectStore) -> str:
     return questions.load().questions[0].id
 
 
+@pytest.mark.parametrize("kind", ["research", "build"])
+def test_occupied_project_keeps_ended_run_question_policy(tmp_path, monkeypatch, kind) -> None:
+    from unittest.mock import Mock
+
+    from app.routes import questions
+    from app.routes.auto import continue_cursor
+
+    app, store, _prefix = lan_app(tmp_path, code=True)
+    question_id = seed_question(store)
+    record = store.load_auto_run_reference("1")
+    if kind == "build":
+        record.kind = "build"
+        store.save_auto_run(record)
+    monkeypatch.setattr(ProjectStore, "active_auto_run_id", lambda self: "9" * 32)
+    monkeypatch.setattr(questions, "is_loopback_client", lambda request: False)
+    monkeypatch.setattr(questions, "code_execution_allowed_here", lambda request: kind == "build")
+    guard = Mock()
+    monkeypatch.setattr(questions, "require_local_for_run", guard)
+
+    assert continue_cursor(store, record) is None
+    questions._require_local_for_answers(
+        Mock(app=app), store.project, QuestionStore(store.root, 96 * 1024), question_id
+    )
+    guard.assert_called_once()
+
+
 @pytest.mark.parametrize("action", ["answer", "clear", "restore", "duplicate", "dismiss"])
 def test_answering_questions_of_an_unfinished_code_run_is_this_machine_only(tmp_path, action) -> None:
     for code in (True, False):

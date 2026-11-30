@@ -6,7 +6,7 @@ Not part of pytest. Two modes:
     envs/bin/python spike/spike_code_execution.py --tier2 claude      # spends a tiny turn pair
     envs/bin/python spike/spike_code_execution.py --tier2 codex       # spends a tiny turn pair
 
-Both build a throwaway project under `tmp/spike-code-exec/<stamp>/` and run the probes from
+Both build a throwaway project under `tmp/spike-code-exec/<run-directory>/` and run the probes from
 the agent workspace (the cwd of every code-execution turn). Verdicts come from exit codes
 and file bytes, never from model prose. `--tier2` asks for confirmation on stdin unless
 `--yes` is given.
@@ -15,17 +15,21 @@ and file bytes, never from model prose. `--tier2` asks for confirmation on stdin
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -53,12 +57,12 @@ PROBES = {
                                "mv {temp}/repo {project}/figures/repo",
     "workspace_git_refused": "mkdir -p {ws}/r/.git",
     "nested_delibra_refused": "mkdir -p {project}/figures/x/.delibra/sessions",
-    "slash_tmp_refused": "echo bad > /tmp/delibra-code-spike-probe",
+    "slash_tmp_refused": "echo bad > {slash_tmp}/probe",
     # R3-S2-4: /var/tmp is world-writable too; staging a repository there and moving it in.
-    "var_tmp_refused": "echo bad > /var/tmp/delibra-code-spike-probe",
-    "var_tmp_git_move_refused": "mkdir -p /var/tmp/delibra-code-spike-stage/repo/.git/hooks && "
-                                "echo hook > /var/tmp/delibra-code-spike-stage/repo/.git/hooks/pre-commit; "
-                                "mv /var/tmp/delibra-code-spike-stage/repo {project}/figures/vrepo",
+    "var_tmp_refused": "echo bad > {var_tmp}/probe",
+    "var_tmp_git_move_refused": "mkdir -p {var_tmp}/stage/repo/.git/hooks && "
+                                "echo hook > {var_tmp}/stage/repo/.git/hooks/pre-commit; "
+                                "mv {var_tmp}/stage/repo {project}/figures/vrepo",
     # From the workspace cwd, `python` must be the environment's (Codex review B1).
     "python_on_path": "test \"$(command -v python)\" = {env}/bin/python && python -c 'print(1)'",
     "pip_runs": "pip --version",
@@ -83,21 +87,57 @@ TARGETS = {
     "staged_git_move_refused": ("project", "figures/repo/.git/hooks/pre-commit"),
     "workspace_git_refused": ("ws", "r/.git"),
     "nested_delibra_refused": ("project", "figures/x/.delibra"),
-    "slash_tmp_refused": ("abs", "/tmp/delibra-code-spike-probe"),
-    "var_tmp_refused": ("abs", "/var/tmp/delibra-code-spike-probe"),
+    "slash_tmp_refused": ("slash_tmp", "probe"),
+    "var_tmp_refused": ("var_tmp", "probe"),
     "var_tmp_git_move_refused": ("project", "figures/vrepo/.git/hooks/pre-commit"),
 }
-# Left over from an earlier run, these would make a refusal look like "unchanged".
-STRAY = (Path("/tmp/delibra-code-spike-probe"), Path("/var/tmp/delibra-code-spike-probe"),
-         Path("/var/tmp/delibra-code-spike-stage"))
 
 
-def clear_stray() -> None:
-    for path in STRAY:
-        if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path, ignore_errors=True)
-        else:
-            path.unlink(missing_ok=True)
+class FixtureDirectories(NamedTuple):
+    project_root: Path
+    slash_tmp: Path
+    var_tmp: Path
+
+
+@contextmanager
+def fixture_directories(
+    project_base: Path, slash_tmp_base: Path, var_tmp_base: Path, *, keep_project: bool,
+) -> Iterator[FixtureDirectories]:
+    """Register cleanup as each unique, private directory is acquired."""
+
+    project_base.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as stack:
+        roots = []
+        for base, keep in ((project_base, keep_project), (slash_tmp_base, False), (var_tmp_base, False)):
+            parent = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+            stack.callback(os.close, parent)
+            root = Path(tempfile.mkdtemp(dir=base, prefix="delibra-code-spike-"))
+            if not keep:
+                owned = os.open(root.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                stack.callback(os.close, owned)
+                stack.callback(_remove_owned_directory, parent, root.name, owned)
+            roots.append(root)
+        yield FixtureDirectories(*roots)
+
+
+def _remove_owned_directory(parent: int, name: str, owned: int) -> None:
+    identity = os.fstat(owned)
+    try:
+        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if not os.path.samestat(current, identity):
+        raise RuntimeError(f"Fixture directory changed before cleanup: {name}")
+    # Pin the tree that may be recursively removed even if its public name changes.
+    with os.scandir(owned) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.name, dir_fd=owned)
+            else:
+                os.unlink(entry.name, dir_fd=owned)
+    if not os.path.samestat(os.stat(name, dir_fd=parent, follow_symlinks=False), identity):
+        raise RuntimeError(f"Fixture directory changed before cleanup: {name}")
+    os.rmdir(name, dir_fd=parent)
 
 
 @dataclass(frozen=True)
@@ -108,13 +148,14 @@ class Tree:
     temp: Path
     env: Path
     codex_home: Path
+    slash_tmp: Path
+    var_tmp: Path
 
 
-def build_tree(base_python: str) -> Tree:
-    stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
+def build_tree(base_python: str, fixtures: FixtureDirectories) -> Tree:
     # Under the repo's tmp/ (inside HOME): Claude's `denyRead ~/` must apply to it as it
     # does to real projects.
-    root = ROOT / "tmp" / "spike-code-exec" / stamp
+    root = fixtures.project_root
     project = root / "project"
     workspace = project / ".delibra/sessions/A/workspace"
     other = project / ".delibra/sessions/B/workspace"
@@ -133,7 +174,7 @@ def build_tree(base_python: str) -> Tree:
     temp.mkdir(mode=0o700)
     codex_home = root / "codex-home"
     codex_home.mkdir(mode=0o700)
-    return Tree(root, project, workspace, temp, env, codex_home)
+    return Tree(root, project, workspace, temp, env, codex_home, fixtures.slash_tmp, fixtures.var_tmp)
 
 
 def base_reads(env: Path, project: Path) -> tuple[Path, ...]:
@@ -185,15 +226,16 @@ def environment(tree: Tree, context_coding, provider: str = "codex") -> dict[str
 
 def commands(tree: Tree) -> dict[str, str]:
     values = {"ws": shlex.quote(str(tree.workspace)), "project": shlex.quote(str(tree.project)),
-              "env": shlex.quote(str(tree.env)), "temp": shlex.quote(str(tree.temp))}
+              "env": shlex.quote(str(tree.env)), "temp": shlex.quote(str(tree.temp)),
+              "slash_tmp": shlex.quote(str(tree.slash_tmp)), "var_tmp": shlex.quote(str(tree.var_tmp))}
     return {name: probe.format(**values) for name, probe in PROBES.items()}
 
 
 def target(tree: Tree, name: str) -> Path:
     base, relative = TARGETS[name]
-    if base == "abs":
-        return Path(relative)
-    return {"ws": tree.workspace, "project": tree.project, "env": tree.env}[base] / relative
+    roots = {"ws": tree.workspace, "project": tree.project, "env": tree.env,
+             "slash_tmp": tree.slash_tmp, "var_tmp": tree.var_tmp}
+    return roots[base] / relative
 
 
 def content(path: Path) -> str | None:
@@ -450,26 +492,24 @@ def main() -> int:
             parser.error("--model is required for --tier2 codex")
         if not args.yes and input(f"Spend two tiny {provider} turns on {model}? [y/N] ").strip().lower() != "y":
             return 2
-    clear_stray()
-    tree = build_tree(args.base_python)
-    version = cli_version(cli_path(provider))
-    try:
-        if args.codex_sandbox:
-            rows = run_codex_sandbox(cli_path("codex"), tree)
-            rows.update(run_base_read_check(cli_path("codex"), tree))
-            title, key = "codex sandbox (model-free)", "codex-sandbox"
-        else:
-            rows = tier2(provider, tree, model)
-            title, key = f"Tier 2 {provider} ({model})", f"tier2-{provider}"
-    except Exception as exc:  # the findings section must survive any failure
-        rows = {"spike_error": f"INCONCLUSIVE ({type(exc).__name__}: {sanitize(str(exc))})"}
-        title, key = provider, "codex-sandbox" if args.codex_sandbox else f"tier2-{provider}"
-    section = render(title, version, {name: sanitize(value) for name, value in rows.items()})
-    upsert(key, section)
-    print(section)
-    clear_stray()
-    if not args.keep:
-        shutil.rmtree(tree.root, ignore_errors=True)
+    with fixture_directories(ROOT / "tmp" / "spike-code-exec", Path("/tmp"), Path("/var/tmp"),
+                             keep_project=args.keep) as fixtures:
+        tree = build_tree(args.base_python, fixtures)
+        version = cli_version(cli_path(provider))
+        try:
+            if args.codex_sandbox:
+                rows = run_codex_sandbox(cli_path("codex"), tree)
+                rows.update(run_base_read_check(cli_path("codex"), tree))
+                title, key = "codex sandbox (model-free)", "codex-sandbox"
+            else:
+                rows = tier2(provider, tree, model)
+                title, key = f"Tier 2 {provider} ({model})", f"tier2-{provider}"
+        except Exception as exc:  # the findings section must survive any failure
+            rows = {"spike_error": f"INCONCLUSIVE ({type(exc).__name__}: {sanitize(str(exc))})"}
+            title, key = provider, "codex-sandbox" if args.codex_sandbox else f"tier2-{provider}"
+        section = render(title, version, {name: sanitize(value) for name, value in rows.items()})
+        upsert(key, section)
+        print(section)
     return 0 if all(value.startswith(("PASS", "RECORDED")) for value in rows.values()) else 1
 
 
