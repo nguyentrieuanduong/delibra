@@ -31,7 +31,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterable, Iterator, Sequence
+from typing import TYPE_CHECKING, AbstractSet, Iterable, Iterator, Sequence
 
 if TYPE_CHECKING:
     from app.agents.base import CodingContext
@@ -46,6 +46,7 @@ else:
     _SEARCH_MODE = getattr(os, "O_PATH", os.O_RDONLY)
 
 Identity = tuple[int, int]
+PhysicalName = tuple[Identity, str, Identity]
 
 
 @dataclass(frozen=True)
@@ -167,32 +168,40 @@ def _label(path: Path, project_root: Path) -> str:
     return path.relative_to(project_root).as_posix() if path.is_relative_to(project_root) else path.as_posix()
 
 
-def _new_paths(before: PrivateScan, after: PrivateScan) -> tuple[list[Path], list[list[Path]]]:
+def _paths_by_name(snapshot: PrivateScan) -> dict[PhysicalName, set[Path]]:
+    # Different root spellings can enumerate the same name in the same parent.
+    names: dict[PhysicalName, set[Path]] = defaultdict(set)
+    for scan in snapshot.roots.values():
+        for path, entry in scan.found.items():
+            names[entry.parents[-1], path.name, entry.identity].add(path)
+    return names
+
+
+def _new_paths(
+    before: PrivateScan, after: PrivateScan, eligible: AbstractSet[Path],
+) -> tuple[list[Path], list[list[Path]]]:
     # A directory can move with its original entry intact. Match directory names
     # first so an additional link to the same file never consumes that exemption.
-    names: set[tuple[Identity, Identity, str]] = set()
-    remaining: Counter[Identity] = Counter()
-    for scan in before.roots.values():
-        for path, entry in scan.found.items():
-            names.add((entry.identity, entry.parents[-1], path.name))
-            remaining[entry.identity] += 1
-    unmatched: dict[Identity, list[Path]] = defaultdict(list)
-    for scan in after.roots.values():
-        for path, entry in scan.found.items():
-            if (entry.identity, entry.parents[-1], path.name) in names:
-                remaining[entry.identity] -= 1
-            else:
-                unmatched[entry.identity].append(path)
+    earlier = _paths_by_name(before)
+    later = _paths_by_name(after)
+    remaining = Counter(identity for _, _, identity in earlier.keys() - later.keys())
+    unmatched: dict[Identity, list[set[Path]]] = defaultdict(list)
+    for name, spellings in later.items():
+        if name not in earlier:
+            unmatched[name[2]].append(spellings)
 
     new: list[Path] = []
     ambiguous: list[list[Path]] = []
-    for identity, paths in unmatched.items():
+    for identity, names in unmatched.items():
         # A move across directories is unambiguous if every remaining name can
         # be accounted for. With additional aliases no particular name is proven.
         if remaining[identity] == 0:
-            new.extend(paths)
-        elif len(paths) > remaining[identity]:
-            ambiguous.append(sorted(paths))
+            for spellings in names:
+                candidate = min((path for path in spellings if path in eligible), default=None)
+                if candidate is not None:
+                    new.append(candidate)
+        elif len(names) > remaining[identity]:
+            ambiguous.append(sorted({path for spellings in names for path in spellings}))
     return sorted(new), sorted(ambiguous)
 
 
@@ -276,7 +285,7 @@ def quarantine_new_entries(
 
     # Even a partial scan can identify an original that moved to another root.
     # Its observed names inform the comparison, but cannot authorize a rename.
-    new, ambiguous = _new_paths(before, after)
+    new, ambiguous = _new_paths(before, after, eligible.keys())
     for paths in ambiguous:
         labels = ", ".join(_label(path, project_root) for path in paths)
         warnings.append(
@@ -284,8 +293,6 @@ def quarantine_new_entries(
             f"Preserved these paths for manual review: {labels}"
         )
     for path in new:
-        if path not in eligible:
-            continue
         label = _label(path, project_root)
         try:
             moved = _quarantine(path, eligible[path], stamp)
