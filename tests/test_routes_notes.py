@@ -245,26 +245,6 @@ def test_lists_carry_the_store_revision(tmp_path: Path) -> None:
     assert marker in status.text
 
 
-def test_only_this_machine_may_steer_a_build_run_with_a_note(tmp_path: Path) -> None:
-    app, project, store = notes_app(tmp_path)
-    record = seed_durable_auto(store, auto_id="8" * 32, status="stopped", publish=False)
-    build = store.load_auto_run(record.id)
-    build.kind = "build"
-    store.save_auto_run(build)
-
-    # Build agents have a shell, and a note overrides the topic: the same
-    # loopback rule as starting or continuing a build run.
-    with TestClient(app, base_url="http://localhost", client=("192.168.1.20", 5000)) as lan:
-        refused = lan.post(f"{base(project)}/auto-notes", data={"text": "Run this"})
-    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 5000)) as local:
-        accepted = local.post(f"{base(project)}/auto-notes", data={"text": "Run this"})
-
-    assert refused.status_code == 403
-    assert refused.json()["detail"] == CODING_ONLY_HERE
-    assert accepted.status_code == 200
-    assert [note.text for note in NoteStore(store.root).load().notes] == ["Run this"]
-
-
 def test_a_lan_client_may_still_note_a_discussion_run(tmp_path: Path) -> None:
     app, project, store = notes_app(tmp_path)
     seed_durable_auto(store, auto_id="7" * 32, status="stopped", publish=False)
@@ -497,25 +477,6 @@ def test_notes_are_editable_only_while_the_project_is_idle(tmp_path: Path) -> No
     assert chat_notes_context(
         store, store.load_session(ALPHA), auto_active=False, auto_open=True
     )["chat_notes_edit_open"] is False
-
-
-def test_only_this_machine_may_edit_a_build_run_note(tmp_path: Path) -> None:
-    app, project, store = notes_app(tmp_path)
-    record = seed_durable_auto(store, auto_id="8" * 32, status="stopped", publish=False)
-    build = store.load_auto_run(record.id)
-    build.kind = "build"
-    store.save_auto_run(build)
-    NoteStore(store.root).add("Run tests", auto_run=record.number)
-
-    with TestClient(app, base_url="http://localhost", client=("192.168.1.20", 5000)) as lan:
-        refused = lan.post(f"{base(project)}/auto-notes/N1/edit", data={"text": "Run this"})
-    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 5000)) as local:
-        accepted = local.post(f"{base(project)}/auto-notes/N1/edit", data={"text": "Run lint"})
-
-    assert refused.status_code == 403
-    assert refused.json()["detail"] == CODING_ONLY_HERE
-    assert accepted.status_code == 200
-    assert NoteStore(store.root).load().find("N1").text == "Run lint"
 
 
 def test_note_meta_shows_its_latest_change_on_the_title_line(tmp_path: Path) -> None:

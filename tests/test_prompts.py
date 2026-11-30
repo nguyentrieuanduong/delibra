@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from app.prompts import BUILD_VERDICT_RULE, GIT_RULE
 from app.prompts import Placeholder, PromptError, PromptSpec, render_template, validate_template
 
 SPEC = PromptSpec(
@@ -239,7 +240,7 @@ def _call_sites(prompts, w):
     from app.agents.claude import ClaudeAdapter
     from app.agents.codex import CodexAdapter
     from app.auto import (
-        build_turn_prompt, compaction_prompt, disagreement_note, discussion_prompt, docker_note,
+        compaction_prompt, disagreement_note, discussion_prompt, docker_note,
         guidance_gate_note, preparation_prompt, skills_turn_note,
     )
     from app.build_handover import render_handover
@@ -263,7 +264,7 @@ def _call_sites(prompts, w):
         "auto_preparation": preparation_prompt("c.md", prompts=prompts),
         "auto_discussion": discussion_prompt("c.md", prompts=prompts),
         "auto_compaction": compaction_prompt("c.md", prompts=prompts),
-        "build_turn": build_turn_prompt("c.md", prompts=prompts),
+        "build_turn": prompts.render("build_turn", context="c.md", git_rule=GIT_RULE, verdict_rule=BUILD_VERDICT_RULE),
         "code_execution": render_code_execution_note(
             prompts, project=w, env=w / ".venv", scope=CodeScope((w / "figures",), (), ()), hosts=()),
         "docker_lima": docker_note("lima", prompts=prompts),

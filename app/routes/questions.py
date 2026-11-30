@@ -84,8 +84,8 @@ def _require_local_for_answers(request: Request, project: Project, questions: Qu
         record = store.load_auto_run_reference(str(question.auto_run))
     except NotFoundError:
         return
-    if record.kind != "build" and code_execution_allowed_here(request):
-        return  # the LAN opt-in covers code execution, never build runs (R3-Q3-6)
+    if code_execution_allowed_here(request):
+        return
     if record.status in TERMINAL_AUTO_STATUSES and ended_run_cursor(record) is None:
         return  # finished for good: nothing reads the answer any more
     require_local_for_run(request, store, record)

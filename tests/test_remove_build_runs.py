@@ -96,10 +96,14 @@ def test_remove_build_runs_retries_unreadable_directory(tmp_path: Path) -> None:
 def test_remove_build_runs_blocks_active_run(tmp_path: Path) -> None:
     store = auto_project_store(tmp_path)
     run_id = write_legacy_run(store, 1, "build")
-    store.publish_auto_reservation(run_id)
+    manifest = store._load_manifest()
+    manifest["active_auto_run_id"] = run_id
+    atomic_write_json_recovery_pair(store.manifest_path, manifest)
     with pytest.raises(ConflictError):
         store.remove_build_runs()
     assert (store.auto_runs_root / "1").is_dir()
+    assert store.remove_build_runs(reconcile_interrupted=True).removed == 1
+    assert store.active_auto_run_id() is None
 
 
 def test_remove_build_runs_keeps_mismatched_round_owner(tmp_path: Path) -> None:
@@ -116,3 +120,17 @@ def test_remove_build_runs_keeps_mismatched_round_owner(tmp_path: Path) -> None:
     assert store.remove_build_runs().unresolved == ["1"]
     assert [r.n for r in store.load_session(session.id).rounds] == [1]
     assert path.exists()
+
+
+def test_leftover_build_is_hidden_from_listings_and_cannot_resume(tmp_path: Path) -> None:
+    from app.storage import NotFoundError
+
+    store = auto_project_store(tmp_path)
+    write_legacy_run(store, 1, "discussion")
+    run_id = write_legacy_run(store, 2, "build")
+    assert [r.number for r in store.list_auto_runs()] == [1]
+    assert [r.number for r in store.auto_migration_status().readable_records] == [1]
+    with pytest.raises(NotFoundError, match="removed"):
+        store.load_auto_run_reference("2")
+    with pytest.raises(NotFoundError):
+        store.load_auto_run(run_id)

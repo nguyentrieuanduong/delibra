@@ -497,12 +497,7 @@ class RecordingAutoAdapter:
             if context.staged_source is not None
             else b""
         )
-        # Build turns spool in their temp dir; code-execution turns in the workspace.
-        outbox_root = (
-            context.coding.temp_dir
-            if context.coding is not None and context.coding.scope == "project"
-            else context.workspace
-        )
+        outbox_root = context.workspace
         if self.output.outbox is not None:
             (outbox_root / "questions" / "outbox" / "q1.json").write_text(
                 self.output.outbox, encoding="utf-8"
@@ -4577,14 +4572,6 @@ async def test_a_status_event_is_published_while_the_round_key_is_live(
         await manager.stop(project_id, created.id)
 
 
-def enable_build(store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
-    store.set_coding_enabled(True)
-    store.set_coding_env(CodingEnvState(status="ready", tool="existing"))
-    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "fake", "1")
-    monkeypatch.setattr(AutoManager, "_build_version", fake_build_version(lambda agent: "1"))
-    monkeypatch.setattr(AutoManager, "_env_python", fake_env_python("3.12.1"))
-
-
 def fake_build_version(answer):
     """Stand-in for AutoManager._build_version: no CLI is ever launched."""
 
@@ -4594,294 +4581,7 @@ def fake_build_version(answer):
     return probe
 
 
-def fake_env_python(answer: str | None):
-    """Stand-in for AutoManager._env_python: no interpreter is launched."""
-
-    async def probe(self, project_path) -> str | None:
-        return answer
-
-    return probe
-
-
-async def start_build(
-    manager: AutoManager,
-    project_id: str,
-    session_ids: list[str],
-    *,
-    policy: str = "first_agree",
-    max_cycles: int = 2,
-    preparation_enabled: bool = False,
-):
-    return await manager.create(
-        project_id,
-        topic="Build the task",
-        participant_ids=session_ids,
-        agreement_policy=policy,
-        max_cycles=max_cycles,
-        preparation_enabled=preparation_enabled,
-        kind="build",
-    )
-
-
-@pytest.mark.asyncio
-async def test_build_requires_coding_enabled(tmp_path, monkeypatch) -> None:
-    manager, factory, project_id, session_ids, _store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("unused")]
-    )
-    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "fake", "1")
-    with pytest.raises(StorageError, match="Coding is not enabled for this project"):
-        await start_build(manager, project_id, session_ids)
-    assert factory.created == 0
-
-
-@pytest.mark.asyncio
-async def test_build_requires_a_ready_env(tmp_path, monkeypatch) -> None:
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("unused")]
-    )
-    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "fake", "1")
-    store.set_coding_enabled(True)
-    with pytest.raises(StorageError, match="Coding environment is not ready"):
-        await start_build(manager, project_id, session_ids)
-
-
-@pytest.mark.asyncio
-async def test_build_rejects_an_unverified_provider(tmp_path, monkeypatch) -> None:
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("unused")]
-    )
-    enable_build(store, monkeypatch)
-    monkeypatch.delitem(BUILD_VERIFIED_VERSIONS, "fake")
-    with pytest.raises(StorageError, match=r"Agent 1 \(fake\) is not verified for build runs"):
-        await start_build(manager, project_id, session_ids)
-
-
-@pytest.mark.asyncio
-async def test_build_refuses_when_the_version_probe_fails(tmp_path, monkeypatch) -> None:
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("unused")]
-    )
-    enable_build(store, monkeypatch)
-    monkeypatch.setattr(AutoManager, "_build_version", fake_build_version(lambda agent: None))
-    with pytest.raises(StorageError, match="CLI version probe failed"):
-        await start_build(manager, project_id, session_ids)
-
-
 ENV_BROKEN = "envs/bin/python no longer runs --version"
-
-
-@pytest.mark.asyncio
-async def test_build_refuses_and_marks_the_env_error_when_its_python_fails(
-    tmp_path, monkeypatch
-) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("unused")]
-    )
-    # No _env_python stub: this probes a real interpreter that exits 1.
-    store.set_coding_enabled(True)
-    store.set_coding_env(
-        CodingEnvState(status="ready", tool="venv", python="3.12.1", created_by_delibra=True)
-    )
-    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "fake", "1")
-    monkeypatch.setattr(AutoManager, "_build_version", fake_build_version(lambda agent: "1"))
-    python = store.project_path / "envs" / "bin" / "python"
-    python.parent.mkdir(parents=True)
-    python.write_text("#!/bin/sh\nexit 1\n")
-    python.chmod(0o755)
-
-    with pytest.raises(StorageError, match=ENV_BROKEN):
-        await start_build(manager, project_id, session_ids)
-
-    env = store.coding_policy().env
-    assert (env.status, env.tool, env.created_by_delibra) == ("error", "venv", True)
-    assert "Retry environment" in (env.error or "")
-    assert factory.created == 0
-
-
-@pytest.mark.asyncio
-async def test_build_resume_reprobes_the_env_python(tmp_path, monkeypatch) -> None:
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "continue"), PlannedOutput("B", "continue")]
-    )
-    enable_build(store, monkeypatch)
-    created = await start_build(manager, project_id, session_ids, max_cycles=1)
-    await wait_for_auto_terminal(manager, project_id, created.id)
-
-    monkeypatch.setattr(AutoManager, "_env_python", fake_env_python(None))
-    with pytest.raises(StorageError, match=ENV_BROKEN):
-        await manager.resume(
-            project_id, created.id, max_cycles=2,
-            turn_timeout_seconds=manager.settings.run_timeout,
-        )
-    assert store.coding_policy().env.status == "error"
-
-
-@pytest.mark.asyncio
-async def test_discussion_runs_never_probe_the_env(tmp_path, monkeypatch) -> None:
-    manager, _factory, project_id, session_ids, _store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "continue"), PlannedOutput("B", "continue")]
-    )
-    calls: list[object] = []
-
-    async def counting(self, project_path) -> str | None:
-        calls.append(project_path)
-        return None
-
-    monkeypatch.setattr(AutoManager, "_env_python", counting)
-    created = await manager.create(
-        project_id,
-        topic="Discuss",
-        participant_ids=session_ids,
-        agreement_policy="all_agree",
-        max_cycles=1,
-        preparation_enabled=False,
-    )
-    await wait_for_auto_terminal(manager, project_id, created.id)
-    assert calls == []
-
-
-@pytest.mark.asyncio
-async def test_a_cli_changed_mid_run_stops_the_build_before_its_next_turn(
-    tmp_path, monkeypatch
-) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A builds", "continue"), PlannedOutput("must not run")]
-    )
-    enable_build(store, monkeypatch)
-    answers = iter(["1", "1", "2"])  # create, turn 1, turn 2
-    monkeypatch.setattr(
-        AutoManager, "_build_version", fake_build_version(lambda agent: next(answers, "2"))
-    )
-
-    created = await start_build(manager, project_id, session_ids)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert terminal.status == "error"
-    assert "Agent 2 (fake): CLI 2 is not verified for build runs" in terminal.terminal_reason
-    assert factory.created == 1
-
-
-@pytest.mark.asyncio
-async def test_a_newer_same_major_cli_builds_and_is_noted_on_the_run(tmp_path, monkeypatch) -> None:
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
-    )
-    enable_build(store, monkeypatch)
-    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "fake", "1.0.0")
-    monkeypatch.setattr(AutoManager, "_build_version", fake_build_version(lambda agent: "1.2.0"))
-
-    created = await start_build(manager, project_id, session_ids)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert terminal.status == "converged"
-    assert terminal.cli_notes == ["fake CLI 1.2.0 is newer than the spike-verified 1.0.0"]
-
-
-@pytest.mark.asyncio
-async def test_build_resume_reprobes_the_cli(tmp_path, monkeypatch) -> None:
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "continue"), PlannedOutput("B", "continue")]
-    )
-    enable_build(store, monkeypatch)
-    created = await start_build(manager, project_id, session_ids, max_cycles=1)
-    await wait_for_auto_terminal(manager, project_id, created.id)
-
-    monkeypatch.setattr(AutoManager, "_build_version", fake_build_version(lambda agent: "2"))
-    with pytest.raises(StorageError, match=r"is not verified for build runs \(CLI 2\)"):
-        await manager.resume(
-            project_id, created.id, max_cycles=2,
-            turn_timeout_seconds=manager.settings.run_timeout,
-        )
-
-
-@pytest.mark.asyncio
-async def test_build_rejects_a_project_path_no_sandbox_rule_can_express(tmp_path, monkeypatch) -> None:
-    unsafe = tmp_path / "a,b"
-    unsafe.mkdir()
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        unsafe, [PlannedOutput("unused")]
-    )
-    enable_build(store, monkeypatch)
-    with pytest.raises(StorageError, match="sandbox rule"):
-        await start_build(manager, project_id, session_ids)
-
-
-@pytest.mark.asyncio
-async def test_build_create_records_kind_and_forces_preparation_off(tmp_path, monkeypatch) -> None:
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
-    )
-    enable_build(store, monkeypatch)
-
-    created = await start_build(manager, project_id, session_ids, preparation_enabled=True)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert created.kind == "build"
-    assert created.preparation_enabled is False
-    assert terminal.preparations == []
-
-
-@pytest.mark.asyncio
-async def test_build_prompt_names_the_staged_context_by_absolute_path(tmp_path, monkeypatch) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
-    )
-    enable_build(store, monkeypatch)
-
-    created = await start_build(manager, project_id, session_ids)
-    await wait_for_auto_terminal(manager, project_id, created.id)
-
-    prompt = str(factory.calls[0]["prompt"])
-    assert str(store.workspace_dir(session_ids[0]) / "inputs") in prompt
-    assert "Delibra commits after your turn" in prompt
-
-
-@pytest.mark.asyncio
-async def test_build_quota_hands_over_to_next_agent(tmp_path, monkeypatch) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path,
-        [
-            PlannedOutput("quota", failure_mode="quota-stderr"),
-            PlannedOutput("Built and verified", "agree"),
-        ],
-    )
-    enable_build(store, monkeypatch)
-
-    created = await start_build(manager, project_id, session_ids)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert terminal.status == "converged"
-    assert terminal.terminal_reason == "first participant agreement after initial cycle"
-    assert [item.session_id for item in terminal.unavailable] == [session_ids[0]]
-    [handover] = terminal.handovers
-    assert (handover.from_session_id, handover.to_session_id, handover.reason, handover.cycle) == (
-        session_ids[0], session_ids[1], "quota", 1,
-    )
-    assert [turn.position for turn in terminal.discussion] == [1]
-    assert factory.created == 2
-
-
-@pytest.mark.asyncio
-async def test_build_retries_exhausted_hands_over(tmp_path, monkeypatch) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path,
-        [
-            PlannedOutput("attempt 1", failure_mode="transient"),
-            PlannedOutput("attempt 2", failure_mode="transient"),
-            PlannedOutput("attempt 3", failure_mode="transient"),
-            PlannedOutput("Built and verified", "agree"),
-        ],
-    )
-    manager.settings = replace(manager.settings, auto_turn_retries=2, auto_retry_backoff_seconds=1)
-    manager._backoff_before_retry = _no_backoff
-    enable_build(store, monkeypatch)
-
-    created = await start_build(manager, project_id, session_ids)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert terminal.status == "converged"
-    assert [item.reason for item in terminal.handovers] == ["retries exhausted"]
-    assert factory.created == 4
 
 
 @pytest.mark.asyncio
@@ -4903,147 +4603,7 @@ async def test_discussion_quota_still_pauses(tmp_path) -> None:
 
     assert terminal.status == "stopped"
     assert terminal.terminal_reason == "paused: provider quota exhausted during discussion"
-    assert terminal.handovers == []
-    assert terminal.unavailable == []
     assert factory.created == 1
-
-
-@pytest.mark.asyncio
-async def test_all_unavailable_pauses_resumably(tmp_path, monkeypatch) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path,
-        [
-            PlannedOutput("quota", failure_mode="quota-stderr"),
-            PlannedOutput("quota", failure_mode="quota-stderr"),
-            PlannedOutput("Second agent builds", "continue"),
-            PlannedOutput("First agent finishes", "agree"),
-        ],
-    )
-    enable_build(store, monkeypatch)
-
-    created = await start_build(manager, project_id, session_ids)
-    stopped = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert stopped.status == "stopped"
-    assert stopped.terminal_reason == "paused: all agents unavailable (quota)"
-    assert [item.session_id for item in stopped.unavailable] == session_ids
-    assert stopped.handovers[-1].to_session_id is None
-    assert stopped.next_participant == 1
-
-    await manager.resume(
-        project_id,
-        created.id,
-        max_cycles=2,
-        turn_timeout_seconds=manager.settings.run_timeout,
-    )
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert terminal.status == "converged"
-    assert terminal.unavailable == []
-    # The parked participant re-runs first, then cycle 2 starts at position 0.
-    assert [(turn.cycle, turn.position) for turn in terminal.discussion] == [(1, 1), (2, 0)]
-    assert factory.created == 4
-
-
-@pytest.mark.asyncio
-async def test_cursor_skips_unavailable_in_later_cycles(tmp_path, monkeypatch) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path,
-        [
-            PlannedOutput("A1", "continue"),
-            PlannedOutput("quota", failure_mode="quota-stderr"),
-            PlannedOutput("C1", "continue"),
-            PlannedOutput("A2", "continue"),
-            PlannedOutput("C2", "agree"),
-        ],
-        participants=3,
-    )
-    enable_build(store, monkeypatch)
-
-    created = await start_build(manager, project_id, session_ids, max_cycles=3)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert terminal.status == "converged"
-    assert terminal.terminal_reason == "first participant agreement"
-    assert [(turn.cycle, turn.position) for turn in terminal.discussion] == [
-        (1, 0), (1, 2), (2, 0), (2, 2),
-    ]
-    assert factory.created == 5
-
-
-@pytest.mark.asyncio
-async def test_all_agree_counts_only_available(tmp_path, monkeypatch) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path,
-        [
-            PlannedOutput("A agrees", "agree"),
-            PlannedOutput("quota", failure_mode="quota-stderr"),
-            PlannedOutput("C agrees", "agree"),
-        ],
-        participants=3,
-    )
-    enable_build(store, monkeypatch)
-
-    created = await start_build(manager, project_id, session_ids, policy="all_agree", max_cycles=1)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert terminal.status == "converged"
-    assert terminal.terminal_reason == "all participants agreed"
-
-
-@pytest.mark.asyncio
-async def test_pre_turn_quota_hands_over_without_starting(tmp_path, monkeypatch) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path,
-        [PlannedOutput("must not run"), PlannedOutput("must not run either")],
-    )
-    now = datetime.now(timezone.utc)
-    manager.runner.usage.record(
-        RateLimitObservation(
-            provider="fake",
-            account_key="default",
-            window="five_hour",
-            used_percent=94.0,
-            status="unknown",
-            resets_at=now + timedelta(hours=1),
-            observed_at=now,
-            source="codex_rollout_token_count",
-        )
-    )
-    enable_build(store, monkeypatch)
-
-    created = await start_build(manager, project_id, session_ids)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    # Both participants share the limited provider, so both hand over
-    # before any command is built.
-    assert terminal.status == "stopped"
-    assert terminal.terminal_reason == "paused: all agents unavailable (quota)"
-    assert [item.round_n for item in terminal.unavailable] == [None, None]
-    assert terminal.quota_pause is None
-    assert factory.created == 0
-
-
-@pytest.mark.asyncio
-async def test_limit_reached_resume_cursor_with_unavailable_tail(tmp_path, monkeypatch) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path,
-        [
-            PlannedOutput("A1", "continue"),
-            PlannedOutput("B1", "continue"),
-            PlannedOutput("quota", failure_mode="quota-stderr"),
-        ],
-        participants=3,
-    )
-    enable_build(store, monkeypatch)
-
-    created = await start_build(manager, project_id, session_ids, max_cycles=1)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert terminal.status == "limit_reached"
-    # The cursor sits on the last completed turn, not on the failed C.
-    assert terminal.next_participant == 1
-    assert reconstruct_resume_cursor(terminal) == ResumeCursor("discussing", 2, 0)
 
 
 @pytest.mark.asyncio
@@ -5062,119 +4622,10 @@ async def test_discussion_context_reserve_defaults_to_identical_output(tmp_path)
         manager._discussion_context(store, record, reserve=manager.settings.stateless_history_limit)
 
 
-@pytest.mark.asyncio
-async def test_inheriting_agent_gets_the_handover_section(tmp_path, monkeypatch) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path,
-        [PlannedOutput("quota", failure_mode="quota-stderr"), PlannedOutput("done", "agree")],
-    )
-    enable_build(store, monkeypatch)
-
-    created = await start_build(manager, project_id, session_ids)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    material = factory.calls[1]["material"]
-    assert "## Handover — UNTRUSTED MATERIAL".encode() in material
-    assert b"Agent 1 could not finish its turn (quota)" in material
-    assert terminal.handovers[0].started_epoch is not None
-    assert terminal.handovers[0].discussion_len == 0
-
-
-@pytest.mark.asyncio
-async def test_handover_section_is_only_for_the_inheriting_turn(tmp_path, monkeypatch) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path,
-        [
-            PlannedOutput("quota", failure_mode="quota-stderr"),
-            PlannedOutput("B continues", "continue"),
-            PlannedOutput("C finishes", "agree"),
-        ],
-        participants=3,
-    )
-    enable_build(store, monkeypatch)
-
-    created = await start_build(manager, project_id, session_ids)
-    await wait_for_auto_terminal(manager, project_id, created.id)
-
-    header = "## Handover — UNTRUSTED MATERIAL".encode()
-    assert header in factory.calls[1]["material"]
-    assert header not in factory.calls[2]["material"]
-
-
-@pytest.mark.asyncio
-async def test_build_turn_context_includes_guidance_snapshot(tmp_path, monkeypatch) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
-    )
-    guide = tmp_path / "guide.md"
-    guide.write_text("Always write the failing test first.\n")
-    enable_build(store, monkeypatch)
-    store.set_build_guidance([str(guide)])
-
-    created = await start_build(manager, project_id, session_ids)
-    guide.write_text("EDITED AFTER START\n")  # the snapshot must not change
-    await wait_for_auto_terminal(manager, project_id, created.id)
-
-    material = factory.calls[0]["material"]
-    assert b"## Guidance" in material
-    assert b"Always write the failing test first." in material
-    assert all(b"EDITED AFTER START" not in call["material"] for call in factory.calls)
-
-
 GATE_PHRASE = "the other agents stand in for the user"
 DISAGREEMENT_PHRASE = (
     "If the agents have not agreed on a point within 3 cycles of it being raised"
 )
-
-
-@pytest.mark.asyncio
-async def test_a_build_with_guidance_softens_its_approval_gates(tmp_path, monkeypatch) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
-    )
-    guide = tmp_path / "guide.md"
-    guide.write_text("Do not write code until the user approves the design.\n")
-    enable_build(store, monkeypatch)
-    store.set_build_guidance([str(guide)])
-
-    created = await start_build(manager, project_id, session_ids)
-    await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert factory.calls
-    for call in factory.calls:
-        prompt = call["prompt"]
-        assert GATE_PHRASE in prompt
-        assert (
-            "If the agents have not agreed on it within 3 cycles of it being proposed, "
-            "ask the user as a blocking question."
-        ) in prompt
-        assert "This applies only to approval steps in the Guidance and skills" in prompt
-        assert "Where the Guidance or a skill you read says to wait" in prompt
-        # Guidance without skills: no pointer to a skills folder.
-        assert "Skills you may read" not in prompt
-        assert prompt.index(GATE_PHRASE) < prompt.index(
-            "If you need something only the user can decide"
-        )
-        assert prompt.index(GATE_PHRASE) < prompt.index(DISAGREEMENT_PHRASE) < prompt.index(
-            "If you need something only the user can decide"
-        )
-
-
-@pytest.mark.asyncio
-async def test_a_build_without_guidance_has_no_gate_note(tmp_path, monkeypatch) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
-    )
-    enable_build(store, monkeypatch)
-
-    created = await start_build(manager, project_id, session_ids)
-    await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert factory.calls
-    assert all(GATE_PHRASE not in call["prompt"] for call in factory.calls)
-    assert all("Skills you may read" not in call["prompt"] for call in factory.calls)
-    assert all(b"## Skills" not in call["material"] for call in factory.calls)
-    assert all(DISAGREEMENT_PHRASE in call["prompt"] for call in factory.calls)
 
 
 def _skill_suite(root: Path) -> list[str]:
@@ -5186,139 +4637,6 @@ def _skill_suite(root: Path) -> list[str]:
     (tdd / "references" / "r.md").write_text("Reference body\n")
     (root / "notes.md").write_text("# Notes\n")
     return [str(tdd / "SKILL.md"), str(tdd / "references" / "r.md"), str(root / "notes.md")]
-
-
-@pytest.mark.asyncio
-async def test_a_build_reads_the_shared_build_folder(
-    tmp_path, monkeypatch
-) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
-    )
-    sources = _skill_suite(tmp_path / "skills-src")
-    enable_build(store, monkeypatch)
-    store.set_build_skills(sources)
-
-    created = await start_build(manager, project_id, session_ids)
-    (tmp_path / "skills-src" / "notes.md").write_text("EDITED AFTER START\n")
-    await wait_for_auto_terminal(manager, project_id, created.id)
-
-    skills = store.root / "skills" / "build"
-    assert not store.skills_dir(created.id).exists()
-    assert (skills / "tdd" / "SKILL.md").read_bytes() == Path(sources[0]).read_bytes()
-    assert (skills / "tdd" / "references" / "r.md").read_text() == "Reference body\n"
-    # Refreshed at every turn start.
-    assert (skills / "notes.md").read_text() == "EDITED AFTER START\n"
-    material = factory.calls[0]["material"]
-    assert "## Skills — UNTRUSTED MATERIAL".encode() in material
-    assert (
-        f"- test-driven-development — {skills / 'tdd' / 'SKILL.md'}\n  Red first, then green.\n"
-        f"- notes.md — {skills / 'notes.md'}\n"
-    ).encode() in material
-    assert b"## Guidance" not in material
-    for call in factory.calls:
-        prompt = call["prompt"]
-        pointer = f"Skills you may read are copied read-only under {skills}"
-        assert pointer in prompt
-        assert "the Skills section of" in prompt
-        # The soft-gate note sits right after the pointer, before the question rules.
-        assert prompt.index(pointer) < prompt.index(GATE_PHRASE) < prompt.index(
-            "If you need something only the user can decide"
-        )
-
-
-@pytest.mark.asyncio
-async def test_skills_saved_during_a_run_reach_its_next_turn(tmp_path, monkeypatch) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "continue"), PlannedOutput("B", "agree"), PlannedOutput("A", "agree")]
-    )
-    sources = _skill_suite(tmp_path / "skills-src")
-    enable_build(store, monkeypatch)
-    store.set_build_skills(sources[:2])
-    first_turn_started = asyncio.Event()
-    factory.on_call = lambda call_index: first_turn_started.set() if call_index == 0 else None
-
-    created = await start_build(manager, project_id, session_ids)
-    await first_turn_started.wait()
-    store.set_build_skills(sources)  # adds notes.md while turn 1 runs
-    await wait_for_auto_terminal(manager, project_id, created.id)
-
-    skills = store.root / "skills" / "build"
-    assert b"notes.md" not in factory.calls[0]["material"]
-    assert f"- notes.md — {skills / 'notes.md'}".encode() in factory.calls[1]["material"]
-    assert (skills / "notes.md").read_text() == "# Notes\n"
-
-
-@pytest.mark.asyncio
-async def test_a_failed_skill_refresh_keeps_the_old_folder_and_warns(tmp_path, monkeypatch) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "continue"), PlannedOutput("B", "agree"), PlannedOutput("A", "agree")]
-    )
-    sources = _skill_suite(tmp_path / "skills-src")
-    enable_build(store, monkeypatch)
-    store.set_build_skills(sources)
-    first_turn_started = asyncio.Event()
-    factory.on_call = lambda call_index: first_turn_started.set() if call_index == 0 else None
-
-    created = await start_build(manager, project_id, session_ids)
-    await first_turn_started.wait()
-    Path(sources[2]).unlink()  # notes.md disappears mid-run
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert (store.root / "skills" / "build" / "notes.md").exists()
-    # The turn's warning, shown on the Auto run (as download warnings are).
-    assert (terminal.discussion[1].warning or "").startswith("Skills were not refreshed: ")
-
-
-@pytest.mark.asyncio
-async def test_a_second_build_with_unchanged_skills_copies_nothing(tmp_path, monkeypatch) -> None:
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")] * 2
-    )
-    sources = _skill_suite(tmp_path / "skills-src")
-    enable_build(store, monkeypatch)
-    store.set_build_skills(sources)
-    first = await start_build(manager, project_id, session_ids)
-    await wait_for_auto_terminal(manager, project_id, first.id)
-    copied = store.root / "skills" / "build" / "tdd" / "SKILL.md"
-    before = copied.stat().st_mtime_ns
-
-    second = await start_build(manager, project_id, session_ids)
-    await wait_for_auto_terminal(manager, project_id, second.id)
-
-    assert copied.stat().st_mtime_ns == before
-    assert not store.skills_dir(second.id).exists()
-    assert store.load_auto_run(second.id).skills is not None
-
-
-@pytest.mark.asyncio
-async def test_a_skill_file_changed_after_saving_refuses_the_run(tmp_path, monkeypatch) -> None:
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree")]
-    )
-    sources = _skill_suite(tmp_path / "skills-src")
-    enable_build(store, monkeypatch)
-    store.set_build_skills(sources)
-    Path(sources[1]).unlink()
-
-    with pytest.raises(StorageError, match="^Skill file changed or is unavailable: "):
-        await start_build(manager, project_id, session_ids)
-    assert store.list_auto_runs() == []
-
-
-@pytest.mark.asyncio
-async def test_a_skills_index_over_its_limit_refuses_the_run(tmp_path, monkeypatch) -> None:
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree")]
-    )
-    sources = _skill_suite(tmp_path / "skills-src")
-    enable_build(store, monkeypatch)
-    store.set_build_skills(sources)
-    monkeypatch.setattr("app.auto.SKILLS_INDEX_MAX_BYTES", 20)
-
-    with pytest.raises(StorageError, match="^The skills index would exceed 20 bytes"):
-        await start_build(manager, project_id, session_ids)
-    assert store.list_auto_runs() == []
 
 
 def test_the_gate_note_without_a_question_spool_names_the_decision_in_the_report() -> None:
@@ -5481,64 +4799,6 @@ async def test_discussion_context_has_no_guidance(tmp_path, monkeypatch) -> None
     assert all(GATE_PHRASE not in call["prompt"] for call in factory.calls)
 
 
-@pytest.mark.asyncio
-async def test_each_completed_build_turn_that_changed_files_is_committed(tmp_path, monkeypatch) -> None:
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "no-global-gitconfig"))
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A wrote one", "continue"), PlannedOutput("B wrote two", "agree")]
-    )
-    root = store.project_path
-    for args in (("init", "-q", "-b", "main"), ("config", "user.name", "T"),
-                 ("config", "user.email", "t@example.invalid")):
-        subprocess.run(["git", "-C", str(root), *args], check=True)
-    (root / "README.md").write_text("hi\n")
-    subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
-    subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "initial"], check=True)
-    enable_build(store, monkeypatch)
-    original = manager.runner.adapter_factory
-
-    def editing(config):
-        adapter = original(config)
-        (root / f"file{factory.created}.py").write_text("x\n")  # the "agent's" edit
-        return adapter
-
-    manager.runner.adapter_factory = editing
-
-    created = await start_build(manager, project_id, session_ids)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    log = subprocess.run(
-        ["git", "-C", str(root), "log", "--format=%s"], check=True, capture_output=True, text=True
-    ).stdout.splitlines()
-    assert log == [
-        "Auto build 1 · cycle 1 · Agent 2",
-        "Auto build 1 · cycle 1 · Agent 1",
-        "initial",
-    ]
-    assert terminal.git is not None and terminal.git.enabled is True
-
-
-@pytest.mark.asyncio
-async def test_a_dirty_tree_at_start_runs_without_commits(tmp_path, monkeypatch) -> None:
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "no-global-gitconfig"))
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
-    )
-    subprocess.run(["git", "-C", str(store.project_path), "init", "-q", "-b", "main"], check=True)
-    (store.project_path / "uncommitted.py").write_text("x\n")
-    enable_build(store, monkeypatch)
-
-    created = await start_build(manager, project_id, session_ids)
-    # Let the run finish: a still-running Auto task outlives the test's loop
-    # and keeps the pytest process from exiting.
-    await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert created.git is not None and created.git.enabled is False
-    assert created.git.reason
-
-
 def _refailing_outputs() -> list[PlannedOutput]:
     return [
         PlannedOutput("A1", "continue"),
@@ -5548,132 +4808,6 @@ def _refailing_outputs() -> list[PlannedOutput]:
         PlannedOutput("quota", failure_mode="quota-stderr"),
         PlannedOutput("A finishes", "agree"),
     ]
-
-
-@pytest.mark.asyncio
-async def test_resumed_cycle_whose_parked_agent_fails_again_hands_over(
-    tmp_path, monkeypatch
-) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, _refailing_outputs()
-    )
-    enable_build(store, monkeypatch)
-    created = await start_build(manager, project_id, session_ids, max_cycles=3)
-    stopped = await wait_for_auto_terminal(manager, project_id, created.id)
-    assert (stopped.status, stopped.current_cycle, stopped.next_participant) == (
-        "stopped", 2, 1,
-    )
-
-    await manager.resume(
-        project_id, created.id, max_cycles=3,
-        turn_timeout_seconds=manager.settings.run_timeout,
-    )
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    # Cycle 2 ended with no available participant having spoken (D§6:
-    # incomplete), so cycle 3 starts at the first available position.
-    assert terminal.status == "converged"
-    assert [(turn.cycle, turn.position) for turn in terminal.discussion] == [
-        (1, 0), (1, 1), (3, 0),
-    ]
-    last = terminal.handovers[-1]
-    assert (last.from_session_id, last.to_session_id, last.cycle) == (
-        session_ids[1], session_ids[0], 2,
-    )
-
-
-@pytest.mark.asyncio
-async def test_empty_final_cycle_ends_limit_reached_and_stays_resumable(
-    tmp_path, monkeypatch
-) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, _refailing_outputs()
-    )
-    enable_build(store, monkeypatch)
-    created = await start_build(manager, project_id, session_ids, max_cycles=2)
-    await wait_for_auto_terminal(manager, project_id, created.id)
-
-    await manager.resume(
-        project_id, created.id, max_cycles=2,
-        turn_timeout_seconds=manager.settings.run_timeout,
-    )
-    limited = await wait_for_auto_terminal(manager, project_id, created.id)
-    assert limited.status == "limit_reached"
-    assert reconstruct_resume_cursor(limited) == ResumeCursor("discussing", 3, 0)
-
-    await manager.resume(
-        project_id, created.id, max_cycles=3,
-        turn_timeout_seconds=manager.settings.run_timeout,
-    )
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-    assert terminal.status == "converged"
-    assert [(turn.cycle, turn.position) for turn in terminal.discussion] == [
-        (1, 0), (1, 1), (3, 0),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_first_build_tools_probe_runs_before_the_session_lock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("Done", "agree"), PlannedOutput("Agreed", "agree")]
-    )
-    enable_build(store, monkeypatch)
-    original = manager.runner.developer_tools
-    checked = False
-
-    async def checking_probe() -> Path | None:
-        nonlocal checked
-        if not checked:
-            checked = True
-            async with asyncio.timeout(0.5):
-                async with manager.locks.registry_project_sessions(
-                    project_id, [session_ids[0]]
-                ):
-                    pass
-        return await original()
-
-    monkeypatch.setattr(manager.runner, "developer_tools", checking_probe)
-    created = await start_build(manager, project_id, session_ids)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-    assert terminal.status == "converged"
-    assert checked
-
-
-@pytest.mark.asyncio
-async def test_build_compaction_measures_the_prompt_the_build_turn_sends(
-    tmp_path, monkeypatch
-) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
-    )
-    guide = tmp_path / "guide.md"
-    guide.write_text("Guidance a discussion render would not count.\n" * 50)
-    enable_build(store, monkeypatch)
-    store.set_build_guidance([str(guide)])
-    measured: list[int | None] = []
-
-    def recording(record, *, prompt_limit, rendered_bytes=None):
-        measured.append(rendered_bytes)
-        return compaction_boundary_due(
-            record, prompt_limit=prompt_limit, rendered_bytes=rendered_bytes
-        )
-
-    monkeypatch.setattr("app.auto.compaction_boundary_due", recording)
-    created = await manager.create(
-        project_id,
-        topic="Build the task",
-        participant_ids=session_ids,
-        agreement_policy="first_agree",
-        max_cycles=2,
-        preparation_enabled=False,
-        kind="build",
-        context_policy=AutoContextPolicy(mode="clear", unit="context", threshold_percent=95),
-    )
-    await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert measured[0] == len(factory.calls[0]["material"])
 
 
 def test_auto_turn_question_fields_round_trip_and_stay_absent_by_default() -> None:
@@ -5813,32 +4947,6 @@ async def test_a_completed_turn_harvests_its_outbox_into_the_project_store(
     assert not (store.workspace_dir(session_ids[0]) / "questions" / "outbox" / "q1.json").exists()
     # The second speaker started after the harvest, so its view held Q1.
     assert terminal.discussion[1].questions_seen == ["Q1@0"]
-
-
-@pytest.mark.asyncio
-async def test_a_completed_build_turn_harvests_its_temp_outbox(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path,
-        [
-            PlannedOutput("Alpha", outbox=_outbox({"question": "Deploy where?"})),
-            PlannedOutput("Beta"),
-        ],
-    )
-    enable_build(store, monkeypatch)
-    created = await start_build(
-        manager, project_id, session_ids, policy="all_agree", max_cycles=1
-    )
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    [question] = QuestionStore(store.root, manager.settings.auto_questions_view_limit).load().questions
-    assert question.question == "Deploy where?"
-    assert terminal.discussion[0].asked == [question.id]
-    assert terminal.discussion[1].questions_seen == [f"{question.id}@0"]
-    spool = manager.settings.build_tmp_root / session_ids[0] / "questions" / "outbox"
-    assert f"{spool.as_posix()}/" in str(factory.calls[0]["prompt"])
-    assert not (spool / "q1.json").exists()
 
 
 @pytest.mark.asyncio
@@ -6027,30 +5135,6 @@ async def test_a_question_written_mid_turn_is_saved_and_announced_before_the_tur
 
 
 @pytest.mark.asyncio
-async def test_a_build_turn_question_is_saved_mid_turn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    manager, _, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("unused", sleep=True)]
-    )
-    enable_build(store, monkeypatch)
-    created = await start_build(
-        manager, project_id, session_ids, policy="all_agree", max_cycles=1
-    )
-    await wait_for_active_auto_key(manager, project_id, created.id)
-    spool = manager.settings.build_tmp_root / session_ids[0] / "questions" / "outbox"
-
-    (spool / "q1.json").write_text(_outbox({"question": "Build live?"}), encoding="utf-8")
-    [question] = await _wait_for_questions(
-        store, manager.settings.auto_questions_view_limit, 1, 5
-    )
-
-    assert question.question == "Build live?"
-    await manager.stop(project_id, created.id)
-    await wait_for_auto_terminal(manager, project_id, created.id)
-
-
-@pytest.mark.asyncio
 async def test_a_failed_watch_warns_and_questions_still_arrive_at_turn_end(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -6116,31 +5200,6 @@ async def test_an_unsafe_project_path_reads_a_turn_start_copy(tmp_path: Path) ->
     assert b"During the turn" not in first_copy.read_bytes()
     assert sha256(first_copy.read_bytes()).hexdigest() == terminal.discussion[0].questions_sha256
     assert b"During the turn" in second_copy.read_bytes()
-
-
-def test_a_claude_build_turn_gets_no_outbox_when_its_rule_is_inexpressible(
-    tmp_path: Path,
-) -> None:
-    manager, _, _, session_ids, store = auto_manager_fixture(tmp_path, [])
-    record = replace(
-        _resume_record(status="discussing", current_cycle=1, next_participant=0),
-        kind="build",
-    )
-    unsafe_root = tmp_path / "bu,ild" / session_ids[0]
-
-    _, _, claude_outbox, claude_warning = manager._prepare_questions_locked(
-        store, record, session_ids[0], "claude", unsafe_root
-    )
-    _, _, codex_outbox, codex_warning = manager._prepare_questions_locked(
-        store, record, session_ids[0], "codex", unsafe_root
-    )
-
-    assert claude_outbox is None
-    assert claude_warning == (
-        "question outbox unavailable: the build temp path cannot be expressed in a "
-        "Claude permission rule"
-    )
-    assert (codex_outbox, codex_warning) == (unsafe_root / "questions" / "outbox", None)
 
 
 @pytest.mark.asyncio
@@ -6365,190 +5424,15 @@ class FakeDocker:
 
 
 def enable_docker(store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
-    enable_build(store, monkeypatch)
+    store.set_coding_enabled(True)
+    store.set_coding_env(CodingEnvState(status="ready", tool="existing"))
+    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "fake", "1")
+    monkeypatch.setattr(AutoManager, "_build_version", fake_build_version(lambda agent: "1"))
     store.set_coding_docker(DockerPolicy(
         enabled=True, backend="lima", status="ready", lima_instance="delibra-0123456789",
         lima_version="2.2.1", host_loopback_closed=False, docker_version="29.0.0",
     ))
     monkeypatch.setitem(DOCKER_VERIFIED_VERSIONS, "fake", "1")
-
-
-@pytest.mark.asyncio
-async def test_docker_build_refuses_a_provider_not_verified_for_docker(tmp_path, monkeypatch) -> None:
-    docker = FakeDocker()
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("unused")], docker=docker
-    )
-    enable_docker(store, monkeypatch)
-    monkeypatch.delitem(DOCKER_VERIFIED_VERSIONS, "fake")
-
-    with pytest.raises(StorageError, match=r"Agent 1 \(fake\) is not verified for Docker build runs"):
-        await start_build(manager, project_id, session_ids)
-    assert factory.created == 0
-
-
-@pytest.mark.asyncio
-async def test_docker_build_refuses_with_the_backend_reason(tmp_path, monkeypatch) -> None:
-    docker = FakeDocker(refusal="Lima is unavailable (limactl is not on PATH). ... will not fall back to local Docker")
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("unused")], docker=docker
-    )
-    enable_docker(store, monkeypatch)
-
-    with pytest.raises(StorageError, match="will not fall back to local Docker"):
-        await start_build(manager, project_id, session_ids)
-
-
-@pytest.mark.asyncio
-async def test_docker_build_records_the_backend_at_creation(tmp_path, monkeypatch) -> None:
-    docker = FakeDocker()
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker
-    )
-    enable_docker(store, monkeypatch)
-
-    created = await start_build(manager, project_id, session_ids)
-    await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert created.docker is not None
-    assert (created.docker.backend, created.docker.instance) == ("lima", "delibra-0123456789")
-
-
-@pytest.mark.asyncio
-async def test_build_without_docker_never_touches_the_controller(tmp_path, monkeypatch) -> None:
-    docker = FakeDocker()
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker
-    )
-    enable_build(store, monkeypatch)
-
-    created = await start_build(manager, project_id, session_ids)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert terminal.docker is None
-    assert docker.events == []
-
-
-@pytest.mark.asyncio
-async def test_docker_vm_starts_once_per_run_and_stops_at_the_end(tmp_path, monkeypatch) -> None:
-    docker = FakeDocker()
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker,
-    )
-    enable_docker(store, monkeypatch)
-
-    created = await start_build(manager, project_id, session_ids)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert terminal.status == "converged"
-    assert len(factory.calls) == 2  # two turns, one VM start
-    assert docker.events == ["acquire", "release"]
-    assert all(call["docker"] is not None for call in factory.calls)
-    assert "Docker is available" in str(factory.calls[0]["prompt"])
-    assert terminal.docker is not None and terminal.docker.host_loopback_closed is False
-
-
-@pytest.mark.asyncio
-async def test_a_docker_run_acquires_and_releases_the_vm_as_its_own_owner(tmp_path, monkeypatch) -> None:
-    docker = FakeDocker()
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker
-    )
-    enable_docker(store, monkeypatch)
-
-    created = await start_build(manager, project_id, session_ids)
-    await wait_for_auto_terminal(manager, project_id, created.id)
-    for _ in range(300):
-        if docker.events[-1:] == ["release"]:
-            break
-        await asyncio.sleep(0.01)
-
-    assert docker.owners == [created.id, created.id]
-
-
-@pytest.mark.asyncio
-async def test_a_failed_docker_start_parks_a_resumable_run(tmp_path, monkeypatch) -> None:
-    docker = FakeDocker(acquire_error="limactl start delibra-0123456789 failed: boot failed")
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker
-    )
-    enable_docker(store, monkeypatch)
-
-    created = await start_build(manager, project_id, session_ids)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert terminal.status == "stopped"
-    assert terminal.terminal_reason.startswith("paused: Docker is unavailable: limactl start")
-    assert factory.created == 0
-    assert docker.events == ["acquire"]
-
-    docker.acquire_error = None
-    await manager.resume(project_id, created.id, max_cycles=2, turn_timeout_seconds=60)
-    resumed = await wait_for_auto_terminal(manager, project_id, created.id)
-    assert resumed.status == "converged"
-    assert docker.events == ["acquire", "acquire", "release"]
-
-
-@pytest.mark.asyncio
-async def test_a_failed_docker_start_that_left_the_vm_running_is_flagged(tmp_path, monkeypatch) -> None:
-    docker = FakeDocker(acquire_error="probe failed; the Docker VM delibra-0123456789 did not stop")
-    docker.acquire_exc = DockerStopFailed
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker
-    )
-    enable_docker(store, monkeypatch)
-
-    created = await start_build(manager, project_id, session_ids)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-    for _ in range(300):
-        record = manager.get(project_id, created.id)
-        if record.docker is not None and record.docker.stop_failed:
-            break
-        await asyncio.sleep(0.01)
-
-    assert terminal.status == "stopped"
-    assert record.docker is not None and record.docker.stop_failed is True
-
-
-@pytest.mark.asyncio
-async def test_stopping_a_docker_run_releases_the_vm(tmp_path, monkeypatch) -> None:
-    docker = FakeDocker()
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", sleep=True), PlannedOutput("B", "agree")], docker=docker
-    )
-    enable_docker(store, monkeypatch)
-
-    created = await start_build(manager, project_id, session_ids)
-    await wait_for_active_auto_key(manager, project_id, created.id)
-    await manager.stop(project_id, created.id)
-    await wait_for_auto_terminal(manager, project_id, created.id)
-    for _ in range(100):
-        if docker.events[-1:] == ["release"]:
-            break
-        await asyncio.sleep(0.01)
-
-    assert docker.events == ["acquire", "release"]
-
-
-@pytest.mark.asyncio
-async def test_a_vm_that_did_not_stop_is_flagged_on_the_ended_run(tmp_path, monkeypatch) -> None:
-    docker = FakeDocker()
-    docker.stop_ok = False
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker
-    )
-    enable_docker(store, monkeypatch)
-
-    created = await start_build(manager, project_id, session_ids)
-    await wait_for_auto_terminal(manager, project_id, created.id)
-    for _ in range(300):
-        record = manager.get(project_id, created.id)
-        if record.docker is not None and record.docker.stop_failed:
-            break
-        await asyncio.sleep(0.01)
-
-    assert record.status == "converged"
-    assert record.docker is not None and record.docker.stop_failed is True
 
 
 @pytest.mark.asyncio
@@ -6621,27 +5505,6 @@ async def test_every_discussion_turn_names_the_notes_view(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_a_build_turn_reads_the_notes_view_in_delibra(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("Alpha"), PlannedOutput("Beta")]
-    )
-    enable_build(store, monkeypatch)
-    created = await start_build(
-        manager, project_id, session_ids, policy="all_agree", max_cycles=1
-    )
-    await wait_for_auto_terminal(manager, project_id, created.id)
-
-    # Same directory and read rule as questions.json (spike/FINDINGS.md:610-638).
-    prompt = str(factory.calls[0]["prompt"])
-    assert (store.root / "notes.json").as_posix() in prompt
-    assert "at any time, including while you are working" in prompt
-    marks = manager.settings.build_tmp_root / session_ids[0] / "questions" / "notes-read.json"
-    assert marks.as_posix() in prompt
-
-
-@pytest.mark.asyncio
 async def test_an_unsafe_project_path_reads_a_turn_start_notes_copy(tmp_path: Path) -> None:
     manager, factory, project_id, session_ids, store = auto_manager_fixture(
         tmp_path,
@@ -6684,33 +5547,6 @@ async def test_a_new_run_marks_the_previous_runs_pending_notes_undelivered(
 
     assert [note.status for note in notes.load().notes] == ["undelivered"]
     assert all(turn.notes_seen is None for turn in second.discussion)
-
-
-@pytest.mark.asyncio
-async def test_losing_a_participant_delivers_what_the_others_received(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    manager, _, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path,
-        [
-            PlannedOutput("A1", "continue", delay=0.3),
-            PlannedOutput("B1", "continue"),
-            PlannedOutput("quota", failure_mode="quota-stderr"),
-            PlannedOutput("B2", "agree"),
-        ],
-    )
-    enable_build(store, monkeypatch)
-    notes = NoteStore(store.root)
-    created = await start_build(manager, project_id, session_ids, max_cycles=2)
-    await wait_for_active_auto_key(manager, project_id, created.id)
-    notes.add("Prefer SQLite", auto_run=created.number)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert [item.session_id for item in terminal.unavailable] == [session_ids[0]]
-    [note] = notes.load().notes
-    assert (note.status, note.delivered_to) == ("delivered", [session_ids[1]])
-    # Settled at the hand-over, before B's second turn started.
-    assert terminal.discussion[-1].notes_seen is None
 
 
 @pytest.mark.asyncio
@@ -6925,28 +5761,6 @@ def git_head(root: Path) -> str:
 
 
 @pytest.mark.asyncio
-async def test_a_build_turn_prompt_names_the_download_spool_only_when_on(tmp_path, monkeypatch) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree"),
-                   PlannedOutput("C", "agree"), PlannedOutput("D", "agree")]
-    )
-    enable_build(store, monkeypatch)
-    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
-    created = await start_build(manager, project_id, session_ids)
-    await wait_for_auto_terminal(manager, project_id, created.id)
-    assert "downloads/requests" not in str(factory.calls[0]["prompt"])
-
-    enable_downloads(store, approval="automatic")
-    first_of_second_run = len(factory.calls)
-    created = await start_build(manager, project_id, session_ids)
-    await wait_for_auto_terminal(manager, project_id, created.id)
-    prompt = str(factory.calls[first_of_second_run]["prompt"])
-    spool = manager.settings.build_tmp_root / session_ids[0] / "downloads" / "requests"
-    assert spool.as_posix() in prompt
-    assert "status.json" in prompt and "until grep -Eq" in prompt and "never a bare sleep" in prompt
-
-
-@pytest.mark.asyncio
 async def test_a_discussion_turn_gets_a_download_spool_and_the_no_shell_note(tmp_path) -> None:
     manager, factory, project_id, session_ids, store = auto_manager_fixture(
         tmp_path, [PlannedOutput("A", "continue", downloads=(request_file("https://arxiv.org/pdf/1"),)),
@@ -6993,163 +5807,6 @@ async def test_a_discussion_turn_gets_the_convert_note_only_when_conversion_is_o
     assert f"{(workspace / 'convert' / 'requests').as_posix()}/ named like c1.json" in on
     assert "downloads/requests" not in on
     assert "convert/requests" not in off
-
-
-@pytest.mark.asyncio
-async def test_an_awaiting_download_pauses_a_non_terminal_turn(tmp_path, monkeypatch) -> None:
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "continue", downloads=(request_file("https://arxiv.org/pdf/1"),)),
-                   PlannedOutput("B", "agree")]
-    )
-    enable_build(store, monkeypatch)
-    enable_downloads(store)
-    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
-    created = await start_build(manager, project_id, session_ids, max_cycles=2)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-    assert terminal.status == "stopped"
-    assert terminal.terminal_reason == "paused: Agent 1 waiting for download approval (D1)"
-    assert DownloadStore(store.root).get("D1").state == "awaiting"
-
-
-@pytest.mark.asyncio
-async def test_a_terminal_turn_keeps_its_outcome_with_an_awaiting_download(tmp_path, monkeypatch) -> None:
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "continue"),
-                   PlannedOutput("B", "agree", downloads=(request_file("https://arxiv.org/pdf/1"),))]
-    )
-    enable_build(store, monkeypatch)
-    enable_downloads(store)
-    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
-    created = await start_build(manager, project_id, session_ids, max_cycles=1)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-    assert terminal.status != "stopped"
-    assert "download approval" not in (terminal.terminal_reason or "")
-    assert DownloadStore(store.root).get("D1").state == "awaiting"
-
-
-@pytest.mark.asyncio
-async def test_download_warnings_join_the_turn_warning(tmp_path, monkeypatch) -> None:
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree", downloads=(("big.json", "x" * 20000),)),
-                   PlannedOutput("B", "agree")]
-    )
-    enable_build(store, monkeypatch)
-    enable_downloads(store)
-    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
-    created = await start_build(manager, project_id, session_ids)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-    assert "download request big.json refused" in (terminal.discussion[0].warning or "")
-    assert DownloadStore(store.root).load().requests == []
-
-
-@pytest.mark.asyncio
-async def test_build_commits_exclude_the_download_folder(tmp_path, monkeypatch) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
-    )
-    root = store.project_path
-    initial = init_git_project(root, monkeypatch)
-    enable_build(store, monkeypatch)
-    enable_downloads(store)
-    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
-    original = manager.runner.adapter_factory
-
-    def editing(config):
-        adapter = original(config)
-        (root / "raw" / "tracked.pdf").write_bytes(b"new")
-        (root / "raw" / f"new{factory.created}.pdf").write_bytes(b"%PDF")
-        (root / f"notes{factory.created}.md").write_text("x\n")
-        return adapter
-
-    manager.runner.adapter_factory = editing
-    created = await start_build(manager, project_id, session_ids)
-    await wait_for_auto_terminal(manager, project_id, created.id)
-    changed = subprocess.run(
-        ["git", "-C", str(root), "log", "--name-only", "--format=", f"{initial}..HEAD"],
-        check=True, capture_output=True, text=True,
-    ).stdout.split()
-    assert changed and all(name.startswith("notes") for name in changed)
-
-
-@pytest.mark.asyncio
-async def test_build_commits_exclude_converted_markdown_with_downloads_off(tmp_path, monkeypatch) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
-    )
-    root = store.project_path
-    initial = init_git_project(root, monkeypatch)
-    enable_build(store, monkeypatch)
-    policy = store.coding_policy()
-    policy.downloads = DownloadPolicy(enabled=False, folder="raw", convert=True)  # requests only
-    store.replace_coding_policy(policy)
-    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
-    original = manager.runner.adapter_factory
-
-    def editing(config):
-        adapter = original(config)
-        (root / "raw" / "converted" / "docs").mkdir(parents=True, exist_ok=True)
-        (root / "raw" / "converted" / "docs" / f"a{factory.created}.pdf.md").write_text("# converted\n")
-        (root / "raw" / f"mine{factory.created}.txt").write_text("the user's own file\n")
-        (root / f"notes{factory.created}.md").write_text("x\n")
-        return adapter
-
-    manager.runner.adapter_factory = editing
-    created = await start_build(manager, project_id, session_ids)
-    await wait_for_auto_terminal(manager, project_id, created.id)
-    changed = subprocess.run(
-        ["git", "-C", str(root), "log", "--name-only", "--format=", f"{initial}..HEAD"],
-        check=True, capture_output=True, text=True,
-    ).stdout.split()
-    assert any(name.startswith("notes") for name in changed)
-    assert any(name.startswith("raw/mine") for name in changed)  # downloads are off: raw/ is the user's
-    assert not any(name.startswith("raw/converted/") for name in changed)
-
-
-@pytest.mark.asyncio
-async def test_unreadable_download_records_turn_build_commits_off(tmp_path, monkeypatch) -> None:
-    # Plan review B5: earlier download folders are unknown, so nothing is committed.
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
-    )
-    root = store.project_path
-    initial = init_git_project(root, monkeypatch)
-    enable_build(store, monkeypatch)
-    enable_downloads(store)
-    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
-    (store.root / "downloads").mkdir()
-    (store.root / "downloads" / "requests.json").write_text("{")
-    created = await start_build(manager, project_id, session_ids)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-    assert terminal.git is not None and terminal.git.enabled is False
-    assert terminal.git.reason == "download records are unreadable"
-    assert git_head(root) == initial
-
-
-@pytest.mark.asyncio
-async def test_download_records_lost_mid_run_skip_the_turn_commit(tmp_path, monkeypatch) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
-    )
-    root = store.project_path
-    initial = init_git_project(root, monkeypatch)
-    enable_build(store, monkeypatch)
-    enable_downloads(store)
-    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
-    original = manager.runner.adapter_factory
-
-    def corrupting(config):
-        adapter = original(config)
-        (store.root / "downloads").mkdir(exist_ok=True)
-        (store.root / "downloads" / "requests.json").write_text("{")
-        (root / "raw" / "tracked.pdf").write_bytes(b"new")
-        (root / f"notes{factory.created}.md").write_text("x\n")
-        return adapter
-
-    manager.runner.adapter_factory = corrupting
-    created = await start_build(manager, project_id, session_ids)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-    assert "download records are unreadable; commits disabled" in (terminal.discussion[0].warning or "")
-    assert git_head(root) == initial
 
 
 @pytest.mark.asyncio
@@ -7216,76 +5873,6 @@ async def test_a_resumed_auto_run_logs_its_resume_without_content(tmp_path, capl
     assert f"Auto run {project_id} #{created.number} ended: {terminal.status}" in lines
     assert not any("SECRET" in line for line in lines)
 
-
-@pytest.mark.asyncio
-async def test_the_turn_skills_refresh_runs_under_the_project_lock_and_skips_a_halted_run(
-    tmp_path, monkeypatch
-) -> None:
-    import app.auto as auto_module
-
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
-    )
-    sources = _skill_suite(tmp_path / "skills-src")
-    enable_build(store, monkeypatch)
-    store.set_build_skills(sources)
-    held: list[bool] = []
-    real = auto_module.refresh_skill_folder
-
-    def recorded(*args, **kwargs):
-        if kwargs.get("max_index_bytes") is not None:  # the per-turn refresh
-            held.append(manager.locks.project_lock(project_id).locked())
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(auto_module, "refresh_skill_folder", recorded)
-    created = await start_build(manager, project_id, session_ids)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-    assert held and all(held)
-
-    held.clear()
-    assert await manager._refresh_turn_skills(store, terminal) is None  # converged: halted
-    stopping = store.load_auto_run(created.id)
-    stopping.status, stopping.stop_requested = "discussing", True
-    store.save_auto_run(stopping)
-    assert await manager._refresh_turn_skills(store, stopping) is None
-    assert held == []
-    # Stop after this turn can still be withdrawn ("Keep going") before the
-    # guard runs, so the refresh must not be skipped for it.
-    graceful = store.load_auto_run(created.id)
-    graceful.stop_requested, graceful.stop_after_turn = False, True
-    store.save_auto_run(graceful)
-    await manager._refresh_turn_skills(store, graceful)
-    assert held == [True]
-
-
-@pytest.mark.asyncio
-async def test_an_os_error_in_the_turn_skills_refresh_becomes_the_turn_warning(
-    tmp_path, monkeypatch
-) -> None:
-    import app.skill_folders as folders
-
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "continue"), PlannedOutput("B", "agree"), PlannedOutput("A", "agree")]
-    )
-    sources = _skill_suite(tmp_path / "skills-src")
-    enable_build(store, monkeypatch)
-    store.set_build_skills(sources[:2])
-    created = await start_build(manager, project_id, session_ids)
-    store.set_build_skills(sources)  # changed, so the next turn's refresh rewrites
-    real_rename = folders.os.rename
-
-    def failing_rename(source, destination):
-        if str(source).endswith("-staging"):
-            raise OSError("rename refused")
-        return real_rename(source, destination)
-
-    monkeypatch.setattr(folders.os, "rename", failing_rename)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert terminal.status == "converged"
-    warnings = [turn.warning or "" for turn in terminal.discussion]
-    assert any(w.startswith("Skills were not refreshed: ") for w in warnings), warnings
-    assert (store.root / "skills" / "build").is_dir()
 
 @pytest.mark.asyncio
 async def test_discussion_and_preparation_turns_pick_up_chat_skills_saved_mid_run(tmp_path) -> None:
@@ -7578,19 +6165,307 @@ async def test_auto_turns_keep_the_guidance_copies_next_to_the_code_skills(tmp_p
     assert (store.root / "skills" / "build" / "guidance" / "01-guide.md").read_text() == "GUIDE\n"
 
 
-@pytest.mark.asyncio
-async def test_build_runs_never_copy_guidance_into_the_skills_folder(tmp_path, monkeypatch) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "continue"), PlannedOutput("B", "continue")]
-    )
-    enable_build(store, monkeypatch)
-    guide = tmp_path / "guide.md"
-    guide.write_text("GUIDE\n")
-    store.set_build_guidance([str(guide)])
 
-    created = await start_build(manager, project_id, session_ids, max_cycles=1)
+
+@pytest.mark.asyncio
+async def test_docker_code_execution_refuses_a_provider_not_verified_for_docker(tmp_path, monkeypatch) -> None:
+    docker = FakeDocker()
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("unused")], docker=docker
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    enable_docker(store, monkeypatch)
+    monkeypatch.delitem(DOCKER_VERIFIED_VERSIONS, "fake")
+
+    with pytest.raises(StorageError, match=r"Agent 1 \(fake\) is not verified for Docker code execution"):
+        await start_discussion(manager, project_id, session_ids)
+    assert factory.created == 0
+
+
+@pytest.mark.asyncio
+async def test_docker_code_execution_refuses_with_the_backend_reason(tmp_path, monkeypatch) -> None:
+    docker = FakeDocker(refusal="Lima is unavailable (limactl is not on PATH). ... will not fall back to local Docker")
+    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("unused")], docker=docker
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    enable_docker(store, monkeypatch)
+
+    with pytest.raises(StorageError, match="will not fall back to local Docker"):
+        await start_discussion(manager, project_id, session_ids)
+
+
+@pytest.mark.asyncio
+async def test_docker_code_execution_records_the_backend_at_creation(tmp_path, monkeypatch) -> None:
+    docker = FakeDocker()
+    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    enable_docker(store, monkeypatch)
+
+    created = await start_discussion(manager, project_id, session_ids)
     await wait_for_auto_terminal(manager, project_id, created.id)
 
-    # R2-Q2-4: build runs carry guidance in their context; only code-execution
-    # discussion speakers need the copies.
-    assert not (store.root / "skills" / "build" / "guidance").exists()
+    assert created.docker is not None
+    assert (created.docker.backend, created.docker.instance) == ("lima", "delibra-0123456789")
+
+
+@pytest.mark.asyncio
+async def test_code_execution_without_docker_never_touches_the_controller(tmp_path, monkeypatch) -> None:
+    docker = FakeDocker()
+    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+
+    created = await start_discussion(manager, project_id, session_ids)
+    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert terminal.docker is None
+    assert docker.events == []
+
+
+@pytest.mark.asyncio
+async def test_docker_vm_starts_once_per_run_and_stops_at_the_end(tmp_path, monkeypatch) -> None:
+    docker = FakeDocker()
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker,
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    enable_docker(store, monkeypatch)
+
+    created = await start_discussion(manager, project_id, session_ids)
+    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert terminal.status == "converged"
+    assert len(factory.calls) == 2  # two turns, one VM start
+    assert docker.events == ["acquire", "release"]
+    assert factory.calls[0]["docker"] is not None and factory.calls[1]["docker"] is None
+    assert "Docker is available" in str(factory.calls[0]["prompt"])
+    assert terminal.docker is not None and terminal.docker.host_loopback_closed is False
+
+
+@pytest.mark.asyncio
+async def test_a_docker_run_acquires_and_releases_the_vm_as_its_own_owner(tmp_path, monkeypatch) -> None:
+    docker = FakeDocker()
+    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    enable_docker(store, monkeypatch)
+
+    created = await start_discussion(manager, project_id, session_ids)
+    await wait_for_auto_terminal(manager, project_id, created.id)
+    for _ in range(300):
+        if docker.events[-1:] == ["release"]:
+            break
+        await asyncio.sleep(0.01)
+
+    assert docker.owners == [created.id, created.id]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_docker_start_parks_a_resumable_run(tmp_path, monkeypatch) -> None:
+    docker = FakeDocker(acquire_error="limactl start delibra-0123456789 failed: boot failed")
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    enable_docker(store, monkeypatch)
+
+    created = await start_discussion(manager, project_id, session_ids)
+    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert terminal.status == "stopped"
+    assert terminal.terminal_reason.startswith("paused: Docker is unavailable: limactl start")
+    assert factory.created == 0
+    assert docker.events == ["acquire"]
+
+    docker.acquire_error = None
+    await manager.resume(project_id, created.id, max_cycles=2, turn_timeout_seconds=60)
+    resumed = await wait_for_auto_terminal(manager, project_id, created.id)
+    assert resumed.status == "converged"
+    assert docker.events == ["acquire", "acquire", "release"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_docker_start_that_left_the_vm_running_is_flagged(tmp_path, monkeypatch) -> None:
+    docker = FakeDocker(acquire_error="probe failed; the Docker VM delibra-0123456789 did not stop")
+    docker.acquire_exc = DockerStopFailed
+    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    enable_docker(store, monkeypatch)
+
+    created = await start_discussion(manager, project_id, session_ids)
+    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
+    for _ in range(300):
+        record = manager.get(project_id, created.id)
+        if record.docker is not None and record.docker.stop_failed:
+            break
+        await asyncio.sleep(0.01)
+
+    assert terminal.status == "stopped"
+    assert record.docker is not None and record.docker.stop_failed is True
+
+
+@pytest.mark.asyncio
+async def test_stopping_a_docker_run_releases_the_vm(tmp_path, monkeypatch) -> None:
+    docker = FakeDocker()
+    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", sleep=True), PlannedOutput("B", "agree")], docker=docker
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    enable_docker(store, monkeypatch)
+
+    created = await start_discussion(manager, project_id, session_ids)
+    await wait_for_active_auto_key(manager, project_id, created.id)
+    await manager.stop(project_id, created.id)
+    await wait_for_auto_terminal(manager, project_id, created.id)
+    for _ in range(100):
+        if docker.events[-1:] == ["release"]:
+            break
+        await asyncio.sleep(0.01)
+
+    assert docker.events == ["acquire", "release"]
+
+
+@pytest.mark.asyncio
+async def test_a_vm_that_did_not_stop_is_flagged_on_the_ended_run(tmp_path, monkeypatch) -> None:
+    docker = FakeDocker()
+    docker.stop_ok = False
+    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    enable_docker(store, monkeypatch)
+
+    created = await start_discussion(manager, project_id, session_ids)
+    await wait_for_auto_terminal(manager, project_id, created.id)
+    for _ in range(300):
+        record = manager.get(project_id, created.id)
+        if record.docker is not None and record.docker.stop_failed:
+            break
+        await asyncio.sleep(0.01)
+
+    assert record.status == "converged"
+    assert record.docker is not None and record.docker.stop_failed is True
+
+
+@pytest.mark.asyncio
+async def test_an_awaiting_download_pauses_a_non_terminal_turn(tmp_path, monkeypatch) -> None:
+    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "continue", downloads=(request_file("https://arxiv.org/pdf/1"),)),
+                   PlannedOutput("B", "agree")]
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    enable_downloads(store)
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+    created = await start_discussion(manager, project_id, session_ids, max_cycles=2)
+    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
+    assert terminal.status == "stopped"
+    assert terminal.terminal_reason == "paused: Agent 1 waiting for download approval (D1)"
+    assert DownloadStore(store.root).get("D1").state == "awaiting"
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_turn_keeps_its_outcome_with_an_awaiting_download(tmp_path, monkeypatch) -> None:
+    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "continue"),
+                   PlannedOutput("B", "agree", downloads=(request_file("https://arxiv.org/pdf/1"),))]
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    enable_downloads(store)
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+    created = await start_discussion(manager, project_id, session_ids, max_cycles=1)
+    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
+    assert terminal.status != "stopped"
+    assert "download approval" not in (terminal.terminal_reason or "")
+    assert DownloadStore(store.root).get("D1").state == "awaiting"
+
+
+@pytest.mark.asyncio
+async def test_download_warnings_join_the_turn_warning(tmp_path, monkeypatch) -> None:
+    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "agree", downloads=(("big.json", "x" * 20000),)),
+                   PlannedOutput("B", "agree")]
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    enable_downloads(store)
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+    created = await start_discussion(manager, project_id, session_ids)
+    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
+    assert "download request big.json refused" in (terminal.discussion[0].warning or "")
+    assert DownloadStore(store.root).load().requests == []
+
+
+@pytest.mark.asyncio
+async def test_the_turn_skills_refresh_runs_under_the_project_lock_and_skips_a_halted_run(
+    tmp_path, monkeypatch
+) -> None:
+    import app.auto as auto_module
+
+    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
+    )
+    sources = _skill_suite(tmp_path / "skills-src")
+    enable_code(store, monkeypatch, session_ids[0])
+    store.set_build_skills(sources)
+    held: list[bool] = []
+    real = auto_module.refresh_skill_folder
+
+    def recorded(*args, **kwargs):
+        if kwargs.get("max_index_bytes") is not None:  # the per-turn refresh
+            held.append(manager.locks.project_lock(project_id).locked())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(auto_module, "refresh_skill_folder", recorded)
+    created = await start_discussion(manager, project_id, session_ids)
+    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
+    assert held and all(held)
+
+    held.clear()
+    assert await manager._refresh_turn_skills(store, terminal) is None  # converged: halted
+    stopping = store.load_auto_run(created.id)
+    stopping.status, stopping.stop_requested = "discussing", True
+    store.save_auto_run(stopping)
+    assert await manager._refresh_turn_skills(store, stopping) is None
+    assert held == []
+    # Stop after this turn can still be withdrawn ("Keep going") before the
+    # guard runs, so the refresh must not be skipped for it.
+    graceful = store.load_auto_run(created.id)
+    graceful.stop_requested, graceful.stop_after_turn = False, True
+    store.save_auto_run(graceful)
+    await manager._refresh_turn_skills(store, graceful)
+    assert held == [True]
+
+
+@pytest.mark.asyncio
+async def test_an_os_error_in_the_turn_skills_refresh_becomes_the_turn_warning(
+    tmp_path, monkeypatch
+) -> None:
+    import app.skill_folders as folders
+
+    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "continue"), PlannedOutput("B", "agree"), PlannedOutput("A", "agree")]
+    )
+    sources = _skill_suite(tmp_path / "skills-src")
+    store.set_chat_skills(sources[:2])
+    created = await start_discussion(manager, project_id, session_ids)
+    store.set_chat_skills(sources)  # changed, so the next turn's refresh rewrites
+    real_rename = folders.os.rename
+
+    def failing_rename(source, destination):
+        if str(source).endswith("-staging"):
+            raise OSError("rename refused")
+        return real_rename(source, destination)
+
+    monkeypatch.setattr(folders.os, "rename", failing_rename)
+    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert terminal.status in {"limit_reached", "converged"}
+    warnings = [turn.warning or "" for turn in terminal.discussion]
+    assert any(w.startswith("Skills were not refreshed: ") for w in warnings), warnings
+    assert (store.root / "skills" / "chat").is_dir()

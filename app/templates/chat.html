@@ -52,7 +52,7 @@
       {% endwith %}
       <div id="auto-setup-host">
         {% if auto_setup %}
-          {% with project=auto_setup.project, sessions=auto_setup.sessions, topic=auto_setup.topic, topic_source=auto_setup.topic_source, turn_timeout_seconds=auto_setup.turn_timeout_seconds, max_turn_timeout_seconds=auto_setup.max_turn_timeout_seconds, context_interval=auto_setup.context_interval, context_threshold_percent=auto_setup.context_threshold_percent, stateless_history_limit=auto_setup.stateless_history_limit, build_available=auto_setup.build_available, build_git=auto_setup.build_git, pending_notes=auto_setup.pending_notes, pending_notes_run=auto_setup.pending_notes_run %}
+          {% with project=auto_setup.project, sessions=auto_setup.sessions, topic=auto_setup.topic, topic_source=auto_setup.topic_source, turn_timeout_seconds=auto_setup.turn_timeout_seconds, max_turn_timeout_seconds=auto_setup.max_turn_timeout_seconds, context_interval=auto_setup.context_interval, context_threshold_percent=auto_setup.context_threshold_percent, stateless_history_limit=auto_setup.stateless_history_limit, pending_notes=auto_setup.pending_notes, pending_notes_run=auto_setup.pending_notes_run %}
             {% include "_auto_setup.html" %}
           {% endwith %}
         {% endif %}

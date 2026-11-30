@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.agents.claude import ClaudeAdapter  # noqa: E402
 from app.agents.codex import CodexAdapter  # noqa: E402
 from app.auto import (  # noqa: E402
-    _untrusted_section, build_turn_prompt, compaction_prompt, disagreement_note, discussion_prompt, docker_note,
+    _untrusted_section, compaction_prompt, disagreement_note, discussion_prompt, docker_note,
     guidance_gate_note, preparation_prompt, skills_turn_note,
 )
 from app.build_handover import render_handover  # noqa: E402
@@ -28,6 +28,7 @@ from app.download_rules import convert_prompt, downloads_prompt  # noqa: E402
 from app.download_store import render_index  # noqa: E402
 from app.notes import notes_prompt  # noqa: E402
 from app.pass_prompts import BUILT_IN_PASS_PROMPT_TEMPLATE, render_pass_prompt  # noqa: E402
+from app.prompts import BUILD_VERDICT_RULE, GIT_RULE
 from app.prompts import BUILT_IN  # noqa: E402
 from app.questions import questions_prompt  # noqa: E402
 from app.skill_folders import chat_skills_note  # noqa: E402
@@ -47,7 +48,7 @@ def cases() -> dict[str, str]:
         "auto_preparation": preparation_prompt(STAGED),
         "auto_discussion": discussion_prompt(STAGED),
         "auto_compaction": compaction_prompt(STAGED),
-        "build_turn": build_turn_prompt(STAGED),
+        "build_turn": BUILT_IN.render("build_turn", context=STAGED, git_rule=GIT_RULE, verdict_rule=BUILD_VERDICT_RULE),
         "docker_lima": docker_note("lima"),
         "docker_local": docker_note("local"),
         "build_handover": render_handover("Alpha", "timed out", b"partial text", ["a.py", "b.md"]).decode(),

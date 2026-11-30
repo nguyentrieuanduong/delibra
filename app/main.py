@@ -282,7 +282,7 @@ def create_app(
                     auto_migration = await auto_manager.reconcile_project(project.id)
                     session_ids = [session.id for session in store.list_sessions()]
                     async with locks.project_sessions(project.id, session_ids):
-                        removal = await asyncio.to_thread(store.remove_build_runs, app_settings.auto_questions_view_limit)
+                        removal = await asyncio.to_thread(store.remove_build_runs, app_settings.auto_questions_view_limit, reconcile_interrupted=True)
                     if removal.removed:
                         LOGGER.info("Removed %d build runs from project %s", removal.removed, project.id)
                     if removal.unresolved:

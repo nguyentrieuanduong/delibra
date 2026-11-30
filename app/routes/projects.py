@@ -344,7 +344,7 @@ async def retry_auto_migration(request: Request, project_id: str):
             store,
             status.readable_records,
         )
-        await asyncio.to_thread(store.remove_build_runs, request.app.state.settings.auto_questions_view_limit)
+        await asyncio.to_thread(store.remove_build_runs, request.app.state.settings.auto_questions_view_limit, reconcile_interrupted=True)
     return RedirectResponse(
         settings_tab_url(project.name, "general"),
         status_code=303,
