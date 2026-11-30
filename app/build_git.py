@@ -1,9 +1,4 @@
-"""Append-only commits made by Delibra after build turns.
-
-Agents never write .git: a sandbox cannot tell commit from reset. Delibra
-commits from outside the sandbox with hooks and fsmonitor disabled, and
-refuses to commit once HEAD moves under it.
-"""
+"""Git preflight and project-local excludes."""
 
 from __future__ import annotations
 
@@ -15,7 +10,7 @@ import signal
 import stat
 import tempfile
 
-from app.models import AutoBuildGit
+from dataclasses import dataclass
 from app.storage import atomic_write_bytes
 
 PATHSPEC = ["--", ".", ":(exclude)envs", ":(exclude).delibra"]
@@ -74,8 +69,16 @@ async def _git(root: Path, *args: str) -> tuple[int, str]:
     return process.returncode or 0, out.decode("utf-8", "replace").strip()
 
 
-def _off(reason: str) -> AutoBuildGit:
-    return AutoBuildGit(enabled=False, reason=reason, branch=None, head=None)
+@dataclass(frozen=True)
+class GitPreflight:
+    enabled: bool
+    reason: str | None
+    branch: str | None
+    head: str | None
+
+
+def _off(reason: str) -> GitPreflight:
+    return GitPreflight(enabled=False, reason=reason, branch=None, head=None)
 
 
 async def _unsafe_filter_reason(root: Path) -> str | None:
@@ -90,7 +93,7 @@ async def _unsafe_filter_reason(root: Path) -> str | None:
     return "could not inspect Git filters"
 
 
-async def git_preflight(root: Path, extra_excludes: Sequence[str] = ()) -> AutoBuildGit:
+async def git_preflight(root: Path, extra_excludes: Sequence[str] = ()) -> GitPreflight:
     code, top = await _git(root, "rev-parse", "--show-toplevel")
     if code != 0:
         return _off(
@@ -125,10 +128,10 @@ async def git_preflight(root: Path, extra_excludes: Sequence[str] = ()) -> AutoB
     code, head = await _git(root, "rev-parse", "HEAD")
     if code != 0:
         return _off("repository has no commits yet")
-    return AutoBuildGit(enabled=True, reason=None, branch=branch, head=head)
+    return GitPreflight(enabled=True, reason=None, branch=branch, head=head)
 
 
-async def guarded_preflight(root: Path, extra_excludes: Sequence[str] | None) -> AutoBuildGit:
+async def guarded_preflight(root: Path, extra_excludes: Sequence[str] | None) -> GitPreflight:
     """Preflight, or commits off when the download folders cannot be known."""
 
     if extra_excludes is None:
@@ -225,83 +228,3 @@ async def ensure_local_excludes(
     if old_mode is not None:
         os.chmod(path, old_mode)  # the umask trimmed the new file's mode; keep the old one
     return [line for line in body if line.strip() and not line.startswith("#")]
-
-
-
-async def commit_turn(
-    root: Path,
-    git: AutoBuildGit,
-    subject: str,
-    body: str,
-    trailer: str,
-    extra_excludes: Sequence[str] = (),
-) -> tuple[AutoBuildGit, str | None]:
-    if not git.enabled:
-        return git, None
-    try:
-        return await asyncio.wait_for(
-            _commit_turn(root, git, subject, body, trailer, extra_excludes),
-            COMMIT_TIMEOUT_SECONDS,
-        )
-    except TimeoutError:
-        return _off("commit timed out"), (
-            f"commit did not finish within {COMMIT_TIMEOUT_SECONDS}s; commits "
-            "disabled. Check `git status` for staged changes"
-        )
-
-
-async def _commit_turn(
-    root: Path,
-    git: AutoBuildGit,
-    subject: str,
-    body: str,
-    trailer: str,
-    extra_excludes: Sequence[str],
-) -> tuple[AutoBuildGit, str | None]:
-    if reason := await _unsafe_filter_reason(root):
-        return _off(reason), f"{reason}; commits disabled"
-    _code, branch = await _git(root, "symbolic-ref", "--quiet", "--short", "HEAD")
-    _code, head = await _git(root, "rev-parse", "HEAD")
-    if branch != git.branch or head != git.head:
-        warning = "branch or HEAD changed outside the run; commits disabled"
-        return _off(warning), warning
-    code, _ = await _git(root, "diff", "--cached", "--quiet")
-    if code != 0:
-        warning = "Git index has staged changes; commits disabled"
-        return _off(warning), warning
-    # `git add` with an exclude pathspec naming an ignored path exits 1
-    # (Git 2.39) after staging everything else; `ls-files` accepts the
-    # same excludes. So list the in-scope changes, then add exactly those.
-    code, listed = await _git(
-        root, "ls-files", "-z", "--modified", "--deleted", "--others",
-        "--exclude-standard", *pathspec(extra_excludes),
-    )
-    if code != 0:
-        return _off("git ls-files failed"), f"git ls-files failed: {listed[-500:]}"
-    paths = sorted({path for path in listed.split("\0") if path})
-    if not paths:
-        return git, None
-    with tempfile.NamedTemporaryFile("wb", delete=False) as handle:
-        handle.write(b"\0".join(path.encode("utf-8") for path in paths))
-    try:
-        code, out = await _git(
-            root, "--literal-pathspecs", "add", "-A",
-            f"--pathspec-from-file={handle.name}", "--pathspec-file-nul",
-        )
-    finally:
-        os.unlink(handle.name)
-    if code != 0:
-        return _off("git add failed"), f"git add failed: {out[-500:]}"
-    code, _ = await _git(root, "diff", "--cached", "--quiet")
-    if code == 0:
-        return git, None
-    if code != 1:
-        return _off("git diff failed"), "git diff failed; commits disabled"
-    code, out = await _git(
-        root, "commit", "--no-verify", "--only", "-m", subject, "-m", body,
-        "-m", trailer, *pathspec(extra_excludes)
-    )
-    if code != 0:
-        return _off("git commit failed"), f"git commit failed: {out[-500:]}"
-    _code, new_head = await _git(root, "rev-parse", "HEAD")
-    return AutoBuildGit(enabled=True, reason=None, branch=git.branch, head=new_head), None

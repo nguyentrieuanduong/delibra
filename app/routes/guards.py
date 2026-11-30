@@ -16,7 +16,7 @@ from app.code_execution import (
     project_has_code_execution,
 )
 from app.models import AutoRunRecord
-from app.security import CODING_ONLY_HERE, is_loopback_client, require_code_execution_local, require_loopback_client
+from app.security import is_loopback_client, require_code_execution_local
 from app.storage import ProjectStore
 
 
@@ -50,11 +50,6 @@ def require_local_for_agents(request: Request, store: ProjectStore, session_ids:
 
 
 def require_local_for_run(request: Request, store: ProjectStore, record: AutoRunRecord) -> None:
-    """Build runs (being removed) stay this machine's; a run with an agent that
-    has code execution follows the code-execution rule."""
-
-    if record.kind == "build":
-        require_loopback_client(request, CODING_ONLY_HERE)
     require_local_for_agents(request, store, (item.session_id for item in record.participants))
 
 

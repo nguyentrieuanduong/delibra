@@ -555,10 +555,9 @@ def test_auto_creation_publishes_complete_numeric_directory(
     )["runs"] == {record.id: 1}
 
 
-def test_a_build_run_stores_its_skills_index_only(tmp_path: Path) -> None:
+def test_a_discussion_run_stores_its_skills_index_only(tmp_path: Path) -> None:
     store = auto_project_store(tmp_path)
     record = auto_record_fixture(store.project.id)
-    record.kind = "build"
     index = b"- tdd \xe2\x80\x94 /x/tdd/SKILL.md\n"
     record.skills = models.AutoArtifact("skills.md", sha256(index).hexdigest())
     record.number = store.reserve_auto_run_number()
@@ -572,7 +571,6 @@ def test_a_build_run_stores_its_skills_index_only(tmp_path: Path) -> None:
 def test_skills_metadata_must_match_the_index(tmp_path: Path) -> None:
     store = auto_project_store(tmp_path)
     record = auto_record_fixture(store.project.id)
-    record.kind = "build"
     record.number = store.reserve_auto_run_number()
 
     with pytest.raises(OwnershipError, match="Auto skills metadata does not match"):
@@ -1570,3 +1568,103 @@ def test_clear_auto_runs_refuses_while_a_run_is_active(tmp_path: Path) -> None:
         store.clear_auto_runs()
 
     assert [record.id for record in store.list_auto_runs()] == ["a" * 32]
+
+
+BASE = {
+    "format": "delibra-auto/1",
+    "id": "c" * 32,
+    "project_id": "d" * 32,
+    "number": 1,
+    "status": "converged",
+    "agreement_policy": "first_agree",
+    "preparation_enabled": False,
+    "max_cycles": 2,
+    "current_cycle": 1,
+    "next_participant": 1,
+    "participants": [
+        {"agent": "fake", "effort": "low", "model": "success", "name": "A", "session_id": "a" * 32},
+        {"agent": "fake", "effort": "low", "model": "success", "name": "B", "session_id": "b" * 32},
+    ],
+    "topic": {"path": "topic.md", "sha256": "0" * 64},
+    "baseline": {"path": "baseline.md", "sha256": "0" * 64},
+    "future_turn_timeout_seconds": 60,
+    "stop_requested": False,
+    "created_at": "2026-10-15T00:00:00Z",
+}
+
+
+def test_a_discussion_record_round_trips_docker_and_keeps_its_shape_without_it() -> None:
+    record = models.AutoRunRecord.from_dict(dict(BASE))
+    assert record.kind == "discussion" and "docker" not in record.to_dict()
+    record.docker = models.AutoBuildDocker(
+        backend="lima", instance="delibra-0123456789", lima_version="2.2.1",
+        host_loopback_closed=False, local_endpoint=None,
+    )
+    assert models.AutoRunRecord.from_dict(record.to_dict()).docker == record.docker
+    assert "kind" not in record.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("docker", "isolated", "gap"),
+    [
+        (models.AutoBuildDocker("lima", "delibra-0123456789", "2.3.0", True, None), True, None),
+        (models.AutoBuildDocker("lima", "delibra-0123456789", "2.2.1", False, None), False, "containers can reach this machine's 127.0.0.1, including Delibra"),
+        (models.AutoBuildDocker("lima", "delibra-0123456789", None, None, None), False, "isolation has not been probed yet"),
+        (models.AutoBuildDocker("local", None, None, None, "/example/.docker/run/docker.sock"), False, "local Docker: containers can reach this machine's files and 127.0.0.1"),
+    ],
+)
+def test_only_a_probed_closed_lima_vm_is_isolated(docker, isolated, gap) -> None:
+    assert (docker.isolated, docker.isolation_gap) == (isolated, gap)
+
+
+def test_an_unknown_docker_backend_is_rejected() -> None:
+    payload = dict(BASE)
+    payload["docker"] = {"backend": "desktop", "instance": None, "lima_version": None,
+                         "host_loopback_closed": None, "local_endpoint": None}
+    with pytest.raises((ValueError, TypeError)):
+        models.AutoRunRecord.from_dict(payload)
+
+
+def test_a_discussion_record_keeps_its_skills_and_digest_only_when_it_has_them() -> None:
+    from app.models import AutoArtifact
+
+    plain = models.AutoRunRecord.from_dict(dict(BASE))
+    assert "skills" not in plain.to_dict() and "skills_digest" not in plain.to_dict()
+
+    data = dict(BASE, skills={"path": "skills.md", "sha256": "1" * 64}, skills_digest="2" * 64)
+    record = models.AutoRunRecord.from_dict(data)
+
+    assert record.kind == "discussion"
+    assert record.skills == AutoArtifact("skills.md", "1" * 64)
+    assert record.skills_digest == "2" * 64
+    assert models.AutoRunRecord.from_dict(record.to_dict()) == record
+    assert "kind" not in record.to_dict()
+    with pytest.raises(ValueError, match="skills_digest"):
+        models.AutoRunRecord.from_dict(dict(data, skills_digest="not hex"))
+
+
+def test_a_resumption_records_its_skills_only_when_recorded() -> None:
+    from app.models import AutoArtifact, AutoResumption
+
+    old = AutoResumption("2026-11-02T00:00:00Z", "stopped", 2, 60)
+    assert "skills" not in old.to_dict()
+    assert AutoResumption.from_dict(old.to_dict()).skills_recorded is False
+
+    cleared = AutoResumption("2026-11-02T00:00:00Z", "stopped", 2, 60, skills_recorded=True)
+    assert cleared.to_dict()["skills"] is None
+    assert AutoResumption.from_dict(cleared.to_dict()) == cleared
+
+    kept = AutoResumption(
+        "2026-11-02T00:00:00Z", "stopped", 2, 60, skills_recorded=True,
+        skills=AutoArtifact("skills-continue-1.md", "3" * 64), skills_digest="4" * 64,
+    )
+    assert AutoResumption.from_dict(kept.to_dict()) == kept
+
+
+def test_legacy_discussion_ignores_retired_build_fields() -> None:
+    removed = dict(unavailable=[], handovers=[], git={"head": "old"}, guidance=None, cli_notes=["old"])
+    record = models.AutoRunRecord.from_dict(dict(BASE, **removed))
+    assert record.kind == "discussion"
+    assert not (removed.keys() & record.to_dict().keys())
+    with pytest.raises(ValueError):
+        models.AutoRunRecord.from_dict(dict(BASE, kind="unknown"))

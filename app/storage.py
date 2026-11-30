@@ -15,8 +15,10 @@ import asyncio
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import lru_cache
 from hashlib import sha256
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -163,6 +165,15 @@ class StorageError(RuntimeError):
 
 class NotFoundError(StorageError):
     """Requested app-owned metadata does not exist."""
+
+
+@lru_cache(maxsize=1024)
+def _warn_removed_build(project_id: str, child: str) -> None:
+    logging.getLogger(__name__).warning("Skipping retired Build run in project %s directory %s", project_id, child)
+
+
+class RemovedBuildRun(NotFoundError):
+    pass
 
 
 class ConflictError(StorageError):
@@ -2082,7 +2093,11 @@ class ProjectStore:
             data = load_json_recover(run_dir / "config.json")
             if not isinstance(data, dict) or data.get("format") != AUTO_FORMAT:
                 raise OwnershipError("Auto run config is invalid")
+            if data.get("kind") == "build":
+                raise RemovedBuildRun("Build runs were removed")
             record = AutoRunRecord.from_dict(data)
+        except RemovedBuildRun:
+            raise
         except (KeyError, TypeError, ValueError, StorageError) as exc:
             raise OwnershipError("Auto run config is invalid") from exc
         self._validate_auto_record(record, self.project.id)
@@ -2120,6 +2135,9 @@ class ProjectStore:
                     expected_number=expected_number,
                     legacy=legacy,
                 )
+            except RemovedBuildRun:
+                _warn_removed_build(self.project.id, child.name)
+                continue
             except OSError:
                 issues.append(
                     AutoMigrationIssue(child.name, "Auto run directory is unavailable")
@@ -2209,6 +2227,7 @@ class ProjectStore:
             "next_number": max(
                 minimum_next,
                 max(runs.values(), default=0) + 1,
+                max((int(p.name) for p in self.auto_runs_root.iterdir() if CANONICAL_AUTO_NUMBER.fullmatch(p.name)), default=0) + 1,
                 max(creating_numbers, default=0) + 1,
             ),
             "runs": runs,
@@ -2425,10 +2444,12 @@ class ProjectStore:
             raise OwnershipError("invalid Build removal issues")
         return tuple(AutoMigrationIssue(child, "Build removal needs input") for child in children if isinstance(child, str))
 
-    def remove_build_runs(self, question_view_limit: int = 96 * 1024) -> BuildRemoval:
+    def remove_build_runs(
+        self, question_view_limit: int = 96 * 1024, *, reconcile_interrupted: bool = False,
+    ) -> BuildRemoval:
         from app.remove_build_runs import remove_build_runs
 
-        return remove_build_runs(self, question_view_limit)
+        return remove_build_runs(self, question_view_limit, reconcile_interrupted=reconcile_interrupted)
 
     def clear_auto_runs(self) -> int:
         """Remove every Auto run; the index keeps its next number.
@@ -2478,6 +2499,8 @@ class ProjectStore:
 
     @staticmethod
     def _validate_auto_record(record: AutoRunRecord, project_id: str) -> None:
+        if record.kind != "discussion":
+            raise OwnershipError("Build runs were removed")
         validate_id(record.id, "Auto run id")
         if record.project_id != project_id:
             raise OwnershipError("Auto run project identity does not match")
@@ -2495,7 +2518,7 @@ class ProjectStore:
         if len(session_ids) != len(set(session_ids)):
             raise OwnershipError("Auto participants are duplicated")
         for artifact in (
-            record.topic, record.baseline, record.guidance, record.skills
+            record.topic, record.baseline, record.skills
         ):
             if artifact is not None and not SHA256_PATTERN.fullmatch(artifact.sha256):
                 raise OwnershipError("Auto artifact digest is invalid")
@@ -2593,7 +2616,6 @@ class ProjectStore:
         *,
         topic: bytes,
         baseline: bytes,
-        guidance: bytes | None = None,
         skills_index: bytes | None = None,
     ) -> AutoRunRecord:
         self._validate_auto_record(record, self.project.id)
@@ -2605,14 +2627,6 @@ class ProjectStore:
             and sha256(skills_index).hexdigest() != record.skills.sha256
         ):
             raise OwnershipError("Auto skills digest does not match")
-        if (record.guidance is None) != (guidance is None):
-            raise OwnershipError("Auto guidance metadata does not match")
-        if (
-            record.guidance is not None
-            and guidance is not None
-            and sha256(guidance).hexdigest() != record.guidance.sha256
-        ):
-            raise OwnershipError("Auto guidance digest does not match")
         if type(record.number) is not int or record.number < 1:
             raise OwnershipError("Auto run number is invalid")
         if sha256(topic).hexdigest() != record.topic.sha256:
@@ -2648,11 +2662,6 @@ class ProjectStore:
                 self._auto_artifact_path(temporary, record.baseline, "baseline.md"),
                 baseline,
             )
-            if record.guidance is not None and guidance is not None:
-                atomic_write_bytes(
-                    self._auto_artifact_path(temporary, record.guidance, "guidance.md"),
-                    guidance,
-                )
             if record.skills is not None and skills_index is not None:
                 atomic_write_bytes(
                     self._auto_artifact_path(temporary, record.skills, "skills.md"),

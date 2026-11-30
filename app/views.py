@@ -353,10 +353,6 @@ def accepts_notes(record: AutoRunRecord | None) -> bool:
     return record is not None and record.number is not None
 
 
-def _available_participants(record: AutoRunRecord) -> list[AutoParticipant]:
-    gone = {item.session_id for item in record.unavailable}
-    return [item for item in record.participants if item.session_id not in gone]
-
 
 def auto_notes_context(store: ProjectStore, record: AutoRunRecord | None) -> dict[str, Any]:
     """The notes box and list for the run the Auto panel shows."""
@@ -367,7 +363,7 @@ def auto_notes_context(store: ProjectStore, record: AutoRunRecord | None) -> dic
         notes, available = [], set()
     else:
         names = {item.session_id: item.name for item in record.participants}
-        available = {item.session_id for item in _available_participants(record)}
+        available = {item.session_id for item in record.participants}
         notes = sorted(
             (note for note in book.notes if note.auto_run == record.number),
             key=lambda note: note.number,
@@ -395,7 +391,7 @@ def undelivered_notes(store: ProjectStore, record: AutoRunRecord | None) -> list
 
     if record is None or record.number is None:
         return []
-    waiting = _available_participants(record)
+    waiting = record.participants
     pending = sorted(
         NoteStore(store.root).load().pending(record.number), key=lambda note: note.number
     )

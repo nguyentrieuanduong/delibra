@@ -16,15 +16,11 @@ from typing import AsyncIterator, Literal, Sequence, TYPE_CHECKING
 import unicodedata
 from uuid import uuid4
 
-from app.build_git import DOWNLOADS_UNREADABLE, commit_turn, guarded_preflight
-from app.build_handover import HANDOVER_PARTIAL_LIMIT, modified_files_since, render_handover
 from app.coding import (
-    GUIDANCE_MAX_BYTES,
     CodingPolicyError,
     DockerPolicy,
     DownloadPolicy,
     build_capable,
-    cli_newer_than_verified,
     docker_capable,
     read_guidance,
     read_guidance_files,
@@ -38,11 +34,8 @@ from app.code_execution import (
     global_code_roots,
     render_code_execution_note,
 )
-from app.coding_env import probe_env_python, server_environment
 from app.config import Settings
 from app.download_manager import DownloadManager, DownloadTurn, turn_spool_notes
-from app.download_rules import DOWNLOAD_SPOOL, DOWNLOADS_DIR
-from app.download_store import project_download_excludes
 from app.docker_backend import DockerController, DockerStopFailed, DockerUnavailable
 from app.health import probe_build_version
 from app.security import CODE_EXECUTION_HERE
@@ -53,9 +46,7 @@ from app.models import (
     AUTO_KINDS,
     AutoArtifact,
     AutoBuildDocker,
-    AutoHandover,
     AutoBaselineEntry,
-    AutoBuildGit,
     AutoCompactionAttempt,
     AutoContextPolicy,
     AutoParticipant,
@@ -64,7 +55,6 @@ from app.models import (
     AutoResumption,
     AutoRunRecord,
     AutoTurn,
-    AutoUnavailable,
     ContextSummaryArtifact,
     RateLimitObservation,
     AutoSummary,
@@ -84,19 +74,16 @@ from app.notes import (
 )
 from app.skill_folders import SkillMode, read_skill_index, refresh_skill_folder, skill_folder
 from app.prompts import (
-    BUILD_VERDICT_RULE, BUILT_IN, GIT_RULE, HANDOVER_ASK, HANDOVER_REPORT, UNRESOLVED_ASK, UNRESOLVED_REPORT,
+    BUILT_IN, HANDOVER_ASK, HANDOVER_REPORT, UNRESOLVED_ASK, UNRESOLVED_REPORT,
     VERDICT_RULES, PromptError, Prompts, load_prompts,
 )
 from app.questions import (
-    QUESTIONS_DIR,
-    SPOOL_NAME,
     VIEW_COPY_NAME,
     OutboxError,
     Question,
     QuestionStore,
     QuestionView,
     discard_outbox,
-    outbox_rule_expressible,
     prepare_outbox,
     questions_prompt,
     take_outbox,
@@ -156,22 +143,6 @@ AUTO_NEGATED_CONVERGENCE_VI = re.compile(
 )
 
 
-def build_turn_prompt(staged: str, *, prompts: Prompts = BUILT_IN) -> str:
-    return prompts.render("build_turn", context=staged, git_rule=GIT_RULE, verdict_rule=BUILD_VERDICT_RULE)
-
-
-def skill_mode(kind: str) -> SkillMode:
-    """Build runs read the build folder; discussion runs share chat's."""
-
-    return "build" if kind == "build" else "chat"
-
-
-def skill_paths(store: ProjectStore, kind: str) -> list[str]:
-    """The saved skill list a run of this kind reads (build or chat)."""
-
-    return skill_paths_for(store, skill_mode(kind))
-
-
 def skill_paths_for(store: ProjectStore, mode: SkillMode) -> list[str]:
     """Code-execution agents read the build list; every other turn chat's."""
 
@@ -195,7 +166,7 @@ def code_sessions(store: ProjectStore, kind: str, sessions: Sequence[SessionConf
 
 
 def guidance_gate_note(can_ask: bool, *, prompts: Prompts = BUILT_IN) -> str:
-    """Approval steps in guidance, for build turns that carry guidance.
+    """Approval steps in guidance, for code-execution turns that carry guidance.
 
     Skills written for an interactive session wait for the user to approve a
     design or plan; nobody answers inside an Auto run, so the other agents
@@ -211,7 +182,7 @@ def disagreement_note(can_ask: bool, *, prompts: Prompts = BUILT_IN) -> str:
     """Hand a point the agents cannot settle to the user.
 
     User decision 2026-11-03: the same 3-cycle count as guidance_gate_note,
-    on every discussion and build turn. Delibra does not count the cycles;
+    on every discussion turn. Delibra does not count the cycles;
     the agents read them from the turn labels.
     """
 
@@ -240,13 +211,6 @@ def docker_note(backend: str, *, prompts: Prompts = BUILT_IN) -> str:
     return " " + prompts.render(f"docker_{backend}")
 
 
-def env_broken_error(env_dir: str) -> str:
-    return (
-        f"{env_dir}/bin/python no longer runs --version; fix ./{env_dir}, then press "
-        "Retry environment in Settings"
-    )
-
-
 @dataclass(frozen=True)
 class ResumeCursor:
     """Where a resumed Auto run must pick up, derived from a terminal record."""
@@ -265,8 +229,6 @@ def reconstruct_resume_cursor(record: AutoRunRecord) -> ResumeCursor:
 
     if record.status not in TERMINAL_AUTO_STATUSES:
         raise StorageError("Auto run is not in a terminal state")
-    if record.kind == "build":
-        return _reconstruct_build_cursor(record)
     participants = len(record.participants)
     if record.current_cycle == 0:
         # The run never entered discussion. ``_drive`` routes a preparation
@@ -308,54 +270,6 @@ def reconstruct_resume_cursor(record: AutoRunRecord) -> ResumeCursor:
             record.current_cycle,
             record.next_participant + 1,
         )
-    return ResumeCursor("discussing", record.current_cycle + 1, 0)
-
-
-def _reconstruct_build_cursor(record: AutoRunRecord) -> ResumeCursor:
-    """Build-run resume cursor.
-
-    resume() clears `unavailable`, so the cursor is expressed over all
-    participants. Only the limit_reached check reads availability as the
-    run ended: a cycle that ended on a handover parks the cursor on the
-    last available speaker, not on the last position.
-    """
-
-    participants = len(record.participants)
-    if record.current_cycle == 0:
-        if not 0 <= record.next_participant <= participants:
-            raise StorageError("Auto preparation cursor is invalid")
-        return ResumeCursor("preparing", 0, record.next_participant)
-    if not 0 <= record.next_participant < participants:
-        raise StorageError("Auto discussion cursor is invalid")
-    if record.status in {"stopped", "error", "interrupted"}:
-        return ResumeCursor("discussing", record.current_cycle, record.next_participant)
-    latest = record.discussion[-1] if record.discussion else None
-    if (
-        record.status == "limit_reached"
-        and record.unavailable
-        and (latest is None or latest.cycle != record.current_cycle)
-    ):
-        # Every available participant of a resumed final cycle failed
-        # before speaking (D§6: an incomplete cycle); nothing in it re-runs.
-        return ResumeCursor("discussing", record.current_cycle + 1, 0)
-    if (
-        latest is None
-        or latest.cycle != record.current_cycle
-        or latest.position != record.next_participant
-    ):
-        raise StorageError("Auto run cursor does not match its latest discussion turn")
-    if record.status == "limit_reached":
-        gone = {item.session_id for item in record.unavailable}
-        if any(
-            index > record.next_participant and participant.session_id not in gone
-            for index, participant in enumerate(record.participants)
-        ):
-            raise StorageError(
-                "Auto limit_reached cursor is not on the last available participant"
-            )
-        return ResumeCursor("discussing", record.current_cycle + 1, 0)
-    if record.next_participant + 1 < participants:
-        return ResumeCursor("discussing", record.current_cycle, record.next_participant + 1)
     return ResumeCursor("discussing", record.current_cycle + 1, 0)
 
 
@@ -606,7 +520,7 @@ class AutoManager:
         self.runner = runner
         self.provider_commands = dict(provider_commands or {})
         self.docker = docker if docker is not None else DockerController(settings)
-        # Live Docker leases of build runs this process drives (design §7).
+        # Live Docker leases of discussion runs this process drives (design §7).
         self._docker_leases: dict[tuple[str, str], tuple[DockerAccess, AutoBuildDocker]] = {}
         self._tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._events: dict[tuple[str, str], _AutoEventState] = {}
@@ -659,35 +573,18 @@ class AutoManager:
 
         project = self.registry.get(project_id)
         # Subprocesses run before any lock is held.
-        git_state = (
-            await guarded_preflight(
-                ProjectStore(project).project_path,
-                project_download_excludes(ProjectStore(project)),
-            )
-            if kind == "build"
-            else None
-        )
         discovered = ProjectStore(project).list_sessions()
         # Discussion runs whose code-execution participants may get Docker.
         coders = code_sessions(
             ProjectStore(project), kind, [session for session in discovered if session.id in requested_ids]
         )
         build_versions = (
-            await self._build_versions(
-                [session.agent for session in discovered if session.id in requested_ids]
-            )
-            if kind == "build"
-            else await self._build_versions([session.agent for session in coders])
+            await self._build_versions([session.agent for session in coders])
             if coders
             else {}
         )
-        env_python = (
-            await self._env_python(ProjectStore(project))
-            if kind == "build"
-            else None
-        )
         docker_checked = (
-            ProjectStore(project).coding_policy().docker if kind == "build" or coders else None
+            ProjectStore(project).coding_policy().docker if coders else None
         )
         docker_refusal = (
             await self.docker.backend_refusal(docker_checked)
@@ -719,39 +616,8 @@ class AutoManager:
             store.require_auto_inactive()
             if kind not in AUTO_KINDS:
                 raise StorageError("Auto kind is invalid")
-            guidance_bytes = None
-            cli_notes: list[str] = []
             docker_state = None
-            if kind == "build":
-                self._require_build_ready(
-                    store,
-                    [(by_id[item].name, by_id[item].agent) for item in requested_ids],
-                    build_versions,
-                    env_python,
-                )
-                docker_state = self._require_docker_ready(
-                    store,
-                    [(by_id[item].name, by_id[item].agent) for item in requested_ids],
-                    build_versions,
-                    docker_checked,
-                    docker_refusal,
-                )
-                cli_notes = self._cli_notes(
-                    [by_id[item].agent for item in requested_ids], build_versions
-                )
-                preparation_enabled = False
-                guidance_files = store.coding_policy().guidance_files
-                if guidance_files:
-                    # Under the lock: a concurrent settings save cannot change
-                    # the list between validation and the snapshot.
-                    try:
-                        guidance_bytes = read_guidance(guidance_files)
-                    except CodingPolicyError as exc:
-                        raise StorageError(
-                            f"Guidance file changed or is unavailable: {exc}"
-                        ) from exc
-            elif coders := code_sessions(store, kind, [by_id[item] for item in requested_ids]):
-                # Leased for the run as build runs do; offered only to code turns.
+            if coders := code_sessions(store, kind, [by_id[item] for item in requested_ids]):
                 docker_state = self._require_docker_ready(
                     store,
                     [(session.name, session.agent) for session in coders],
@@ -769,8 +635,8 @@ class AutoManager:
             skill_snapshot = await asyncio.to_thread(
                 refresh_skill_folder,
                 store.root,
-                skill_mode(kind),
-                skill_paths(store, kind),
+                "chat",
+                store.chat_skills(),
             )
             skills_index = skill_snapshot.index if skill_snapshot is not None else None
 
@@ -824,26 +690,18 @@ class AutoManager:
                 context_policy=context_policy,
                 kind=kind,
                 pause_on_blocking_questions=pause_on_blocking_questions,
-                git=git_state,
-                guidance=(
-                    AutoArtifact("guidance.md", sha256(guidance_bytes).hexdigest())
-                    if guidance_bytes is not None
-                    else None
-                ),
                 skills=(
                     AutoArtifact("skills.md", sha256(skills_index).hexdigest())
                     if skills_index is not None
                     else None
                 ),
                 skills_digest=skill_snapshot.digest if skill_snapshot is not None else None,
-                cli_notes=cli_notes,
                 docker=docker_state,
             )
             store.create_auto_run(
                 record,
                 topic=topic_bytes,
                 baseline=baseline,
-                guidance=guidance_bytes,
                 skills_index=skills_index,
             )
             try:
@@ -885,30 +743,6 @@ class AutoManager:
         found = await asyncio.gather(*(self._build_version(agent) for agent in unique))
         return dict(zip(unique, found))
 
-    async def _env_python(self, store: ProjectStore) -> str | None:
-        """A fresh `<env>/bin/python --version`; None if it failed.
-
-        The saved "ready" status only records what setup saw. Like the CLI
-        probe, this runs before any lock is held.
-        """
-
-        return await probe_env_python(
-            store.project_path, environ=server_environment(), env_dir=store.coding_policy().env.dir
-        )
-
-    async def _build_turn_refusal(self, record: AutoRunRecord) -> str | None:
-        participant = record.participants[record.next_participant]
-        version = await self._build_version(participant.agent)
-        if build_capable(participant.agent, version) and (
-            record.docker is None or docker_capable(participant.agent, version)
-        ):
-            return None
-        found = f"CLI {version}" if version is not None else "a failed CLI version probe"
-        return (
-            f"{participant.name} ({participant.agent}): {found} is not verified "
-            "for build runs; re-run the spikes before continuing"
-        )
-
     @staticmethod
     def _require_docker_ready(
         store: ProjectStore,
@@ -933,7 +767,7 @@ class AutoManager:
         for name, agent in participants:
             if not docker_capable(agent, versions.get(agent)):
                 raise StorageError(
-                    f"{name} ({agent}) is not verified for Docker build runs "
+                    f"{name} ({agent}) is not verified for Docker code execution "
                     f"(CLI {versions.get(agent)}); turn Docker off or re-run spikes S3/S4"
                 )
         return AutoBuildDocker(
@@ -943,58 +777,6 @@ class AutoManager:
             host_loopback_closed=policy.host_loopback_closed,
             local_endpoint=policy.local_endpoint,
         )
-
-    @staticmethod
-    def _cli_notes(agents: Sequence[str], versions: dict[str, str | None]) -> list[str]:
-        return sorted(
-            {
-                note
-                for agent in agents
-                if (note := cli_newer_than_verified(agent, versions.get(agent))) is not None
-            }
-        )
-
-    @staticmethod
-    def _require_build_ready(
-        store: ProjectStore,
-        participants: Sequence[tuple[str, str]],
-        versions: dict[str, str | None],
-        env_python: str | None,
-    ) -> None:
-        """Refuse a build run unless every agent's sandbox was spike-verified
-        and the environment's Python still runs.
-
-        `participants` are (name, agent) pairs. Shared by create() and
-        resume(). A "ready" env whose probe failed is saved as "error", so
-        the settings page offers Retry environment.
-        """
-
-        policy = store.coding_policy()
-        if not policy.enabled:
-            raise StorageError("Coding is not enabled for this project")
-        if policy.env.status != "ready":
-            raise StorageError("Coding environment is not ready")
-        if env_python is None:
-            store.set_coding_env(
-                replace(
-                    policy.env, status="error", error=env_broken_error(policy.env.dir),
-                    updated_at=utc_now(),
-                )
-            )
-            raise StorageError(env_broken_error(policy.env.dir))
-        if first_unsafe_writable_root_character(str(store.project_path)) is not None:
-            raise StorageError("project path cannot be expressed in a sandbox rule")
-        for name, agent in participants:
-            version = versions.get(agent)
-            if version is None:
-                raise StorageError(
-                    f"{name} ({agent}): CLI version probe failed; check that "
-                    "the CLI runs, then retry"
-                )
-            if not build_capable(agent, version):
-                raise StorageError(
-                    f"{name} ({agent}) is not verified for build runs (CLI {version})"
-                )
 
     async def resume(
         self,
@@ -1046,22 +828,13 @@ class AutoManager:
             [session for session in pending_store.list_sessions() if session.id in participant_ids],
         )
         build_versions = (
-            await self._build_versions(
-                [participant.agent for participant in pending.participants]
-            )
-            if pending.kind == "build"
-            else await self._build_versions([session.agent for session in pending_coders])
+            await self._build_versions([session.agent for session in pending_coders])
             if pending_coders
             else {}
         )
-        env_python = (
-            await self._env_python(ProjectStore(self.registry.get(project_id)))
-            if pending.kind == "build"
-            else None
-        )
         docker_checked = (
             ProjectStore(self.registry.get(project_id)).coding_policy().docker
-            if pending.kind == "build" or pending_coders
+            if pending_coders
             else None
         )
         docker_refusal = (
@@ -1131,36 +904,18 @@ class AutoManager:
                     raise StorageError(
                         f"Auto participant {participant.name} changed name or provider"
                     )
-            if record.kind == "build":
-                self._require_build_ready(
-                    store,
-                    [(participant.name, by_id[participant.session_id].agent) for participant in record.participants],
-                    build_versions,
-                    env_python,
+            coders = code_sessions(
+                store, record.kind,
+                [by_id[participant.session_id] for participant in record.participants],
+            )
+            record.docker = (
+                self._require_docker_ready(
+                    store, [(session.name, session.agent) for session in coders],
+                    build_versions, docker_checked, docker_refusal,
                 )
-                record.cli_notes = self._cli_notes(
-                    [participant.agent for participant in record.participants], build_versions
-                )
-                record.docker = self._require_docker_ready(
-                    store,
-                    [(participant.name, by_id[participant.session_id].agent) for participant in record.participants],
-                    build_versions,
-                    docker_checked,
-                    docker_refusal,
-                )
-            elif record.kind == "discussion":
-                coders = code_sessions(
-                    store, record.kind,
-                    [by_id[participant.session_id] for participant in record.participants],
-                )
-                record.docker = (
-                    self._require_docker_ready(
-                        store, [(session.name, session.agent) for session in coders],
-                        build_versions, docker_checked, docker_refusal,
-                    )
-                    if coders
-                    else None
-                )
+                if coders
+                else None
+            )
 
             # Every session is idle (checked above), so the folder can be
             # rewritten; the index the resumed turns read is recorded on the
@@ -1172,8 +927,8 @@ class AutoManager:
                 skill_snapshot = await asyncio.to_thread(
                     refresh_skill_folder,
                     store.root,
-                    skill_mode(record.kind),
-                    skill_paths(store, record.kind),
+                    "chat",
+                    store.chat_skills(),
                 )
                 if (
                     skill_snapshot is not None
@@ -1244,8 +999,6 @@ class AutoManager:
                 record.pause_on_blocking_questions = pause_on_blocking_questions
             record.finished_at = None
             record.terminal_reason = None
-            if record.kind == "build":
-                record.unavailable = []
             record.stop_requested = False
             record.stop_after_turn = False
             record.active_key = None
@@ -1470,9 +1223,6 @@ class AutoManager:
                     if participant is not None
                     else None
                 )
-                if quota_pause is not None and record.kind == "build":
-                    await self._hand_over_before_turn(record)
-                    continue
                 if quota_pause is not None:
                     await self._pause_for_quota(record, quota_pause)
                     return
@@ -1501,10 +1251,7 @@ class AutoManager:
                     # Before any rendering below, so the turn's Skills index
                     # and the folder it names agree.
                     skills_warning = await self._refresh_turn_skills(store, record)
-                    if record.kind == "build":
-                        due, frozen = await self._build_compaction_due(store, record), None
-                    else:
-                        due, frozen = self._compaction_decision(store, record)
+                    due, frozen = self._compaction_decision(store, record)
                     if due:
                         await self._run_context_operation(record)
                         continue
@@ -2231,13 +1978,6 @@ class AutoManager:
 
         category = result.error_category or "permanent"
         reason = f"{phase} provider failed: {result.error or result.status}"
-        if current.kind == "build":
-            if category == "quota":
-                self._hand_over_locked(store, current, "quota", result.n)
-                return "done"
-            if is_retryable(category) and attempt >= self.settings.auto_turn_retries:
-                self._hand_over_locked(store, current, "retries exhausted", result.n)
-                return "done"
         if category == "quota":
             # A provider 429 proves the call cannot succeed; retrying it burns
             # nothing but latency. Pause to a resumable stopped instead, so
@@ -2319,23 +2059,6 @@ class AutoManager:
         project = self.registry.get(record.project_id)
         store = ProjectStore(project)
         lease = None
-        if record.kind == "build":
-            refusal = await self._build_turn_refusal(record)
-            if refusal is not None:
-                await self._transition_terminal(
-                    record.project_id, record.id, "error", refusal
-                )
-                return "done"
-            lease = self._docker_leases.get((record.project_id, record.id))
-            if record.docker is not None and lease is None:
-                await self._transition_terminal(
-                    record.project_id, record.id, "error",
-                    "Docker lease is missing for this build turn",
-                )
-                return "done"
-            # Prime the cache outside the session lock; the call inside
-            # _build_coding_context then reads it.
-            await self.runner.developer_tools()
         coding_turn = code_on(store, record, record.participants[record.next_participant].session_id)
         if coding_turn:
             lease = self._docker_leases.get((record.project_id, record.id))
@@ -2349,11 +2072,7 @@ class AutoManager:
         prompts = await self._turn_prompts(store, record)
         if prompts is None:
             return "done"
-        if record.kind == "build":
-            # Build turns add guidance/handover sections, so a frozen
-            # compaction rendering made without them is never reused.
-            context = await self._build_turn_context(store, record, prompts=prompts)
-        elif coding_turn:
+        if coding_turn:
             # Guidance and the code-execution skills: never the frozen rendering.
             context = self._code_turn_context(store, record)
         else:
@@ -2364,15 +2083,11 @@ class AutoManager:
             )
         context_source, context_digest = store.write_auto_context(record.id, context)
         participant = record.participants[record.next_participant]
-        outbox_root = self._outbox_root(store, record, participant.session_id)
-        download_policy, download_unavailable = self._download_policy(store, record, participant)
-        temp_root = self._outbox_root(store, record, participant.session_id)
-        downloads_on = download_policy is not None and download_policy.enabled
-        convert_on = download_policy is not None and download_policy.convert
+        outbox_root = store.workspace_dir(participant.session_id)
+        download_policy = self._download_policy(store)
         spool_notes = ""
         view: QuestionView | None = None
         notes_view: NoteView | None = None
-        unavailable: str | None = None
         turn_cycle: int | None = None
         spool_dir: Path | None = None
         key = None
@@ -2386,15 +2101,12 @@ class AutoManager:
                     terminal = current
                 else:
                     # Before the round exists, so a failure here orphans nothing.
-                    view, view_path, spool_dir, unavailable = self._prepare_questions_locked(
-                        store, current, participant.session_id,
-                        participant.agent, outbox_root
-                    )
+                    view, view_path, spool_dir = self._prepare_questions_locked(store, outbox_root)
                     turn_cycle = current.current_cycle
                     if download_policy is not None:
                         spool_notes = "".join(turn_spool_notes(
-                            temp_root, download_policy, agent=participant.agent,
-                            build=current.kind == "build", prompts=prompts,
+                            outbox_root, download_policy, agent=participant.agent,
+                            build=False, prompts=prompts,
                         ))
                     notes_view, notes_path, notes_live = self._prepare_notes_locked(
                         store, current, view_path
@@ -2403,7 +2115,7 @@ class AutoManager:
                         spool_dir.with_name(MARKS_NAME) if spool_dir is not None else None
                     )
                     turn_skills = self._turn_skills(
-                        store, current, "build" if coding_turn else None
+                        store, current, "build" if coding_turn else "chat"
                     )
                     code_paths: CodeScope | None = None
                     code_note = ""
@@ -2442,47 +2154,22 @@ class AutoManager:
                         context_root=store.auto_run_dir(record.id),
                         context_sha256=context_digest,
                         execution_prompt=(
-                            (
-                                build_turn_prompt(
-                                    (store.workspace_dir(participant.session_id) / staged).as_posix(),
-                                    prompts=prompts,
-                                )
-                                + (
-                                    docker_note(current.docker.backend, prompts=prompts)
-                                    if current.docker is not None
-                                    else ""
-                                )
-                                + skills_note
-                                + (
-                                    guidance_gate_note(spool_dir is not None, prompts=prompts)
-                                    if current.guidance is not None or turn_skills is not None
-                                    else ""
-                                )
-                                + disagreement_note(spool_dir is not None, prompts=prompts)
-                                + spool_notes
+                            discussion_prompt(staged.as_posix(), prompts=prompts)
+                            + code_note
+                            + skills_note
+                            + (
+                                guidance_gate_note(spool_dir is not None, prompts=prompts)
+                                if turn_skills is not None
+                                or (coding_turn and store.coding_policy().guidance_files)
+                                else ""
                             )
-                            if current.kind == "build"
-                            else (
-                                discussion_prompt(staged.as_posix(), prompts=prompts)
-                                + code_note
-                                + skills_note
-                                + (
-                                    guidance_gate_note(spool_dir is not None, prompts=prompts)
-                                    if turn_skills is not None
-                                    or (coding_turn and store.coding_policy().guidance_files)
-                                    else ""
-                                )
-                                + disagreement_note(spool_dir is not None, prompts=prompts)
-                                + spool_notes
-                            )
+                            + disagreement_note(spool_dir is not None, prompts=prompts)
+                            + spool_notes
                         ) + questions_prompt(
                             view_path, spool_dir, pause_enabled=current.pause_on_blocking_questions,
                             prompts=prompts,
                         ) + notes_prompt(notes_path, live=notes_live, marks_path=marks_path, prompts=prompts),
-                        build=current.kind == "build",
                         docker=lease[0] if lease is not None else None,
-                        downloads=downloads_on,
-                        convert=convert_on,
                         code_execution=coding_turn,
                         code_scope=code_paths,
                         initial_timeout_seconds=current.future_turn_timeout_seconds,
@@ -2523,7 +2210,7 @@ class AutoManager:
         if download_policy is not None and self.downloads is not None:
             download_turn = DownloadTurn(
                 project_id=record.project_id, project_root=store.project_path,
-                store_root=store.root, temp_dir=temp_root,
+                store_root=store.root, temp_dir=outbox_root,
                 auto_run=record.number, cycle=turn_cycle, round_n=key.round_n,
                 agent=participant.session_id, agent_name=participant.name,
                 session_id=participant.session_id, policy=download_policy,
@@ -2581,11 +2268,6 @@ class AutoManager:
                     self.settings.captured_output_limit,
                 )
                 digest = sha256(output).hexdigest()
-                build_warning = (
-                    await self._commit_build_turn(store, current, participant, output)
-                    if current.kind == "build"
-                    else None
-                )
                 asked = live.asked if live is not None else []
                 marked, marks_warning = self._harvest_note_marks(outbox_root)
                 assert notes_view is not None
@@ -2606,9 +2288,6 @@ class AutoManager:
                             item
                             for item in (
                                 skills_warning,
-                                build_warning,
-                                unavailable,
-                                download_unavailable,
                                 *(
                                     self.downloads.turn_warnings(download_turn)
                                     if download_turn is not None
@@ -2748,25 +2427,6 @@ class AutoManager:
             rendered_bytes=len(frozen),
         )
         return due, None if due or code_speaker else frozen
-
-    async def _build_compaction_due(self, store: ProjectStore, record: AutoRunRecord) -> bool:
-        """Build twin of _compaction_decision: it measures the build turn's own
-        prompt, guidance and handover included. Never frozen: build turns
-        always re-render."""
-
-        policy = record.effective_context_policy
-        if policy.mode == "off" or record.compaction_disabled_reason is not None:
-            return False
-        rendered = (
-            len(await self._build_turn_context(store, record))
-            if policy.unit == "context"
-            else None
-        )
-        return compaction_boundary_due(
-            record,
-            prompt_limit=self.settings.stateless_history_limit,
-            rendered_bytes=rendered,
-        )
 
     def _context_material(
         self,
@@ -3025,9 +2685,6 @@ class AutoManager:
         store: ProjectStore,
         record: AutoRunRecord,
     ) -> None:
-        if record.kind == "build":
-            self._advance_build_locked(store, record)
-            return
         latest = record.discussion[-1]
         last_participant = record.next_participant == len(record.participants) - 1
         if (
@@ -3084,44 +2741,14 @@ class AutoManager:
             record.next_participant = 0
             store.save_auto_run(record)
 
-    def _outbox_root(self, store: ProjectStore, record: AutoRunRecord, session_id: str) -> Path:
-        """Where a participant's questions outbox lives for this run kind.
-
-        Build turns cannot write their workspace, which is under .delibra;
-        the runner recreates their temp dir, with questions/, every turn.
-        """
-
-        if record.kind == "build":
-            return self.settings.build_tmp_root / session_id
-        return store.workspace_dir(session_id)
-
     def _prepare_questions_locked(
-        self,
-        store: ProjectStore,
-        record: AutoRunRecord,
-        session_id: str,
-        agent: str,
-        outbox_root: Path,
-    ) -> tuple[QuestionView, Path, Path | None, str | None]:
-        """Refresh the view and name the paths this turn's prompt carries.
-
-        Returns the view, the view path to name, the spool directory (None when
-        this turn cannot be given one) and a turn warning.
-        """
-
+        self, store: ProjectStore, outbox_root: Path
+    ) -> tuple[QuestionView, Path, Path]:
         questions = QuestionStore(store.root, self.settings.auto_questions_view_limit)
         view = questions.refresh_view()
-        if record.kind == "build":
-            outbox_dir = outbox_root / QUESTIONS_DIR
-            if agent == "claude" and not outbox_rule_expressible(outbox_dir):
-                return view, questions.view_path, None, (
-                    "question outbox unavailable: the build temp path cannot be "
-                    "expressed in a Claude permission rule"
-                )
-            return view, questions.view_path, outbox_dir / SPOOL_NAME, None
         spool_dir = prepare_outbox(outbox_root, extra_names=(MARKS_NAME,))
         if first_unsafe_writable_root_character(str(store.project_path)) is None:
-            return view, questions.view_path, spool_dir, None
+            return view, questions.view_path, spool_dir
         # Claude cannot read .delibra here (RunManager omits the project read
         # rule) and no provider's read from such a path is measured, so every
         # provider gets the same turn-start copy. Refreshing it mid-turn would
@@ -3129,7 +2756,7 @@ class AutoManager:
         # during this turn reach the next one.
         copy = spool_dir.with_name(VIEW_COPY_NAME)
         atomic_write_bytes(copy, view.data)
-        return view, copy, spool_dir, None
+        return view, copy, spool_dir
 
     def _prepare_notes_locked(
         self, store: ProjectStore, record: AutoRunRecord, questions_view_path: Path
@@ -3198,10 +2825,7 @@ class AutoManager:
     ) -> tuple[NoteCredit, str | None]:
         """Credit a completed turn's notes and settle the rest; never fail the turn."""
 
-        required = {
-            record.participants[position].session_id
-            for position in self._available_positions(record)
-        }
+        required = {participant.session_id for participant in record.participants}
         try:
             credit = NoteStore(store.root).record_delivery(
                 record.number, session_id, seen, required, marked=marked
@@ -3260,223 +2884,11 @@ class AutoManager:
             f"paused: {participant.name} waiting for download approval ({', '.join(awaiting)})",
         )
 
-    def _download_policy(
-        self, store: ProjectStore, record: AutoRunRecord, participant: AutoParticipant
-    ) -> tuple[DownloadPolicy | None, str | None]:
-        """The turn's download policy, or None with a warning when the spool cannot be granted."""
-
+    def _download_policy(self, store: ProjectStore) -> DownloadPolicy | None:
         if self.downloads is None:
-            return None, None
+            return None
         policy = store.coding_policy().downloads
-        if not (policy.enabled or policy.convert):
-            return None, None
-        spool = self._outbox_root(store, record, participant.session_id) / DOWNLOADS_DIR / DOWNLOAD_SPOOL
-        # Discussion turns use the workspace, which every provider may write.
-        if record.kind == "build" and participant.agent == "claude" and not outbox_rule_expressible(spool):
-            return None, (
-                "downloads unavailable: the build temp path cannot be expressed "
-                "in a Claude permission rule"
-            )
-        return policy, None
-
-    @staticmethod
-    def _available_positions(record: AutoRunRecord) -> list[int]:
-        gone = {item.session_id for item in record.unavailable}
-        return [
-            index
-            for index, participant in enumerate(record.participants)
-            if participant.session_id not in gone
-        ]
-
-    def _advance_build_locked(self, store: ProjectStore, record: AutoRunRecord) -> None:
-        latest = record.discussion[-1]
-        if (
-            record.agreement_policy == "first_agree"
-            and record.current_cycle > 1
-            and latest.verdict == "agree"
-        ):
-            self._transition_terminal_locked(
-                store, record, "converged", "first participant agreement"
-            )
-            return
-        available = self._available_positions(record)
-        later = [index for index in available if index > record.next_participant]
-        if later:
-            record.next_participant = later[0]
-            store.save_auto_run(record)
-            return
-        self._end_build_cycle_locked(store, record, available)
-
-    async def _hand_over_before_turn(self, record: AutoRunRecord) -> None:
-        store = ProjectStore(self.registry.get(record.project_id))
-        session_ids = [participant.session_id for participant in record.participants]
-        async with self.locks.project_sessions(record.project_id, session_ids):
-            current = store.load_auto_run(record.id)
-            if current.status == "discussing":
-                self._hand_over_locked(store, current, "quota", None)
-        self._publish_status(current)
-
-    def _hand_over_locked(
-        self,
-        store: ProjectStore,
-        record: AutoRunRecord,
-        reason: str,
-        round_n: int | None,
-    ) -> None:
-        failed = record.participants[record.next_participant]
-        failed_cycle = record.current_cycle
-        started_epoch = self._failed_round_epoch(store, failed.session_id, round_n)
-        discussion_len = len(record.discussion)
-
-        def record_handover(to_session_id: str | None) -> None:
-            record.handovers.append(
-                AutoHandover(
-                    failed.session_id,
-                    to_session_id,
-                    reason,
-                    failed_cycle,
-                    round_n,
-                    started_epoch=started_epoch,
-                    discussion_len=discussion_len,
-                )
-            )
-
-        record.unavailable.append(
-            AutoUnavailable(failed.session_id, reason, round_n, utc_now())
-        )
-        # Notes the remaining participants all have now count as delivered;
-        # a failure is logged and leaves them pending.
-        self._deliver_notes_locked(store, record, None, ())
-        record.active_key = None
-        record.active_timeout = None
-        available = self._available_positions(record)
-        if not available:
-            record_handover(None)
-            reasons = ", ".join(sorted({item.reason for item in record.unavailable}))
-            # Cursor stays on the failed participant: the resume cursor for
-            # "stopped" re-runs exactly that position.
-            self._transition_terminal_locked(
-                store, record, "stopped", f"paused: all agents unavailable ({reasons})"
-            )
-            return
-        later = [index for index in available if index > record.next_participant]
-        if later:
-            target = later[0]
-        else:
-            # The cycle ends on a failure (D§6): its end-of-cycle rules run
-            # over the available participants' turns. reconstruct_resume_cursor
-            # reads a converged/limit_reached cursor from this cycle's latest
-            # turn, so park the cursor there when one exists. A resumed cycle
-            # can get here before any available participant spoke; the cursor
-            # then stays on the failed position and the cycle is incomplete.
-            latest = record.discussion[-1] if record.discussion else None
-            if (
-                latest is not None
-                and latest.cycle == record.current_cycle
-                and latest.position in available
-            ):
-                record.next_participant = latest.position
-            self._end_build_cycle_locked(store, record, available)
-            if record.status not in ACTIVE_AUTO_STATUSES:
-                record_handover(None)
-                store.save_auto_run(record)
-                return
-            target = record.next_participant
-        record_handover(record.participants[target].session_id)
-        record.next_participant = target
-        store.save_auto_run(record)
-
-    def _end_build_cycle_locked(
-        self,
-        store: ProjectStore,
-        record: AutoRunRecord,
-        available: list[int],
-    ) -> None:
-        """Build-run end-of-cycle rules, over the participants still available.
-
-        Mirrors the discussion branch of `_advance_discussion_locked`, which
-        stays untouched; only build runs ever have unavailable participants.
-        """
-
-        cycle_turns = [
-            turn
-            for turn in record.discussion
-            if turn.cycle == record.current_cycle and turn.position in available
-        ]
-        complete = len(cycle_turns) == len(available)
-        unanimous = complete and all(turn.verdict == "agree" for turn in cycle_turns)
-        initial_first_agreement = (
-            record.agreement_policy == "first_agree"
-            and record.current_cycle == 1
-            and complete
-            and any(turn.verdict == "agree" for turn in cycle_turns)
-        )
-        if initial_first_agreement:
-            self._transition_terminal_locked(
-                store, record, "converged", "first participant agreement after initial cycle"
-            )
-        elif record.agreement_policy == "all_agree" and unanimous:
-            self._transition_terminal_locked(
-                store, record, "converged", "all participants agreed"
-            )
-        elif record.current_cycle >= record.max_cycles:
-            self._transition_terminal_locked(
-                store, record, "limit_reached", "maximum discussion cycles reached"
-            )
-        else:
-            record.current_cycle += 1
-            record.next_participant = available[0]
-            store.save_auto_run(record)
-
-    @staticmethod
-    def _failed_round_epoch(store: ProjectStore, session_id: str, round_n: int | None) -> float | None:
-        if round_n is None:
-            return None  # pre-turn handover: no turn ran
-        for item in store.load_session(session_id).rounds:
-            if item.n == round_n:
-                return datetime.fromisoformat(item.started_at.replace("Z", "+00:00")).timestamp()
-        # Never substitute "now": that would hide edits made during the turn.
-        raise StorageError("failed build round is missing from its session")
-
-    async def _handover_section(
-        self, store: ProjectStore, record: AutoRunRecord, *, prompts: Prompts = BUILT_IN
-    ) -> bytes:
-        if not record.handovers:
-            return b""
-        latest = record.handovers[-1]
-        target = record.participants[record.next_participant].session_id
-        # Only the turn that inherits the step. Once anyone has spoken
-        # since the handover, it is history the transcript already holds.
-        if latest.to_session_id != target or len(record.discussion) != latest.discussion_len:
-            return b""
-        names = {participant.session_id: participant.name for participant in record.participants}
-        partial = b""
-        if latest.round_n is not None:
-            try:
-                partial = store.load_round_artifact(
-                    latest.from_session_id, latest.round_n, "output",
-                    self.settings.captured_output_limit,
-                )
-            except NotFoundError:
-                partial = b""
-        files = (
-            await asyncio.to_thread(
-                modified_files_since, store.project_path, latest.started_epoch,
-                env_dir=store.coding_policy().env.dir,
-            )
-            if latest.started_epoch is not None
-            else []
-        )
-        return _untrusted_section(
-            "Handover",
-            render_handover(
-                names.get(latest.from_session_id, "The previous agent"),
-                latest.reason,
-                partial[-HANDOVER_PARTIAL_LIMIT:],
-                files,
-                prompts=prompts,
-            ),
-        )
+        return policy if policy.enabled or policy.convert else None
 
     def _discussion_turn_context(self, store: ProjectStore, record: AutoRunRecord) -> bytes:
         """A discussion turn's whole context: Skills, then the discussion. The
@@ -3512,7 +2924,7 @@ class AutoManager:
                 or current.stop_requested
             ):
                 return None
-            mode = skill_mode(current.kind)
+            mode: SkillMode = "chat"
             if (
                 current.status == "discussing"
                 and current.next_participant < len(current.participants)
@@ -3522,13 +2934,11 @@ class AutoManager:
             try:
                 # The build folder also holds the guidance copies chat replies
                 # read; refreshing without them would delete them (R1-R10).
-                # Only for a code-execution discussion speaker: build runs carry
-                # guidance in their context (R2-Q2-4). Read off the event loop.
                 extra = (
                     guidance_entries(await asyncio.to_thread(
                         read_guidance_files, store.coding_policy().guidance_files
                     ))
-                    if mode == "build" and current.kind == "discussion"
+                    if mode == "build"
                     else []
                 )
                 await asyncio.to_thread(
@@ -3540,7 +2950,7 @@ class AutoManager:
         return None
 
     def _turn_skills(
-        self, store: ProjectStore, record: AutoRunRecord, mode: SkillMode | None = None
+        self, store: ProjectStore, record: AutoRunRecord, mode: SkillMode = "chat"
     ) -> tuple[Path, bytes] | None:
         """The folder and index a turn reads: a run made before the shared
         folders keeps its own copy; every other run reads its mode's folder
@@ -3553,7 +2963,6 @@ class AutoManager:
             return legacy, store.load_auto_artifact(
                 record.id, record.skills, SKILLS_INDEX_MAX_BYTES
             )
-        mode = skill_mode(record.kind) if mode is None else mode
         index = read_skill_index(store.root, mode)
         # Empty when the folder holds only guidance copies: no skills to list.
         return (skill_folder(store.root, mode), index) if index else None
@@ -3587,55 +2996,6 @@ class AutoManager:
             f"{participant.name}: code execution is not in effect "
             f"({participant.agent} CLI {found} is not verified for code execution)."
         )
-
-    async def _build_turn_context(
-        self, store: ProjectStore, record: AutoRunRecord, *, prompts: Prompts = BUILT_IN
-    ) -> bytes:
-        """Build-only wrapper; the discussion renderer itself is untouched."""
-
-        before = (
-            _untrusted_section(
-                "Guidance",
-                store.load_auto_artifact(record.id, record.guidance, GUIDANCE_MAX_BYTES),
-            )
-            if record.guidance is not None
-            else b""
-        )
-        skills = self._turn_skills(store, record)
-        if skills is not None:
-            before += _untrusted_section("Skills", skills[1])
-        after = await self._handover_section(store, record, prompts=prompts)
-        body = self._discussion_context(store, record, reserve=len(before) + len(after))
-        return before + body + after
-
-    async def _commit_build_turn(
-        self,
-        store: ProjectStore,
-        record: AutoRunRecord,
-        participant: AutoParticipant,
-        output: bytes,
-    ) -> str | None:
-        """Commit a completed build turn; returns the turn's warning, if any."""
-
-        if record.git is None or not record.git.enabled:
-            return None
-        excludes = project_download_excludes(store)
-        if excludes is None:
-            # Earlier download folders are unknown: never risk committing one (B5).
-            record.git = AutoBuildGit(
-                enabled=False, reason=DOWNLOADS_UNREADABLE, branch=None, head=None
-            )
-            return f"{DOWNLOADS_UNREADABLE}; commits disabled"
-        lines = [line for line in output.decode("utf-8", "replace").splitlines() if line.strip()]
-        record.git, warning = await commit_turn(
-            store.project_path,
-            record.git,
-            f"Auto build {record.number} · cycle {record.current_cycle} · {participant.name}",
-            "\n".join(lines[-3:]) or "(no output)",
-            f"Delibra-Auto-Run: {record.id}",
-            extra_excludes=excludes,
-        )
-        return warning
 
     async def _turn_prompts(self, store: ProjectStore, record: AutoRunRecord) -> Prompts | None:
         """The turn's prompt templates, read per turn so an edit reaches the next turn.

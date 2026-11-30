@@ -163,12 +163,19 @@ def _remove_run(store: ProjectStore, run: _Run, next_number: int, view_limit: in
     _fsync_directory(run.path.parent)
 
 
-def remove_build_runs(store: ProjectStore, question_view_limit: int) -> BuildRemoval:
+def remove_build_runs(store: ProjectStore, question_view_limit: int, *, reconcile_interrupted: bool) -> BuildRemoval:
     manifest = store._load_manifest()
     if manifest.get("build_runs_removed") is True:
         return BuildRemoval(0, [])
-    store.require_auto_inactive()
     runs, unresolved = _scan(store)
+    active = store.active_auto_run_id()
+    if active and reconcile_interrupted:
+        # Only startup or Retry under all session locks, after checking that
+        # no in-memory owner exists. The retired engine cannot resume the turn.
+        if any(r.id == active and r.data.get("kind") == "build" and r.path.name not in unresolved for r in runs):
+            store.clear_auto_reservation(active)
+            manifest = store._load_manifest()
+    store.require_auto_inactive()
     builds = [r for r in runs if r.data.get("kind") == "build" and r.path.name not in unresolved]
     if builds:
         # Reserve numbers before erasing evidence, even if the index is damaged.
