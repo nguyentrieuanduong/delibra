@@ -117,6 +117,12 @@ class ConversionStore:
                 return records[index]
         raise StorageError(f"Unknown conversion {cid}")
 
+    def drop_runs(self, numbers: set[int], rounds: set[tuple[str, int]]) -> None:
+        next_id, records = self._load()
+        keep = [r for r in records if r.auto_run not in numbers and (r.agent, r.round_n) not in rounds]
+        if len(keep) != len(records):
+            self._save(next_id, keep)
+
     def recover(self) -> int:
         """Startup: a conversion queued or running when the server stopped did not finish."""
 

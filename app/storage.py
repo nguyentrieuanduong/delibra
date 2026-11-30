@@ -1240,6 +1240,12 @@ class _AutoLocation:
 
 
 @dataclass(frozen=True)
+class BuildRemoval:
+    removed: int
+    unresolved: list[str]
+
+
+@dataclass(frozen=True)
 class AutoMigrationIssue:
     child: str
     message: str
@@ -1584,6 +1590,7 @@ class RegistryStore:
                     "id": project_id,
                     "created_at": created_at,
                     "name": selected_name,
+                    "build_runs_removed": True,
                 },
             )
 
@@ -2411,6 +2418,17 @@ class ProjectStore:
         index["next_number"] = number + 1
         atomic_write_json_recovery_pair(self.auto_index_path, index)
         return number
+
+    def build_removal_issues(self) -> tuple[AutoMigrationIssue, ...]:
+        children = self._load_manifest().get("build_removal_issues", [])
+        if not isinstance(children, list):
+            raise OwnershipError("invalid Build removal issues")
+        return tuple(AutoMigrationIssue(child, "Build removal needs input") for child in children if isinstance(child, str))
+
+    def remove_build_runs(self, question_view_limit: int = 96 * 1024) -> BuildRemoval:
+        from app.remove_build_runs import remove_build_runs
+
+        return remove_build_runs(self, question_view_limit)
 
     def clear_auto_runs(self) -> int:
         """Remove every Auto run; the index keeps its next number.
@@ -3454,7 +3472,7 @@ class ProjectStore:
             item.n for item in [*scan.outputs, *scan.prompts, *scan.partials]
         ]
         # A cleared history keeps its baseline, so numbering continues.
-        return max([*numbers, config.context_baseline_round]) + 1
+        return max([*numbers, config.context_baseline_round, config.round_floor]) + 1
 
     def reconcile_session(self, session_id: str) -> SessionConfig:
         config = self.load_session(session_id)

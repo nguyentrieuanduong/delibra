@@ -516,6 +516,11 @@ class QuestionStore:
         self._save(book, replace_recovery=True)
         return count
 
+    def drop_runs(self, numbers: set[int]) -> None:
+        book = self.load()
+        book.questions = [item for item in book.questions if item.auto_run not in numbers]
+        self._save(book, replace_recovery=True)
+
     def mark_duplicate(self, question_id: str, original_id: str) -> Question:
         def change(book: QuestionBook, question: Question) -> None:
             self._require_visible(question, "mark")

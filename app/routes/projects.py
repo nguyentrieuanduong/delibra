@@ -344,6 +344,7 @@ async def retry_auto_migration(request: Request, project_id: str):
             store,
             status.readable_records,
         )
+        await asyncio.to_thread(store.remove_build_runs, request.app.state.settings.auto_questions_view_limit)
     return RedirectResponse(
         settings_tab_url(project.name, "general"),
         status_code=303,
@@ -1179,7 +1180,7 @@ async def render_project_settings(
         session_id: tuple(messages)
         for session_id, messages in migration_issue_lists.items()
     }
-    auto_migration_issues = store.auto_migration_status().issues
+    auto_migration_issues = store.auto_migration_status().issues + store.build_removal_issues()
     configured_turn_timeout = store.configured_turn_timeout_seconds()
     coding = store.coding_policy()
     docker_lima = (

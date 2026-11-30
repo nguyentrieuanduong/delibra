@@ -1384,9 +1384,12 @@ class SessionConfig:
     # are never staged again. The upper bound is enforced where the operations
     # run, which is the only place that knows the latest allocated round.
     context_baseline_round: int = 0
+    round_floor: int = 0
     context_summary: ContextSummaryArtifact | None = None
 
     def __post_init__(self) -> None:
+        if type(self.round_floor) is not int or self.round_floor < 0:
+            raise ValueError("round_floor must be a non-negative integer")
         if type(self.context_baseline_round) is not int or (
             self.context_baseline_round < 0
         ):
@@ -1415,6 +1418,7 @@ class SessionConfig:
                 if data.get("context_observation") is not None
                 else None
             ),
+            round_floor=_strict_int(data, "round_floor", default=0),
             context_baseline_round=_strict_int(
                 data, "context_baseline_round", default=0
             ),
