@@ -144,6 +144,69 @@ def test_a_moved_file_and_an_indistinguishable_new_alias_are_preserved(tree) -> 
     assert warnings[0].index("figures/a/.git") < warnings[0].index("figures/z/.git")
 
 
+@pytest.mark.parametrize("alias_roots", [(), ("figures",), ("workspace",), ("workspace", "figures")])
+def test_private_file_moved_between_roots_preserves_every_candidate(tree, alias_roots) -> None:
+    original = tree["figures"] / ".git"
+    moved = tree["workspace"] / ".git"
+    original.write_text("fixture")
+    aliases = [tree[root] / ".delibra" for root in alias_roots]
+
+    def move_and_link() -> None:
+        original.rename(moved)
+        for alias in aliases:
+            alias.hardlink_to(moved)
+
+    warnings = turn(tree, move_and_link)
+    assert moved.read_text() == "fixture"
+    assert all(alias.samefile(moved) for alias in aliases)
+    if aliases:
+        [warning] = warnings
+        paths = ", ".join(path.relative_to(tree["project"]).as_posix() for path in sorted([moved, *aliases]))
+        assert warning.endswith(f"Preserved these paths for manual review: {paths}")
+    else:
+        assert warnings == []
+
+
+def test_moved_parent_between_roots_identifies_original_among_links(tree) -> None:
+    old = tree["figures"] / "old"
+    moved = tree["workspace"] / "moved"
+    old.mkdir()
+    (old / ".git").write_text("fixture")
+    alias = tree["figures"] / ".git"
+
+    def move_and_link() -> None:
+        old.rename(moved)
+        alias.hardlink_to(moved / ".git")
+
+    [warning] = turn(tree, move_and_link)
+    assert "figures/.git renamed to" in warning
+    assert (moved / ".git").samefile(alias.with_name(".git.quarantined-20261126T120000Z"))
+
+
+def test_observed_names_in_replaced_root_still_inform_comparison(tree) -> None:
+    root = tree["figures"]
+    original = root / ".git"
+    original.write_text("fixture")
+    moved = tree["workspace"] / ".git"
+    alias = root / ".delibra"
+    unrelated = tree["workspace"] / ".delibra"
+
+    def move_and_replace_root() -> None:
+        original.rename(moved)
+        root.rename(tree["project"] / "previous")
+        root.mkdir()
+        alias.hardlink_to(moved)
+        unrelated.write_text("different fixture")
+
+    warnings = turn(tree, move_and_replace_root)
+    assert moved.samefile(alias)
+    assert len(warnings) == 3
+    assert any("figures not checked (root changed since scan)" in warning for warning in warnings)
+    paths = ", ".join(path.relative_to(tree["project"]).as_posix() for path in sorted([alias, moved]))
+    assert any(warning.endswith(f"Preserved these paths for manual review: {paths}") for warning in warnings)
+    assert unrelated.with_name(".delibra.quarantined-20261126T120000Z").read_text() == "different fixture"
+
+
 def test_change_in_watched_root_identity_skips_quarantine(tree) -> None:
     root = tree["figures"]
     before = scan_private_entries((root,), ())
