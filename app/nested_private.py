@@ -8,9 +8,10 @@ turn's writable roots and the agent's workspace. After the turn, it renames each
 entry it can identify as new to `<name>.quarantined-<UTC time>` and names it in
 a warning. Nothing is deleted.
 
-Entries are compared by directory name and identity (device and inode). If a
-moved entry and additional hard links are indistinguishable, Delibra leaves
-those names in place and lists them in a warning for manual review.
+Entries are compared across all watched roots by directory name and identity
+(device and inode). If a moved entry and additional hard links are
+indistinguishable, Delibra leaves those names in place and lists them in a
+warning for manual review.
 
 The walk uses `os.scandir`, never follows symlinks and never descends into a
 `.git` or `.delibra` it finds. It stops after `SCAN_MAX_ENTRIES` entries or
@@ -166,17 +167,22 @@ def _label(path: Path, project_root: Path) -> str:
     return path.relative_to(project_root).as_posix() if path.is_relative_to(project_root) else path.as_posix()
 
 
-def _new_paths(before: RootScan, after: RootScan) -> tuple[list[Path], list[list[Path]]]:
+def _new_paths(before: PrivateScan, after: PrivateScan) -> tuple[list[Path], list[list[Path]]]:
     # A directory can move with its original entry intact. Match directory names
     # first so an additional link to the same file never consumes that exemption.
-    names = {(entry.identity, entry.parents[-1], path.name) for path, entry in before.found.items()}
-    remaining = Counter(entry.identity for entry in before.found.values())
+    names: set[tuple[Identity, Identity, str]] = set()
+    remaining: Counter[Identity] = Counter()
+    for scan in before.roots.values():
+        for path, entry in scan.found.items():
+            names.add((entry.identity, entry.parents[-1], path.name))
+            remaining[entry.identity] += 1
     unmatched: dict[Identity, list[Path]] = defaultdict(list)
-    for path, entry in after.found.items():
-        if (entry.identity, entry.parents[-1], path.name) in names:
-            remaining[entry.identity] -= 1
-        else:
-            unmatched[entry.identity].append(path)
+    for scan in after.roots.values():
+        for path, entry in scan.found.items():
+            if (entry.identity, entry.parents[-1], path.name) in names:
+                remaining[entry.identity] -= 1
+            else:
+                unmatched[entry.identity].append(path)
 
     new: list[Path] = []
     ambiguous: list[list[Path]] = []
@@ -255,6 +261,7 @@ def quarantine_new_entries(
 
     after = scan_private_entries(roots, excluded, max_entries=max_entries, max_depth=max_depth)
     warnings: list[str] = []
+    eligible: dict[Path, ScannedEntry] = {}
     for root, scan in after.roots.items():
         earlier = before.roots.get(root)
         incomplete = scan.incomplete or (earlier.incomplete if earlier is not None else "was not scanned before")
@@ -264,24 +271,29 @@ def quarantine_new_entries(
             warnings.append(
                 f"Nested .git/.delibra check: {_label(root, project_root)} not checked ({incomplete})"
             )
+        else:
+            eligible.update(scan.found)
+
+    # Even a partial scan can identify an original that moved to another root.
+    # Its observed names inform the comparison, but cannot authorize a rename.
+    new, ambiguous = _new_paths(before, after)
+    for paths in ambiguous:
+        labels = ", ".join(_label(path, project_root) for path in paths)
+        warnings.append(
+            "Nested .git/.delibra check could not distinguish a moved entry from new hard links. "
+            f"Preserved these paths for manual review: {labels}"
+        )
+    for path in new:
+        if path not in eligible:
             continue
-        assert earlier is not None
-        new, ambiguous = _new_paths(earlier, scan)
-        for paths in ambiguous:
-            labels = ", ".join(_label(path, project_root) for path in paths)
-            warnings.append(
-                "Nested .git/.delibra check could not distinguish a moved entry from new hard links. "
-                f"Preserved these paths for manual review: {labels}"
-            )
-        for path in new:
-            label = _label(path, project_root)
-            try:
-                moved = _quarantine(path, scan.found[path], stamp)
-            except OSError as exc:
-                warnings.append(f"Nested {path.name} quarantine warning: {label} ({exc.strerror or exc})")
-                continue
-            warnings.append(f"Nested {path.name} appeared during this turn and was quarantined: "
-                            f"{label} renamed to {moved}")
+        label = _label(path, project_root)
+        try:
+            moved = _quarantine(path, eligible[path], stamp)
+        except OSError as exc:
+            warnings.append(f"Nested {path.name} quarantine warning: {label} ({exc.strerror or exc})")
+            continue
+        warnings.append(f"Nested {path.name} appeared during this turn and was quarantined: "
+                        f"{label} renamed to {moved}")
     return warnings
 
 
