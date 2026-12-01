@@ -319,7 +319,7 @@ class PrivateWatch:
     @classmethod
     def start(cls, coding: "CodingContext", workspace: Path) -> "PrivateWatch":
         project = coding.project_root
-        roots = (project,) if coding.scope == "project" else (*coding.write_dirs, workspace)
+        roots = (*coding.write_dirs, workspace)
         excluded = (project / ".git", project / ".delibra")
         return cls(roots, excluded, project, scan_private_entries(roots, excluded))
 

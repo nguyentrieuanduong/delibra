@@ -10,7 +10,6 @@ from app.agents.base import (
     Command,
     NESTED_PRIVATE,
     RunContext,
-    build_system_instructions,
     system_instructions,
     model_option,
 )
@@ -179,11 +178,6 @@ class ClaudeAdapter:
     def build_command(self, config: SessionConfig, context: RunContext) -> Command:
         if config.effort not in self.EFFORT_LEVELS:
             raise ValueError(f"unsupported Claude effort: {config.effort}")
-        if context.coding is not None and context.coding.scope == "project":
-            return Command(
-                argv=self._build_turn_argv(config, context),
-                stdin=context.user_prompt,
-            )
         if context.coding is not None:
             argv = self._code_turn_argv(config, context)
             if context.resume_strategy == "native" and context.resume_id:
@@ -251,108 +245,12 @@ class ClaudeAdapter:
             prompt = self._stateless_prompt(config, context)
         return Command(argv=argv, stdin=prompt)
 
-    def _build_turn_argv(self, config: SessionConfig, context: RunContext) -> list[str]:
-        coding = context.coding
-        assert coding is not None
-        root = coding.project_root.as_posix()
-        temp = coding.temp_dir.as_posix()
-        # The cwd is the project root on build turns, so `/` rules anchor
-        # there. Built-in file tools follow these rules; Bash follows the
-        # sandbox below, which the OS enforces for every child process.
-        network: dict[str, object] = {
-            "allowedDomains": list(coding.network_allowlist),
-            "strictAllowlist": True,
-        }
-        allow_read = [root, temp]
-        if coding.docker is not None:
-            # Exactly one socket, never allowAllUnixSockets: the sandbox docs
-            # warn a Docker socket is host access, so only the project's
-            # backend socket is offered (design §6).
-            network["allowUnixSockets"] = [coding.docker.socket.as_posix()]
-            allow_read.extend(path.as_posix() for path in coding.docker.cli_read_roots)
-        settings = {
-            "sandbox": {
-                "enabled": True,
-                "failIfUnavailable": True,
-                "allowUnsandboxedCommands": False,
-                "autoAllowBashIfSandboxed": True,
-                "network": network,
-                "filesystem": {
-                    "denyRead": ["~/"],
-                    "allowRead": allow_read,
-                    "denyWrite": [f"{root}/.delibra", f"{root}/.git"],
-                },
-                "credentials": {"envVars": [
-                    {"name": name, "mode": "deny"} for name in CREDENTIAL_VARS
-                ]},
-            }
-        }
-        # Build turns cannot write their workspace (it is under .delibra, and an
-        # allow rule cannot carve an exception out of the .delibra deny), so the
-        # questions outbox lives in the turn's temp dir (Auto questions spike).
-        # AutoManager checks the same predicate before promising an outbox.
-        questions_dir = coding.temp_dir / QUESTIONS_DIR
-        questions_rule = (
-            f",Edit(/{questions_dir.as_posix()}/**)"
-            if outbox_rule_expressible(questions_dir)
-            else ""
-        )
-        # Only the request spool: status.json beside it is Delibra's to write.
-        downloads_dir = coding.temp_dir / DOWNLOADS_DIR / DOWNLOAD_SPOOL
-        downloads_rule = (
-            f",Edit(/{downloads_dir.as_posix()}/**)"
-            if coding.downloads and outbox_rule_expressible(downloads_dir)
-            else ""
-        )
-        convert_dir = coding.temp_dir / CONVERT_DIR / CONVERT_SPOOL
-        convert_rule = (
-            f",Edit(/{convert_dir.as_posix()}/**)"
-            if coding.convert and outbox_rule_expressible(convert_dir)
-            else ""
-        )
-        argv = [
-            self.executable,
-            "-p",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-            *model_option(config.model),
-            "--effort",
-            config.effort,
-            "--add-dir",
-            temp,
-            "--append-system-prompt",
-            build_system_instructions(config, context),
-            "--permission-mode",
-            "dontAsk",
-            "--tools",
-            # Research tools stay by user decision (D, Research tools); they
-            # are in-process and not covered by the sandbox allowlist.
-            "Read,Write,Edit,Glob,Grep,Bash,WebSearch,WebFetch",
-            "--allowedTools",
-            "Read(/**),Edit(/**),Bash,WebSearch,WebFetch" + questions_rule + downloads_rule + convert_rule,
-            "--disallowedTools",
-            "Edit(/.delibra/**),Edit(/.git/**)",
-            "--settings",
-            json.dumps(settings, separators=(",", ":")),
-            "--safe-mode",
-            "--setting-sources",
-            "",
-            "--strict-mcp-config",
-            "--mcp-config",
-            '{"mcpServers":{}}',
-            "--disable-slash-commands",
-            "--no-chrome",
-        ]
-        return argv
-
     def _code_turn_argv(self, config: SessionConfig, context: RunContext) -> list[str]:
         """Code execution: the chat argv's cwd (the workspace) plus Bash in the
         sandbox, writing only the workspace, the temp dir and the roots."""
 
         coding = context.coding
-        assert coding is not None and coding.scope == "workspace"
+        assert coding is not None
         project = coding.project_root.as_posix()
         temp = coding.temp_dir.as_posix()
         dirs = [path.as_posix() for path in coding.write_dirs]

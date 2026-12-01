@@ -96,17 +96,9 @@ def test_the_page_shows_current_values_and_one_empty_preset(tmp_path, monkeypatc
     assert "No files yet." in page
     assert 'name="preset_count" value="2"' in page
     assert 'id="path-picker"' in page
-    # Approval steps are handed to the other agents (app/auto.py guidance_gate_note).
-    assert (
-        "Approval steps in guidance (for example brainstorming's design approval or "
-        "writing-plans' plan approval) do not stop a build run: the other agents approve "
-        "instead, and you are asked only if they have not agreed within 3 cycles."
-    ) in page
-    assert (
-        "Leave out finishing-work and using-git-worktrees: they merge, push or work "
-        "outside the project, and Delibra makes the build commits itself."
-    ) in page
-    assert "stall a build run" not in page
+    assert "the other agents review approval steps in guidance" in page
+    assert "They ask you if they cannot agree within 3 cycles." in page
+    assert "merging, pushing or working outside the project" in page
 
 
 def test_saving_writes_config_keeps_other_keys_and_applies_presets(tmp_path, monkeypatch) -> None:

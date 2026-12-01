@@ -2735,7 +2735,7 @@ async def test_an_invalid_stored_prompt_refuses_the_chat_turn_before_a_round(tmp
 
 
 def code_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, version: str = "1"):
-    from app.coding import BUILD_VERIFIED_VERSIONS
+    from app.coding import CODE_EXECUTION_VERIFIED_VERSIONS
 
     contexts: list[RunContext] = []
     manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
@@ -2747,7 +2747,7 @@ def code_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, version: st
     config = store.load_session(session_id)
     config.code_execution = True
     store.save_session(config)
-    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "fake", "1")
+    monkeypatch.setitem(CODE_EXECUTION_VERIFIED_VERSIONS, "fake", "1")
 
     async def cli_version(agent: str) -> str | None:
         return version
@@ -2768,7 +2768,7 @@ async def test_chat_reply_of_a_code_execution_agent_gets_the_code_context(tmp_pa
     [context] = contexts
     root = store.project_path
     coding = context.coding
-    assert coding is not None and coding.scope == "workspace"
+    assert coding is not None
     assert coding.write_dirs == (root / ".venv", root / "figures")
     assert coding.env_dir == root / ".venv"
     assert "You can run shell commands in a sandbox." in context.system_note
@@ -2792,7 +2792,7 @@ async def test_code_execution_replies_read_guidance_beside_the_code_skills(tmp_p
 
     await manager.wait(await manager.start(project_id, session_id, "Plot it"))
 
-    copied = store.root / "skills" / "build" / "guidance" / "01-guide.md"
+    copied = store.root / "skills" / "code" / "guidance" / "01-guide.md"
     assert copied.read_text() == "# Use pandas\n"
     assert f"Read the files in {copied.parent} before acting" in contexts[0].system_note
 
@@ -2831,7 +2831,7 @@ async def test_auto_request_flag_must_match_the_participant(tmp_path, monkeypatc
     await manager.wait(key)
 
     coding = contexts[0].coding
-    assert coding is not None and coding.scope == "workspace"
+    assert coding is not None
 
 
 def assert_no_agent_writable_path(path: str, root: Path, workspace: Path, coding) -> None:
@@ -2847,7 +2847,7 @@ def assert_no_agent_writable_path(path: str, root: Path, workspace: Path, coding
 
 @pytest.mark.asyncio
 async def test_a_claude_code_turn_gets_the_env_path_through_a_delibra_owned_env_file(tmp_path, monkeypatch) -> None:
-    from app.coding import BUILD_VERIFIED_VERSIONS
+    from app.coding import CODE_EXECUTION_VERIFIED_VERSIONS
 
     contexts: list[RunContext] = []
     manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts, agent="claude")
@@ -2857,7 +2857,7 @@ async def test_a_claude_code_turn_gets_the_env_path_through_a_delibra_owned_env_
     config = store.load_session(session_id)
     config.code_execution = True
     store.save_session(config)
-    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "claude", "1")
+    monkeypatch.setitem(CODE_EXECUTION_VERIFIED_VERSIONS, "claude", "1")
 
     async def cli_version(agent: str) -> str | None:
         return "1"

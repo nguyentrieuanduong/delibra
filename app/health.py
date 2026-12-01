@@ -137,7 +137,7 @@ async def probe_build_version(name: str, executable: str) -> str | None:
     """The exact version string for build admission; None unless the probe succeeded.
 
     Shares probe_provider's parsing so the string compared with
-    BUILD_VERIFIED_VERSIONS is the one the health banner shows. No usage
+    CODE_EXECUTION_VERIFIED_VERSIONS is the one the health banner shows. No usage
     expectation applies here, hence the empty expected version.
     """
 

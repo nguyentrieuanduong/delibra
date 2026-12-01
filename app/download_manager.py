@@ -56,32 +56,22 @@ CANCEL_WAIT_SECONDS = 10
 T = TypeVar("T")
 
 
-def has_shell(agent: str, *, build: bool) -> bool:
-    """Build turns and Codex turns run in a shell; Claude chat and discussion turns
-    do not (`--tools` without Bash), so they get no wait loop (design Part A)."""
-
-    return build or agent == "codex"
-
-
 def turn_spool_notes(
-    temp_root: Path, policy: DownloadPolicy, *, agent: str, build: bool, prompts: Prompts = BUILT_IN
+    temp_root: Path, policy: DownloadPolicy, *, agent: str, code_execution: bool = False,
+    prompts: Prompts = BUILT_IN,
 ) -> tuple[str, ...]:
-    """The turn's download and convert notes. Discussion and chat turns get fresh
-    spools in `temp_root` here; build turns get theirs when the runner recreates
-    the temp dir."""
+    """Prepare this turn's workspace spools and describe how the agent can read their status."""
 
-    shell = has_shell(agent, build=build)
+    shell = code_execution or agent == "codex"
     notes: list[str] = []
     if policy.enabled:
         directory = temp_root / DOWNLOADS_DIR
-        if not build:
-            prepare_spool(temp_root, DOWNLOADS_DIR, DOWNLOAD_SPOOL, extra_names=(STATUS_NAME,))
+        prepare_spool(temp_root, DOWNLOADS_DIR, DOWNLOAD_SPOOL, extra_names=(STATUS_NAME,))
         notes.append(downloads_prompt(directory / STATUS_NAME, directory / DOWNLOAD_SPOOL,
                                       manual=policy.approval == "manual", shell=shell, prompts=prompts))
     if policy.convert:
         directory = temp_root / CONVERT_DIR
-        if not build:
-            prepare_spool(temp_root, CONVERT_DIR, CONVERT_SPOOL, extra_names=(STATUS_NAME,))
+        prepare_spool(temp_root, CONVERT_DIR, CONVERT_SPOOL, extra_names=(STATUS_NAME,))
         notes.append(convert_prompt(directory / STATUS_NAME, directory / CONVERT_SPOOL,
                                     f"{policy.folder}/converted", shell=shell, prompts=prompts))
     return tuple(notes)
@@ -529,7 +519,7 @@ class DownloadManager:
                 raise CheckError(f"model check unavailable: {exc}") from exc
             verdicts = await self.model_check(
                 policy.check_provider, command, policy.check_model, items,
-                self.settings.build_tmp_root, prompts=prompts,
+                self.settings.code_tmp_root, prompts=prompts,
             )
         except CheckError as exc:
             verdicts = {rid: ("unavailable", exc.reason) for rid in chunk}

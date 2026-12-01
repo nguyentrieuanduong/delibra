@@ -12,7 +12,6 @@ from app.agents.base import (
     NESTED_PRIVATE,
     build_command_environment,
     shell_only_environment,
-    build_system_instructions,
     RunContext,
     system_instructions,
     model_option,
@@ -162,30 +161,6 @@ PROXY_FEATURE = (
 )
 
 
-def codex_build_overrides(coding: CodingContext) -> list[str]:
-    """`-c` overrides for a build turn's permission profile.
-
-    `--ignore-user-config` means no config.toml applies, so the whole profile
-    travels as inline tables. Profiles do not compose with `--sandbox` or
-    `sandbox_workspace_write.*`, which build turns therefore omit.
-    """
-
-    temp = _toml_string(coding.temp_dir.as_posix())
-    network, proxied = _codex_network(coding)
-    profile = (
-        f"permissions={{{BUILD_PROFILE}={{extends=\":workspace\", "
-        "filesystem={\":root\"=\"deny\", \":minimal\"=\"read\", "
-        + "".join(f"{_toml_string(root.as_posix())}=\"read\", " for root in _codex_read_roots(coding))
-        + f"{temp}=\"write\", "
-        "\":workspace_roots\"={\".\"=\"write\", \".delibra\"=\"read\", \".git\"=\"read\"}}, "
-        f"{network}}}}}"
-    )
-    overrides = [f'default_permissions="{BUILD_PROFILE}"', profile, _codex_environment(coding)]
-    if proxied:
-        overrides.append(PROXY_FEATURE)
-    return overrides
-
-
 def codex_code_overrides(coding: CodingContext, workspace: Path) -> list[str]:
     """Code-execution turns: cwd is the workspace; writes are the workspace, the temp
     dir and the roots; the project is readable, so .delibra and .git stay read-only.
@@ -254,13 +229,6 @@ class CodexAdapter:
     def build_command(self, config: SessionConfig, context: RunContext) -> Command:
         if config.effort not in self.EFFORT_LEVELS:
             raise ValueError(f"unsupported Codex effort: {config.effort}")
-        if context.coding is not None and context.coding.scope == "project":
-            return Command(
-                argv=self._build_turn_argv(
-                    config, context.coding, build_system_instructions(config, context)
-                ),
-                stdin=context.user_prompt,
-            )
         prompt = (
             self._stateless_prompt(context)
             if context.resume_strategy == "stateless"
@@ -329,47 +297,12 @@ class CodexAdapter:
             argv = [*global_options, "exec", *common_exec, "-"]
         return Command(argv=argv, stdin=prompt)
 
-    def _build_turn_argv(
-        self, config: SessionConfig, coding: CodingContext, instructions: str
-    ) -> list[str]:
-        """Build-turn argv: a permission profile instead of the legacy sandbox.
-
-        Profiles do not compose with `--sandbox` or `sandbox_workspace_write.*`,
-        so neither appears here. Build turns are stateless Auto turns, so this
-        is always a fresh `exec`, never `exec resume`.
-        """
-
-        argv = [
-            self.executable,
-            *model_option(config.model),
-            "--ask-for-approval",
-            "never",
-            # Research stays available by user decision; hosted search runs
-            # outside the command proxy.
-            "--search",
-            "--cd",
-            str(coding.project_root),
-            "--config",
-            f'model_reasoning_effort="{config.effort}"',
-            "--config",
-            "project_root_markers=[]",
-            "--config",
-            "project_doc_max_bytes=0",
-            "--config",
-            _developer_instructions_config(instructions),
-        ]
-        for override in codex_build_overrides(coding):
-            argv.extend(["--config", override])
-        argv.extend(_disabled_shell_features())
-        argv.extend(["exec", *COMMON_EXEC, "-"])
-        return argv
-
     def _code_turn_argv(self, config: SessionConfig, context: RunContext) -> list[str]:
         """Code execution: the build profile re-anchored on the workspace (the
         chat cwd), with the chat's system instructions and native resume."""
 
         coding = context.coding
-        assert coding is not None and coding.scope == "workspace"
+        assert coding is not None
         argv = [
             self.executable,
             *model_option(config.model),

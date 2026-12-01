@@ -573,7 +573,7 @@ def test_a_rate_limit_event_is_no_longer_an_unknown_event() -> None:
     assert ClaudeAdapter().parse_line(line) == []
 
 
-def build_context(allowlist: tuple[str, ...] = ("pypi.org",)) -> RunContext:
+def shell_context(allowlist: tuple[str, ...] = ("pypi.org",)) -> RunContext:
     return RunContext(
         user_prompt="Build it.",
         resume_id=None,
@@ -592,105 +592,7 @@ def build_context(allowlist: tuple[str, ...] = ("pypi.org",)) -> RunContext:
     )
 
 
-def test_build_turn_grants_sandboxed_bash_and_keeps_research_tools() -> None:
-    argv = ClaudeAdapter(executable="claude").build_command(config(), build_context()).argv
-    assert argv[argv.index("--tools") + 1] == "Read,Write,Edit,Glob,Grep,Bash,WebSearch,WebFetch"
-    assert argv[argv.index("--allowedTools") + 1] == (
-        "Read(/**),Edit(/**),Bash,WebSearch,WebFetch,"
-        "Edit(//home/.delibra/build-tmp/" + "a" * 32 + "/questions/**)"
-    )
-    # Edit rules cover every built-in file-editing tool; Claude Code has no
-    # Write(path) rule form, so none is emitted (spike_add_dir.py rev. 2).
-    assert argv[argv.index("--disallowedTools") + 1] == (
-        "Edit(/.delibra/**),Edit(/.git/**)"
-    )
-    assert argv[argv.index("--add-dir") + 1] == "/home/.delibra/build-tmp/" + "a" * 32
-    settings = json.loads(argv[argv.index("--settings") + 1])
-    assert {entry["name"] for entry in settings["sandbox"]["credentials"]["envVars"]} == {
-        "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN", "GH_TOKEN",
-        "NPM_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-    }
-    assert all(entry["mode"] == "deny" for entry in settings["sandbox"]["credentials"]["envVars"])
-    assert settings == {
-        "sandbox": {
-            "enabled": True,
-            "failIfUnavailable": True,
-            "allowUnsandboxedCommands": False,
-            "autoAllowBashIfSandboxed": True,
-            "network": {"allowedDomains": ["pypi.org"], "strictAllowlist": True},
-            "filesystem": {
-                "denyRead": ["~/"],
-                "allowRead": ["/project", "/home/.delibra/build-tmp/" + "a" * 32],
-                "denyWrite": ["/project/.delibra", "/project/.git"],
-            },
-            "credentials": {"envVars": [
-                {"name": name, "mode": "deny"} for name in (
-                    "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN",
-                    "GH_TOKEN", "NPM_TOKEN", "AWS_ACCESS_KEY_ID",
-                    "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
-                )
-            ]},
-        }
-    }
-    assert "--safe-mode" in argv
-
-
 SOCKET = "/home/.delibra/lima/delibra-0123456789/sock/docker.sock"
-
-
-def docker_build_context() -> RunContext:
-    context = build_context()
-    assert context.coding is not None
-    return replace(context, coding=replace(context.coding, docker=DockerAccess(
-        socket=Path(SOCKET),
-        cli_read_roots=(Path("/Applications/Docker.app/Contents/Resources/bin"),),
-        plugin_dirs=(Path("/Applications/Docker.app/Contents/Resources/cli-plugins"),),
-    )))
-
-
-def test_docker_build_turn_allows_exactly_the_project_socket() -> None:
-    argv = ClaudeAdapter(executable="claude").build_command(config(), docker_build_context()).argv
-    sandbox = json.loads(argv[argv.index("--settings") + 1])["sandbox"]
-    assert sandbox["network"] == {
-        "allowedDomains": ["pypi.org"],
-        "strictAllowlist": True,
-        "allowUnixSockets": [SOCKET],
-    }
-    assert "allowAllUnixSockets" not in json.dumps(sandbox)
-    assert "excludedCommands" not in sandbox
-    assert sandbox["filesystem"]["allowRead"] == [
-        "/project",
-        "/home/.delibra/build-tmp/" + "a" * 32,
-        "/Applications/Docker.app/Contents/Resources/bin",
-    ]
-    plain = ClaudeAdapter(executable="claude").build_command(config(), build_context()).argv
-    settings_at = argv.index("--settings") + 1
-    assert argv[:settings_at] + argv[settings_at + 1:] == plain[:settings_at] + plain[settings_at + 1:]
-
-
-def test_build_turn_omits_the_questions_rule_for_an_unsafe_temp_path() -> None:
-    context = build_context()
-    assert context.coding is not None
-    unsafe = replace(
-        context,
-        coding=replace(context.coding, temp_dir=Path("/home/de,libra/build-tmp/" + "a" * 32)),
-    )
-
-    argv = ClaudeAdapter(executable="claude").build_command(config(), unsafe).argv
-
-    assert argv[argv.index("--allowedTools") + 1] == "Read(/**),Edit(/**),Bash,WebSearch,WebFetch"
-
-
-def test_build_turn_with_empty_allowlist_has_no_domains() -> None:
-    argv = ClaudeAdapter(executable="claude").build_command(
-        config(), build_context(allowlist=())
-    ).argv
-    settings = json.loads(argv[argv.index("--settings") + 1])
-    assert settings["sandbox"]["network"] == {
-        "allowedDomains": [],
-        "strictAllowlist": True,
-    }
 
 
 def test_chat_turn_argv_is_unchanged_by_coding_support() -> None:
@@ -755,46 +657,20 @@ def test_the_global_instruction_comes_before_the_role_and_the_note(strategy) -> 
 
 
 def test_a_build_turn_carries_the_global_instruction_before_the_role() -> None:
-    run_context = replace(build_context(), global_instruction="Be concise.")
+    run_context = replace(shell_context(), global_instruction="Be concise.")
     argv = ClaudeAdapter(executable="claude").build_command(config(), run_context).argv
     assert argv[argv.index("--append-system-prompt") + 1] == f"{GLOBAL}\n\nBegin with ROLE-CLAUDE-OK."
 
 
 def test_a_build_turn_without_a_global_instruction_keeps_the_role_exactly() -> None:
-    argv = ClaudeAdapter(executable="claude").build_command(config(), build_context()).argv
+    argv = ClaudeAdapter(executable="claude").build_command(config(), shell_context()).argv
     assert argv[argv.index("--append-system-prompt") + 1] == "Begin with ROLE-CLAUDE-OK."
-
-
-def test_build_argv_grants_the_download_spool_only_when_on() -> None:
-    off_context = build_context()
-    on_context = replace(off_context, coding=replace(off_context.coding, downloads=True))
-    off = ClaudeAdapter(executable="claude").build_command(config(), off_context).argv
-    on = ClaudeAdapter(executable="claude").build_command(config(), on_context).argv
-    temp = off_context.coding.temp_dir.as_posix()
-    rule = f"Edit(/{temp}/downloads/requests/**)"
-    allowed_off = off[off.index("--allowedTools") + 1]
-    assert rule not in allowed_off
-    assert on[on.index("--allowedTools") + 1] == allowed_off + "," + rule
-    assert [a for a in on if a != on[on.index("--allowedTools") + 1]] == [
-        a for a in off if a != allowed_off
-    ]
-
-
-def test_build_argv_grants_the_convert_spool_beside_the_download_spool() -> None:
-    off_context = build_context()
-    on_context = replace(off_context, coding=replace(off_context.coding, downloads=True, convert=True))
-    on = ClaudeAdapter(executable="claude").build_command(config(), on_context).argv
-    off = ClaudeAdapter(executable="claude").build_command(config(), off_context).argv
-    temp = off_context.coding.temp_dir.as_posix()
-    allowed_on = on[on.index("--allowedTools") + 1]
-    assert allowed_on.endswith(f",Edit(/{temp}/downloads/requests/**),Edit(/{temp}/convert/requests/**)")
-    assert "convert/requests" not in off[off.index("--allowedTools") + 1]
 
 
 def test_an_empty_model_leaves_the_choice_to_the_cli() -> None:
     chat = RunContext(user_prompt="Hi.", resume_id=None, resume_strategy="native", staged_history=[],
                       staged_source=None, workspace=Path("/session/workspace"))
-    for context in (chat, build_context()):
+    for context in (chat, shell_context()):
         argv = ClaudeAdapter(executable="claude").build_command(replace(config(), model=""), context).argv
         assert "--model" not in argv and "-m" not in argv
 
@@ -808,7 +684,7 @@ def _code_context(tmp_path: Path, *, resume: str | None = None, docker: DockerAc
         project_root=project, system_note="NOTE",
         coding=CodingContext(
             project_root=project, temp_dir=tmp_path / "tmp", env_dir=project / "envs",
-            env_tool="venv", network_allowlist=("pypi.org",), scope="workspace",
+            env_tool="venv", network_allowlist=("pypi.org",),
             read_roots=(tmp_path / "base-python",),
             write_dirs=(project / "figures",), write_files=(project / "pyproject.toml",),
             docker=docker,

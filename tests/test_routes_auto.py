@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 
 from app.agents.base import AgentEvent, Command, RunContext
 from app.auto import AutoManager
-from app.coding import BUILD_VERIFIED_VERSIONS, CodingEnvState
+from app.coding import CODE_EXECUTION_VERIFIED_VERSIONS, CodingEnvState
 from app.security import CODING_ONLY_HERE
 from app.config import Settings
 from app.main import create_app
@@ -2197,7 +2197,7 @@ async def _verified_fake_version(self, agent: str) -> str | None:
 def build_ready(store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
     store.set_coding_enabled(True)
     store.set_coding_env(CodingEnvState(status="ready", tool="existing"))
-    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "fake", "1")
+    monkeypatch.setitem(CODE_EXECUTION_VERIFIED_VERSIONS, "fake", "1")
     monkeypatch.setattr(AutoManager, "_build_version", _verified_fake_version)
 
 

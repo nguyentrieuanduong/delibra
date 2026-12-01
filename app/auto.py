@@ -146,7 +146,7 @@ AUTO_NEGATED_CONVERGENCE_VI = re.compile(
 def skill_paths_for(store: ProjectStore, mode: SkillMode) -> list[str]:
     """Code-execution agents read the build list; every other turn chat's."""
 
-    return store.coding_policy().guidance_skills if mode == "build" else store.chat_skills()
+    return store.coding_policy().guidance_skills if mode == "code" else store.chat_skills()
 
 
 def code_on(store: ProjectStore, record: AutoRunRecord, session_id: str) -> bool:
@@ -2106,7 +2106,7 @@ class AutoManager:
                     if download_policy is not None:
                         spool_notes = "".join(turn_spool_notes(
                             outbox_root, download_policy, agent=participant.agent,
-                            build=False, prompts=prompts,
+                            code_execution=coding_turn, prompts=prompts,
                         ))
                     notes_view, notes_path, notes_live = self._prepare_notes_locked(
                         store, current, view_path
@@ -2115,7 +2115,7 @@ class AutoManager:
                         spool_dir.with_name(MARKS_NAME) if spool_dir is not None else None
                     )
                     turn_skills = self._turn_skills(
-                        store, current, "build" if coding_turn else "chat"
+                        store, current, "code" if coding_turn else "chat"
                     )
                     code_paths: CodeScope | None = None
                     code_note = ""
@@ -2930,7 +2930,7 @@ class AutoManager:
                 and current.next_participant < len(current.participants)
                 and code_on(store, current, current.participants[current.next_participant].session_id)
             ):
-                mode = "build"
+                mode = "code"
             try:
                 # The build folder also holds the guidance copies chat replies
                 # read; refreshing without them would delete them (R1-R10).
@@ -2938,7 +2938,7 @@ class AutoManager:
                     guidance_entries(await asyncio.to_thread(
                         read_guidance_files, store.coding_policy().guidance_files
                     ))
-                    if mode == "build"
+                    if mode == "code"
                     else []
                 )
                 await asyncio.to_thread(
@@ -2977,7 +2977,7 @@ class AutoManager:
         except CodingPolicyError as exc:
             raise StorageError(f"Guidance file changed or is unavailable: {exc}") from exc
         before = _untrusted_section("Guidance", guidance) if guidance else b""
-        skills = self._turn_skills(store, record, "build")
+        skills = self._turn_skills(store, record, "code")
         if skills is not None:
             before += _untrusted_section("Skills", skills[1])
         return before + self._discussion_context(store, record, reserve=len(before))

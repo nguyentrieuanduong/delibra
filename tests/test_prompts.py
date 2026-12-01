@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import pytest
 
-from app.prompts import BUILD_VERDICT_RULE, GIT_RULE
 from app.prompts import Placeholder, PromptError, PromptSpec, render_template, validate_template
 
 SPEC = PromptSpec(
@@ -69,8 +68,8 @@ def test_validation_on_generated_text_returns_it_or_raises_prompt_error() -> Non
 
 IDS = (
     "pass", "compact", "stateless_claude", "stateless_codex", "chat_skills", "auto_preparation",
-    "auto_discussion", "auto_compaction", "build_turn", "code_execution", "docker_lima", "docker_local",
-    "build_handover", "skills_turn", "guidance_gate", "disagreement", "questions_read",
+    "auto_discussion", "auto_compaction", "code_execution", "docker_lima", "docker_local",
+    "skills_turn", "guidance_gate", "disagreement", "questions_read",
     "questions_ask", "notes", "notes_reading_live", "notes_reading_copy", "downloads",
     "downloads_manual", "downloads_reread", "convert", "convert_reread", "model_check", "global_header",
 )
@@ -243,7 +242,6 @@ def _call_sites(prompts, w):
         compaction_prompt, disagreement_note, discussion_prompt, docker_note,
         guidance_gate_note, preparation_prompt, skills_turn_note,
     )
-    from app.build_handover import render_handover
     from app.coding import DownloadPolicy
     from app.download_manager import turn_spool_notes
     from app.download_model_check import check_prompt
@@ -264,12 +262,10 @@ def _call_sites(prompts, w):
         "auto_preparation": preparation_prompt("c.md", prompts=prompts),
         "auto_discussion": discussion_prompt("c.md", prompts=prompts),
         "auto_compaction": compaction_prompt("c.md", prompts=prompts),
-        "build_turn": prompts.render("build_turn", context="c.md", git_rule=GIT_RULE, verdict_rule=BUILD_VERDICT_RULE),
         "code_execution": render_code_execution_note(
             prompts, project=w, env=w / ".venv", scope=CodeScope((w / "figures",), (), ()), hosts=()),
         "docker_lima": docker_note("lima", prompts=prompts),
         "docker_local": docker_note("local", prompts=prompts),
-        "build_handover": render_handover("A", "r", b"", [], prompts=prompts).decode(),
         "skills_turn": skills_turn_note(w / "s", "c.md", prompts=prompts),
         "guidance_gate": guidance_gate_note(True, prompts=prompts),
         "disagreement": disagreement_note(True, prompts=prompts),
@@ -278,14 +274,14 @@ def _call_sites(prompts, w):
         "notes": notes_prompt(w / "n.json", live=True, marks_path=None, prompts=prompts),
         "notes_reading_live": notes_prompt(w / "n.json", live=True, marks_path=None, prompts=prompts),
         "notes_reading_copy": notes_prompt(w / "n.json", live=False, marks_path=None, prompts=prompts),
-        "downloads": "".join(turn_spool_notes(w, policy, agent="codex", build=True, prompts=prompts)),
-        "downloads_manual": "".join(turn_spool_notes(w, policy, agent="codex", build=True, prompts=prompts)),
+        "downloads": "".join(turn_spool_notes(w, policy, agent="codex", code_execution=True, prompts=prompts)),
+        "downloads_manual": "".join(turn_spool_notes(w, policy, agent="codex", code_execution=True, prompts=prompts)),
         "downloads_reread": "".join(turn_spool_notes(
-            w, DownloadPolicy(enabled=True, approval="automatic", convert=False), agent="claude", build=False,
+            w, DownloadPolicy(enabled=True, approval="automatic", convert=False), agent="claude",
             prompts=prompts)),
-        "convert": "".join(turn_spool_notes(w, policy, agent="codex", build=True, prompts=prompts)),
+        "convert": "".join(turn_spool_notes(w, policy, agent="codex", code_execution=True, prompts=prompts)),
         "convert_reread": "".join(turn_spool_notes(
-            w, DownloadPolicy(enabled=False, convert=True), agent="claude", build=False, prompts=prompts)),
+            w, DownloadPolicy(enabled=False, convert=True), agent="claude", prompts=prompts)),
         "model_check": check_prompt([("D1", "https://example.org")], prompts=prompts),
         "global_header": ClaudeAdapter().build_command(_config("claude"), context).stdin,
     }
@@ -435,3 +431,22 @@ def test_code_execution_prompt_renders_roots_hosts_and_requests() -> None:
     assert "/p/figures, /p/data" in text and "(/p/.venv)" in text and "pypi.org" in text
     assert "the project is at /p." in text
     assert "Do not run git commands that write." in text
+
+
+def test_saving_prompts_drops_retired_build_overrides(tmp_path) -> None:
+    import json
+    from app.prompts import CATALOGUE, PROMPTS_FORMAT, load_prompts, save_global_prompt
+
+    store = make_store(tmp_path)
+    home = tmp_path / "home"
+    old = {"build_turn": "old template", "build_handover": "old heading", "compact": "Keep this."}
+    (home / "prompts.json").write_text(json.dumps({"format": PROMPTS_FORMAT, "prompts": old}))
+    manifest = store._load_manifest()
+    manifest["prompt_overrides"] = old
+    store.manifest_path.write_text(json.dumps(manifest))
+    assert "build_turn" not in CATALOGUE and "build_handover" not in CATALOGUE
+    assert load_prompts(home, store).render("compact") == "Keep this."
+    save_global_prompt(home, "compact", "New summary.")
+    store.set_prompt_override("compact", "New summary.")
+    assert json.loads((home / "prompts.json").read_text())["prompts"] == {"compact": "New summary."}
+    assert store._load_manifest()["prompt_overrides"] == {"compact": "New summary."}

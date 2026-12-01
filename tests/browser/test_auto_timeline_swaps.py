@@ -18,7 +18,7 @@ import pytest
 from playwright.sync_api import expect
 
 from app.auto import AutoManager
-from app.coding import BUILD_VERIFIED_VERSIONS, CodingEnvState
+from app.coding import CODE_EXECUTION_VERIFIED_VERSIONS, CodingEnvState
 from tests.browser.conftest import FAKE_CLI, LiveServer
 
 AUTO_DIALOG = "[data-auto-setup-dialog]"

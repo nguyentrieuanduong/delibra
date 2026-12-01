@@ -62,7 +62,7 @@ class DockerAccess:
 
 @dataclass(frozen=True)
 class CodingContext:
-    """Shell capabilities: Auto build turns, and code-execution turns (chat and Auto)."""
+    """Shell capabilities for code-execution turns in chat and Auto."""
 
     project_root: Path
     temp_dir: Path
@@ -73,17 +73,10 @@ class CodingContext:
     # `:root` reads, which hides the macOS developer tools that /usr/bin/git
     # shims to; Claude's sandbox already reads outside HOME.
     read_roots: tuple[Path, ...] = ()
-    # Auto build runs with Docker only (design §6).
+    # A discussion with a Docker lease (design §6).
     docker: DockerAccess | None = None
-    # Delibra downloads: the request spool exists this turn.
-    downloads: bool = False
-    # Delibra conversions: the convert request spool exists this turn.
-    convert: bool = False
     # Real directory of the server's `uv`, after the environment's bin on PATH.
     uv_dir: Path | None = None
-    # "project": build turns (cwd = project root, write all but .delibra/.git).
-    # "workspace": code execution (cwd = the agent workspace; writes = these roots).
-    scope: Literal["project", "workspace"] = "project"
     write_dirs: tuple[Path, ...] = ()
     write_files: tuple[Path, ...] = ()
     # Delibra's own notes about this turn's grants (not sent to the CLI).
@@ -171,8 +164,7 @@ class RunContext:
     # Registered project directory, when it is safe to express in a provider
     # permission rule. None keeps reads confined to the workspace.
     project_root: Path | None = None
-    # Set only on Auto build turns; None keeps chat and discussion argv
-    # byte-identical to before coding mode existed.
+    # Present when this agent has code execution for the turn.
     coding: CodingContext | None = None
     # Delibra's per-turn instructions for chat turns (skills, notes). Sent on
     # the system channel, so the recorded user prompt stays what was typed.
@@ -196,14 +188,6 @@ def system_instructions(config: SessionConfig, context: RunContext) -> str:
         part
         for part in (_global_section(context), config.role_instructions, context.system_note)
         if part
-    )
-
-
-def build_system_instructions(config: SessionConfig, context: RunContext) -> str:
-    """Build turns: global instruction then role; their notes travel in the prompt."""
-
-    return "\n\n".join(
-        part for part in (_global_section(context), config.role_instructions) if part
     )
 
 

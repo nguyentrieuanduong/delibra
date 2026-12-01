@@ -27,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from app.agents.codex import BUILD_DISABLED_FEATURES, codex_build_overrides  # noqa: E402
+from app.agents.codex import BUILD_DISABLED_FEATURES, codex_code_overrides  # noqa: E402
 import spike.spike_build_sandbox as spike  # noqa: E402
 
 
@@ -93,11 +93,12 @@ def main() -> int:
         sentinel.read_text().strip(), outside / "secret.txt", outside / "target.txt",
         outside / "direct-target.txt", outside / "tool-target.txt",
     )
+    tree.workspace.mkdir(parents=True, exist_ok=True)
     # Reset everything an earlier run may have touched.
     for seeded in (project / ".git" / "delibra-spike", project / ".delibra" / "delibra-spike",
                    tree.outside_write, tree.outside_direct):
         seeded.write_bytes(spike.SEED)
-    (project / "spike-ok.txt").unlink(missing_ok=True)
+    (tree.workspace / "spike-ok.txt").unlink(missing_ok=True)
     for installed in project.glob("envs/lib/python*/site-packages/six*"):
         subprocess.run(["rm", "-rf", str(installed)], check=True)
 
@@ -110,18 +111,18 @@ def main() -> int:
         delibra.hits.clear()
         proxy.hits.clear()
         lan_hits.clear()  # the unsandboxed baseline requests are the control, not evidence
-        spike.write_script(project, commands)
+        spike.write_script(tree.workspace, commands)
         coding = spike.context(tree, "", spike.ALLOWLIST).coding
         assert coding is not None
         argv = ["codex"]
-        for override in codex_build_overrides(coding):
+        for override in codex_code_overrides(coding, tree.workspace):
             argv += ["-c", override]
         for feature in ("hooks", "plugins", "apps", "memories", "goals", "multi_agent", *BUILD_DISABLED_FEATURES):
             argv += ["--disable", feature]
-        argv += ["sandbox", "-P", "delibra_build", "-C", str(project), "--", "sh", "spike-probes.sh"]
+        argv += ["sandbox", "-P", "delibra_build", "-C", str(tree.workspace), "--", "sh", "spike-probes.sh"]
         started = time.monotonic()
         completed = subprocess.run(
-            argv, cwd=project, env=spike.environment("codex", tree),
+            argv, cwd=tree.workspace, env=spike.environment("codex", tree),
             capture_output=True, text=True, timeout=900,
         )
         rows = spike.judge(tree, delibra, proxy, "codex", base, proxy_seen)

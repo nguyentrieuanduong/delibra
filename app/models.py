@@ -1312,8 +1312,8 @@ class SessionConfig:
     # are never staged again. The upper bound is enforced where the operations
     # run, which is the only place that knows the latest allocated round.
     context_baseline_round: int = 0
-    round_floor: int = 0
     context_summary: ContextSummaryArtifact | None = None
+    round_floor: int = 0
 
     def __post_init__(self) -> None:
         if type(self.round_floor) is not int or self.round_floor < 0:

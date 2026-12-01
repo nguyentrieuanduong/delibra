@@ -50,7 +50,7 @@ def _canonical_project_path(value: object) -> bool:
 # accept these or a newer release of the same major (user decision,
 # 2026-10-21); a new major, a downgrade or a pre-release is refused until
 # the spikes are re-run against it.
-BUILD_VERIFIED_VERSIONS: dict[str, str] = {
+CODE_EXECUTION_VERIFIED_VERSIONS: dict[str, str] = {
     # scripts/validate_clis.py Tier 1 + 2, spike/FINDINGS.md 2026-11-19.
     "claude": "2.1.322 (Claude Code)",
     "codex": "codex-cli 0.169.0",
@@ -59,7 +59,7 @@ _LABEL = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)")
 # CLI versions whose build sandbox reached the Docker socket, and only that
 # socket, in spikes S3 (claude) and S4 (codex). Empty until they pass: a
 # Docker build run is refused for any provider missing here. Same rule as
-# BUILD_VERIFIED_VERSIONS: these or a newer release of the same major.
+# CODE_EXECUTION_VERIFIED_VERSIONS: these or a newer release of the same major.
 DOCKER_VERIFIED_VERSIONS: dict[str, str] = {
     # spike/FINDINGS.md, Docker spikes S3 and S4, 2026-10-21.
     "claude": "2.1.296 (Claude Code)",
@@ -938,7 +938,7 @@ def version_at_least(verified: str, probed: str | None) -> bool:
 
 
 def build_capable(agent: str, probed_version: str | None) -> bool:
-    return cli_version_compatible(BUILD_VERIFIED_VERSIONS.get(agent), probed_version)
+    return cli_version_compatible(CODE_EXECUTION_VERIFIED_VERSIONS.get(agent), probed_version)
 
 
 def cli_newer_than_verified(
@@ -948,7 +948,7 @@ def cli_newer_than_verified(
 ) -> str | None:
     """A note for an accepted CLI that the spikes never ran against."""
 
-    table = BUILD_VERIFIED_VERSIONS if verified_versions is None else verified_versions
+    table = CODE_EXECUTION_VERIFIED_VERSIONS if verified_versions is None else verified_versions
     verified = table.get(agent)
     if (
         verified is None
