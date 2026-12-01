@@ -132,7 +132,7 @@ than silently falling back to the restrictive default.
 
 The **Settings** page (header link, this machine only) has five tabs:
 **Access** (`/settings`, both lists), **Instruction** (`/settings/instruction`:
-the global instruction below and, under it, the build guidance presets, since
+the global instruction below and, under it, the code execution guidance presets, since
 both are instructions for agents; the old `/settings/presets` link lands
 there), **Prompts** (`/settings/prompts`, the texts Delibra sends to agents; see
 [Editable prompts](#editable-prompts)), **Agents** (`/settings/agents`, defaults
@@ -158,7 +158,7 @@ default. The Delibra downloads model check keeps its own setting.
 
 **Global instruction.** The **Instruction** tab holds one instruction text (at most
 64 KB, saved to `$DELIBRA_HOME/instructions.md`) added to the system prompt
-of every agent turn (chat, Auto discussion and Auto build) before the
+of every agent turn (chat and Auto discussion) before the
 agent's role instructions. Delibra runs Claude without its setting sources
 and Codex with its own `CODEX_HOME`, so `~/.claude/CLAUDE.md` and
 `~/.codex/AGENTS.md` never reach Delibra agents; put what they should
@@ -218,13 +218,11 @@ Each section says when a change takes effect:
 
 | Rule | Line shown | Settings |
 |---|---|---|
-| Now | Applies from its next use. | Access lists; presets (copied only when a Use button is pressed); the Pass prompt; default turn time limit (new messages and new Auto runs) |
+| Now | Applies from its next use. | Access lists; presets (copied only when a Use button is pressed); the Pass prompt; local Git ignore list; default turn time limit (new messages and new Auto runs) |
 | New session | New chat sessions and Auto turns use this from their next turn; ongoing chats keep their version until Compact or Clear context. | Use of the global instruction; the global instruction text; an agent's role instructions; downloads and document conversion; the prompts that go into a chat turn's system part (global instruction heading, chat skills note, notes, notes live file, download and conversion requests and their manual-approval and no-shell variants) |
 | Skills list | Changes to the list reach ongoing chats from their next turn; turning skills on or off waits for a new session (Compact or Clear context). | Chat skills |
-| Next turn | A running Auto run uses this from its next turn. | Every other prompt (global or project); writable project directories; command network access; skills for code execution; default writable roots for code execution; an agent's code execution checkbox |
+| Next turn | A running Auto run uses this from its next turn. | Every other prompt (global or project); writable project directories; command network access; skills and guidance for code execution; default writable roots for code execution; an agent's code execution checkbox |
 | Next check | Used from the next check. | The URL model check prompt |
-| Next commit | A running Auto run uses this from its next build commit. | Git ignore list |
-| Next run | A running Auto run keeps what it started with; new runs use this. | Guidance for code execution in build runs (code-execution turns read it again at each turn) |
 | New agent | Allowed during Auto; a running Auto run keeps its participants. | Creating an agent (the new agent does not join a running Auto run) |
 | Locked | Locked while an Auto run is active. | The project switch and its environment; Docker (all actions); editing and deleting agents; Reset |
 
@@ -433,11 +431,11 @@ makes the browser contact another site.
 
 Every fixed text Delibra sends to an agent is a template you can edit: the Pass
 and compaction prompts, the stateless-continuation prompts, the Auto
-preparation, discussion, compaction and build turn prompts, the Code execution
+preparation, discussion and compaction prompts, the Code execution
 note, the Docker, skills,
 approval, 3-cycle, questions and notes notes, the download and conversion notes
 (with their manual-approval and no-shell wordings), the URL model check and the
-global instruction heading — 28 prompts in all.
+global instruction heading — 26 prompts in all.
 
 - **Where.** The global **Prompts** tab (`/settings/prompts`, this machine only)
   holds the defaults; a project's **Prompts** tab overrides any prompt for that
@@ -485,10 +483,7 @@ global instruction heading — 28 prompts in all.
   Chat skills note, Preparation turn and Discussion turn — and only while no agent of
   the project has code execution: those prompts reach code-execution turns too, so
   with such an agent they are this machine's ("Only this machine can run agents with
-  code execution."). Every prompt that reaches a build run (its compaction and build
-  turns, the stateless continuation they use, the notes they carry), the Code
-  execution note, downloads, conversion or the model check is shown read-only to LAN
-  clients ("Only this machine can change this prompt.").
+  code execution."). Other project prompts are read-only to LAN clients.
 - **Not editable.** The `UNTRUSTED MATERIAL` headings in Auto context files, the
   header of converted documents and the downloads `index.md` heading mark data
   as untrusted; they are framing, not wording.
@@ -737,7 +732,7 @@ the limit at the end of each cycle, so it either uses the new one or has
 already ended; a request that lands after the end is refused ("use Continue
 Auto to add cycles"). Unlike Continue Auto, a raise is not recorded in
 `resumptions`; the run's `max_cycles` simply grows. Only this machine may add
-cycles to a build run or to a run with an agent that has code execution. A status
+cycles to a run with a code-execution agent unless the global LAN opt-in is enabled. A status
 refresh keeps the form open with your number.
 
 When quota preflight pauses Auto, **Continue Auto** shows the responsible provider
@@ -815,8 +810,7 @@ finished process.
 ## Auto questions
 
 An Auto agent that needs something only you can decide writes it as a new
-JSON file in its question spool, `questions/outbox/`: in its workspace on
-discussion turns, in its build temp directory on build turns. File names
+JSON file in the `questions/outbox/` directory in its workspace. File names
 use letters, digits, `-` and `_` and end in `.json`; each file holds
 `{"questions": [{"question": "...", "assumption": "...", "blocking": false}]}`,
 preferably one question, at most 512 KiB, and a turn may ask at most 64
@@ -840,13 +834,9 @@ The store is `.delibra/questions-history.json`, written only by Delibra.
 Auto agents read `.delibra/questions.json`: open and answered questions,
 latest answer only, newest first. An answer you save while a turn runs
 reaches that turn if the agent reads the file afterwards, and every later
-turn. Two exceptions, both for paths containing a character Claude's
-permission rules cannot express (`,*?[]!#\` or a control character): on such
-a project path, discussion turns read a copy taken at turn start in their
-workspace, so answers saved during a turn reach the next one; and when the
-build temp directory (under `DELIBRA_HOME`) has such a path, Claude build
-turns are not offered a spool, and each such turn records the warning
-`question outbox unavailable: the build temp path cannot be expressed in a Claude permission rule`.
+turn. On project paths containing a character Claude's permission rules cannot express,
+discussion turns read a workspace copy taken at turn start. Answers saved during
+a turn reach the next one.
 Each turn records the view's digest and question revisions at turn start.
 When the view exceeds `DELIBRA_AUTO_QUESTIONS_LIMIT`, the oldest answered
 questions leave it first, then the oldest open ones; they stay in the history,
@@ -919,10 +909,9 @@ setup dialog warns and names them. You can still send a note after a run has
 ended: it waits for **Continue Auto**, and the list marks it in red "waits for
 Continue Auto". If Continue Auto cannot resume the run (an inconsistent record
 or past the lifetime cycle cap), the note is kept but marked **undelivered** in
-red at once, without a pop-up. Build agents and agents with code execution have a
-shell and notes override the topic, so only this machine (a loopback client) may
-post a note to a build run or to a run with such an agent, as with starting or
-continuing one. Each turn records
+red at once, without a pop-up. Agents with code execution have a shell, and notes can override the topic. Posting a note
+to a run with such an agent requires a loopback client unless the global LAN opt-in is enabled.
+Each turn records
 the notes its view held at turn start. A note leaves the view once every
 available participant has completed a turn that started while it was there;
 a note posted mid-turn counts only from the next turn. Delete removes a
@@ -944,8 +933,8 @@ run refreshes it at the start of every turn, so the list can be saved while a
 run is active. Chat replies are
 told about the index through their system instructions, so the recorded prompt
 stays what you typed. In chat you approve a skill's steps yourself. In
-discussion runs the other agents stand in, as in build runs. Build runs never
-read this list, and chat never reads the build list. A project whose path has
+discussion runs the other agents stand in. Agents with code execution use the
+separate code-execution skills list. A project whose path has
 characters Claude's read rules cannot express cannot save a chat list.
 
 ## Code execution (experimental)
@@ -1012,9 +1001,9 @@ convergence works as in any discussion. Agents without it keep the capabilities 
 - **Guidance and skills for code execution.** Two lists of Markdown files, one
   absolute path per line (guidance at most 32 files and 256 KB; skills at most 512
   files and 4 MB); nothing in them runs. Skills are copied read-only into
-  `.delibra/skills/build/` with an index of each skill's name, path and description,
+  `.delibra/skills/code/` with an index of each skill's name, path and description,
   and rebuilt beside the old copy when a file changes. In chat replies the guidance
-  files are copied next to the skills (`.delibra/skills/build/guidance/`) and the
+  files are copied next to the skills (`.delibra/skills/code/guidance/`) and the
   agent is told to read them before acting (not pasted into the system prompt, which
   may not change on native resume); in Auto turns they are read at the turn's start
   and added to its context. Approval steps in them are taken by the other agents;
@@ -1084,7 +1073,7 @@ absolutely in its **Code execution note** (an editable prompt).
   (copy it instead). As a second line that does not depend on listing every writable
   place, Delibra notes every `.git` and `.delibra` entry (any letter case; folders,
   files and symlinks, never followed) below the roots and the workspace before each
-  code-execution turn (and below the project for a build turn), and after it renames
+  code-execution turn, and after it renames
   each entry it can identify as new to `<name>.quarantined-<UTC time>` and names it
   in a turn warning. Nothing is deleted. Existing nested repositories, including git
   submodules, stay in place. If a private file moves and new hard links make it
@@ -1095,8 +1084,6 @@ absolutely in its **Code execution note** (an editable prompt).
   walk stops early, Delibra leaves that root alone and issues a warning.
   A command left running after its turn (above) is not watched: what it creates later
   counts as already there at the next turn.
-  Build turns (being removed) may still write nested `.git` folders inside the
-  project; the check renames those too.
 - **Chat replies** resume natively with this argv (the spike verified `--resume` and
   `codex exec resume` with the sandbox); the reply's system part gains the Code
   execution note and the code-execution skills note instead of the chat one.
@@ -1106,7 +1093,7 @@ absolutely in its **Code execution note** (an editable prompt).
   code-execution agents. With project Docker on and at least one code-execution
   participant, the run leases Docker (below) and offers it only to those turns.
 - **Verified CLIs.** Every code-execution turn requires a CLI version whose sandbox
-  was verified (`app/coding.py:BUILD_VERIFIED_VERSIONS`; evidence in
+  was verified (`app/coding.py:CODE_EXECUTION_VERIFIED_VERSIONS`; evidence in
   `spike/FINDINGS.md`): Claude Code `2.1.322` and codex-cli `0.169.0`, or a newer
   release of the same major. Otherwise the chat reply is refused, or the Auto run
   ends, with "<agent>: code execution is not in effect (<cli> CLI <version> is not
@@ -1125,7 +1112,7 @@ on, or note an Auto run in which any participant has the flag; extend the time l
 of such a turn; answer, clear, dismiss, restore or mark as duplicate a question of
 such a run that can still continue; and, while any agent of the project has the flag,
 edit the LAN-editable project prompts or change the project's default turn time
-limit. Build runs (being removed) are this machine's whatever the setting below. Refusals say "Only this machine can run agents with code
+limit. Refusals say "Only this machine can run agents with code
 execution." A project without code-execution agents keeps its LAN behaviour (user
 decision 2026-11-25).
 
@@ -1152,70 +1139,28 @@ Independently, every turn checks the environment's stored base-interpreter reads
 home, another project or a credentials folder); one that fails is not granted and the
 turn shows "Environment read not granted: <path> (prepare the environment again)".
 
-### Build runs (being removed)
+### Local Git ignore list
 
-The Build run type is being replaced by code execution: the Auto dialog no longer
-offers it and starting one is refused ("Build runs were removed; give agents code
-execution instead."). Build runs created before can still be continued from this
-machine until they are removed. They run from the project root and write the project
-except `.delibra/` and `.git/`.
+Saving the project switch, Git ignore list or download settings with code execution on
+updates the managed block of `.git/info/exclude` in a Git repository. The block
+covers `.delibra/`, the environment and the configured ignore patterns. Paths stay
+within the project when it is a subdirectory of the repository. The list affects
+`git status` in this clone. Delibra preserves lines outside the managed block.
 
-**Commits.** When the project root is a clean Git worktree root, Delibra commits
-after each completed build turn that changed files. The commit is subject
-`Auto build <n> · cycle <c> · <agent>` with a `Delibra-Auto-Run` trailer, made with
-hooks, fsmonitor and signing disabled, and `envs` and `.delibra` excluded.
-Commits are off, with the reason shown in the status box, when any of these holds:
+Tools that use the macOS trust store may fail inside Claude's sandbox. Under Codex,
+a command that contacts an unlisted host can be killed. Delibra checks the CLI
+version before code execution. Replacing the CLI between that check and launch
+can change which executable runs.
 
-- the tree or index is dirty;
-- HEAD is detached;
-- a merge, rebase, cherry-pick, revert or bisect is in progress;
-- a Git clean/process filter (for example Git LFS) is configured;
-- no `user.name`/`user.email` is set;
-- the project is not the worktree root.
-
-If HEAD moves during the run, commits stop. Delibra never amends, resets, rebases
-or pushes. Edits you make inside the project during a run are committed together
-with the agents' edits.
-
-**Handover.** In a build run, a turn that fails on a usage limit, or still fails
-after its retries, hands the step to the next available agent. The same happens
-when the pre-turn quota check finds an agent over its limit. That agent is
-skipped for the rest of the run, and its successor receives the failed turn's
-partial output and the list of files it changed. If no agent is left, the run
-stops in a resumable state, and **Continue Auto** makes every agent available
-again. Discussion runs keep their existing pause-on-quota behaviour.
-
-Known limits:
-
-- Tools that verify TLS through the macOS trust store rather than a CA file may
-  fail inside Claude build turns.
-- In Codex build turns, a command that touches an unlisted host is killed
-  outright rather than receiving an error.
-- Delibra re-probes each build agent's CLI version before admitting a run
-  and before every build turn. A CLI replaced in the instant between that
-  probe and the launch is not detected.
-- Delibra commits while it holds the agent's session lock, so a Stop that
-  arrives during a commit waits for its 60-second budget plus up to three
-  seconds of subprocess cleanup. A slower commit is abandoned and turns
-  commits off for the run.
-- Each project's Code execution settings hold a **Git ignore list for build commits**,
-  Delibra's default (`app/build_git_exclude.txt`: common build, cache, editor
-  and OS files) until edited. Saving with code execution on in a Git repository writes
-  `/.delibra/`, the environment folder and that list to `.git/info/exclude` (local to the
-  clone, never committed). The list lives between `# >>> Delibra coding mode`
-  and `# <<< Delibra coding mode` markers and is rewritten when the project switch, the
-  Git ignore list or downloads are saved with coding on (a list saved during a
-  run applies from its next build commit);
-  lines outside the markers are left alone. For a project below the repository
-  root, the patterns are confined to the project. Ignored files are never
-  committed by build turns, and `git status` hides them in that clone too; this
-  includes, in the default list, directories such as `lib/`, `build/`, `dist`,
-  `out` and `tmp/` at any depth. Delibra never edits `.gitignore`.
+**Upgrade history.** Build runs were removed on 2026-12-01. At the first start
+after upgrading, Delibra deletes their messages, questions, notes and request
+records. Downloaded and converted project files stay in place. If a record cannot
+be read, project settings shows the migration issue and offers a retry after repair.
 
 ### Docker for code execution
 
 Settings → Code execution → **Docker for code execution** lets agents with code execution run
-`docker` and `docker compose` in Auto runs (and existing build runs); chat
+`docker` and `docker compose` in Auto runs; chat
 replies get no Docker yet. Delibra prefers a per-project
 [Lima](https://lima-vm.io) VM (stable Lima ≥ 2.2.1, `vmType: vz`) and
 needs the host Docker CLI with the compose plugin (Docker Desktop, or
@@ -1239,8 +1184,8 @@ needs the host Docker CLI with the compose plugin (Docker Desktop, or
 - Agents reach only that VM's socket: Claude's sandbox allows that one unix
   socket, and Codex reaches it through its network proxy (with no hosts
   listed, the proxy refuses every host). The Docker CLI gets a private
-  config, so it never calls the macOS Keychain. A provider joins a Docker
-  build run only at a version that passed spikes S3/S4
+  config, so it never calls the macOS Keychain. A provider can use Docker
+  only at a version that passed spikes S3/S4
   (`spike/spike_docker.py`), or a newer release of the same major.
 - When Lima is missing or fails, Settings offers **Use local Docker (not
   isolated)** behind an acknowledgement. Delibra never switches a
@@ -1258,14 +1203,13 @@ Residual risks (the UI repeats them):
 
 ### Delibra downloads (every turn kind)
 
-Agents with code execution (and build agents) reach only their allowlisted hosts
+Agents with code execution reach only their allowlisted hosts
 from the shell, and research
 hosts are rarely known in advance. With project settings → General →
 **Downloads** → downloads on, an agent asks Delibra to fetch a
 file instead: Delibra checks the URL, waits for your approval (by default),
 and downloads it from outside the sandbox into the project. The sandbox
-network stays closed. This works in Auto build turns, Auto discussion turns
-and chat replies alike, and does not need code execution.
+network stays closed. This works in Auto discussion turns and chat replies alike, and does not need code execution.
 
 | Setting | Values | Default |
 |---|---|---|
@@ -1281,8 +1225,7 @@ Projects saved before 2026-11-18 with the old default (Claude + `sonnet`)
 switch to `haiku` once; a model you choose afterwards, `sonnet` included, is
 kept.
 
-- **Where the spool lives.** Build turns: `downloads/requests/` in the
-  turn's temp dir (recreated every turn). Discussion turns and chat replies:
+- **Where the spool lives.** Discussion turns and chat replies use
   `downloads/requests/` in the agent's own workspace, emptied at the start of
   each turn (a planted symlink is replaced, never followed). Each chat reply
   has its own 2 GB budget; an Auto run shares one 2 GB budget. Two agents'
@@ -1362,15 +1305,8 @@ kept.
   symlink-free directory descriptors, never replacing an existing file (a
   numeric suffix is added), and `<folder>/index.md` lists every download with
   its sha256. Treat downloaded files as untrusted material.
-- **Never committed.** Build commits and the clean-tree check exclude the
-  download folder (while downloads are on), its `converted/` folder (while
-  document conversion is on, even with downloads off, since requested files'
-  Markdown goes there), and every such folder used before, by pathspec, so even
-  tracked files there are never committed and no ignore negation brings them
-  back. The folders are also the last lines of the managed `.git/info/exclude`
-  block. If Delibra's download or conversion records
-  (`.delibra/downloads/requests.json`, `conversions.json`) are unreadable,
-  build commits turn off until they are repaired.
+- **Local Git ignore list.** The managed `.git/info/exclude` block includes
+  the download and conversion folders when their corresponding features are on.
 - **Restart.** Queued or running downloads become retryable `failed`
   (**Retry**), and their unused budget is returned; requests still under
   model check are refused.
@@ -1505,8 +1441,7 @@ Delibra provides write isolation, not read confidentiality:
   Agents with code execution (see "Code execution (experimental)") also get a
   sandboxed shell with allowlisted command network and write the code-execution
   roots and the environment folder. Only this machine may make them run, unless the
-  global LAN opt-in (Settings → Access) lets allowed LAN clients do so; old build runs write the whole project except
-  `.delibra/` and `.git/`. With Docker on, their containers run in a VM with the
+  global LAN opt-in (Settings → Access) lets allowed LAN clients do so. With Docker on, their containers run in a VM with the
   risks listed under "Docker for code execution": on Lima 2.2.x and on local
   Docker, a container can reach Delibra's port.
 - Claude receives only Read/Write/Edit/Glob/Grep and native web tools under the
