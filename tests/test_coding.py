@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from app.coding import (
-    BUILD_VERIFIED_VERSIONS,
+    CODE_EXECUTION_VERIFIED_VERSIONS,
     DOCKER_VERIFIED_VERSIONS,
     GUIDANCE_MAX_BYTES,
     GUIDANCE_MAX_FILES,
@@ -121,8 +121,8 @@ def test_policy_keeps_network_warnings() -> None:
 
 
 def test_build_runs_accept_the_same_major_and_not_lower(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "claude", "2.1.296 (Claude Code)")
-    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "codex", "codex-cli 0.162.1")
+    monkeypatch.setitem(CODE_EXECUTION_VERIFIED_VERSIONS, "claude", "2.1.296 (Claude Code)")
+    monkeypatch.setitem(CODE_EXECUTION_VERIFIED_VERSIONS, "codex", "codex-cli 0.162.1")
     assert build_capable("claude", "2.1.296 (Claude Code)") is True
     assert build_capable("claude", "2.1.297 (Claude Code)") is True
     assert build_capable("claude", "2.4.0 (Claude Code)") is True
@@ -139,7 +139,7 @@ def test_build_runs_accept_the_same_major_and_not_lower(monkeypatch: pytest.Monk
 
 
 def test_unparseable_verified_versions_need_an_exact_match(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "claude", "spike-verified")
+    monkeypatch.setitem(CODE_EXECUTION_VERIFIED_VERSIONS, "claude", "spike-verified")
     assert build_capable("claude", "spike-verified") is True
     assert build_capable("claude", "spike-verified-2") is False
 
@@ -167,7 +167,7 @@ def test_cli_version_parsing_survives_arbitrary_text() -> None:
 
 
 def test_a_newer_accepted_cli_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "codex", "codex-cli 0.162.1")
+    monkeypatch.setitem(CODE_EXECUTION_VERIFIED_VERSIONS, "codex", "codex-cli 0.162.1")
     assert cli_newer_than_verified("codex", "codex-cli 0.162.1") is None
     assert cli_newer_than_verified("codex", "codex-cli 0.163.0") == (
         "codex CLI codex-cli 0.163.0 is newer than the spike-verified codex-cli 0.162.1"
@@ -707,7 +707,7 @@ def test_invalid_download_fields_are_rejected_on_load() -> None:
 
 
 def test_the_verified_build_versions_are_the_validated_clis_and_docker_keeps_its_own() -> None:
-    assert BUILD_VERIFIED_VERSIONS == {"claude": "2.1.322 (Claude Code)", "codex": "codex-cli 0.169.0"}
+    assert CODE_EXECUTION_VERIFIED_VERSIONS == {"claude": "2.1.322 (Claude Code)", "codex": "codex-cli 0.169.0"}
     assert DOCKER_VERIFIED_VERSIONS == {"claude": "2.1.296 (Claude Code)", "codex": "codex-cli 0.163.0"}
 
 

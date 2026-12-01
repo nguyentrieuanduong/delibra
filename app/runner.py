@@ -264,7 +264,7 @@ class RunManager:
         self.usage = usage_monitor or UsageMonitor(settings=settings)
         self._quota_clock = quota_clock
         self._codex_executable = codex_executable
-        # The CLIs code-execution replies check against BUILD_VERIFIED_VERSIONS.
+        # The CLIs code-execution replies check against CODE_EXECUTION_VERIFIED_VERSIONS.
         self._provider_commands = provider_commands or {
             "claude": "claude", "codex": codex_executable,
         }
@@ -671,13 +671,13 @@ class RunManager:
             for key in self._active
         )
         snapshot = await asyncio.to_thread(
-            refresh_skill_folder, store.root, "build", policy.guidance_skills,
+            refresh_skill_folder, store.root, "code", policy.guidance_skills,
             rewrite=not others, extra=guidance_entries(guidance),
         )
         parts = []
         if snapshot is not None and snapshot.index:
-            parts.append(chat_skills_note(skill_index_path(store.root, "build"), prompts=prompts))
-        folder = skill_folder(store.root, "build") / GUIDANCE_DIR
+            parts.append(chat_skills_note(skill_index_path(store.root, "code"), prompts=prompts))
+        folder = skill_folder(store.root, "code") / GUIDANCE_DIR
         # Named only when the copies are there: a refresh skipped while another
         # turn reads the folder leaves it as it was (R1-R10).
         if guidance and folder.is_dir():
@@ -781,7 +781,7 @@ class RunManager:
             if self.downloads is not None and (turn_policy.enabled or turn_policy.convert):
                 download_policy = turn_policy
                 spool_notes = turn_spool_notes(
-                    store.workspace_dir(session_id), turn_policy, agent=config.agent, build=False,
+                    store.workspace_dir(session_id), turn_policy, agent=config.agent, code_execution=code_paths is not None,
                     prompts=prompts,
                 )
             system_note = "\n\n".join(
@@ -889,6 +889,7 @@ class RunManager:
                     source_config, source_path = self._pass_source(
                         store,
                         retry_source,
+                        retry=True,
                     )
                 except NotFoundError:
                     source_path = workspace / old_staged
@@ -1148,6 +1149,8 @@ class RunManager:
     def _pass_source(
         store: ProjectStore,
         source: SourceDescriptor,
+        *,
+        retry: bool = False,
     ) -> tuple[SessionConfig, Path]:
         if source.from_session is None or source.from_round is None:
             raise StorageError("pass source descriptor is invalid")
@@ -1157,6 +1160,8 @@ class RunManager:
             None,
         )
         if record is None:
+            if retry and source.from_round <= source_config.round_floor:
+                raise ConflictError("retry source no longer matches its recorded digest")
             raise StorageError("source round does not exist")
         if record.status != "complete":
             raise ConflictError("only a complete round can be passed")
@@ -1445,7 +1450,7 @@ class RunManager:
         """
 
         policy = store.coding_policy()
-        root = self.settings.build_tmp_root
+        root = self.settings.code_tmp_root
         ensure_owned_directory(root, self.settings.home)
         temp_dir = root / session_id
         if temp_dir.parent != root:
@@ -1489,7 +1494,6 @@ class RunManager:
             uv_dir=uv_dir,
             warnings=grant_warnings,
             base_path=inherited_environment().get("PATH", ""),
-            scope="workspace",
             write_dirs=scope_paths.dirs,
             # A CLI whose spike failed the file-root gate gets directories only.
             write_files=(

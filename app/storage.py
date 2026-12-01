@@ -1749,7 +1749,9 @@ class ProjectStore:
         """Store (or with None remove) one override; a legacy Pass template moves along."""
 
         manifest = self._load_manifest()
-        overrides = self.prompt_overrides()
+        from app.prompts import RETIRED_PROMPTS
+
+        overrides = {key: value for key, value in self.prompt_overrides().items() if key not in RETIRED_PROMPTS}
         if text is None:
             overrides.pop(prompt_id, None)
         else:

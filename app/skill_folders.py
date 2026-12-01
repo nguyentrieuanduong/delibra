@@ -1,6 +1,6 @@
 """One shared, read-only skills folder per mode (user decision 2026-11-02).
 
-`.delibra/skills/build/` serves build runs; `.delibra/skills/chat/` serves
+`.delibra/skills/code/` serves code-execution agents; `.delibra/skills/chat/` serves
 chat turns and discussion runs. Beside each folder sit `<mode>-index.md` and
 `<mode>.sha256`. A rewrite builds the new folder beside the old one and swaps
 it in when complete; the digest is removed just before the swap and written
@@ -29,7 +29,7 @@ from app.storage import (
     ensure_owned_directory,
 )
 
-SkillMode = Literal["build", "chat"]
+SkillMode = Literal["code", "chat"]
 
 
 @dataclass(frozen=True)
@@ -132,6 +132,8 @@ def refresh_skill_folder(
     """
 
     root = ensure_owned_directory(skills_root(delibra_root), delibra_root)
+    if mode == "code" and rewrite:
+        _migrate_code_folder(root)
     folder = skill_folder(delibra_root, mode)
     index_path = skill_index_path(delibra_root, mode)
     digest_path = _digest_path(delibra_root, mode)
@@ -192,6 +194,26 @@ def refresh_skill_folder(
     if retired is not None:
         shutil.rmtree(retired, ignore_errors=True)
     return SkillSnapshot(index, digest)
+
+
+def _migrate_code_folder(root: Path) -> None:
+    legacy = root / "build"
+    if not legacy.exists() or os.path.lexists(root / "code"):
+        return
+    _assert_no_symlink_components(legacy, root, allow_missing_leaf=False)
+    if not legacy.is_dir():
+        raise StorageError("legacy skills folder is not a directory")
+    # Publish the folder last. A retry can finish a partially migrated pair.
+    try:
+        for suffix in ("-index.md", ".sha256", ""):
+            source, target = root / f"build{suffix}", root / f"code{suffix}"
+            if not os.path.lexists(source):
+                continue
+            _assert_no_symlink_components(source, root, allow_missing_leaf=False)
+            if not os.path.lexists(target):
+                os.replace(source, target)
+    except OSError as exc:
+        raise StorageError(f"legacy skills could not be migrated: {exc}") from exc
 
 
 def _clear(root: Path, path: Path) -> Path:

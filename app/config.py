@@ -320,8 +320,8 @@ class Settings:
         return self.home / "codex-home"
 
     @property
-    def build_tmp_root(self) -> Path:
-        return self.home / "build-tmp"
+    def code_tmp_root(self) -> Path:
+        return self.home / "code-tmp"
 
     @property
     def image_cache_root(self) -> Path:

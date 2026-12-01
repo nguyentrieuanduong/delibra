@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from app.prompts import BUILT_IN, Prompts
 
 # Delibra owns only the root `.delibra` and the environment folder; same-named
 # directories deeper down are project code. `.git` is skipped at every depth
@@ -70,11 +69,11 @@ def modified_files_since(
 
 
 def render_handover(
-    name: str, reason: str, partial: bytes, files: list[str], *, prompts: Prompts = BUILT_IN
+    name: str, reason: str, partial: bytes, files: list[str]
 ) -> bytes:
     listing = "\n".join(f"- {item}" for item in files) or "- none"
     return (
-        prompts.render("build_handover", name=name, reason=reason) + "\n\n"
+        f"{name} could not finish its turn ({reason}). Continue the same step.\n\n"
         "Partial output of that turn:\n\n"
     ).encode() + partial[-HANDOVER_PARTIAL_LIMIT:] + (
         f"\n\nProject files modified during that turn:\n{listing}\n"

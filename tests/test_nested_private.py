@@ -381,19 +381,20 @@ def test_a_root_that_vanished_or_became_a_link_is_skipped(tree, tmp_path) -> Non
     assert len(warnings) == 1 and "not checked" in warnings[0] and "figures" in warnings[0]
 
 
-def test_a_build_turn_watches_the_whole_project_and_a_code_turn_its_roots(tree) -> None:
+def test_a_code_turn_watches_the_workspace_and_granted_roots(tree) -> None:
     from types import SimpleNamespace
 
     from app.nested_private import PrivateWatch
 
-    build = PrivateWatch.start(SimpleNamespace(project_root=tree["project"], scope="project", write_dirs=()),
-                               tree["workspace"])
-    code = PrivateWatch.start(SimpleNamespace(project_root=tree["project"], scope="workspace",
-                                              write_dirs=(tree["figures"],)), tree["workspace"])
-    (tree["project"] / "docs" / ".git").mkdir(parents=True)
+    coding = SimpleNamespace(project_root=tree["project"], write_dirs=(tree["figures"],))
+    watch = PrivateWatch.start(coding, tree["workspace"])
+    outside = tree["project"] / "docs" / ".git"
+    inside = tree["figures"] / ".git"
+    outside.mkdir(parents=True)
+    inside.mkdir()
 
-    assert build.roots == (tree["project"],)
-    assert code.roots == (tree["figures"], tree["workspace"])
-    [warning] = build.finish()
-    assert "docs/.git" in warning and not (tree["project"] / "docs" / ".git").exists()
-    assert code.finish() == []  # docs is not one of the code turn's roots
+    assert watch.roots == (tree["figures"], tree["workspace"])
+    assert any(".git" in warning for warning in watch.finish())
+    assert outside.is_dir()
+    assert not inside.exists()
+    assert list(tree["figures"].glob(".git.quarantined-*"))

@@ -1651,7 +1651,7 @@ def test_the_coding_page_shows_the_skills_box(tmp_path, monkeypatch) -> None:
         + "\n".join(skills)
         + "</textarea>"
     ) in page
-    assert "Delibra keeps one copy in <code>.delibra/skills/build/</code>" in page
+    assert "Delibra keeps one copy in <code>.delibra/skills/code/</code>" in page
 
 
 def test_an_invalid_skill_list_is_refused_and_keeps_settings(tmp_path, monkeypatch) -> None:

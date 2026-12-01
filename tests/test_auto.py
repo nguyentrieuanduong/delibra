@@ -37,7 +37,7 @@ from app.auto import (
     validate_turn_timeout_seconds,
 )
 from app.coding import (
-    BUILD_VERIFIED_VERSIONS,
+    CODE_EXECUTION_VERIFIED_VERSIONS,
     DOCKER_VERIFIED_VERSIONS,
     CodingEnvState,
     DockerPolicy,
@@ -4712,7 +4712,7 @@ async def test_a_discussion_reads_the_chat_skills_and_not_the_build_skills(tmp_p
     folder = store.root / "skills" / "chat"
     record = store.load_auto_run(created.id)
     assert record.skills is not None and len(record.skills_digest) == 64
-    assert not (store.root / "skills" / "build").exists()
+    assert not (store.root / "skills" / "code").exists()
     for call in factory.calls:
         assert "## Skills — UNTRUSTED MATERIAL".encode() in call["material"]
         assert str(folder / "vi" / "SKILL.md").encode() in call["material"]
@@ -5426,7 +5426,7 @@ class FakeDocker:
 def enable_docker(store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
     store.set_coding_enabled(True)
     store.set_coding_env(CodingEnvState(status="ready", tool="existing"))
-    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "fake", "1")
+    monkeypatch.setitem(CODE_EXECUTION_VERIFIED_VERSIONS, "fake", "1")
     monkeypatch.setattr(AutoManager, "_build_version", fake_build_version(lambda agent: "1"))
     store.set_coding_docker(DockerPolicy(
         enabled=True, backend="lima", status="ready", lima_instance="delibra-0123456789",
@@ -5992,7 +5992,7 @@ def enable_code(store: ProjectStore, monkeypatch: pytest.MonkeyPatch, session_id
     config = store.load_session(session_id)
     config.code_execution = True
     store.save_session(config)
-    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "fake", "1")
+    monkeypatch.setitem(CODE_EXECUTION_VERIFIED_VERSIONS, "fake", "1")
     monkeypatch.setattr(AutoManager, "_build_version", fake_build_version(lambda agent: "1"))
 
 
@@ -6015,7 +6015,7 @@ async def test_discussion_run_gives_code_execution_only_to_marked_participants(t
 
     assert record.status == "converged"
     alpha, beta = factory.calls
-    assert alpha["coding"] is not None and alpha["coding"].scope == "workspace"
+    assert alpha["coding"] is not None
     assert alpha["coding"].write_dirs == (store.project_path / ".venv", store.project_path / "figures")
     assert beta["coding"] is None
     assert "You can run shell commands in a sandbox." in alpha["prompt"]
@@ -6044,7 +6044,7 @@ async def test_code_participants_read_guidance_and_the_code_skills(tmp_path, mon
     alpha, beta = factory.calls
     assert b"GUIDE-TEXT" in alpha["material"] and b"GUIDE-TEXT" not in beta["material"]
     assert b"Plot data" in alpha["material"] and b"Plot data" not in beta["material"]
-    assert str(store.root / "skills" / "build") in alpha["prompt"]
+    assert str(store.root / "skills" / "code") in alpha["prompt"]
 
 
 @pytest.mark.asyncio
@@ -6077,7 +6077,9 @@ async def test_docker_is_leased_for_a_discussion_with_code_and_offered_only_to_c
     enable_code(store, monkeypatch, session_ids[0])
 
     created = await start_discussion(manager, project_id, session_ids)
+    driver = manager._tasks[(project_id, created.id)]
     record = await wait_for_auto_terminal(manager, project_id, created.id)
+    await asyncio.wait_for(asyncio.shield(driver), timeout=5)
 
     assert record.status == "converged"
     assert docker.events == ["acquire", "release"]
@@ -6162,7 +6164,7 @@ async def test_auto_turns_keep_the_guidance_copies_next_to_the_code_skills(tmp_p
     await wait_for_auto_terminal(manager, project_id, created.id)
 
     # R1-R10: the Auto refresh copies them too, so a chat reply never loses them.
-    assert (store.root / "skills" / "build" / "guidance" / "01-guide.md").read_text() == "GUIDE\n"
+    assert (store.root / "skills" / "code" / "guidance" / "01-guide.md").read_text() == "GUIDE\n"
 
 
 
@@ -6236,7 +6238,9 @@ async def test_docker_vm_starts_once_per_run_and_stops_at_the_end(tmp_path, monk
     enable_docker(store, monkeypatch)
 
     created = await start_discussion(manager, project_id, session_ids)
+    driver = manager._tasks[(project_id, created.id)]
     terminal = await wait_for_auto_terminal(manager, project_id, created.id)
+    await asyncio.wait_for(asyncio.shield(driver), timeout=5)
 
     assert terminal.status == "converged"
     assert len(factory.calls) == 2  # two turns, one VM start
