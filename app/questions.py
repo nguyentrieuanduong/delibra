@@ -28,7 +28,7 @@ from app.storage import (
     atomic_write_json,
     atomic_write_json_recovery_pair,
     first_unsafe_writable_root_character,
-    load_json_recover,
+    load_owned_json_recover,
     utc_now,
 )
 
@@ -374,11 +374,9 @@ class QuestionStore:
         self.view_limit = view_limit
 
     def load(self) -> QuestionBook:
-        backup = self.history_path.with_name(f"{self.history_path.name}.bak")
-        if not self.history_path.exists() and not backup.exists():
-            return QuestionBook()
         try:
-            return QuestionBook.from_dict(load_json_recover(self.history_path))
+            raw = load_owned_json_recover(self.history_path, self.history_path.parent, missing=QuestionBook().to_dict())
+            return QuestionBook.from_dict(raw)
         except ValueError as exc:
             raise StorageError(f"questions history is invalid: {exc}") from exc
 
@@ -515,6 +513,12 @@ class QuestionStore:
         # Replace the backup too, or recovery could resurrect the questions.
         self._save(book, replace_recovery=True)
         return count
+
+    def drop_runs(self, numbers: set[int], book: QuestionBook | None = None) -> None:
+        if book is None:
+            book = self.load()
+        book.questions = [item for item in book.questions if item.auto_run not in numbers]
+        self._save(book, replace_recovery=True)
 
     def mark_duplicate(self, question_id: str, original_id: str) -> Question:
         def change(book: QuestionBook, question: Question) -> None:

@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from httpx import Response
 
 from app.agents.base import AgentEvent, Command, RunContext
-from app.coding import BUILD_VERIFIED_VERSIONS
+from app.coding import CODE_EXECUTION_VERIFIED_VERSIONS
 from app.config import Settings
 from app.health import ProviderHealth
 from app.main import create_app
@@ -760,7 +760,7 @@ def test_footer_marks_only_an_available_build_verified_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, available: bool
 ) -> None:
     provider_health = [
-        ProviderHealth("claude", "claude", available, BUILD_VERIFIED_VERSIONS["claude"], None),
+        ProviderHealth("claude", "claude", available, CODE_EXECUTION_VERIFIED_VERSIONS["claude"], None),
     ]
 
     async def deterministic_probe_all(_commands: dict[str, str]) -> list[ProviderHealth]:
@@ -774,7 +774,7 @@ def test_footer_marks_only_an_available_build_verified_cli(
         response = client.get(f"/projects/{project.name}/chat")
 
     footer = response.text.split("<footer>", 1)[1].split("</footer>", 1)[0]
-    marker = "· verified for build runs"
+    marker = "· verified for code execution"
     assert (marker in footer) is available
 
 def test_chat_uses_left_agent_selection_and_right_file_rail(tmp_path: Path) -> None:

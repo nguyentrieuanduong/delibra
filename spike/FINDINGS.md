@@ -774,7 +774,7 @@ S3/S4 were not re-run: the provider sandboxes, read roots and command environmen
 
 - **Every check the verified-version tables cover passed** (user decision 2026-11-19, review
   round 1): the build sandbox (Tier 1 Codex replay, Tier 2 Claude and Codex probe turns, the
-  argv, flags and config keys Delibra sends) for `BUILD_VERIFIED_VERSIONS`, and the event and
+  argv, flags and config keys Delibra sends) for `CODE_EXECUTION_VERIFIED_VERSIONS`, and the event and
   usage parsing (stdout, Claude context usage, Codex rollout, rate limits) for
   `USAGE_VERIFIED_VERSIONS`. **Both tables now name `2.1.322 (Claude Code)` / `codex-cli 0.169.0`**
   (same rule: these or a newer release of the same major). The Docker spikes S3/S4 were **not**

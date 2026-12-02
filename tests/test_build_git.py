@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from app.build_git import _git, commit_turn, ensure_local_excludes, git_preflight, pathspec
+from app.build_git import _git, ensure_local_excludes, git_preflight, pathspec
 
 
 @pytest.fixture(autouse=True)
@@ -119,119 +119,6 @@ async def test_a_configured_filter_disables_commits_without_running(tmp_path) ->
 
 
 @pytest.mark.asyncio
-async def test_commit_turn_appends_exactly_one_commit(tmp_path) -> None:
-    root = make_repo(tmp_path)
-    state = await ready(root)
-    before = history(root)
-    (root / "a.py").write_text("print('a')\n")
-    (root / "envs").mkdir()
-    (root / "envs" / "big.bin").write_text("x")
-    (root / ".delibra").mkdir()
-    (root / ".delibra" / "x").write_text("x")
-
-    state, warning = await commit_turn(root, state, "Auto build 1 · cycle 1 · Alpha", "Did a", "Delibra-Auto-Run: abc")
-
-    after = history(root)
-    assert warning is None
-    assert after[1:] == before  # strict prefix: nothing rewritten
-    assert state.head == after[0]
-    assert git(root, "show", "--name-only", "--format=", "HEAD").splitlines() == ["a.py"]
-    message = git(root, "log", "-1", "--format=%B")
-    assert message.startswith("Auto build 1 · cycle 1 · Alpha\n\nDid a\n\nDelibra-Auto-Run: abc")
-
-
-@pytest.mark.asyncio
-async def test_no_changes_means_no_commit(tmp_path) -> None:
-    root = make_repo(tmp_path)
-    state = await ready(root)
-    before = history(root)
-    new_state, warning = await commit_turn(root, state, "s", "b", "t")
-    assert (new_state, warning) == (state, None)
-    assert history(root) == before
-
-
-@pytest.mark.asyncio
-async def test_hooks_never_run(tmp_path) -> None:
-    root = make_repo(tmp_path)
-    state = await ready(root)
-    marker = tmp_path / "hook-ran"
-    for hook in ("pre-commit", "commit-msg", "post-commit"):
-        path = root / ".git" / "hooks" / hook
-        path.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n")
-        path.chmod(0o755)
-    (root / "b.py").write_text("b\n")
-
-    _state, warning = await commit_turn(root, state, "s", "b", "t")
-
-    assert warning is None
-    assert not marker.exists()
-
-
-@pytest.mark.asyncio
-async def test_head_moved_by_the_user_disables_commits(tmp_path) -> None:
-    root = make_repo(tmp_path)
-    state = await ready(root)
-    git(root, "commit", "-q", "--allow-empty", "-m", "user commit")
-    (root / "c.py").write_text("c\n")
-    user_history = history(root)
-
-    new_state, warning = await commit_turn(root, state, "s", "b", "t")
-
-    assert new_state.enabled is False
-    assert warning == "branch or HEAD changed outside the run; commits disabled"
-    assert history(root) == user_history
-
-
-@pytest.mark.asyncio
-async def test_user_staged_paths_disable_commits_and_stay_staged(tmp_path) -> None:
-    root = make_repo(tmp_path)
-    state = await ready(root)
-    (root / ".delibra").mkdir()
-    (root / ".delibra" / "x").write_text("x")
-    git(root, "add", "-f", ".delibra/x")
-    (root / "d.py").write_text("d\n")
-
-    new_state, warning = await commit_turn(root, state, "s", "b", "t")
-
-    assert new_state.enabled is False
-    assert warning == "Git index has staged changes; commits disabled"
-    assert git(root, "diff", "--cached", "--name-only") == ".delibra/x"
-
-
-@pytest.mark.asyncio
-async def test_a_filter_added_mid_run_disables_commits_before_add(tmp_path) -> None:
-    root = make_repo(tmp_path)
-    state = await ready(root)
-    marker = tmp_path / "filter-ran"
-    git(root, "config", "filter.evil.clean", f"touch {marker}; cat")
-    (root / ".gitattributes").write_text("* filter=evil\n")
-
-    new_state, warning = await commit_turn(root, state, "s", "b", "t")
-
-    assert new_state.enabled is False
-    assert "filter" in (warning or "")
-    assert not marker.exists()
-
-
-@pytest.mark.asyncio
-async def test_a_commit_that_overruns_its_budget_disables_commits(tmp_path, monkeypatch) -> None:
-    root = make_repo(tmp_path)
-    state = await git_preflight(root)
-    (root / "new.txt").write_text("x\n")
-
-    async def stalled(_root):
-        await asyncio.sleep(5)
-
-    monkeypatch.setattr("app.build_git._unsafe_filter_reason", stalled)
-    monkeypatch.setattr("app.build_git.COMMIT_TIMEOUT_SECONDS", 0.1)
-    new_state, warning = await commit_turn(root, state, "subject", "body", "trailer")
-
-    assert new_state.enabled is False
-    assert "did not finish within" in (warning or "")
-    assert len(history(root)) == 1
-
-
-@pytest.mark.asyncio
 async def test_a_cancelled_git_command_does_not_outlive_its_task(tmp_path, monkeypatch) -> None:
     spawned: list[asyncio.subprocess.Process] = []
     original = asyncio.create_subprocess_exec
@@ -282,28 +169,6 @@ async def test_cancelled_git_reaps_a_child_holding_its_output_pipe(
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, timeout=1)
     assert spawned[0].returncode is not None
-
-
-@pytest.mark.asyncio
-async def test_commit_turn_works_when_gitignore_already_ignores_the_excluded_dirs(tmp_path) -> None:
-    root = make_repo(tmp_path)
-    (root / ".gitignore").write_text(".delibra/\nenvs/\n")
-    git(root, "add", ".gitignore")
-    git(root, "commit", "-q", "-m", "ignore private dirs")
-    state = await git_preflight(root)
-    for path in (".delibra/run.json", "envs/bin/python", "src/new.py"):
-        (root / path).parent.mkdir(parents=True, exist_ok=True)
-        (root / path).write_text("x\n")
-    (root / "README.md").unlink()
-
-    new_state, warning = await commit_turn(root, state, "subject", "body", "trailer")
-
-    assert warning is None
-    assert new_state.enabled is True
-    assert git(root, "show", "--name-status", "--format=", "HEAD").splitlines() == [
-        "D\tREADME.md", "A\tsrc/new.py",
-    ]
-    assert git(root, "status", "--porcelain") == ""
 
 
 BLOCK_START = "# >>> Delibra coding mode"
@@ -427,22 +292,6 @@ async def test_a_cancelled_git_command_stays_cancelled_when_cleanup_is_slow(tmp_
 
 
 @pytest.mark.asyncio
-async def test_a_tracked_file_in_an_excluded_folder_is_not_committed(tmp_path: Path) -> None:
-    root = make_repo(tmp_path)
-    raw = root / "docs/source/raw"
-    raw.mkdir(parents=True)
-    (raw / "paper.pdf").write_bytes(b"old")
-    git(root, "add", "-A")
-    git(root, "commit", "-q", "-m", "track")
-    state = await git_preflight(root, extra_excludes=("docs/source/raw",))
-    (raw / "paper.pdf").write_bytes(b"new")
-    (root / "notes.md").write_text("x")
-    state, warning = await commit_turn(root, state, "s", "b", "t", extra_excludes=("docs/source/raw",))
-    assert warning is None
-    assert git(root, "show", "--name-only", "--format=", "HEAD").split() == ["notes.md"]
-
-
-@pytest.mark.asyncio
 async def test_preflight_ignores_changes_in_excluded_folders(tmp_path: Path) -> None:
     root = make_repo(tmp_path)
     (root / "raw").mkdir()
@@ -461,26 +310,6 @@ async def test_trailing_excludes_come_last_and_beat_negations(tmp_path: Path) ->
 def test_pathspec_without_extras_is_unchanged() -> None:
     assert pathspec() == ["--", ".", ":(exclude)envs", ":(exclude).delibra"]
     assert pathspec(("raw",))[-1] == ":(exclude,icase)raw"
-
-
-@pytest.mark.asyncio
-async def test_the_folder_exclusion_ignores_letter_case(tmp_path: Path) -> None:
-    # Review 2026-11-15: on a case-insensitive disk the setting can say
-    # Docs/Source/Raw while git tracks docs/source/raw; :(exclude) alone is
-    # case-sensitive even with core.ignorecase, so the tracked file went in.
-    root = make_repo(tmp_path)
-    raw = root / "docs/source/raw"
-    raw.mkdir(parents=True)
-    (raw / "index.md").write_text("old")
-    git(root, "add", "-A")
-    git(root, "commit", "-q", "-m", "track")
-    excludes = ("Docs/Source/Raw",)
-    state = await git_preflight(root, extra_excludes=excludes)
-    (raw / "index.md").write_text("new")
-    (root / "notes.md").write_text("x")
-    state, warning = await commit_turn(root, state, "s", "b", "t", extra_excludes=excludes)
-    assert warning is None
-    assert git(root, "show", "--name-only", "--format=", "HEAD").split() == ["notes.md"]
 
 
 @pytest.mark.asyncio

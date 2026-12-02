@@ -286,7 +286,7 @@ def test_project_preview_renders_without_saving(tmp_path) -> None:
     project, prefix = a_project(settings, tmp_path)
     with TestClient(app, base_url="http://localhost", client=LAN) as client:
         shown = client.post(f"{prefix}/prompts/auto_discussion/preview", data={"template": "{context} {verdict_rules}"})
-        local_only = client.post(f"{prefix}/prompts/build_handover/preview", data={"template": "{name} {reason}"})
+        local_only = client.post(f"{prefix}/prompts/docker_lima/preview", data={"template": "{name} {reason}"})
 
     assert "/path/to/workspace/inputs/round-07/auto-context.md State your conclusion" in shown.text
     assert local_only.status_code == 403
@@ -307,7 +307,7 @@ def test_lan_clients_can_edit_project_prompts(tmp_path) -> None:
     assert 'href="/settings/prompts"' not in page  # no link into the local-only global tab
 
 
-@pytest.mark.parametrize("prompt_id", ["build_turn", "model_check", "notes", "stateless_claude"])
+@pytest.mark.parametrize("prompt_id", ["code_execution", "model_check", "notes", "stateless_claude"])
 def test_lan_clients_cannot_change_prompts_that_reach_build_runs_or_downloads(tmp_path, prompt_id) -> None:
     app, settings = make_app(tmp_path)
     project, prefix = a_project(settings, tmp_path)
@@ -343,10 +343,10 @@ def test_lan_viewers_see_local_only_prompts_read_only(tmp_path) -> None:
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
         local_page = client.get(f"{prefix}/settings/prompts").text
 
-    build = card(lan_page, "build_turn", "docker_lima")
-    assert "<textarea name=\"template\" rows=\"6\" maxlength=\"10000\" readonly>" in build
-    assert "Only this machine can change this prompt." in build
-    assert "Save override" not in build and "Preview typed text" not in build
+    restricted = card(lan_page, "docker_lima", "docker_local")
+    assert "<textarea name=\"template\" rows=\"6\" maxlength=\"10000\" readonly>" in restricted
+    assert "Only this machine can change this prompt." in restricted
+    assert "Save override" not in restricted and "Preview typed text" not in restricted
     discussion = card(lan_page, "auto_discussion", "auto_compaction")
     assert "Save override" in discussion and " readonly>" not in discussion
     assert "Only this machine can change this prompt." not in local_page

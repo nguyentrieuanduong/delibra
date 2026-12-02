@@ -235,14 +235,7 @@ class AutoRunRequest:
     initial_timeout_seconds: int
     preserve_native_session: bool
     ignore_returned_session: bool
-    # Auto build-run discussion turns only: cwd, env and argv get coding mode.
-    build: bool = False
-    # Docker build runs only: the run's VM or local socket (design §6).
     docker: DockerAccess | None = None
-    # Build runs with Delibra downloads on: create the request spool.
-    downloads: bool = False
-    # Build runs with conversions on: create the convert request spool.
-    convert: bool = False
     # Discussion turns of a participant whose code execution is in effect; the
     # scope is the one the turn's Code execution note names.
     code_execution: bool = False
@@ -271,7 +264,7 @@ class RunManager:
         self.usage = usage_monitor or UsageMonitor(settings=settings)
         self._quota_clock = quota_clock
         self._codex_executable = codex_executable
-        # The CLIs code-execution replies check against BUILD_VERIFIED_VERSIONS.
+        # The CLIs code-execution replies check against CODE_EXECUTION_VERIFIED_VERSIONS.
         self._provider_commands = provider_commands or {
             "claude": "claude", "codex": codex_executable,
         }
@@ -430,8 +423,6 @@ class RunManager:
         if request.phase not in {"preparation", "discussion", "compaction"}:
             raise StorageError("Auto phase is invalid")
         # Build runs' compaction turns stay ordinary: the summarizer needs no shell.
-        if request.build != (record.kind == "build" and request.phase == "discussion"):
-            raise StorageError("Auto build flag does not match the run kind")
         code_on = (
             record.kind == "discussion"
             and request.phase == "discussion"
@@ -680,13 +671,13 @@ class RunManager:
             for key in self._active
         )
         snapshot = await asyncio.to_thread(
-            refresh_skill_folder, store.root, "build", policy.guidance_skills,
+            refresh_skill_folder, store.root, "code", policy.guidance_skills,
             rewrite=not others, extra=guidance_entries(guidance),
         )
         parts = []
         if snapshot is not None and snapshot.index:
-            parts.append(chat_skills_note(skill_index_path(store.root, "build"), prompts=prompts))
-        folder = skill_folder(store.root, "build") / GUIDANCE_DIR
+            parts.append(chat_skills_note(skill_index_path(store.root, "code"), prompts=prompts))
+        folder = skill_folder(store.root, "code") / GUIDANCE_DIR
         # Named only when the copies are there: a refresh skipped while another
         # turn reads the folder leaves it as it was (R1-R10).
         if guidance and folder.is_dir():
@@ -790,7 +781,7 @@ class RunManager:
             if self.downloads is not None and (turn_policy.enabled or turn_policy.convert):
                 download_policy = turn_policy
                 spool_notes = turn_spool_notes(
-                    store.workspace_dir(session_id), turn_policy, agent=config.agent, build=False,
+                    store.workspace_dir(session_id), turn_policy, agent=config.agent, code_execution=code_paths is not None,
                     prompts=prompts,
                 )
             system_note = "\n\n".join(
@@ -898,6 +889,7 @@ class RunManager:
                     source_config, source_path = self._pass_source(
                         store,
                         retry_source,
+                        retry=True,
                     )
                 except NotFoundError:
                     source_path = workspace / old_staged
@@ -965,12 +957,7 @@ class RunManager:
             self._cleanup_input_root(input_root)
             raise
         coding_context = None
-        if auto_request is not None and auto_request.build:
-            coding_context = await self._build_coding_context(
-                store, session_id, auto_request.docker, downloads=auto_request.downloads,
-                convert=auto_request.convert,
-            )
-        elif code_paths is not None:
+        if code_paths is not None:
             coding_context = await self._build_coding_context(
                 store, session_id,
                 auto_request.docker if auto_request is not None else None,
@@ -1126,11 +1113,7 @@ class RunManager:
             environment = self._subprocess_environment(config, workspace, coding=context.coding)
             active.process = await asyncio.create_subprocess_exec(
                 *command.argv,
-                cwd=(
-                    context.coding.project_root
-                    if context.coding is not None and context.coding.scope == "project"
-                    else workspace
-                ),
+                cwd=workspace,
                 env=environment,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
@@ -1166,6 +1149,8 @@ class RunManager:
     def _pass_source(
         store: ProjectStore,
         source: SourceDescriptor,
+        *,
+        retry: bool = False,
     ) -> tuple[SessionConfig, Path]:
         if source.from_session is None or source.from_round is None:
             raise StorageError("pass source descriptor is invalid")
@@ -1175,6 +1160,8 @@ class RunManager:
             None,
         )
         if record is None:
+            if retry and source.from_round <= source_config.round_floor:
+                raise ConflictError("retry source no longer matches its recorded digest")
             raise StorageError("source round does not exist")
         if record.status != "complete":
             raise ConflictError("only a complete round can be passed")
@@ -1451,17 +1438,11 @@ class RunManager:
         store: ProjectStore,
         session_id: str,
         docker: DockerAccess | None = None,
-        downloads: bool = False,
-        convert: bool = False,
         *,
-        scope_paths: CodeScope | None = None,
-        agent: str = "",
+        scope_paths: CodeScope,
+        agent: str,
     ) -> CodingContext:
         """Recreate the turn's private temp dir and describe its capabilities.
-
-        With `scope_paths` the turn is a code-execution turn: cwd stays the
-        workspace, writes are those roots, and the questions, downloads and
-        conversion spools stay in the workspace as for any discussion turn.
 
         Runs under the session lock. The old temp dir is renamed aside and
         deleted off the event loop; AutoManager primes the developer-tools
@@ -1469,7 +1450,7 @@ class RunManager:
         """
 
         policy = store.coding_policy()
-        root = self.settings.build_tmp_root
+        root = self.settings.code_tmp_root
         ensure_owned_directory(root, self.settings.home)
         temp_dir = root / session_id
         if temp_dir.parent != root:
@@ -1481,16 +1462,6 @@ class RunManager:
             os.replace(temp_dir, discarded)
             self._discard_tree(discarded)
         temp_dir.mkdir(mode=0o700)
-        if scope_paths is None:
-            # The agent's questions spool; AutoManager harvests it as files land.
-            (temp_dir / QUESTIONS_DIR).mkdir(mode=0o700)
-            (temp_dir / QUESTIONS_DIR / SPOOL_NAME).mkdir(mode=0o700)
-        if downloads:
-            (temp_dir / DOWNLOADS_DIR).mkdir(mode=0o700)
-            (temp_dir / DOWNLOADS_DIR / DOWNLOAD_SPOOL).mkdir(mode=0o700)
-        if convert:
-            (temp_dir / CONVERT_DIR).mkdir(mode=0o700)
-            (temp_dir / CONVERT_DIR / CONVERT_SPOOL).mkdir(mode=0o700)
         if docker is not None:
             write_cli_config(temp_dir / "docker", docker.plugin_dirs)
         tools = await self.developer_tools()
@@ -1520,17 +1491,14 @@ class RunManager:
                 *((uv_dir,) if uv_dir is not None else ()),
             ),
             docker=docker,
-            downloads=downloads,
-            convert=convert,
             uv_dir=uv_dir,
             warnings=grant_warnings,
             base_path=inherited_environment().get("PATH", ""),
-            scope="project" if scope_paths is None else "workspace",
-            write_dirs=() if scope_paths is None else scope_paths.dirs,
+            write_dirs=scope_paths.dirs,
             # A CLI whose spike failed the file-root gate gets directories only.
             write_files=(
                 scope_paths.files
-                if scope_paths is not None and files_supported(agent)
+                if files_supported(agent)
                 else ()
             ),
         )

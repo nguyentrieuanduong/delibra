@@ -8,7 +8,7 @@ from pathlib import Path
 import secrets
 from typing import Any
 
-from app.storage import StorageError, atomic_write_bytes, utc_now
+from app.storage import StorageError, atomic_write_bytes, read_owned_json, utc_now
 
 FORMAT = "delibra-conversions/1"
 STATUS_FORMAT = "delibra-conversions-status/1"
@@ -60,7 +60,7 @@ class ConversionStore:
 
     def _book(self) -> _Book:
         try:
-            data = json.loads(self.path.read_bytes())
+            data = read_owned_json(self.path, self.root)
         except FileNotFoundError:
             return _Book()
         except (OSError, ValueError) as exc:
@@ -116,6 +116,12 @@ class ConversionStore:
                 self._save(next_id, records)
                 return records[index]
         raise StorageError(f"Unknown conversion {cid}")
+
+    def drop_runs(self, numbers: set[int], rounds: set[tuple[str, int]]) -> None:
+        next_id, records = self._load()
+        keep = [r for r in records if r.auto_run not in numbers and (r.agent, r.round_n) not in rounds]
+        if len(keep) != len(records):
+            self._save(next_id, keep)
 
     def recover(self) -> int:
         """Startup: a conversion queued or running when the server stopped did not finish."""

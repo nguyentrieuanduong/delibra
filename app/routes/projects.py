@@ -48,6 +48,7 @@ from app.global_instruction import GlobalInstructionError, read_global_instructi
 from app.models import Project, holds_native_chat
 from app.notes import NoteStore, chat_note_store
 from app.project_reset import CLEAR_SCOPES, PartialClearError, clear_project
+from app.remove_build_runs import remove_build_runs_locked
 from app.project_routing import request_project
 from app.prompts import CATALOGUE, PromptError, checked_template, display_prompts, pass_template, prompt_cards
 from app.routes.settings import prompt_preview_response
@@ -344,6 +345,7 @@ async def retry_auto_migration(request: Request, project_id: str):
             store,
             status.readable_records,
         )
+        await remove_build_runs_locked(store, request.app.state.settings.auto_questions_view_limit)
     return RedirectResponse(
         settings_tab_url(project.name, "general"),
         status_code=303,
@@ -1179,7 +1181,7 @@ async def render_project_settings(
         session_id: tuple(messages)
         for session_id, messages in migration_issue_lists.items()
     }
-    auto_migration_issues = store.auto_migration_status().issues
+    auto_migration_issues = store.auto_migration_status().issues + store.build_removal_issues()
     configured_turn_timeout = store.configured_turn_timeout_seconds()
     coding = store.coding_policy()
     docker_lima = (
@@ -1223,6 +1225,7 @@ async def render_project_settings(
             "legacy_session_ids": frozenset(migration.legacy_session_ids),
             "migration_issues": migration_issues,
             "auto_migration_issues": auto_migration_issues,
+            "retired_runs_to_stop": store.retired_runs_to_stop(),
             "pass_prompt_template": pass_template(request.app.state.settings.home, store),
             "writable_roots_text": (
                 writable_roots_text

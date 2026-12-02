@@ -27,7 +27,7 @@ from app.storage import (
     atomic_write_bytes,
     atomic_write_json,
     atomic_write_json_recovery_pair,
-    load_json_recover,
+    load_owned_json_recover,
     utc_now,
 )
 
@@ -264,11 +264,9 @@ class NoteStore:
         self.view_path = view_path if view_path is not None else root / VIEW_NAME
 
     def load(self) -> NoteBook:
-        backup = self.history_path.with_name(f"{self.history_path.name}.bak")
-        if not self.history_path.exists() and not backup.exists():
-            return NoteBook()
         try:
-            return NoteBook.from_dict(load_json_recover(self.history_path))
+            raw = load_owned_json_recover(self.history_path, self.history_path.parent, missing=NoteBook().to_dict())
+            return NoteBook.from_dict(raw)
         except ValueError as exc:
             raise StorageError(f"notes history is invalid: {exc}") from exc
 
@@ -335,6 +333,13 @@ class NoteStore:
         atomic_write_json_recovery_pair(self.history_path, book.to_dict())
         atomic_write_bytes(self.view_path, render_view(book, 0).data)
         return count
+
+    def drop_runs(self, numbers: set[int], next_run: int, book: NoteBook | None = None) -> None:
+        if book is None:
+            book = self.load()
+        book.notes = [item for item in book.notes if item.auto_run not in numbers]
+        atomic_write_json_recovery_pair(self.history_path, book.to_dict())
+        atomic_write_bytes(self.view_path, render_view(book, next_run).data)
 
     def record_delivery(
         self,

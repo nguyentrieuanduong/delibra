@@ -2096,125 +2096,12 @@ def record_spawns(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
     return spawned
 
 
-async def run_auto_turn(manager, project_id, session_id, store, *, kind: str, build: bool):
+async def run_auto_turn(manager, project_id, session_id, store):
     record = create_runner_auto_record(store, session_id, status="discussing")
-    record.kind = kind
-    store.save_auto_run(record)
-    request = replace(auto_run_request(store, record, phase="discussion"), build=build)
+    request = auto_run_request(store, record, phase="discussion")
     async with manager.locks.registry_project_sessions(project_id, [session_id]):
         key = await manager.start_auto_locked(project_id, session_id, request)
     return await manager.wait(key)
-
-
-@pytest.mark.asyncio
-async def test_build_turn_runs_from_the_project_root_with_coding_context(tmp_path, monkeypatch) -> None:
-    contexts: list[RunContext] = []
-    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
-    ready_build_project(store)
-    stale = manager.settings.build_tmp_root / session_id
-    stale.mkdir(parents=True)
-    (stale / "left-over").write_text("from a previous turn\n")
-    spawned = record_spawns(monkeypatch)
-
-    await run_auto_turn(manager, project_id, session_id, store, kind="build", build=True)
-
-    coding = contexts[0].coding
-    assert coding is not None
-    assert coding.project_root == store.project_path
-    assert coding.network_allowlist == ("pypi.org",)
-    assert coding.env_tool == "venv"
-    [spawn] = spawned
-    assert spawn["cwd"] == store.project_path
-    env = spawn["env"]
-    # R1-S1: the CLI process keeps the server's PATH; the env's bin is for shell commands.
-    assert env["PATH"] == inherited_environment()["PATH"]
-    assert "VIRTUAL_ENV" not in env
-    assert coding.base_path == inherited_environment()["PATH"]
-    assert "CONDA_PREFIX" not in env
-    assert env["TMPDIR"] == str(stale)
-    assert env["PIP_CACHE_DIR"] == str(stale / "pip-cache")
-    # Only the questions outbox directory the runner creates (Auto questions).
-    assert spawn["tmp_entries"] == ["questions"]
-    assert (stale / "questions").stat().st_mode & 0o777 == 0o700
-    assert (stale / "questions" / "outbox").stat().st_mode & 0o777 == 0o700
-    assert spawn["tmp_mode"] == 0o700
-    # Amendment A1: git and pip must work with HOME unreadable.
-    assert env["GIT_CONFIG_GLOBAL"] == "/dev/null"
-    assert env["XDG_CONFIG_HOME"] == str(stale / "xdg")
-    assert env["PIP_USE_DEPRECATED"] == "legacy-certs"
-    # Amendment A2: the macOS developer tools are readable for /usr/bin/git.
-    tools = developer_tools_dir({"PATH": os.environ.get("PATH", "")})
-    assert coding.read_roots == ((tools,) if tools is not None else ())
-
-
-@pytest.mark.asyncio
-async def test_build_turn_uses_the_recorded_environment_and_its_base_reads(tmp_path, monkeypatch) -> None:
-    contexts: list[RunContext] = []
-    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
-    ready_build_project(store)
-    base = tmp_path / "pythons" / "cpython-3.12"
-    uv_dir = tmp_path / "uv-bin"
-    # Real folders: stored grants are checked again at each turn (R2-S2-1).
-    (base / "bin").mkdir(parents=True)
-    (base / "bin" / "python3.12").write_text("")
-    uv_dir.mkdir()
-    store.set_coding_env(CodingEnvState(
-        status="ready", tool="uv", dir=".venv", base_reads=[str(base)], uv_dir=str(uv_dir),
-    ))
-    spawned = record_spawns(monkeypatch)
-
-    await run_auto_turn(manager, project_id, session_id, store, kind="build", build=True)
-
-    coding = contexts[0].coding
-    assert coding is not None
-    assert coding.env_dir == store.project_path / ".venv"
-    assert coding.env_tool == "uv"
-    assert base in coding.read_roots and uv_dir in coding.read_roots
-    env = spawned[0]["env"]
-    venv_bin = store.project_path / ".venv" / "bin"
-    assert env["PATH"] == inherited_environment()["PATH"]
-    shell = shell_only_environment(coding)
-    assert shell["PATH"].startswith(f"{venv_bin}{os.pathsep}{uv_dir}{os.pathsep}")
-    assert shell["VIRTUAL_ENV"] == str(store.project_path / ".venv")
-    assert env["UV_PYTHON_DOWNLOADS"] == "never"
-
-
-@pytest.mark.asyncio
-async def test_docker_build_turn_gets_the_socket_and_a_private_cli_config(tmp_path, monkeypatch) -> None:
-    contexts: list[RunContext] = []
-    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
-    ready_build_project(store)
-    spawned = record_spawns(monkeypatch)
-    access = DockerAccess(
-        socket=tmp_path / "docker.sock",
-        plugin_dirs=(Path("/Applications/Docker.app/Contents/Resources/cli-plugins"),),
-        bin_dir=Path("/Applications/Docker.app/Contents/Resources/bin"),
-    )
-    record = create_runner_auto_record(store, session_id, status="discussing")
-    record.kind = "build"
-    store.save_auto_run(record)
-    request = replace(
-        auto_run_request(store, record, phase="discussion"), build=True, docker=access
-    )
-    async with manager.locks.registry_project_sessions(project_id, [session_id]):
-        key = await manager.start_auto_locked(project_id, session_id, request)
-    await manager.wait(key)
-
-    coding = contexts[0].coding
-    assert coding is not None and coding.docker == access
-    [spawn] = spawned
-    temp = manager.settings.build_tmp_root / session_id
-    assert spawn["tmp_entries"] == ["docker", "questions"]
-    assert spawn["env"]["DOCKER_HOST"] == f"unix://{tmp_path / 'docker.sock'}"
-    # Last on the shell PATH: found when /usr/local/bin is unreadable, shadows nothing.
-    assert shell_only_environment(coding)["PATH"].endswith(
-        f"{os.pathsep}/Applications/Docker.app/Contents/Resources/bin"
-    )
-    assert spawn["env"]["PATH"] == inherited_environment()["PATH"]
-    assert json.loads((temp / "docker" / "config.json").read_text()) == {
-        "auths": {"delibra.invalid": {}},
-        "cliPluginsExtraDirs": ["/Applications/Docker.app/Contents/Resources/cli-plugins"],
-    }
 
 
 @pytest.mark.asyncio
@@ -2224,47 +2111,12 @@ async def test_discussion_auto_turn_is_unchanged(tmp_path, monkeypatch) -> None:
     ready_build_project(store)
     spawned = record_spawns(monkeypatch)
 
-    await run_auto_turn(manager, project_id, session_id, store, kind="discussion", build=False)
+    await run_auto_turn(manager, project_id, session_id, store)
 
     assert contexts[0].coding is None
     assert spawned[0]["cwd"] == store.workspace_dir(session_id)
     assert spawned[0]["env"]["TMPDIR"] == str(store.workspace_dir(session_id) / ".tmp")
     assert "VIRTUAL_ENV" not in spawned[0]["env"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("kind", "build"), [("discussion", True), ("build", False)])
-async def test_build_flag_must_match_the_run_kind(tmp_path, kind, build) -> None:
-    manager, project_id, session_id, store = setup_manager(tmp_path)
-    ready_build_project(store)
-    with pytest.raises(StorageError):
-        await run_auto_turn(manager, project_id, session_id, store, kind=kind, build=build)
-
-
-@pytest.mark.asyncio
-async def test_build_turn_discards_the_previous_temp_dir_off_the_event_loop(
-    tmp_path, monkeypatch
-) -> None:
-    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=[])
-    ready_build_project(store)
-    stale = manager.settings.build_tmp_root / session_id
-    stale.mkdir(parents=True)
-    (stale / "left-over").write_text("from a previous turn\n")
-    removed: list[Path] = []
-    original = shutil.rmtree
-
-    def recording(path, *args, **kwargs):
-        removed.append(Path(path))
-        return original(path, *args, **kwargs)
-
-    monkeypatch.setattr("app.runner.shutil.rmtree", recording)
-    await run_auto_turn(manager, project_id, session_id, store, kind="build", build=True)
-    await asyncio.gather(*manager._discard_tasks)
-
-    assert any(path.name.startswith(".discard-") for path in removed)
-    assert not any(
-        path.name.startswith(".discard-") for path in manager.settings.build_tmp_root.iterdir()
-    )
 
 
 @pytest.mark.asyncio
@@ -2326,17 +2178,12 @@ async def test_an_unexpected_finalization_failure_ends_the_round(tmp_path, monke
 
 @pytest.mark.asyncio
 async def test_an_adopted_conda_env_is_activated_as_conda(tmp_path, monkeypatch) -> None:
-    contexts: list[RunContext] = []
-    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
-    store.set_coding_enabled(True)
-    store.set_network_allowlist(["pypi.org"])
-    store.set_coding_env(CodingEnvState(status="ready", tool="existing"))
-    (store.project_path / "envs" / "conda-meta").mkdir(parents=True)
-
-    await run_auto_turn(manager, project_id, session_id, store, kind="build", build=True)
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    (store.project_path / ".venv" / "conda-meta").mkdir()
+    await manager.wait(await manager.start(project_id, session_id, "Use the environment"))
 
     shell = shell_only_environment(contexts[-1].coding)
-    assert shell["CONDA_PREFIX"] == str(store.project_path / "envs")
+    assert shell["CONDA_PREFIX"] == str(store.project_path / ".venv")
     assert "VIRTUAL_ENV" not in shell
 
 
@@ -2600,19 +2447,6 @@ async def test_every_turn_reads_the_global_instruction_unless_the_project_opts_o
 
 
 @pytest.mark.asyncio
-async def test_a_build_turn_reads_the_global_instruction(tmp_path, monkeypatch) -> None:
-    contexts: list[RunContext] = []
-    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
-    ready_build_project(store)
-    record_spawns(monkeypatch)
-    save_global_instruction(manager.settings.home, "Be concise.\n")
-
-    await run_auto_turn(manager, project_id, session_id, store, kind="build", build=True)
-
-    assert contexts[0].global_instruction == "Be concise.\n"
-
-
-@pytest.mark.asyncio
 async def test_an_unreadable_global_instruction_refuses_the_turn(tmp_path: Path) -> None:
     manager, project_id, session_id, store = setup_manager(tmp_path)
     (manager.settings.home / "instructions.md").write_bytes(b"\xff")
@@ -2673,48 +2507,6 @@ def test_require_all_quiescent_locked_refuses_a_running_agent_and_writes_nothing
     assert sorted(
         config.id for config in manager.require_all_quiescent_locked(store, project_id)
     ) == sorted([session_id, "b" * 32])
-
-
-@pytest.mark.asyncio
-async def test_a_downloads_build_turn_gets_the_request_spool(tmp_path, monkeypatch) -> None:
-    contexts: list[RunContext] = []
-    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
-    ready_build_project(store)
-    spawned = record_spawns(monkeypatch)
-    record = create_runner_auto_record(store, session_id, status="discussing")
-    record.kind = "build"
-    store.save_auto_run(record)
-    request = replace(auto_run_request(store, record, phase="discussion"), build=True, downloads=True)
-    async with manager.locks.registry_project_sessions(project_id, [session_id]):
-        key = await manager.start_auto_locked(project_id, session_id, request)
-    await manager.wait(key)
-    coding = contexts[0].coding
-    assert coding is not None and coding.downloads is True
-    [spawn] = spawned
-    assert spawn["tmp_entries"] == ["downloads", "questions"]
-    temp = manager.settings.build_tmp_root / session_id
-    assert (temp / "downloads" / "requests").stat().st_mode & 0o777 == 0o700
-
-
-@pytest.mark.asyncio
-async def test_a_converting_build_turn_gets_the_convert_spool(tmp_path, monkeypatch) -> None:
-    contexts: list[RunContext] = []
-    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
-    ready_build_project(store)
-    spawned = record_spawns(monkeypatch)
-    record = create_runner_auto_record(store, session_id, status="discussing")
-    record.kind = "build"
-    store.save_auto_run(record)
-    request = replace(auto_run_request(store, record, phase="discussion"), build=True, convert=True)
-    async with manager.locks.registry_project_sessions(project_id, [session_id]):
-        key = await manager.start_auto_locked(project_id, session_id, request)
-    await manager.wait(key)
-    coding = contexts[0].coding
-    assert coding is not None and (coding.downloads, coding.convert) == (False, True)
-    [spawn] = spawned
-    assert spawn["tmp_entries"] == ["convert", "questions"]
-    temp = manager.settings.build_tmp_root / session_id
-    assert (temp / "convert" / "requests").stat().st_mode & 0o777 == 0o700
 
 
 @pytest.mark.asyncio
@@ -2943,7 +2735,7 @@ async def test_an_invalid_stored_prompt_refuses_the_chat_turn_before_a_round(tmp
 
 
 def code_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, version: str = "1"):
-    from app.coding import BUILD_VERIFIED_VERSIONS
+    from app.coding import CODE_EXECUTION_VERIFIED_VERSIONS
 
     contexts: list[RunContext] = []
     manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
@@ -2955,7 +2747,7 @@ def code_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, version: st
     config = store.load_session(session_id)
     config.code_execution = True
     store.save_session(config)
-    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "fake", "1")
+    monkeypatch.setitem(CODE_EXECUTION_VERIFIED_VERSIONS, "fake", "1")
 
     async def cli_version(agent: str) -> str | None:
         return version
@@ -2976,7 +2768,7 @@ async def test_chat_reply_of_a_code_execution_agent_gets_the_code_context(tmp_pa
     [context] = contexts
     root = store.project_path
     coding = context.coding
-    assert coding is not None and coding.scope == "workspace"
+    assert coding is not None
     assert coding.write_dirs == (root / ".venv", root / "figures")
     assert coding.env_dir == root / ".venv"
     assert "You can run shell commands in a sandbox." in context.system_note
@@ -3000,7 +2792,7 @@ async def test_code_execution_replies_read_guidance_beside_the_code_skills(tmp_p
 
     await manager.wait(await manager.start(project_id, session_id, "Plot it"))
 
-    copied = store.root / "skills" / "build" / "guidance" / "01-guide.md"
+    copied = store.root / "skills" / "code" / "guidance" / "01-guide.md"
     assert copied.read_text() == "# Use pandas\n"
     assert f"Read the files in {copied.parent} before acting" in contexts[0].system_note
 
@@ -3039,7 +2831,7 @@ async def test_auto_request_flag_must_match_the_participant(tmp_path, monkeypatc
     await manager.wait(key)
 
     coding = contexts[0].coding
-    assert coding is not None and coding.scope == "workspace"
+    assert coding is not None
 
 
 def assert_no_agent_writable_path(path: str, root: Path, workspace: Path, coding) -> None:
@@ -3055,7 +2847,7 @@ def assert_no_agent_writable_path(path: str, root: Path, workspace: Path, coding
 
 @pytest.mark.asyncio
 async def test_a_claude_code_turn_gets_the_env_path_through_a_delibra_owned_env_file(tmp_path, monkeypatch) -> None:
-    from app.coding import BUILD_VERIFIED_VERSIONS
+    from app.coding import CODE_EXECUTION_VERIFIED_VERSIONS
 
     contexts: list[RunContext] = []
     manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts, agent="claude")
@@ -3065,7 +2857,7 @@ async def test_a_claude_code_turn_gets_the_env_path_through_a_delibra_owned_env_
     config = store.load_session(session_id)
     config.code_execution = True
     store.save_session(config)
-    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "claude", "1")
+    monkeypatch.setitem(CODE_EXECUTION_VERIFIED_VERSIONS, "claude", "1")
 
     async def cli_version(agent: str) -> str | None:
         return "1"

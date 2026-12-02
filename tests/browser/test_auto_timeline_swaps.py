@@ -18,7 +18,7 @@ import pytest
 from playwright.sync_api import expect
 
 from app.auto import AutoManager
-from app.coding import BUILD_VERIFIED_VERSIONS, CodingEnvState
+from app.coding import CODE_EXECUTION_VERIFIED_VERSIONS, CodingEnvState
 from tests.browser.conftest import FAKE_CLI, LiveServer
 
 AUTO_DIALOG = "[data-auto-setup-dialog]"
@@ -469,47 +469,3 @@ def test_a_status_refresh_keeps_the_open_stop_disclosure_open(
     expect(
         stop_controls.locator("form[hx-post$='/stop'] button[type=submit]")
     ).to_be_visible()
-
-
-@pytest.mark.browser
-def test_build_handover_updates_status_box_live(
-    live_server: LiveServer,
-    page: Any,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "claude", "spike-verified")
-    async def spike_version(self, agent: str) -> str | None:
-        return "spike-verified"
-
-    monkeypatch.setattr(AutoManager, "_build_version", spike_version)
-
-    async def env_python(self, project_path) -> str | None:
-        return "3.12.1"
-
-    monkeypatch.setattr(AutoManager, "_env_python", env_python)
-    # Slow turns, so the page is open before the handover happens.
-    app = live_server(["quota-stderr", "success"], tmp_path, delay=1.0)
-    store = app["store"]
-    store.set_coding_enabled(True)
-    store.set_coding_env(CodingEnvState(status="ready", tool="existing"))
-
-    # P1a removed the dialog's Build choice: the run starts through the manager,
-    # as only it still can, and the page opened during its first turn must
-    # follow the handover live.
-    app["run"](app["app"].state.auto_manager.create(
-        app["project_id"], topic="Build handover", participant_ids=app["session_ids"],
-        agreement_policy="first_agree", max_cycles=1, preparation_enabled=False, kind="build",
-    ))
-    page.goto(f"{app['base_url']}/projects/Verify/chat")
-    expect(page.locator("#auto-status")).to_have_class(re.compile(r"\bdiscussing\b"), timeout=10_000)
-    navigations: list[str] = []
-    page.on("framenavigated", lambda frame: navigations.append(frame.url))
-
-    status = page.locator("#auto-status")
-    expect(status.locator(".auto-handover")).to_contain_text(
-        "Alpha · handed over to Beta (quota)", timeout=30_000
-    )
-    expect(status).to_have_class(re.compile(r"\blimit_reached\b"), timeout=30_000)
-    expect(status.locator(".auto-build-git")).to_contain_text("Commits off")
-    assert navigations == []

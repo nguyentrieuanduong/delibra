@@ -192,7 +192,7 @@ def _require_grantable(directory: Path, home: Path) -> Path:
     inside = directory.is_relative_to(home) and directory not in {home / part for part in HOME_CLI_DIRS}
     if directory == home or directory in home.parents or inside:
         raise DockerUnavailable(
-            f"the Docker CLI resolves into {directory}, which build turns may not read; install "
+            f"the Docker CLI resolves into {directory}, which agents with code execution may not read; install "
             "Docker Desktop or `brew install docker docker-compose docker-buildx`"
         )
     return directory
@@ -659,7 +659,7 @@ class DockerController:
             cli = find_host_docker_cli(self._environ())
             async with self._instance_lock(instance):
                 if instance in self._running:
-                    raise DockerUnavailable("the VM is in use by a build run, or did not stop")
+                    raise DockerUnavailable("the VM is in use by an agent, or did not stop")
                 if (self.lima_home / instance).is_dir():
                     await self._reshare(status, instance, project_root)
                 else:
@@ -806,7 +806,7 @@ class DockerController:
             raise DockerUnavailable("limactl is not on PATH; the VM cannot be deleted")
         async with self._instance_lock(instance):
             if instance in self._running:
-                raise DockerUnavailable("the VM is in use by a build run, or did not stop")
+                raise DockerUnavailable("the VM is in use by an agent, or did not stop")
             code, _out, err = await self._limactl(
                 status, ["delete", "--tty=false", "--force", instance], STOP_TIMEOUT_SECONDS
             )

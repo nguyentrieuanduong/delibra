@@ -46,17 +46,17 @@ def test_a_refresh_copies_the_list_and_writes_index_and_digest_last(tmp_path: Pa
     )
     assert snapshot.digest == (root / "skills" / "chat.sha256").read_text()
     assert len(snapshot.digest) == 64
-    assert not (root / "skills" / "build").exists()
+    assert not (root / "skills" / "code").exists()
 
 
 def test_an_unchanged_list_rewrites_nothing(tmp_path: Path) -> None:
     root = _delibra(tmp_path)
     paths = _suite(tmp_path / "src")
-    first = refresh_skill_folder(root, "build", paths)
-    copied = skill_folder(root, "build") / "vi-humanize" / "SKILL.md"
+    first = refresh_skill_folder(root, "code", paths)
+    copied = skill_folder(root, "code") / "vi-humanize" / "SKILL.md"
     before = copied.stat().st_mtime_ns
 
-    assert refresh_skill_folder(root, "build", paths) == first
+    assert refresh_skill_folder(root, "code", paths) == first
 
     assert copied.stat().st_mtime_ns == before
 
@@ -156,7 +156,7 @@ def test_a_project_without_a_skills_folder_has_no_index(tmp_path: Path) -> None:
     root = _delibra(tmp_path)
 
     assert read_skill_index(root, "chat") is None
-    assert read_skill_index(root, "build") is None
+    assert read_skill_index(root, "code") is None
     assert not (root / "skills").exists()
 
 
@@ -172,11 +172,11 @@ def _tree(root: Path) -> dict[str, bytes]:
 def test_an_oversized_new_index_leaves_the_old_folder_untouched(tmp_path: Path) -> None:
     root = _delibra(tmp_path)
     paths = _suite(tmp_path / "src")
-    refresh_skill_folder(root, "build", paths[:1])
+    refresh_skill_folder(root, "code", paths[:1])
     before = _tree(root)
 
     with pytest.raises(StorageError, match="would exceed 10 bytes"):
-        refresh_skill_folder(root, "build", paths, max_index_bytes=10)
+        refresh_skill_folder(root, "code", paths, max_index_bytes=10)
 
     assert _tree(root) == before
 
@@ -188,7 +188,7 @@ def test_a_copy_failure_after_the_first_file_leaves_the_old_folder_untouched(
 
     root = _delibra(tmp_path)
     paths = _suite(tmp_path / "src")
-    refresh_skill_folder(root, "build", paths[:1])
+    refresh_skill_folder(root, "code", paths[:1])
     before = _tree(root)
     real = module.atomic_write_bytes
     writes: list[Path] = []
@@ -201,11 +201,11 @@ def test_a_copy_failure_after_the_first_file_leaves_the_old_folder_untouched(
 
     monkeypatch.setattr(module, "atomic_write_bytes", fail_second)
     with pytest.raises(StorageError, match="disk full"):
-        refresh_skill_folder(root, "build", paths)
+        refresh_skill_folder(root, "code", paths)
 
     assert _tree(root) == before
     assert sorted(path.name for path in (root / "skills").iterdir()) == [
-        "build", "build-index.md", "build.sha256"
+        "code", "code-index.md", "code.sha256"
     ]
 
 
@@ -216,7 +216,7 @@ def test_an_os_error_while_swapping_raises_storage_error_and_keeps_the_old_folde
 
     root = _delibra(tmp_path)
     paths = _suite(tmp_path / "src")
-    refresh_skill_folder(root, "build", paths[:1])
+    refresh_skill_folder(root, "code", paths[:1])
     before = _tree(root)
     real = module.os.rename
 
@@ -227,11 +227,11 @@ def test_an_os_error_while_swapping_raises_storage_error_and_keeps_the_old_folde
 
     monkeypatch.setattr(module.os, "rename", fail_staging)
     with pytest.raises(StorageError, match="rename refused"):
-        refresh_skill_folder(root, "build", paths)
+        refresh_skill_folder(root, "code", paths)
 
     after = _tree(root)
-    assert {k: v for k, v in after.items() if k != "build.sha256"} == {
-        k: v for k, v in before.items() if k != "build.sha256"
+    assert {k: v for k, v in after.items() if k != "code.sha256"} == {
+        k: v for k, v in before.items() if k != "code.sha256"
     }
     assert sorted(p.name for p in (root / "skills").iterdir() if p.name.startswith(".")) == []
 
@@ -241,10 +241,27 @@ def test_extra_files_are_copied_beside_the_skills_and_kept_out_of_the_index(tmp_
 
     root = tmp_path / ".delibra"
     root.mkdir()
-    snapshot = refresh_skill_folder(root, "build", [], extra=[("guidance/01-guide.md", b"# Guide\n")])
+    snapshot = refresh_skill_folder(root, "code", [], extra=[("guidance/01-guide.md", b"# Guide\n")])
     assert snapshot is not None and snapshot.index == b""
-    assert (skill_folder(root, "build") / "guidance" / "01-guide.md").read_bytes() == b"# Guide\n"
-    changed = refresh_skill_folder(root, "build", [], extra=[("guidance/01-guide.md", b"# New\n")])
+    assert (skill_folder(root, "code") / "guidance" / "01-guide.md").read_bytes() == b"# Guide\n"
+    changed = refresh_skill_folder(root, "code", [], extra=[("guidance/01-guide.md", b"# New\n")])
     assert changed is not None and changed.digest != snapshot.digest
-    assert refresh_skill_folder(root, "build", []) is None
-    assert not skill_folder(root, "build").exists()
+    assert refresh_skill_folder(root, "code", []) is None
+    assert not skill_folder(root, "code").exists()
+
+
+def test_refresh_migrates_the_legacy_build_folder_and_index(tmp_path: Path) -> None:
+    root = _delibra(tmp_path)
+    paths = _suite(tmp_path / "src")
+    refresh_skill_folder(root, "chat", paths)
+    legacy = root / "skills" / "build"
+    (root / "skills" / "chat").rename(legacy)
+    for suffix in ("-index.md", ".sha256"):
+        (root / "skills" / f"chat{suffix}").rename(root / "skills" / f"build{suffix}")
+
+    refresh_skill_folder(root, "code", paths)
+
+    assert not legacy.exists()
+    assert skill_index_path(root, "code") == root / "skills" / "code-index.md"
+    assert str(root / "skills" / "code") in skill_index_path(root, "code").read_text()
+    assert not list((root / "skills").glob("build*"))

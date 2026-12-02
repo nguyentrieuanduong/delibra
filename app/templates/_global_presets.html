@@ -2,11 +2,11 @@
 {% from "_form_macros.html" import takes_effect %}
 <form method="post" action="/settings/presets" class="global-settings">
   <section aria-labelledby="presets-heading">
-    <h2 id="presets-heading">Build guidance presets</h2>
+    <h2 id="presets-heading">Code execution guidance presets</h2>
     {{ takes_effect("now") }}
-    <p class="hint">Each preset becomes a <strong>Use &lt;name&gt; guidance</strong> button in a project's Coding settings that sets the project's two lists. <strong>Pasted every turn</strong>: files added to every build turn (at most 32 files and 256 KB). <strong>Agents can read</strong>: files copied read-only into each build run, listed with each skill's name and description, for agents to open when they need them (at most 512 files and 4 MB); for a skill suite, paste its router skill and put the rest here. <strong>Choose…</strong> browses this machine's folders: tick <code>.md</code> files or folders and add them; a folder adds the <code>.md</code> files it holds at that moment. A preset keeps fixed lists and the Coding button copies them, so pick again after a skill gains files. Up to 32 presets.</p>
-    <p class="hint">Approval steps in guidance (for example brainstorming's design approval or writing-plans' plan approval) do not stop a build run: the other agents approve instead, and you are asked only if they have not agreed within 3 cycles.</p>
-    <p class="warning">Leave out finishing-work and using-git-worktrees: they merge, push or work outside the project, and Delibra makes the build commits itself.</p>
+    <p class="hint">Each preset becomes a <strong>Use &lt;name&gt; guidance</strong> button in a project's Coding settings that sets the project's two lists. <strong>Pasted every turn</strong>: guidance for agents with code execution (at most 32 files and 256 KB). <strong>Agents can read</strong>: skills copied into the project, listed with each skill's name and description, for agents to open when they need them (at most 512 files and 4 MB); for a skill suite, paste its router skill and put the rest here. <strong>Choose…</strong> browses this machine's folders: tick <code>.md</code> files or folders and add them; a folder adds the <code>.md</code> files it holds at that moment. A preset keeps fixed lists and the Coding button copies them, so pick again after a skill gains files. Up to 32 presets.</p>
+    <p class="hint">In Auto discussions, the other agents review approval steps in guidance. They ask you if they cannot agree within 3 cycles.</p>
+    <p class="warning">Leave out finishing-work and using-git-worktrees when their instructions require merging, pushing or working outside the project.</p>
     <input type="hidden" name="preset_count" value="{{ preset_rows|length }}">
     {% for row in preset_rows %}
       <fieldset class="guidance-preset">
