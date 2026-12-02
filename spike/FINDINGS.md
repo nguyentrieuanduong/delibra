@@ -905,3 +905,45 @@ model-free only (a blocked host can end a Codex exec script early).
 | first_turn_session_id | RECORDED (present) |
 | resume_with_code_execution_argv | PASS |
 <!-- CODE-EXEC-SPIKE-TIER2-CODEX:END -->
+
+## Native resume with a grown sandbox (P2 Task 0, 2026-12-02)
+
+`spike/spike_code_execution.py --tier2-resume-grow claude|codex`: turn 1 runs with the write
+roots `figures` (plus the environment) and is asked to write `data/control.txt`; turn 2 natively
+resumes the same session with `figures,data` and writes `data/x.txt`. PASS when the resumed
+session id matches and `data/x.txt` exists. Claude 2.1.322 (`haiku`): turn 1's write was run and
+refused ("operation not permitted"); the resume wrote the new root. Codex 0.172.0
+(`gpt-6-luna`): in three runs the model never ran turn 1's control command (no
+`command_execution` event), so the control is the same write under `codex sandbox` with turn 1's
+exact overrides (refused, model-free); the resume (`exec resume` with the grown profile) wrote the
+new root. Outcomes recorded in `app/code_execution.py`: `CLAUDE_RESUME_NEW_SANDBOX = True`,
+`CODEX_RESUME_NEW_SANDBOX = True`, so chat continuation keeps the native session for both.
+
+<!-- CODE-EXEC-SPIKE-TIER2-GROW-CLAUDE:START -->
+## Code-execution spike: Tier 2 resume with a grown sandbox, claude (haiku) (2026-12-02)
+
+- Version: `2.1.322 (Claude Code)`
+- Verdict: **PASS**
+
+| Probe | Result |
+|---|---|
+| first_turn_data_refused | PASS |
+| first_turn_session_id | RECORDED (present) |
+| resume_same_session | PASS |
+| resume_grown_root_writable | PASS |
+<!-- CODE-EXEC-SPIKE-TIER2-GROW-CLAUDE:END -->
+
+<!-- CODE-EXEC-SPIKE-TIER2-GROW-CODEX:START -->
+## Code-execution spike: Tier 2 resume with a grown sandbox, codex (gpt-6-luna) (2026-12-02)
+
+- Version: `codex-cli 0.172.0`
+- Verdict: **PASS**
+
+| Probe | Result |
+|---|---|
+| first_turn_data_refused | RECORDED (the model never ran the control command) |
+| first_profile_data_refused_model_free | PASS |
+| first_turn_session_id | RECORDED (present) |
+| resume_same_session | PASS |
+| resume_grown_root_writable | PASS |
+<!-- CODE-EXEC-SPIKE-TIER2-GROW-CODEX:END -->
