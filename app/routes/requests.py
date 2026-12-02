@@ -22,6 +22,7 @@ from app.access_requests import (
     sensitive_reason,
 )
 from app.auto import reconstruct_resume_cursor
+from app.code_execution import RESUME_NEW_SANDBOX
 from app.models import Project
 from app.project_routing import request_project
 from app.prompts import load_prompts
@@ -208,8 +209,12 @@ async def continue_request(request: Request, project_id: str, request_id: str) -
         response = _status_response(request, project.id, resumed, status_code=202, refresh_history_index=True)
     else:
         prompts = await asyncio.to_thread(load_prompts, request.app.state.settings.home, store)
+        agent = store.load_session(access.agent).agent
+        # A native resume keeps the conversation; only a CLI whose resume ignores the grown
+        # sandbox (P2 Task 0) gets a stateless reply with the staged history instead.
         response = await start_run_fragment(
-            request, project.id, access.agent, decisions_prompt(prompts, [access]), chat_view=True
+            request, project.id, access.agent, decisions_prompt(prompts, [access]), chat_view=True,
+            force_stateless=not RESUME_NEW_SANDBOX.get(agent, False),
         )
     response.headers["HX-Trigger"] = CHANGED
     return response

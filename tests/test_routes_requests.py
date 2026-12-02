@@ -233,3 +233,27 @@ def test_every_waiting_item_shows_its_disabled_button_row_to_network_clients(tmp
         tags = re.findall(r"<button[^>]*>", row)
         assert buttons == ["Approve for this agent", "Approve for the project", "Deny"]
         assert all(" disabled" in tag for tag in tags)
+
+
+@pytest.mark.parametrize("resumes", [True, False])
+def test_chat_continue_resumes_natively_only_where_the_spike_passed(tmp_path, monkeypatch, resumes) -> None:
+    from app import code_execution
+
+    app, store, prefix = make_app(tmp_path)
+    monkeypatch.setitem(code_execution.RESUME_NEW_SANDBOX, "claude", resumes)
+    starts: list[dict] = []
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
+        local.post(f"/projects/{store.project.id}/chat/run", data={"session_id": ALPHA, "prompt": "Crawl"})
+        _wait_idle(store, ALPHA, 1)
+        add_request(store, Item("write", "corpus", "pages", "folder"))
+        local.post(f"{prefix}/requests/R1/items/1", data={"decision": "approved_agent"})
+        real_start = app.state.manager.start
+
+        async def start(project_id, session_id, prompt, **options):
+            starts.append(options)
+            return await real_start(project_id, session_id, prompt, **options)
+
+        monkeypatch.setattr(app.state.manager, "start", start)
+        assert local.post(f"{prefix}/requests/R1/continue").status_code == 202
+        _wait_idle(store, ALPHA, 2)
+    assert [options.get("force_stateless", False) for options in starts] == [not resumes]

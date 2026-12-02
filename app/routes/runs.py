@@ -176,11 +176,13 @@ async def start_run_fragment(
     prompt: str,
     *,
     chat_view: bool,
+    force_stateless: bool = False,
 ):
     project = request.app.state.registry.get(project_id)
     require_local_for_agents(request, ProjectStore(project), [session_id])
     key = await request.app.state.manager.start(
-        project_id, session_id, prompt, local=code_execution_allowed_here(request)
+        project_id, session_id, prompt, local=code_execution_allowed_here(request),
+        **({"force_stateless": True} if force_stateless else {}),
     )
     project = request.app.state.registry.get(project_id)
     store = ProjectStore(project)
