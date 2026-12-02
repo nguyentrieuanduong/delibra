@@ -808,13 +808,24 @@ def atomic_write_json_recovery_pair(path: Path, data: Any) -> None:
 
 
 _MISSING_METADATA = object()
+# A regular metadata file that exists but cannot be opened (permissions):
+# recovery may fall back to its partner, but it is never "missing".
+_UNREADABLE_METADATA = object()
+
+
+def _is_regular_entry(name: str, parent: int) -> bool:
+    try:
+        return stat.S_ISREG(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
 
 
 @contextmanager
-def _owned_metadata_file(path: Path, root: Path):
+def _owned_metadata_file(path: Path, root: Path, *, allow_unreadable: bool = False):
     parts = project_path_parts(path.relative_to(root).as_posix())
     if not parts:
         raise ProjectFileDisplayError("metadata must name a regular file")
+    descriptor: int | None = None
     try:
         with open_project_directory(root, parts[:-1]) as parent:
             try:
@@ -822,12 +833,17 @@ def _owned_metadata_file(path: Path, root: Path):
             except OSError as exc:
                 if exc.errno == errno.ELOOP:
                     raise ProjectFileSecurityError("symlinked metadata rejected") from exc
-                raise
+                if not (allow_unreadable and exc.errno in (errno.EACCES, errno.EPERM)
+                        and _is_regular_entry(parts[-1], parent)):
+                    raise
     except ProjectFileDisplayError as exc:
         if isinstance(exc.__cause__, FileNotFoundError):
             yield None
             return
         raise
+    if descriptor is None:
+        yield _UNREADABLE_METADATA
+        return
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise ProjectFileDisplayError("metadata must name a regular file")
@@ -850,17 +866,17 @@ def load_owned_json_recover(
 ) -> Any:
     """Open both recovery candidates beneath the project before trusting either."""
     with ExitStack() as opened:
-        files = [opened.enter_context(_owned_metadata_file(candidate, root))
+        files = [opened.enter_context(_owned_metadata_file(candidate, root, allow_unreadable=True))
                  for candidate in (path, path.with_name(f"{path.name}.bak"))]
         if all(source is None for source in files) and missing is not _MISSING_METADATA:
             return missing
         for source in files:
-            if source is None:
+            if source is None or source is _UNREADABLE_METADATA:
                 continue
             try:
                 value = json.load(source)
                 return validate(value) if validate else value
-            except (UnicodeError, ValueError, StorageError):
+            except (OSError, UnicodeError, ValueError, StorageError):
                 continue
     raise StorageError(f"no valid JSON for {path}")
 

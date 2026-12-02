@@ -496,3 +496,63 @@ def test_legacy_assignment_honors_indexed_owner_and_dangling_number(tmp_path):
     assert store.load_auto_run(fresh.id).number == 10
     assert store.reserve_auto_run_number() == 11
     assert [note.auto_run for note in notes.load().notes] == [9]
+
+
+def test_removal_keeps_a_build_whose_number_the_index_gives_a_missing_uuid(tmp_path):
+    store = auto_project_store(tmp_path)
+    run_id = write_legacy_run(store, 9, "build")
+    owner = "c" * 32
+    index = {"format": "delibra-auto-index/1", "next_number": 10, "runs": {owner: 9}}
+    atomic_write_json_recovery_pair(store.auto_index_path, index)
+    notes = NoteStore(store.root)
+    notes.add("belongs to the indexed owner", auto_run=9)
+    result = store.remove_build_runs()
+    assert result.removed == 0
+    assert "9" in result.unresolved
+    assert json.loads((store.auto_runs_root / "9" / "config.json").read_bytes())["id"] == run_id
+    assert [note.text for note in notes.load().notes] == ["belongs to the indexed owner"]
+    assert "build_runs_removed" not in store._load_manifest()
+
+
+@pytest.mark.parametrize("filename", ["config.json", "config.json.bak"])
+def test_an_unreadable_regular_metadata_file_falls_back_to_the_other(tmp_path, filename):
+    import os
+
+    store = auto_project_store(tmp_path)
+    run_id = write_legacy_run(store, 1, "discussion")
+    unreadable = store.auto_runs_root / "1" / filename
+    os.chmod(unreadable, 0)
+    try:
+        assert [run.id for run in store.list_auto_runs()] == [run_id]
+        assert store.load_auto_run(run_id).number == 1
+    finally:
+        os.chmod(unreadable, 0o600)
+
+
+def test_an_unreadable_primary_without_a_backup_is_not_treated_as_missing(tmp_path):
+    import os
+    from app.storage import StorageError, load_owned_json_recover
+
+    path = tmp_path / "meta.json"
+    path.write_text("{}")
+    os.chmod(path, 0)
+    try:
+        with pytest.raises(StorageError):
+            load_owned_json_recover(path, tmp_path, missing={"default": True})
+    finally:
+        os.chmod(path, 0o600)
+
+
+def test_a_symlinked_or_special_primary_is_still_rejected_despite_a_backup(tmp_path):
+    import os
+    from app.storage import ProjectFileDisplayError, ProjectFileSecurityError, load_owned_json_recover
+
+    (tmp_path / "meta.json.bak").write_text('{"ok": true}')
+    (tmp_path / "target.json").write_text('{"ok": false}')
+    (tmp_path / "meta.json").symlink_to(tmp_path / "target.json")
+    with pytest.raises(ProjectFileSecurityError):
+        load_owned_json_recover(tmp_path / "meta.json", tmp_path)
+    (tmp_path / "meta.json").unlink()
+    os.mkfifo(tmp_path / "meta.json")
+    with pytest.raises(ProjectFileDisplayError):
+        load_owned_json_recover(tmp_path / "meta.json", tmp_path)

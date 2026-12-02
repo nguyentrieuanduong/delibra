@@ -91,8 +91,15 @@ def _scan(
     # config is unreadable. A dangling mapping still reserves its number.
     for run_id, number in indexed_runs.items():
         numbers[number].update(ids.get(run_id, ()))
+    indexed_owners: dict[int, set[str]] = defaultdict(set)
+    for run_id, number in indexed_runs.items():
+        indexed_owners[number].add(run_id)
     for run in runs:
         if run.id in indexed_runs and run.number is not None and indexed_runs[run.id] != run.number:
+            unresolved.add(run.path.name)
+        # The index gives this number to another run, even one whose
+        # directory is gone: histories tagged with it may be that run's.
+        if run.number is not None and indexed_owners.get(run.number, set()) - {run.id}:
             unresolved.add(run.path.name)
     for owners in (*ids.values(), *numbers.values()):
         if len(owners) > 1:
