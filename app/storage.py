@@ -870,15 +870,18 @@ def load_owned_json_recover(
                  for candidate in (path, path.with_name(f"{path.name}.bak"))]
         if all(source is None for source in files) and missing is not _MISSING_METADATA:
             return missing
+        unreadable = any(source is _UNREADABLE_METADATA for source in files)
         for source in files:
             if source is None or source is _UNREADABLE_METADATA:
                 continue
             try:
                 value = json.load(source)
                 return validate(value) if validate else value
-            except (OSError, UnicodeError, ValueError, StorageError):
+            except OSError:
+                unreadable = True  # an I/O error is not evidence of corruption
+            except (UnicodeError, ValueError, StorageError):
                 continue
-        if any(source is _UNREADABLE_METADATA for source in files):
+        if unreadable:
             # Not "corrupt": a caller that rebuilds corrupt metadata would drop
             # what the unreadable copy still holds (index reservations).
             raise ProjectFileDisplayError(f"metadata cannot be read: {path}")
