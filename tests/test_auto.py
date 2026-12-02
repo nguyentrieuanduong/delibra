@@ -4624,7 +4624,7 @@ async def test_discussion_context_reserve_defaults_to_identical_output(tmp_path)
 
 GATE_PHRASE = "the other agents stand in for the user"
 DISAGREEMENT_PHRASE = (
-    "If the agents have not agreed on a point within 3 cycles of it being raised"
+    "Count a substantive disagreement from the cycle when it was first raised"
 )
 
 
@@ -4673,8 +4673,8 @@ async def test_discussion_turns_hand_a_point_stuck_for_3_cycles_to_the_user(tmp_
     )
     await wait_for_auto_terminal(manager, project_id, created.id)
 
-    preparation = [c for c in factory.calls if "Prepare an independent analysis" in c["prompt"]]
-    discussion = [c for c in factory.calls if "Prepare an independent analysis" not in c["prompt"]]
+    preparation = [c for c in factory.calls if "Investigate the user's question independently" in c["prompt"]]
+    discussion = [c for c in factory.calls if "Investigate the user's question independently" not in c["prompt"]]
     assert discussion and preparation
     for call in discussion:
         prompt = call["prompt"]
@@ -4718,8 +4718,8 @@ async def test_a_discussion_reads_the_chat_skills_and_not_the_build_skills(tmp_p
         assert str(folder / "vi" / "SKILL.md").encode() in call["material"]
         assert b"test-driven-development" not in call["material"]
         assert f"Skills you may read are copied read-only under {folder}" in call["prompt"]
-    discussion = [call for call in factory.calls if "Prepare an independent analysis" not in call["prompt"]]
-    preparation = [call for call in factory.calls if "Prepare an independent analysis" in call["prompt"]]
+    discussion = [call for call in factory.calls if "Investigate the user's question independently" not in call["prompt"]]
+    preparation = [call for call in factory.calls if "Investigate the user's question independently" in call["prompt"]]
     assert discussion and preparation
     assert all(GATE_PHRASE in call["prompt"] for call in discussion)
     assert all(GATE_PHRASE not in call["prompt"] for call in preparation)
