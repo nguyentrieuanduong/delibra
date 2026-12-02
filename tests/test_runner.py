@@ -2784,6 +2784,26 @@ async def test_chat_reply_of_a_code_execution_agent_gets_the_code_context(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_approved_grants_and_hosts_reach_the_code_execution_turn(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    (store.project_path / "corpus" / "raw").mkdir(parents=True)
+    (store.project_path / "shared").mkdir()
+    store.update_session_grants(session_id, lambda config: (
+        config.code_grants.append("corpus/raw"), config.code_hosts.extend(["api.example.org", "pypi.org"])))
+    policy = store.coding_policy()
+    policy.code_grants = ["shared"]
+    store.replace_coding_policy(policy)
+
+    await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    [context] = contexts
+    root = store.project_path
+    assert context.coding.write_dirs == (root / ".venv", root / "corpus" / "raw", root / "figures", root / "shared")
+    assert context.coding.network_allowlist == ("pypi.org", "api.example.org")
+    assert "pypi.org, api.example.org" in context.system_note
+
+
+@pytest.mark.asyncio
 async def test_code_execution_replies_read_guidance_beside_the_code_skills(tmp_path, monkeypatch) -> None:
     manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
     guide = tmp_path / "guide.md"

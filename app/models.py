@@ -1304,6 +1304,12 @@ class SessionConfig:
     # replies and Auto discussion turns (design 2026-11-24). Absent on older
     # records; only a loopback client may change it.
     code_execution: bool = False
+    # Access the user approved for this agent from its requests (P2): project
+    # directories and files it may write, and hosts its shell may reach. Only
+    # applied while code execution is on; written only through
+    # ProjectStore.save_session(..., grants=True).
+    code_grants: list[str] = field(default_factory=list)
+    code_hosts: list[str] = field(default_factory=list)
     # Latest wins, and invalidated to None wherever Delibra deliberately
     # discards the provider-side context this describes. Absent on legacy
     # records.
@@ -1341,6 +1347,8 @@ class SessionConfig:
                 data, "create_missing_writable_roots", default=False
             ),
             code_execution=_strict_bool(data, "code_execution", default=False),
+            code_grants=_strict_str_list(data, "code_grants", default=[]),
+            code_hosts=_strict_str_list(data, "code_hosts", default=[]),
             context_observation=(
                 ContextObservation.from_dict(data["context_observation"])
                 if data.get("context_observation") is not None

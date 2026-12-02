@@ -138,3 +138,186 @@ def test_classify_canonicalizes_the_write_target(code_store: CodeStore) -> None:
     result = ar.classify(code_store.store, code_store.agent, ar.Item("write", "./newdir//raw/", "r", "folder"),
                          global_roots=["data", "figures"])
     assert result.status == "pending" and result.item.target == "newdir/raw"
+
+
+# --- Task 2: request store, grants and effective scope -------------------------------------
+
+from app.code_execution import code_scope, effective_hosts  # noqa: E402
+from app.storage import ConflictError, StorageError  # noqa: E402
+
+ROOTS = ["data", "figures"]
+
+
+def _requests(code_store: CodeStore) -> ar.RequestStore:
+    return ar.RequestStore(code_store.store)
+
+
+def _add(code_store: CodeStore, *items: ar.Item, auto_run: int | None = None, cycle: int | None = None,
+         round_n: int = 1, blocking: bool = True) -> ar.AccessRequest:
+    classified = [ar.classify(code_store.store, code_store.store.load_session(code_store.agent.id), item,
+                              global_roots=ROOTS, auto_run=auto_run) for item in items]
+    return _requests(code_store).add(code_store.store.load_session(code_store.agent.id), auto_run=auto_run,
+                                     cycle=cycle, round_n=round_n, blocking=blocking, classified=classified)
+
+
+def test_store_numbers_requests_and_keeps_a_recovery_copy(code_store: CodeStore) -> None:
+    first = _add(code_store, ar.Item("write", "newdir", "r", "folder"))
+    second = _add(code_store, ar.Item("host", "api.example.org", "r"))
+    assert (first.id, second.id) == ("R1", "R2")
+    history = code_store.store.root / "requests-history.json"
+    assert json.loads(history.read_text()) == json.loads((history.parent / "requests-history.json.bak").read_text())
+    assert [request.id for request in _requests(code_store).load().requests] == ["R1", "R2"]
+
+
+def test_approve_for_agent_creates_a_missing_folder_and_widens_the_scope(code_store: CodeStore) -> None:
+    request = _add(code_store, ar.Item("write", "newdir/raw", "r", "folder"))
+    _requests(code_store).decide(request.id, 0, "approved_agent")
+    path = code_store.store.project_path / "newdir" / "raw"
+    assert path.is_dir()
+    config = code_store.store.load_session(code_store.agent.id)
+    assert config.code_grants == ["newdir/raw"]
+    assert path in code_scope(code_store.store, config, ROOTS).dirs
+    assert _requests(code_store).load().find(request.id).items[0].status == "approved_agent"
+
+
+def test_approve_a_missing_file_creates_it_empty(code_store: CodeStore) -> None:
+    request = _add(code_store, ar.Item("write", "figures/../notes.txt", "r", "file"),
+                   ar.Item("write", "notes.txt", "r", "file"))
+    assert request.items[0].status == "auto_denied"
+    _requests(code_store).decide(request.id, 1, "approved_agent")
+    created = code_store.store.project_path / "notes.txt"
+    assert created.is_file() and created.read_bytes() == b""
+    config = code_store.store.load_session(code_store.agent.id)
+    assert created in code_scope(code_store.store, config, ROOTS).files
+
+
+def test_a_file_whose_folder_is_missing_is_refused_and_stays_pending(code_store: CodeStore) -> None:
+    request = _add(code_store, ar.Item("write", "nofolder/notes.txt", "r", "file"))
+    with pytest.raises(StorageError, match="create the folder first"):
+        _requests(code_store).decide(request.id, 0, "approved_agent")
+    assert not (code_store.store.project_path / "nofolder").exists()
+    assert _requests(code_store).load().find(request.id).items[0].status == "pending"
+
+
+def test_approve_for_the_project(code_store: CodeStore) -> None:
+    request = _add(code_store, ar.Item("write", "shared", "r", "folder"), ar.Item("host", "api.example.org", "r"))
+    _requests(code_store).decide(request.id, 0, "approved_project")
+    _requests(code_store).decide(request.id, 1, "approved_project")
+    policy = code_store.store.coding_policy()
+    assert policy.code_grants == ["shared"] and "api.example.org" in policy.network_allowlist
+    config = code_store.store.load_session(code_store.agent.id)
+    assert config.code_grants == [] and config.code_hosts == []
+    assert code_store.store.project_path / "shared" in code_scope(code_store.store, config, ROOTS).dirs
+
+
+def test_approve_a_host_for_the_agent_only(code_store: CodeStore) -> None:
+    request = _add(code_store, ar.Item("host", "api.example.org", "r"))
+    _requests(code_store).decide(request.id, 0, "approved_agent")
+    config = code_store.store.load_session(code_store.agent.id)
+    policy = code_store.store.coding_policy()
+    assert config.code_hosts == ["api.example.org"] and "api.example.org" not in policy.network_allowlist
+    hosts = effective_hosts(policy, config)
+    assert hosts[: len(policy.network_allowlist)] == policy.network_allowlist and hosts[-1] == "api.example.org"
+    assert effective_hosts(policy, config).count("pypi.org") == 1
+
+
+def test_deciding_twice_conflicts_and_bad_decisions_are_refused(code_store: CodeStore) -> None:
+    request = _add(code_store, ar.Item("write", "newdir", "r", "folder"), ar.Item("write", "figures/x", "r"))
+    _requests(code_store).decide(request.id, 0, "denied")
+    for index, decision in ((0, "approved_agent"), (1, "denied")):  # decided by the user, then automatically
+        with pytest.raises(ConflictError):
+            _requests(code_store).decide(request.id, index, decision)
+    with pytest.raises(ValueError):
+        _requests(code_store).decide(request.id, 0, "auto_approved")
+    with pytest.raises(StorageError):
+        _requests(code_store).decide("R9", 0, "denied")
+    with pytest.raises(StorageError):
+        _requests(code_store).decide(request.id, 5, "denied")
+    assert not (code_store.store.project_path / "newdir").exists()
+
+
+def test_a_missing_default_root_is_created_when_the_request_is_stored(code_store: CodeStore) -> None:
+    request = _add(code_store, ar.Item("write", "data", "r", "folder"))
+    assert request.items[0].status == "auto_approved"
+    assert (code_store.store.project_path / "data").is_dir()
+    config = code_store.store.load_session(code_store.agent.id)
+    assert config.code_grants == []  # a default root, in scope because it exists now
+    assert code_store.store.project_path / "data" in code_scope(code_store.store, config, ROOTS).dirs
+
+
+def test_denied_earlier_in_the_same_run_or_chat_since_the_last_approval(code_store: CodeStore) -> None:
+    item = ar.Item("write", "secret", "r", "folder")
+    first = _add(code_store, item, auto_run=1)
+    _requests(code_store).decide(first.id, 0, "denied")
+    assert _add(code_store, item, auto_run=1).items[0].status == "auto_denied"
+    assert _add(code_store, item, auto_run=2).items[0].status == "pending"
+    chat = _add(code_store, item)
+    assert chat.items[0].status == "pending"
+    _requests(code_store).decide(chat.id, 0, "denied")
+    assert _add(code_store, item).items[0].note == "Denied earlier."
+    other = _add(code_store, ar.Item("host", "api.example.org", "r"))
+    _requests(code_store).decide(other.id, 0, "approved_agent")
+    assert _add(code_store, item).items[0].status == "pending"
+
+
+def test_code_scope_lists_grants_that_no_longer_exist_and_skips_reserved_ones(code_store: CodeStore) -> None:
+    request = _add(code_store, ar.Item("write", "gone", "r", "folder"))
+    _requests(code_store).decide(request.id, 0, "approved_agent")
+    (code_store.store.project_path / "gone").rmdir()
+    config = code_store.store.load_session(code_store.agent.id)
+    config.code_grants = ["gone", ".git", "figures/sub/.delibra"]  # hand-edited
+    scope = code_scope(code_store.store, config, ROOTS)
+    assert "gone" in scope.missing and not (code_store.store.project_path / "gone").exists()
+    assert all(".git" not in path.parts and ".delibra" not in path.parts for path in (*scope.dirs, *scope.files))
+    assert len(scope.skipped) == 2
+
+
+def test_session_config_round_trips_the_grant_lists() -> None:
+    from app.models import SessionConfig
+
+    base = {"id": "a" * 32, "name": "Alpha", "agent": "claude", "model": "m", "effort": "low",
+            "cli_session_id": None, "status": "idle", "created_at": "2026-12-02T00:00:00Z"}
+    old = SessionConfig.from_dict(base)
+    assert old.code_grants == [] and old.code_hosts == []
+    loaded = SessionConfig.from_dict({**base, "code_grants": ["data/raw"], "code_hosts": ["api.example.org"]})
+    assert SessionConfig.from_dict(loaded.to_dict()) == loaded
+    with pytest.raises(TypeError):
+        SessionConfig.from_dict({**base, "code_grants": "data"})
+
+
+def test_a_stale_session_save_keeps_grants_made_meanwhile(code_store: CodeStore) -> None:
+    """The runner holds the agent's config for a whole turn and saves it at the end."""
+
+    stale = code_store.store.load_session(code_store.agent.id)
+    request = _add(code_store, ar.Item("write", "newdir", "r", "folder"), ar.Item("host", "api.example.org", "r"))
+    _requests(code_store).decide(request.id, 0, "approved_agent")
+    _requests(code_store).decide(request.id, 1, "approved_agent")
+    stale.status = "idle"
+    code_store.store.save_session(stale)
+    config = code_store.store.load_session(code_store.agent.id)
+    assert config.code_grants == ["newdir"] and config.code_hosts == ["api.example.org"]
+
+
+def test_resetting_code_execution_clears_agent_grants(code_store: CodeStore) -> None:
+    request = _add(code_store, ar.Item("write", "newdir", "r", "folder"))
+    _requests(code_store).decide(request.id, 0, "approved_agent")
+    code_store.store.reset_code_execution()
+    assert code_store.store.load_session(code_store.agent.id).code_grants == []
+
+
+def test_the_view_lists_each_agents_requests_newest_first(code_store: CodeStore) -> None:
+    beta = SessionConfig(id="b" * 32, name="Beta", agent="codex", model="m", effort="low",
+                         role_instructions="", cli_session_id=None, status="idle",
+                         created_at="2026-12-02T00:00:00Z", rounds=[], code_execution=True)
+    code_store.store.create_session(beta)
+    first = _add(code_store, ar.Item("write", "newdir", "r", "folder"))
+    _add(code_store, ar.Item("host", "api.example.org", "r"))
+    _requests(code_store).add(beta, auto_run=None, cycle=None, round_n=1, blocking=False,
+                              classified=[ar.classify(code_store.store, beta, ar.Item("host", "pypi.org", "r"),
+                                                      global_roots=ROOTS)])
+    _requests(code_store).decide(first.id, 0, "denied")
+    view = json.loads((code_store.store.root / "requests.json").read_text())
+    alpha = view["agents"]["Alpha"]
+    assert [entry["id"] for entry in alpha] == ["R2", "R1"]
+    assert alpha[1]["items"][0] == {"write": "newdir", "status": "denied", "note": None}
+    assert view["agents"]["Beta"][0]["items"][0]["status"] == "auto_approved"

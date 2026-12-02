@@ -31,6 +31,7 @@ from app.code_execution import (
     guidance_entries,
     code_execution_in_effect,
     code_scope,
+    effective_hosts,
     global_code_roots,
     render_code_execution_note,
 )
@@ -2128,14 +2129,12 @@ class AutoManager:
                     code_note = ""
                     if coding_turn:
                         policy = store.coding_policy()
-                        code_paths = code_scope(
-                            store, store.load_session(participant.session_id),
-                            global_code_roots(self.settings.home),
-                        )
+                        turn_config = store.load_session(participant.session_id)
+                        code_paths = code_scope(store, turn_config, global_code_roots(self.settings.home))
                         code_note = " " + render_code_execution_note(
                             prompts, project=store.project_path,
                             env=store.project_path / policy.env.dir, scope=code_paths,
-                            hosts=policy.network_allowlist,
+                            hosts=effective_hosts(policy, turn_config),
                         ) + (
                             docker_note(current.docker.backend, prompts=prompts)
                             if current.docker is not None

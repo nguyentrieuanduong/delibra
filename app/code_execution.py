@@ -6,7 +6,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.coding import CodingPolicy
+from app.coding import CodingPolicy, CodingPolicyError, normalize_network_allowlist
 from app.config import read_config_file, write_config_file
 from app.models import SessionConfig
 from app.prompts import Prompts
@@ -15,6 +15,7 @@ from app.storage import (
     ProjectStore,
     StorageError,
     merge_writable_roots,
+    normalize_code_grants,
     normalize_writable_roots,
     resolve_project_entry,
     writable_root_parts,
@@ -203,10 +204,53 @@ def code_scope(store: ProjectStore, config: SessionConfig, global_roots: list[st
             continue
         (dirs if kind == "dir" else files).append(path)
     # Always writable, so `pip install` works (design, Python environment).
-    env = resolve_project_entry(store.project_path, store.coding_policy().env.dir)
+    policy = store.coding_policy()
+    env = resolve_project_entry(store.project_path, policy.env.dir)
     if env is not None and env[1] == "dir" and env[0] not in dirs:
         dirs.append(env[0])
-    return CodeScope(tuple(sorted(dirs)), tuple(sorted(files)), tuple(missing), tuple(skipped))
+    for relative in [*policy.code_grants, *config.code_grants]:
+        _add_grant(store.project_path, relative, config.agent, dirs, files, missing, skipped)
+    return CodeScope(tuple(sorted(set(dirs))), tuple(sorted(set(files))), tuple(missing), tuple(skipped))
+
+
+def _add_grant(
+    project: Path, relative: str, agent: str,
+    dirs: list[Path], files: list[Path], missing: list[str], skipped: list[str],
+) -> None:
+    """An approved grant (P2): never created here (approval created it); one that is
+    gone is only listed, and a hand-edited one that could never be granted is skipped."""
+
+    try:
+        normalize_code_grants([relative])
+        found = resolve_project_entry(project, relative)
+    except StorageError as exc:
+        skipped.append(f"{relative}: {exc}")
+        return
+    if found is None:
+        missing.append(relative)
+        return
+    path, kind = found
+    if any(path == root or root in path.parents for root in dirs):
+        return
+    if kind == "file" and not files_supported(agent):
+        skipped.append(f"{relative}: single files cannot be granted to {agent} agents")
+        return
+    (dirs if kind == "dir" else files).append(path)
+
+
+def effective_hosts(policy: CodingPolicy, config: SessionConfig) -> list[str]:
+    """The project network list, then the agent's approved hosts (P2), each once.
+    A hand-edited host that the list rules refuse is left out."""
+
+    hosts = list(policy.network_allowlist)
+    for host in config.code_hosts:
+        try:
+            valid = normalize_network_allowlist([host])[0]
+        except CodingPolicyError:
+            continue
+        if valid not in hosts:
+            hosts.append(valid)
+    return hosts
 
 
 def code_execution_reason(store: ProjectStore, config: SessionConfig) -> str | None:
