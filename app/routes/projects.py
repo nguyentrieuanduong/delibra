@@ -31,7 +31,7 @@ from app.coding import (
     private_resolution_warnings,
 )
 from app.converter_models import models_state
-from app.build_git import default_git_exclude, ensure_local_excludes
+from app.project_git import default_git_exclude, ensure_local_excludes
 from app.code_execution import (
     folder_conflict,
     global_code_roots,

@@ -11,7 +11,7 @@ import secrets
 from typing import Any
 import uuid
 
-from app.build_git import DOWNLOADS_UNREADABLE  # noqa: F401  (re-exported; defined there to avoid a cycle)
+from app.project_git import DOWNLOADS_UNREADABLE  # noqa: F401  (re-exported; defined there to avoid a cycle)
 from app.coding import download_excludes
 from app.convert_store import ACTIVE as ACTIVE_CONVERSIONS, ConversionStore
 from app.download_rules import DOWNLOADS_DIR, MASKED_URL, url_host
@@ -290,7 +290,7 @@ def project_download_excludes(store: ProjectStore) -> tuple[str, ...] | None:
         used = written_folders(store.root, policy.downloads.folder)
     except StorageError:
         return None
-    # `envs` is in build_git.PATHSPEC already; another recorded folder is added.
+    # `envs` is in project_git.PATHSPEC already; another recorded folder is added.
     env = () if policy.env.dir == "envs" else (policy.env.dir,)
     return (*download_excludes(policy, used), *env)
 

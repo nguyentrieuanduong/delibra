@@ -71,6 +71,23 @@ def main() -> int:
         emit({"kind": "init", "session_id": "fake-native-session"})
         emit({"kind": "result", "text": "taken live" if not (spool / name).exists() else "never taken"})
         return 0
+    if mode == "commit-request":
+        # A code-execution turn that writes a file into figures/, asks Delibra to
+        # commit it and to commit README.md (outside its scope), then reads both results.
+        project = Path.cwd().parents[3]
+        (project / "figures" / "out.txt").write_text("chart\n", encoding="utf-8")
+        requests = {"c1.json": ["figures/out.txt"], "c2.json": ["README.md"]}
+        for name, paths in requests.items():
+            body = {"message": f"Add {name}\n\nWritten by the fake.", "paths": paths}
+            (Path("commits") / "outbox" / name).write_text(json.dumps(body), encoding="utf-8")
+        results = Path("commits") / "results"
+        deadline = time.monotonic() + 10
+        while len(list(results.glob("*.json"))) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        text = json.dumps({path.name: json.loads(path.read_text()) for path in sorted(results.glob("*.json"))})
+        emit({"kind": "init", "session_id": "fake-native-session"})
+        emit({"kind": "result", "text": text})
+        return 0
     if mode == "codex-auth-event":
         emit({"kind": "error", "text": CODEX_REVOKED})
         return 1

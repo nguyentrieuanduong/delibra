@@ -272,7 +272,7 @@ def project_code_reason(store: ProjectStore) -> str | None:
 
 def render_code_execution_note(
     prompts: Prompts, *, project: Path, env: Path, scope: CodeScope, hosts: Sequence[str],
-    request_spool: Path, requests_view: Path,
+    request_spool: Path, requests_view: Path, commit_spool: Path, commit_results: Path,
 ) -> str:
     """The Code execution note with every path absolute: the turn's cwd is the
     workspace, so a project-relative name would point inside it (Codex review B1)."""
@@ -284,7 +284,8 @@ def render_code_execution_note(
         env=str(env),
         roots=roots or "nothing else",
         hosts=", ".join(hosts) or "no hosts",
-        requests=CODE_REQUESTS.format(request_spool=request_spool, requests_view=requests_view),
+        requests=CODE_REQUESTS.format(request_spool=request_spool, requests_view=requests_view,
+                                      commit_spool=commit_spool, commit_results=commit_results),
     )
 
 

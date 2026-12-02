@@ -2145,6 +2145,8 @@ class AutoManager:
                             # RunManager prepares these spools for every code-execution turn.
                             request_spool=turn_spool_paths(outbox_root).requests,
                             requests_view=RequestStore(store).view_path,
+                            commit_spool=turn_spool_paths(outbox_root).commits,
+                            commit_results=turn_spool_paths(outbox_root).commit_results,
                         ) + (
                             docker_note(current.docker.backend, prompts=prompts)
                             if current.docker is not None

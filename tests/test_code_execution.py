@@ -123,7 +123,8 @@ def test_the_note_names_every_path_absolutely(tmp_path: Path) -> None:
     spool, view = tmp_path / "ws" / "requests" / "outbox", project / ".delibra" / "requests.json"
     text = ce.render_code_execution_note(
         BUILT_IN, project=project, env=project / ".venv", scope=scope, hosts=("pypi.org",),
-        request_spool=spool, requests_view=view)
+        request_spool=spool, requests_view=view, commit_spool=spool.parent.parent / "commits" / "outbox",
+        commit_results=spool.parent.parent / "commits" / "results")
     assert f"the project is at {project}." in text
     assert f"({project / '.venv'})" in text
     assert f"{project / 'figures'}, {project / '.venv'}, {project / 'pyproject.toml'}." in text
@@ -132,7 +133,8 @@ def test_the_note_names_every_path_absolutely(tmp_path: Path) -> None:
     assert f"Decisions appear in {view};" in text
     empty = ce.render_code_execution_note(
         BUILT_IN, project=project, env=project / ".venv", scope=ce.CodeScope((), (), ()), hosts=(),
-        request_spool=spool, requests_view=view)
+        request_spool=spool, requests_view=view, commit_spool=spool.parent.parent / "commits" / "outbox",
+        commit_results=spool.parent.parent / "commits" / "results")
     assert "these places: nothing else." in empty and "reach only: no hosts;" in empty
 
 

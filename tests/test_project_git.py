@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from app.build_git import _git, ensure_local_excludes, git_preflight, pathspec
+from app.project_git import _git, ensure_local_excludes, git_preflight, pathspec
 
 
 @pytest.fixture(autouse=True)
@@ -230,7 +230,7 @@ async def test_local_excludes_are_confined_to_a_project_below_the_repo_root(tmp_
 
 
 def test_the_default_ignore_list_is_delibras_own_copy() -> None:
-    from app.build_git import DEFAULT_EXCLUDE_TEMPLATE
+    from app.project_git import DEFAULT_EXCLUDE_TEMPLATE
     assert DEFAULT_EXCLUDE_TEMPLATE.name == "build_git_exclude.txt"
     assert DEFAULT_EXCLUDE_TEMPLATE.parent.name == "app"
     assert "__pycache__/" in DEFAULT_EXCLUDE_TEMPLATE.read_text(encoding="utf-8").splitlines()
@@ -266,7 +266,7 @@ async def test_local_excludes_name_the_recorded_environment_folder(tmp_path) -> 
 
 @pytest.mark.asyncio
 async def test_a_cancelled_git_command_stays_cancelled_when_cleanup_is_slow(tmp_path, monkeypatch) -> None:
-    import app.build_git as build_git
+    import app.project_git as project_git
 
     class Stuck:
         pid = 999_999_999
@@ -281,9 +281,9 @@ async def test_a_cancelled_git_command_stays_cancelled_when_cleanup_is_slow(tmp_
     async def spawn(*_args, **_kwargs):
         return Stuck()
 
-    monkeypatch.setattr(build_git.asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr(build_git.os, "killpg", lambda *_args: None)
-    task = asyncio.create_task(build_git._git(tmp_path, "status"))
+    monkeypatch.setattr(project_git.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(project_git.os, "killpg", lambda *_args: None)
+    task = asyncio.create_task(project_git._git(tmp_path, "status"))
     await asyncio.sleep(0.05)
     task.cancel()
 
