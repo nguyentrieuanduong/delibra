@@ -36,9 +36,9 @@ from app.routes.guards import (
     require_local_for_run,
 )
 from app.security import (
-    validate_field,
+    require_loopback_client, validate_field,
 )
-from app.storage import ProjectStore, StorageError, parse_auto_reference
+from app.storage import ConflictError, ProjectStore, StorageError, parse_auto_reference
 from app.urls import project_url
 from app.views import agent_views, auto_notes_context, auto_run_usage, undelivered_notes
 
@@ -728,7 +728,20 @@ async def stop_auto(
 ) -> HTMLResponse:
     project = request_project(request, project_id)
     resolved_project_id = project.id
-    record, _ = _load_auto_reference(ProjectStore(project), auto_id)
+    store = ProjectStore(project)
+    stops = store.retired_runs_to_stop()
+    if auto_id in stops or auto_id in stops.values():
+        require_loopback_client(request, "Only this machine may stop a retired run.")
+        async with request.app.state.locks.registry_project_sessions(resolved_project_id):
+            from app.remove_build_runs import stop_retired_run
+
+            if (request.app.state.manager.has_active_project(resolved_project_id)
+                    or request.app.state.auto_manager.has_active_project(resolved_project_id)):
+                raise ConflictError("project has active work")
+            store = ProjectStore(request.app.state.registry.get(resolved_project_id))
+            stop_retired_run(store, auto_id)
+        return RedirectResponse(project_url(project.name, "/settings"), status_code=303)
+    record, _ = _load_auto_reference(store, auto_id)
     record = await request.app.state.auto_manager.stop(
         resolved_project_id,
         record.id,

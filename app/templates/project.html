@@ -11,7 +11,13 @@
       <h2 id="auto-migration-heading">Auto migration is blocked</h2>
       <ul>
         {% for issue in auto_migration_issues %}
-          <li><code>{{ issue.child }}</code>: {{ issue.message }}</li>
+          <li><code>{{ issue.child }}</code>: {{ issue.message }}
+            {% if coding_local and issue.child in retired_runs_to_stop %}
+              <form method="post" action="{{ project_url(project.name, '/auto-runs/' ~ issue.child ~ '/stop') }}">
+                <button type="submit">Stop retired run</button>
+              </form>
+            {% endif %}
+          </li>
         {% endfor %}
       </ul>
       <form method="post" action="{{ project_url(project.name, '/auto-migration/retry') }}">

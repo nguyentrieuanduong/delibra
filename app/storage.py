@@ -12,11 +12,14 @@ cannot create two lifecycle locks for the same project id.
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+import errno
+from functools import lru_cache
 from hashlib import sha256
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -163,6 +166,15 @@ class StorageError(RuntimeError):
 
 class NotFoundError(StorageError):
     """Requested app-owned metadata does not exist."""
+
+
+@lru_cache(maxsize=1024)
+def _warn_removed_build(project_id: str, child: str) -> None:
+    logging.getLogger(__name__).warning("Skipping retired Build run in project %s directory %s", project_id, child)
+
+
+class RemovedBuildRun(NotFoundError):
+    pass
 
 
 class ConflictError(StorageError):
@@ -795,6 +807,87 @@ def atomic_write_json_recovery_pair(path: Path, data: Any) -> None:
     atomic_write_bytes(path, encoded)
 
 
+_MISSING_METADATA = object()
+# A regular metadata file that exists but cannot be opened (permissions):
+# recovery may fall back to its partner, but it is never "missing".
+_UNREADABLE_METADATA = object()
+
+
+def _is_regular_entry(name: str, parent: int) -> bool:
+    try:
+        return stat.S_ISREG(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
+
+
+@contextmanager
+def _owned_metadata_file(path: Path, root: Path, *, allow_unreadable: bool = False):
+    parts = project_path_parts(path.relative_to(root).as_posix())
+    if not parts:
+        raise ProjectFileDisplayError("metadata must name a regular file")
+    descriptor: int | None = None
+    try:
+        with open_project_directory(root, parts[:-1]) as parent:
+            try:
+                descriptor = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ProjectFileSecurityError("symlinked metadata rejected") from exc
+                if not (allow_unreadable and exc.errno in (errno.EACCES, errno.EPERM)
+                        and _is_regular_entry(parts[-1], parent)):
+                    raise
+    except ProjectFileDisplayError as exc:
+        if isinstance(exc.__cause__, FileNotFoundError):
+            yield None
+            return
+        raise
+    if descriptor is None:
+        yield _UNREADABLE_METADATA
+        return
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ProjectFileDisplayError("metadata must name a regular file")
+        with os.fdopen(descriptor, "rb", closefd=False) as source:
+            yield source
+    finally:
+        os.close(descriptor)
+
+
+def read_owned_json(path: Path, root: Path) -> Any:
+    with _owned_metadata_file(path, root) as source:
+        if source is None:
+            raise FileNotFoundError(path)
+        return json.load(source)
+
+
+def load_owned_json_recover(
+    path: Path, root: Path, *, missing: Any = _MISSING_METADATA,
+    validate: Callable[[Any], Any] | None = None,
+) -> Any:
+    """Open both recovery candidates beneath the project before trusting either."""
+    with ExitStack() as opened:
+        files = [opened.enter_context(_owned_metadata_file(candidate, root, allow_unreadable=True))
+                 for candidate in (path, path.with_name(f"{path.name}.bak"))]
+        if all(source is None for source in files) and missing is not _MISSING_METADATA:
+            return missing
+        unreadable = any(source is _UNREADABLE_METADATA for source in files)
+        for source in files:
+            if source is None or source is _UNREADABLE_METADATA:
+                continue
+            try:
+                value = json.load(source)
+                return validate(value) if validate else value
+            except OSError:
+                unreadable = True  # an I/O error is not evidence of corruption
+            except (UnicodeError, ValueError, StorageError):
+                continue
+        if unreadable:
+            # Not "corrupt": a caller that rebuilds corrupt metadata would drop
+            # what the unreadable copy still holds (index reservations).
+            raise ProjectFileDisplayError(f"metadata cannot be read: {path}")
+    raise StorageError(f"no valid JSON for {path}")
+
+
 def load_json_recover(path: Path) -> Any:
     errors: list[str] = []
     for candidate in (path, path.with_name(f"{path.name}.bak")):
@@ -1240,6 +1333,12 @@ class _AutoLocation:
 
 
 @dataclass(frozen=True)
+class BuildRemoval:
+    removed: int
+    unresolved: list[str]
+
+
+@dataclass(frozen=True)
 class AutoMigrationIssue:
     child: str
     message: str
@@ -1584,6 +1683,7 @@ class RegistryStore:
                     "id": project_id,
                     "created_at": created_at,
                     "name": selected_name,
+                    "build_runs_removed": True,
                 },
             )
 
@@ -1652,7 +1752,7 @@ class ProjectStore:
         self._auto_directory_cache: dict[str, _AutoLocation] | None = None
 
     def _load_manifest(self) -> dict[str, Any]:
-        manifest = load_json_recover(self.manifest_path)
+        manifest = load_owned_json_recover(self.manifest_path, self.root)
         if not isinstance(manifest, dict):
             raise OwnershipError("project manifest has an invalid shape")
         if (
@@ -1731,7 +1831,9 @@ class ProjectStore:
         """Store (or with None remove) one override; a legacy Pass template moves along."""
 
         manifest = self._load_manifest()
-        overrides = self.prompt_overrides()
+        from app.prompts import RETIRED_PROMPTS
+
+        overrides = {key: value for key, value in self.prompt_overrides().items() if key not in RETIRED_PROMPTS}
         if text is None:
             overrides.pop(prompt_id, None)
         else:
@@ -2034,16 +2136,7 @@ class ProjectStore:
         return self.auto_runs_root / ".index.json"
 
     def _load_auto_index(self) -> dict[str, object]:
-        for candidate in (
-            self.auto_index_path,
-            self.auto_index_path.with_name(f"{self.auto_index_path.name}.bak"),
-        ):
-            try:
-                data = json.loads(candidate.read_text(encoding="utf-8"))
-                return _parse_auto_index(data)
-            except (OSError, UnicodeError, json.JSONDecodeError, StorageError):
-                continue
-        raise StorageError("Auto run index has no valid recovery copy")
+        return load_owned_json_recover(self.auto_index_path, self.root, validate=_parse_auto_index)
 
     def _rebuild_auto_index(self) -> dict[str, object]:
         status = self._scan_auto_directories()
@@ -2054,6 +2147,8 @@ class ProjectStore:
     def _load_or_rebuild_auto_index(self) -> dict[str, object]:
         try:
             return self._load_auto_index()
+        except (ProjectFileSecurityError, ProjectFileDisplayError):
+            raise
         except StorageError:
             index = self._rebuild_auto_index()
             atomic_write_json_recovery_pair(self.auto_index_path, index)
@@ -2072,10 +2167,14 @@ class ProjectStore:
             allow_missing_leaf=False,
         )
         try:
-            data = load_json_recover(run_dir / "config.json")
+            data = load_owned_json_recover(run_dir / "config.json", self.root)
             if not isinstance(data, dict) or data.get("format") != AUTO_FORMAT:
                 raise OwnershipError("Auto run config is invalid")
+            if data.get("kind") == "build":
+                raise RemovedBuildRun("Build runs were removed")
             record = AutoRunRecord.from_dict(data)
+        except RemovedBuildRun:
+            raise
         except (KeyError, TypeError, ValueError, StorageError) as exc:
             raise OwnershipError("Auto run config is invalid") from exc
         self._validate_auto_record(record, self.project.id)
@@ -2113,6 +2212,9 @@ class ProjectStore:
                     expected_number=expected_number,
                     legacy=legacy,
                 )
+            except RemovedBuildRun:
+                _warn_removed_build(self.project.id, child.name)
+                continue
             except OSError:
                 issues.append(
                     AutoMigrationIssue(child.name, "Auto run directory is unavailable")
@@ -2202,6 +2304,7 @@ class ProjectStore:
             "next_number": max(
                 minimum_next,
                 max(runs.values(), default=0) + 1,
+                max((int(p.name) for p in self.auto_runs_root.iterdir() if CANONICAL_AUTO_NUMBER.fullmatch(p.name)), default=0) + 1,
                 max(creating_numbers, default=0) + 1,
             ),
             "runs": runs,
@@ -2217,6 +2320,8 @@ class ProjectStore:
             recovered = self._load_auto_index()["next_number"]
             assert type(recovered) is int
             recovered_next = recovered
+        except (ProjectFileSecurityError, ProjectFileDisplayError):
+            raise
         except StorageError:
             pass
         index = self._auto_index_from_directory_cache(
@@ -2298,6 +2403,8 @@ class ProjectStore:
     def _recovered_auto_high_water(self) -> int | None:
         try:
             index = self._load_auto_index()
+        except (ProjectFileSecurityError, ProjectFileDisplayError):
+            raise
         except StorageError:
             return None
         next_number = index["next_number"]
@@ -2326,17 +2433,27 @@ class ProjectStore:
             shutil.rmtree(child)
 
     def migrate_auto_run_directories(self) -> AutoMigrationStatus:
-        high_water = self._recovered_auto_high_water()
+        try:
+            high_water = self._recovered_auto_high_water()
+        except (ProjectFileSecurityError, ProjectFileDisplayError):
+            status = self.auto_migration_status()
+            return replace(status, complete=False, issues=(*status.issues, AutoMigrationIssue(
+                self.auto_index_path.name, "Auto index or recovery file is unsafe",
+            )))
         if high_water is not None:
             self._remove_abandoned_auto_creations(high_water)
         status = self.auto_migration_status()
         if status.issues:
             return status
+        retiring = self._load_manifest().get("build_runs_removed") is not True
         if not status.legacy_ids:
-            self._publish_rebuilt_auto_index(recovery_pair=True)
-            return self.auto_migration_status()
+            # The removal scan still needs the original index for hidden Build
+            # runs. It publishes the rebuilt index after proving ownership.
+            if not retiring:
+                self._publish_rebuilt_auto_index(recovery_pair=True)
+            return status
 
-        self._load_or_rebuild_auto_index()
+        index = self._load_or_rebuild_auto_index()
         ordered = sorted(
             status.readable_records,
             key=lambda item: (item.created_at, item.id),
@@ -2345,6 +2462,22 @@ class ProjectStore:
             record.id: number
             for number, record in enumerate(ordered, start=1)
         }
+        if retiring:
+            from app.remove_build_runs import legacy_assignment_floor
+
+            indexed_runs = index["runs"]
+            floor, issues = legacy_assignment_floor(self, indexed_runs)
+            if issues:
+                return replace(status, issues=issues)
+            next_number = max(floor, high_water or 1)
+            for record in ordered:
+                if record.number is not None:
+                    assignments[record.id] = record.number
+                elif record.id in indexed_runs:
+                    assignments[record.id] = indexed_runs[record.id]
+                else:
+                    assignments[record.id] = next_number
+                    next_number += 1
         legacy_ids = set(status.legacy_ids)
         assert self._auto_directory_cache is not None
         assignment_issues: list[AutoMigrationIssue] = []
@@ -2382,22 +2515,25 @@ class ProjectStore:
                 continue
             assigned = assignments[record.id]
             source = self.auto_runs_root / record.id
+            destination = self.auto_runs_root / str(assigned)
+            if destination.exists():
+                raise OwnershipError("Auto migration destination already exists")
             if record.number is None:
                 migrated = replace(record, number=assigned)
                 atomic_write_json_recovery_pair(
                     source / "config.json",
                     migrated.to_dict(),
                 )
-            destination = self.auto_runs_root / str(assigned)
-            if destination.exists():
-                raise OwnershipError("Auto migration destination already exists")
             os.replace(source, destination)
             _fsync_directory(self.auto_runs_root)
             self._invalidate_auto_directory_cache()
-        self._publish_rebuilt_auto_index(recovery_pair=True)
+        if not retiring:
+            self._publish_rebuilt_auto_index(recovery_pair=True)
         return self.auto_migration_status()
 
     def require_auto_migration_complete(self) -> AutoMigrationStatus:
+        if self.retired_runs_to_stop():
+            raise ConflictError("Stop the retired run and retry Auto migration in project settings.")
         status = self.auto_migration_status()
         if not status.complete:
             raise _auto_migration_conflict(status)
@@ -2411,6 +2547,34 @@ class ProjectStore:
         index["next_number"] = number + 1
         atomic_write_json_recovery_pair(self.auto_index_path, index)
         return number
+
+    def retired_runs_to_stop(self) -> dict[str, str]:
+        stops = self._load_manifest().get("build_removal_stop", {})
+        if not isinstance(stops, dict):
+            raise OwnershipError("invalid retired run references")
+        return {
+            child: run_id for child, run_id in stops.items()
+            if (CANONICAL_AUTO_NUMBER.fullmatch(child) or ID_PATTERN.fullmatch(child))
+            and isinstance(run_id, str) and ID_PATTERN.fullmatch(run_id)
+        }
+
+    def build_removal_issues(self) -> tuple[AutoMigrationIssue, ...]:
+        children = self._load_manifest().get("build_removal_issues", [])
+        if not isinstance(children, list):
+            raise OwnershipError("invalid Build removal issues")
+        stops = self.retired_runs_to_stop()
+        return tuple(
+            AutoMigrationIssue(child, "Stop the retired run on this machine, then retry Auto migration."
+                               if child in stops else "Build removal needs input")
+            for child in children if isinstance(child, str)
+        )
+
+    def remove_build_runs(
+        self, question_view_limit: int = 96 * 1024, *, reconcile_interrupted: bool = False,
+    ) -> BuildRemoval:
+        from app.remove_build_runs import remove_build_runs
+
+        return remove_build_runs(self, question_view_limit, reconcile_interrupted=reconcile_interrupted)
 
     def clear_auto_runs(self) -> int:
         """Remove every Auto run; the index keeps its next number.
@@ -2460,6 +2624,8 @@ class ProjectStore:
 
     @staticmethod
     def _validate_auto_record(record: AutoRunRecord, project_id: str) -> None:
+        if record.kind != "discussion":
+            raise OwnershipError("Build runs were removed")
         validate_id(record.id, "Auto run id")
         if record.project_id != project_id:
             raise OwnershipError("Auto run project identity does not match")
@@ -2477,7 +2643,7 @@ class ProjectStore:
         if len(session_ids) != len(set(session_ids)):
             raise OwnershipError("Auto participants are duplicated")
         for artifact in (
-            record.topic, record.baseline, record.guidance, record.skills
+            record.topic, record.baseline, record.skills
         ):
             if artifact is not None and not SHA256_PATTERN.fullmatch(artifact.sha256):
                 raise OwnershipError("Auto artifact digest is invalid")
@@ -2575,7 +2741,6 @@ class ProjectStore:
         *,
         topic: bytes,
         baseline: bytes,
-        guidance: bytes | None = None,
         skills_index: bytes | None = None,
     ) -> AutoRunRecord:
         self._validate_auto_record(record, self.project.id)
@@ -2587,14 +2752,6 @@ class ProjectStore:
             and sha256(skills_index).hexdigest() != record.skills.sha256
         ):
             raise OwnershipError("Auto skills digest does not match")
-        if (record.guidance is None) != (guidance is None):
-            raise OwnershipError("Auto guidance metadata does not match")
-        if (
-            record.guidance is not None
-            and guidance is not None
-            and sha256(guidance).hexdigest() != record.guidance.sha256
-        ):
-            raise OwnershipError("Auto guidance digest does not match")
         if type(record.number) is not int or record.number < 1:
             raise OwnershipError("Auto run number is invalid")
         if sha256(topic).hexdigest() != record.topic.sha256:
@@ -2630,11 +2787,6 @@ class ProjectStore:
                 self._auto_artifact_path(temporary, record.baseline, "baseline.md"),
                 baseline,
             )
-            if record.guidance is not None and guidance is not None:
-                atomic_write_bytes(
-                    self._auto_artifact_path(temporary, record.guidance, "guidance.md"),
-                    guidance,
-                )
             if record.skills is not None and skills_index is not None:
                 atomic_write_bytes(
                     self._auto_artifact_path(temporary, record.skills, "skills.md"),
@@ -3064,7 +3216,7 @@ class ProjectStore:
                 self.sessions_root,
                 allow_missing_leaf=False,
             )
-            data = load_json_recover(child / "config.json")
+            data = load_owned_json_recover(child / "config.json", self.root)
             config = self._session_config_from_dict(data)
             validate_id(config.id, "session id")
             if config.id in discovered:
@@ -3165,7 +3317,7 @@ class ProjectStore:
             allow_missing_leaf=False,
         )
         config = self._session_config_from_dict(
-            load_json_recover(location.path / "config.json")
+            load_owned_json_recover(location.path / "config.json", self.root)
         )
         if config.id != session_id:
             raise OwnershipError("session config identity does not match directory")
@@ -3454,7 +3606,7 @@ class ProjectStore:
             item.n for item in [*scan.outputs, *scan.prompts, *scan.partials]
         ]
         # A cleared history keeps its baseline, so numbering continues.
-        return max([*numbers, config.context_baseline_round]) + 1
+        return max([*numbers, config.context_baseline_round, config.round_floor]) + 1
 
     def reconcile_session(self, session_id: str) -> SessionConfig:
         config = self.load_session(session_id)

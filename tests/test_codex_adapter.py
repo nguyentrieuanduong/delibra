@@ -10,7 +10,7 @@ import pytest
 from app.agents.base import (
     CodingContext, DockerAccess, RunContext, build_command_environment, shell_only_environment,
 )
-from app.agents.codex import BUILD_DISABLED_FEATURES, CodexAdapter, codex_build_overrides
+from app.agents.codex import BUILD_DISABLED_FEATURES, CodexAdapter, codex_code_overrides
 from app.models import SessionConfig
 
 
@@ -431,7 +431,7 @@ def test_codex_reports_no_usage_when_the_provider_reported_none() -> None:
 def coding(allowlist: tuple[str, ...] = ("pypi.org",)) -> CodingContext:
     return CodingContext(
         project_root=Path("/project"),
-        temp_dir=Path("/home/.delibra/build-tmp/" + "b" * 32),
+        temp_dir=Path("/example/.delibra/code-tmp/" + "b" * 32),
         env_dir=Path("/project/envs"),
         env_tool="venv",
         network_allowlist=allowlist,
@@ -439,7 +439,11 @@ def coding(allowlist: tuple[str, ...] = ("pypi.org",)) -> CodingContext:
     )
 
 
-def build_context(allowlist: tuple[str, ...] = ("pypi.org",)) -> RunContext:
+def workspace_overrides(context: CodingContext) -> list[str]:
+    return codex_code_overrides(context, Path("/project/workspace"))
+
+
+def code_context(allowlist: tuple[str, ...] = ("pypi.org",)) -> RunContext:
     return RunContext(
         user_prompt="Build it.",
         resume_id=None,
@@ -452,12 +456,12 @@ def build_context(allowlist: tuple[str, ...] = ("pypi.org",)) -> RunContext:
 
 
 def test_build_turn_uses_profile_not_legacy_sandbox() -> None:
-    argv = CodexAdapter(executable="codex").build_command(config(), build_context()).argv
+    argv = CodexAdapter(executable="codex").build_command(config(), code_context()).argv
     assert "--sandbox" not in argv
     assert "--search" in argv  # research stays (D, Research tools)
     assert "plugins" in {argv[i + 1] for i, item in enumerate(argv) if item == "--disable"}
     assert not any("sandbox_workspace_write" in item for item in argv)
-    assert argv[argv.index("--cd") + 1] == "/project"
+    assert argv[argv.index("--cd") + 1] == str(code_context().workspace)
     assert "--strict-config" in argv
     disabled = {argv[index + 1] for index, item in enumerate(argv) if item == "--disable"}
     assert set(BUILD_DISABLED_FEATURES) <= disabled
@@ -472,12 +476,12 @@ def test_build_turn_uses_profile_not_legacy_sandbox() -> None:
     )
     # Hosted search stays for research; it cannot reach this machine.
     assert "--search" in argv
-    for override in codex_build_overrides(coding()):
+    for override in codex_code_overrides(coding(), code_context().workspace):
         assert override in argv
 
 
 def test_build_overrides_allow_only_listed_hosts_through_the_proxy() -> None:
-    overrides = codex_build_overrides(coding(("pypi.org", "github.com")))
+    overrides = workspace_overrides(coding(("pypi.org", "github.com")))
     assert 'default_permissions="delibra_build"' in overrides
     assert not any(item.startswith("web_search") for item in overrides)
     assert (
@@ -487,24 +491,16 @@ def test_build_overrides_allow_only_listed_hosts_through_the_proxy() -> None:
     profile = next(item for item in overrides if item.startswith("permissions="))
     assert 'network={enabled=true, domains={"pypi.org"="allow", "github.com"="allow"}}' in profile
     assert '":root"="deny"' in profile
-    assert '".delibra"="read"' in profile
-    assert '".git"="read"' in profile
+    assert '"/project"="read"' in profile
     command_env = next(item for item in overrides if item.startswith("shell_environment_policy="))
-    assert '"PIP_CACHE_DIR"="/home/.delibra/build-tmp/' in command_env
+    assert '"PIP_CACHE_DIR"="/example/.delibra/code-tmp/' in command_env
     assert '"VIRTUAL_ENV"="/project/envs"' in command_env
     # R1-S1: the environment's bin reaches shell commands only, never the CLI process.
     assert '"PATH"="/project/envs/bin:/usr/bin:/bin"' in command_env
 
 
-def test_build_turn_never_resumes_even_with_a_resume_id() -> None:
-    resumable = replace(build_context(), resume_id="thread-1")
-    argv = CodexAdapter(executable="codex").build_command(config(), resumable).argv
-    assert "resume" not in argv
-    assert "thread-1" not in argv
-
-
 def test_empty_allowlist_disables_command_network() -> None:
-    overrides = codex_build_overrides(coding(()))
+    overrides = workspace_overrides(coding(()))
     profile = next(item for item in overrides if item.startswith("permissions="))
     assert "network={enabled=false}" in profile
     assert not any(item.startswith("features.network_proxy") for item in overrides)
@@ -522,7 +518,7 @@ def docker_coding(allowlist: tuple[str, ...] = ("pypi.org",)) -> CodingContext:
 
 def test_docker_profile_allows_exactly_the_project_socket() -> None:
     profile = next(
-        item for item in codex_build_overrides(docker_coding()) if item.startswith("permissions=")
+        item for item in workspace_overrides(docker_coding()) if item.startswith("permissions=")
     )
     assert (
         'network={enabled=true, domains={"pypi.org"="allow"}, '
@@ -536,21 +532,21 @@ def test_docker_profile_with_an_empty_allowlist_proxies_only_the_socket() -> Non
     # Codex honours unix_sockets only through its network proxy (S4 and a
     # `codex sandbox` probe, 2026-10-21); with no domains the proxy refuses
     # every host (403), so command network stays off.
-    overrides = codex_build_overrides(docker_coding(()))
+    overrides = workspace_overrides(docker_coding(()))
     profile = next(item for item in overrides if item.startswith("permissions="))
     assert f'network={{enabled=true, domains={{}}, unix_sockets={{"{SOCKET}"="allow"}}}}' in profile
     assert (
         "features.network_proxy={enabled=true, allow_local_binding=false, "
         "allow_upstream_proxy=false}"
     ) in overrides
-    without_docker = codex_build_overrides(coding(()))
+    without_docker = workspace_overrides(coding(()))
     assert not any(item.startswith("features.network_proxy") for item in without_docker)
 
 
 def test_docker_command_environment_points_the_cli_at_the_socket() -> None:
     environment = build_command_environment(docker_coding())
     assert environment["DOCKER_HOST"] == f"unix://{SOCKET}"
-    assert environment["DOCKER_CONFIG"] == "/home/.delibra/build-tmp/" + "b" * 32 + "/docker"
+    assert environment["DOCKER_CONFIG"] == "/example/.delibra/code-tmp/" + "b" * 32 + "/docker"
     assert environment["DOCKER_CLI_HINTS"] == "false"
     assert not any(key.startswith("DOCKER") for key in build_command_environment(coding()))
 
@@ -561,14 +557,14 @@ def test_build_command_environment_fixes_git_and_pip_under_the_sandbox() -> None
     # both working without widening the sandbox.
     environment = build_command_environment(coding())
     assert environment == {
-        "TMPDIR": "/home/.delibra/build-tmp/" + "b" * 32,
-        "PIP_CACHE_DIR": "/home/.delibra/build-tmp/" + "b" * 32 + "/pip-cache",
+        "TMPDIR": "/example/.delibra/code-tmp/" + "b" * 32,
+        "PIP_CACHE_DIR": "/example/.delibra/code-tmp/" + "b" * 32 + "/pip-cache",
         "GIT_CONFIG_GLOBAL": "/dev/null",
-        "XDG_CONFIG_HOME": "/home/.delibra/build-tmp/" + "b" * 32 + "/xdg",
+        "XDG_CONFIG_HOME": "/example/.delibra/code-tmp/" + "b" * 32 + "/xdg",
         "PIP_USE_DEPRECATED": "legacy-certs",
     }
     command_env = next(
-        item for item in codex_build_overrides(coding())
+        item for item in workspace_overrides(coding())
         if item.startswith("shell_environment_policy=")
     )
     for key, value in environment.items():
@@ -581,13 +577,13 @@ def test_build_profile_grants_read_only_system_roots() -> None:
     tools = Path("/Library/Developer/CommandLineTools")
     context = CodingContext(
         project_root=Path("/project"),
-        temp_dir=Path("/home/.delibra/build-tmp/" + "b" * 32),
+        temp_dir=Path("/example/.delibra/code-tmp/" + "b" * 32),
         env_dir=Path("/project/envs"),
         env_tool="venv",
         network_allowlist=("pypi.org",),
         read_roots=(tools,),
     )
-    profile = next(item for item in codex_build_overrides(context) if item.startswith("permissions="))
+    profile = next(item for item in workspace_overrides(context) if item.startswith("permissions="))
     assert '"/Library/Developer/CommandLineTools"="read"' in profile
     assert '"/Library/Developer/CommandLineTools"="write"' not in profile
 
@@ -615,24 +611,18 @@ def test_a_codex_chat_turn_puts_the_global_instruction_first() -> None:
 
 def test_a_codex_build_turn_carries_the_global_instruction_before_the_role() -> None:
     command = CodexAdapter(executable="codex").build_command(
-        config(), replace(build_context(), global_instruction="Be concise.")
+        config(), replace(code_context(), global_instruction="Be concise.")
     )
     assert developer_instructions(command) == f"{GLOBAL}\n\nBegin with ROLE-CODEX-OK."
 
 
 def test_a_codex_build_turn_without_a_global_instruction_keeps_the_role_exactly() -> None:
-    command = CodexAdapter(executable="codex").build_command(config(), build_context())
+    command = CodexAdapter(executable="codex").build_command(config(), code_context())
     assert developer_instructions(command) == "Begin with ROLE-CODEX-OK."
 
 
-def test_build_profile_lets_the_agent_write_every_spool_in_its_temp_dir() -> None:
-    # downloads/requests and convert/requests both live in the turn's temp dir.
-    profile = next(item for item in codex_build_overrides(coding()) if item.startswith("permissions="))
-    assert f'"{coding().temp_dir.as_posix()}"="write"' in profile
-
-
 def test_an_empty_model_leaves_the_choice_to_the_cli() -> None:
-    for run_context in (context("Hi."), build_context()):
+    for run_context in (context("Hi."), code_context()):
         argv = CodexAdapter(executable="codex").build_command(replace(config(), model=""), run_context).argv
         assert "--model" not in argv and "-m" not in argv
 
@@ -642,7 +632,7 @@ def test_command_environment_points_uv_at_the_turn_temp_and_the_environment() ->
     assert not any(key.startswith("UV_") for key in build_command_environment(base))
     with_uv = replace(base, env_dir=Path("/project/.venv"), env_tool="uv", uv_dir=Path("/opt/uv/bin"))
     environment = build_command_environment(with_uv)
-    assert environment["UV_CACHE_DIR"] == "/home/.delibra/build-tmp/" + "b" * 32 + "/uv-cache"
+    assert environment["UV_CACHE_DIR"] == "/example/.delibra/code-tmp/" + "b" * 32 + "/uv-cache"
     assert environment["UV_PYTHON_DOWNLOADS"] == "never"
     shell = shell_only_environment(with_uv)
     assert shell["UV_PROJECT_ENVIRONMENT"] == "/project/.venv"
@@ -667,7 +657,7 @@ def _code_context(tmp_path: Path, *, resume: str | None = None, docker: DockerAc
         project_root=project, system_note="NOTE",
         coding=CodingContext(
             project_root=project, temp_dir=tmp_path / "tmp", env_dir=project / "envs",
-            env_tool="venv", network_allowlist=("pypi.org",), scope="workspace",
+            env_tool="venv", network_allowlist=("pypi.org",),
             read_roots=(tmp_path / "base-python",),
             write_dirs=(project / "figures",), write_files=(project / "pyproject.toml",),
             docker=docker,

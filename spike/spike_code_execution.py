@@ -197,7 +197,7 @@ def coding(tree: Tree, *, with_base_reads: bool = True):
     reads = (*((tools,) if tools is not None else ()), *(base_reads(tree.env, tree.project) if with_base_reads else ()))
     return CodingContext(
         project_root=tree.project, temp_dir=tree.temp, env_dir=tree.env, env_tool="venv",
-        network_allowlist=ALLOWLIST, read_roots=reads, scope="workspace",
+        network_allowlist=ALLOWLIST, read_roots=reads,
         base_path=__import__("os").environ.get("PATH", ""),
         write_dirs=(tree.project / "figures", tree.env), write_files=(tree.project / "pyproject.toml",),
     )

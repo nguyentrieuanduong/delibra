@@ -99,14 +99,14 @@
       <textarea id="coding-guidance-files" name="guidance_files" maxlength="65536">{{ typed.get('guidance_files', coding.guidance_files|join('\n')) }}</textarea>
     </label>
     {% if coding_local %}{{ browse_button("/browse?mode=guidance", "coding-guidance-files") }}{% endif %}
-    {{ takes_effect("next_run") }}
-    <p class="hint">Markdown files every agent with code execution reads before acting (and build runs snapshot at run start). Nothing is executed. One absolute path per line.</p>
+    {{ takes_effect("next_turn") }}
+    <p class="hint">Markdown files every agent with code execution reads before acting. Nothing is executed. One absolute path per line.</p>
     <label>Skills for code execution
       <textarea id="coding-guidance-skills" name="guidance_skills" maxlength="262144">{{ typed.get('guidance_skills', coding.guidance_skills|join('\n')) }}</textarea>
     </label>
     {% if coding_local %}{{ browse_button("/browse?mode=guidance", "coding-guidance-skills") }}{% endif %}
     {{ takes_effect("next_turn") }}
-    <p class="hint">Markdown files agents with code execution read when they need them (a skill's SKILL.md with its references/ files). Delibra keeps one copy in <code>.delibra/skills/build/</code> and refreshes it when a file changes. At most 512 files and 4 MB. One absolute path per line.</p>
+    <p class="hint">Markdown files agents with code execution read when they need them (a skill's SKILL.md with its references/ files). Delibra keeps one copy in <code>.delibra/skills/code/</code> and refreshes it when a file changes. At most 512 files and 4 MB. One absolute path per line.</p>
     {% if not guidance_presets %}<p class="hint">{% if coding_local %}Add guidance presets in <a href="/settings/instruction">Settings</a>.{% else %}Guidance presets are set on this machine's Settings page.{% endif %}</p>{% endif %}
     <button type="submit"{% if not coding_local %} disabled{% endif %}>Save guidance and skills</button>
     {% for preset in guidance_presets %}
@@ -115,31 +115,31 @@
   </form>
 
   <h3 id="coding-git-exclude-heading">Git ignore list</h3>
-  {{ takes_effect("next_commit") }}
+  {{ takes_effect("now") }}
   <form method="post" action="{{ project_url(project.name, '/coding/git-exclude') }}">
     <details class="coding-git-exclude">
-      <summary>Git ignore list for build commits ({{ 'custom' if coding.git_exclude is not none else "Delibra's default" }})</summary>
+      <summary>Local Git ignore list ({{ 'custom' if coding.git_exclude is not none else "Delibra's default" }})</summary>
       <textarea name="git_exclude" rows="12" maxlength="65536">{{ typed.get('git_exclude', git_exclude_lines|join('\n')) }}</textarea>
-      <p class="hint">In a Git repository, saving with code execution on writes <code>/.delibra/</code>, the environment folder and this list to <code>.git/info/exclude</code> between Delibra's markers: local to this clone, never committed. Patterns apply at any depth unless they start with <code>/</code>. Build turns never commit ignored files, and <code>git status</code> hides them in this clone.</p>
+      <p class="hint">In a Git repository, saving with code execution on writes <code>/.delibra/</code>, the environment folder and this list to <code>.git/info/exclude</code> between Delibra's markers: local to this clone, never committed. Patterns apply at any depth unless they start with <code>/</code>. <code>git status</code> hides ignored files in this clone.</p>
       <button type="submit" name="git_exclude_preset" value="default"{% if not coding_local %} disabled{% endif %}>Use Delibra's default ignore list</button>
     </details>
     <button type="submit"{% if not coding_local %} disabled{% endif %}>Save ignore list</button>
   </form>
 
-  <h3 id="coding-network-heading">Build-agent command network access</h3>
+  <h3 id="coding-network-heading">Command network access</h3>
   {{ takes_effect("next_turn") }}
   <form method="post" action="{{ project_url(project.name, '/coding/network') }}">
-    <label>Build-agent command network access
+    <label>Command network access
       <textarea name="network_allowlist" maxlength="65536">{{ typed.get('network_allowlist', coding.network_allowlist|join('\n')) }}</textarea>
     </label>
     <p class="hint">
       One host per line; empty means no network for agent commands. Not a global
-      firewall: research tools (Claude's web search and web fetch, Codex's hosted search) are not limited, Codex's browser features are off in build turns,
+      firewall: research tools (Claude's web search and web fetch, Codex's hosted search) are not limited, Codex's browser features are off during code execution,
       and environment creation uses this machine's network.
     </p>
     {% for warning in coding.network_warnings %}<p class="warning">{{ warning }}</p>{% endfor %}
     {% if coding.network_warnings %}
-      <p class="hint">Allowed by your choice: build agents may connect there. Claude's sandbox permits private addresses for listed hosts; Codex's refuses them.</p>
+      <p class="hint">Allowed by your choice: agents with code execution may connect there. Claude's sandbox permits private addresses for listed hosts; Codex's refuses them.</p>
     {% endif %}
     <button type="submit"{% if not coding_local %} disabled{% endif %}>Save network access</button>
   </form>

@@ -248,6 +248,33 @@ def test_pass_retry_uses_verified_stage_only_after_source_session_deletion(
     ).read_bytes() == original_output
 
 
+def test_pass_retry_after_legacy_build_removal_preserves_the_staged_copy(tmp_path: Path) -> None:
+    from app.models import AutoRoundDescriptor
+    from tests.test_remove_build_runs import write_legacy_run
+
+    app, _, project, store, source, target, _, _ = setup(tmp_path)
+    with TestClient(app, base_url="http://localhost") as client:
+        failed = create_failed_pass(client, project, store, source, target)
+    staged = store.workspace_dir(target.id) / failed.source.staged_file
+    original = staged.read_bytes()
+    run_id = write_legacy_run(store, 1, "build")
+    session = store.load_session(source.id)
+    session.rounds[0].auto = AutoRoundDescriptor(
+        run_id, "discussion", 1, 0, "inputs/round-01/auto-context.md", "a" * 64
+    )
+    store.save_session(session)
+    make_target_retryable(store, target)
+
+    with TestClient(app, base_url="http://localhost") as client:
+        assert store.load_session(source.id).rounds == []
+        response = client.post(f"/projects/Pass/sessions/{target.id}/rounds/1/retry")
+
+    assert response.status_code == 409
+    assert "retry source no longer matches its recorded digest" in response.text
+    assert staged.read_bytes() == original
+    assert store.load_session(target.id).rounds == [failed]
+
+
 def test_pass_retry_rejects_changed_original_even_when_stage_still_matches(
     tmp_path: Path,
 ) -> None:

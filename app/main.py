@@ -30,6 +30,7 @@ from app.image_view import ImageService
 from app.log_setup import LOG_DIRNAME, LOG_FILENAME, install_logging
 from app.markdown import render_markdown
 from app.project_list import DEFAULT_SORT, SORTS, list_projects
+from app.remove_build_runs import remove_build_runs_locked
 from app.project_routing import CanonicalProjectMiddleware, request_project
 from app.routes.auto import router as auto_router
 from app.routes.chat import router as chat_router
@@ -280,6 +281,13 @@ def create_app(
                     for session in store.list_sessions():
                         store.reconcile_session(session.id)
                     auto_migration = await auto_manager.reconcile_project(project.id)
+                    session_ids = [session.id for session in store.list_sessions()]
+                    async with locks.project_sessions(project.id, session_ids):
+                        removal = await remove_build_runs_locked(store, app_settings.auto_questions_view_limit)
+                    if removal.removed:
+                        LOGGER.info("Removed %d build runs from project %s", removal.removed, project.id)
+                    if removal.unresolved:
+                        LOGGER.warning("Build removal needs input for project %s: %s", project.id, ", ".join(removal.unresolved))
                     if auto_migration.issues:
                         LOGGER.warning(
                             "Auto directory migration needs input for project %s: %s",
@@ -288,8 +296,11 @@ def create_app(
                                 issue.child for issue in auto_migration.issues
                             ),
                         )
+                except ConflictError as exc:
+                    LOGGER.warning("Startup migration deferred for project %s: %s", project.id, exc)
                 except StorageError:
                     LOGGER.exception("Startup reconciliation failed for project %s", project.id)
+            await asyncio.to_thread(shutil.rmtree, app_settings.home / "build-tmp", ignore_errors=True)
             # A crash can leave VMs running; no build run is active yet, and
             # stop_all skips any VM a fresh run acquires meanwhile.
             docker_recovery = asyncio.create_task(

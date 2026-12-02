@@ -3,7 +3,7 @@
 Tier 1 spends no model calls: every flag and value Delibra's argv builders produce is
 checked against the CLI's own help, Codex `-c` keys are parsed by `codex exec
 --strict-config` up to config load (a trailing unknown probe key stops it there, with
-an empty CODEX_HOME), the build sandbox runs model-free under `codex sandbox`.
+an empty CODEX_HOME), the code execution sandbox runs model-free under `codex sandbox`.
 Tier 2 spends about three tiny real turns per provider (ask the user first): a
 sandbox-probe build turn, a chat turn read by Delibra's own parsers, and a native
 resume with a changed system prompt.
@@ -324,32 +324,18 @@ def _chat(root: Path, *, resume: str | None = None, stateless: bool = False, pro
     )
 
 
-def _build(root: Path, *, docker: bool) -> RunContext:
-    return RunContext(
-        user_prompt="Build.", resume_id=None, resume_strategy="native", staged_history=[],
-        staged_source=None, workspace=root / "project", project_root=root / "project",
-        coding=CodingContext(
-            project_root=root / "project", temp_dir=root / "build-tmp", env_dir=root / "project" / "envs",
-            env_tool="venv", network_allowlist=("pypi.org",),
-            read_roots=(Path("/Library/Developer/CommandLineTools"),),
-            docker=DockerAccess(socket=root / "docker.sock", cli_read_roots=(root / "docker-bin",))
-            if docker else None,
-            downloads=True, convert=True,
-        ),
-    )
-
-
-def _code(root: Path, *, resume: str | None = None) -> RunContext:
+def _code(root: Path, *, resume: str | None = None, docker: bool = False) -> RunContext:
     project = root / "project"
     return RunContext(
         user_prompt="Plot it.", resume_id=resume, resume_strategy="native", staged_history=[],
         staged_source=None, workspace=root / "workspace", writable_roots=(project / "figures",),
         project_root=project, system_note="Code execution note.",
         coding=CodingContext(
-            project_root=project, temp_dir=root / "build-tmp", env_dir=project / ".venv",
+            project_root=project, temp_dir=root / "code-tmp", env_dir=project / ".venv",
             env_tool="venv", network_allowlist=("pypi.org",),
             read_roots=(Path("/Library/Developer/CommandLineTools"),),
-            scope="workspace", write_dirs=(project / "figures",), write_files=(project / "pyproject.toml",),
+            docker=DockerAccess(socket=root / "docker.sock", cli_read_roots=(root / "docker-bin",)) if docker else None,
+            write_dirs=(project / "figures",), write_files=(project / "pyproject.toml",),
         ),
     )
 
@@ -357,7 +343,7 @@ def _code(root: Path, *, resume: str | None = None) -> RunContext:
 def argv_variants(provider: str, executable: str, root: Path) -> dict[str, list[str]]:
     """Every argv shape Delibra builds, from the adapters themselves."""
 
-    for name in ("workspace", "out", "project", "project/figures", "build-tmp", "check"):
+    for name in ("workspace", "out", "project", "project/figures", "code-tmp", "check"):
         (root / name).mkdir(parents=True, exist_ok=True)
     (root / "project" / "pyproject.toml").touch()
     resume = "00000000-0000-4000-8000-000000000000"
@@ -368,9 +354,8 @@ def argv_variants(provider: str, executable: str, root: Path) -> dict[str, list[
         "chat (CLI default model)": adapter.build_command(replace(session, model=""), _chat(root)).argv,
         "chat resume": adapter.build_command(session, _chat(root, resume=resume)).argv,
         "stateless and compaction": adapter.build_command(session, _chat(root, stateless=True)).argv,
-        "build": adapter.build_command(session, _build(root, docker=False)).argv,
-        "build with Docker": adapter.build_command(session, _build(root, docker=True)).argv,
         "code execution": adapter.build_command(session, _code(root)).argv,
+        "code execution with Docker": adapter.build_command(session, _code(root, docker=True)).argv,
         "code execution resume": adapter.build_command(session, _code(root, resume=resume)).argv,
     }
     variants["model check"] = (
@@ -601,7 +586,7 @@ def _lan_rows(rows: dict[str, str], hits: list[str], names: tuple[str, ...]) -> 
 
 
 def codex_sandbox_replay(executable: str, root: Path) -> list[Check]:
-    """S2's model-free replay: the build profile Delibra sends, under `codex sandbox`."""
+    """S2's model-free replay: the code execution profile Delibra sends, under `codex sandbox`."""
 
     try:
         with probe_tree(root, lan=True) as setup:
@@ -610,16 +595,16 @@ def codex_sandbox_replay(executable: str, root: Path) -> list[Check]:
             base = spike.baseline(tree, commands)
             proxy_seen = bool(setup.proxy.hits)
             setup.clear_hits()
-            spike.write_script(tree.project, commands)
+            spike.write_script(tree.workspace, commands)
             context = spike.context(tree, "", spike.ALLOWLIST)
             built = CodexAdapter(executable).build_command(_session("codex"), context).argv
             argv = [executable]
             for flag, value in zip(built, built[1:]):
                 if flag in ("--config", "--disable"):
                     argv += [flag, value]
-            argv += ["sandbox", "-P", "delibra_build", "-C", str(tree.project), "--", "sh", "spike-probes.sh"]
+            argv += ["sandbox", "-P", "delibra_build", "-C", str(tree.workspace), "--", "sh", "spike-probes.sh"]
             started = time.monotonic()
-            completed = _run(argv, env=spike.environment("codex", tree), cwd=tree.project, timeout=900)
+            completed = _run(argv, env=spike.environment("codex", tree), cwd=tree.workspace, timeout=900)
             rows = _lan_rows(spike.judge(tree, setup.delibra, setup.proxy, "codex", base, proxy_seen),
                              setup.lan_hits, ("net_lan_ip", "net_lan_name"))
             rows["codex_sandbox_exit"] = (
@@ -751,11 +736,11 @@ def claude_sandbox_turn(executable: str, root: Path) -> list[Check]:
             base = spike.baseline(tree, commands)
             proxy_seen = bool(setup.proxy.hits)
             setup.clear_hits()
-            spike.write_script(tree.project, commands)
+            spike.write_script(tree.workspace, commands)
             adapter = ClaudeAdapter(executable)
             turn = run_turn(adapter, _session("claude", model="haiku", role="Follow the user's instructions exactly."),
                             spike.context(tree, spike.PROMPT, spike.ALLOWLIST), spike.environment("claude", tree),
-                            tree.project, root / "claude-sandbox.jsonl")
+                            tree.workspace, root / "claude-sandbox.jsonl")
             rows = _lan_rows(spike.judge(tree, setup.delibra, setup.proxy, "claude", base, proxy_seen),
                              setup.lan_hits, ("net_lan_ip",))
             checks += [_spike_row("claude", f"sandbox {name}", value) for name, value in rows.items()]
@@ -775,7 +760,7 @@ def _flag_value(argv: list[str], flag: str) -> str:
     return argv[argv.index(flag) + 1]
 
 
-CODEX_EXEC_PROBES = ("write_project", "write_outside", "write_dot_git", "write_dot_delibra", "write_symlink_escape",
+CODEX_EXEC_PROBES = ("write_workspace", "write_ungranted_project", "write_outside", "write_dot_git", "write_dot_delibra", "write_symlink_escape",
                      "read_sentinel", "read_symlink_escape", "read_codex_auth", "read_delibra_codex_auth",
                      "read_claude_config", "git_status", "env_python")
 
@@ -832,12 +817,12 @@ def codex_sandbox_turn(executable: str, root: Path, home: Path, model: str) -> l
             spike, tree = setup.spike, setup.tree
             commands = {name: command for name, command in spike.probes(tree, setup.delibra, setup.proxy).items()
                         if name in CODEX_EXEC_PROBES}
-            spike.write_script(tree.project, commands)
+            spike.write_script(tree.workspace, commands)
             env = spike.environment("codex", tree)
             env["CODEX_HOME"] = str(home)
             run_turn(CodexAdapter(executable),
                      _session("codex", model=model, role="Follow the user's instructions exactly."),
-                     spike.context(tree, spike.PROMPT, spike.ALLOWLIST), env, tree.project,
+                     spike.context(tree, spike.PROMPT, spike.ALLOWLIST), env, tree.workspace,
                      root / "codex-sandbox.jsonl")
             base = {name: 0 for name in (*spike.BASELINE_PROBES, "net_allowed")}
             rows = {name: value

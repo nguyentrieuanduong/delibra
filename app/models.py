@@ -323,80 +323,6 @@ def _optional_strict_float(data: dict[str, Any], key: str) -> float | None:
 
 
 @dataclass(frozen=True)
-class AutoUnavailable:
-    """A build participant skipped for the rest of the run."""
-
-    session_id: str
-    reason: str
-    round_n: int | None
-    at: str
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "AutoUnavailable":
-        return cls(
-            session_id=_strict_str(data, "session_id"),
-            reason=_strict_str(data, "reason"),
-            round_n=_optional_strict_int(data, "round_n"),
-            at=_strict_str(data, "at"),
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass(frozen=True)
-class AutoHandover:
-    """One build step passed on; `to_session_id` is None when nobody was left."""
-
-    from_session_id: str
-    to_session_id: str | None
-    reason: str
-    cycle: int
-    round_n: int | None
-    # When the failed turn started (None for a pre-turn handover), and how many
-    # discussion turns existed at handover: the inheriting turn alone sees it.
-    started_epoch: float | None = None
-    discussion_len: int = 0
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "AutoHandover":
-        return cls(
-            from_session_id=_strict_str(data, "from_session_id"),
-            to_session_id=_optional_strict_str(data, "to_session_id"),
-            reason=_strict_str(data, "reason"),
-            cycle=_strict_int(data, "cycle"),
-            round_n=_optional_strict_int(data, "round_n"),
-            started_epoch=_optional_strict_float(data, "started_epoch"),
-            discussion_len=_strict_int(data, "discussion_len", default=0),
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass(frozen=True)
-class AutoBuildGit:
-    """Whether Delibra commits after build turns, and the HEAD it expects."""
-
-    enabled: bool
-    reason: str | None
-    branch: str | None
-    head: str | None
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "AutoBuildGit":
-        return cls(
-            enabled=_strict_bool(data, "enabled"),
-            reason=_optional_strict_str(data, "reason"),
-            branch=_optional_strict_str(data, "branch"),
-            head=_optional_strict_str(data, "head"),
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass(frozen=True)
 class AutoBuildDocker:
     """The Docker backend a build run uses, and whether it is isolated (design §8)."""
 
@@ -443,11 +369,13 @@ class AutoBuildDocker:
         return asdict(self)
 
 
-AUTO_KINDS = frozenset({"discussion", "build"})
+AUTO_KINDS = frozenset({"discussion"})
 
 
 def _auto_kind(data: dict[str, Any]) -> str:
     kind = data.get("kind", "discussion")
+    if kind == "build":
+        raise ValueError("Build runs were removed")
     if kind not in AUTO_KINDS:
         raise ValueError("Auto kind is invalid")
     return kind
@@ -1385,8 +1313,11 @@ class SessionConfig:
     # run, which is the only place that knows the latest allocated round.
     context_baseline_round: int = 0
     context_summary: ContextSummaryArtifact | None = None
+    round_floor: int = 0
 
     def __post_init__(self) -> None:
+        if type(self.round_floor) is not int or self.round_floor < 0:
+            raise ValueError("round_floor must be a non-negative integer")
         if type(self.context_baseline_round) is not int or (
             self.context_baseline_round < 0
         ):
@@ -1415,6 +1346,7 @@ class SessionConfig:
                 if data.get("context_observation") is not None
                 else None
             ),
+            round_floor=_strict_int(data, "round_floor", default=0),
             context_baseline_round=_strict_int(
                 data, "context_baseline_round", default=0
             ),
@@ -1515,11 +1447,6 @@ class AutoRunRecord:
     consecutive_compaction_failures: int = 0
     compaction_disabled_reason: str | None = None
     kind: str = "discussion"
-    unavailable: list[AutoUnavailable] = field(default_factory=list)
-    handovers: list[AutoHandover] = field(default_factory=list)
-    git: AutoBuildGit | None = None
-    # Snapshot of the project's guidance files at creation (build runs only).
-    guidance: AutoArtifact | None = None
     # Index of the skills the run started with, and the content digest of
     # their files ("" when a kept stale folder's digest was unknown).
     skills: AutoArtifact | None = None
@@ -1528,8 +1455,6 @@ class AutoRunRecord:
     docker: AutoBuildDocker | None = None
     # Absent means on: every run that never turned it off keeps its shape.
     pause_on_blocking_questions: bool = True
-    # Build runs: accepted CLIs newer than the spike-verified ones.
-    cli_notes: list[str] = field(default_factory=list)
 
     @property
     def effective_context_policy(self) -> AutoContextPolicy:
@@ -1656,14 +1581,6 @@ class AutoRunRecord:
                 else None
             ),
             kind=_auto_kind(data),
-            unavailable=[AutoUnavailable.from_dict(item) for item in data.get("unavailable", [])],
-            handovers=[AutoHandover.from_dict(item) for item in data.get("handovers", [])],
-            git=AutoBuildGit.from_dict(data["git"]) if data.get("git") is not None else None,
-            guidance=(
-                AutoArtifact.from_dict(data["guidance"])
-                if data.get("guidance") is not None
-                else None
-            ),
             skills=(
                 AutoArtifact.from_dict(data["skills"])
                 if data.get("skills") is not None
@@ -1675,7 +1592,6 @@ class AutoRunRecord:
                 if "pause_on_blocking_questions" in data
                 else True
             ),
-            cli_notes=_strict_str_list(data, "cli_notes"),
             docker=(
                 AutoBuildDocker.from_dict(data["docker"])
                 if data.get("docker") is not None
@@ -1738,15 +1654,6 @@ class AutoRunRecord:
             "consecutive_compaction_failures": self.consecutive_compaction_failures,
             "compaction_disabled_reason": self.compaction_disabled_reason,
         }
-        if self.kind == "build":
-            # Discussion records keep their exact on-disk shape.
-            payload["kind"] = self.kind
-            payload["unavailable"] = [item.to_dict() for item in self.unavailable]
-            payload["handovers"] = [item.to_dict() for item in self.handovers]
-            payload["git"] = self.git.to_dict() if self.git is not None else None
-            payload["guidance"] = self.guidance.to_dict() if self.guidance is not None else None
-            if self.cli_notes:
-                payload["cli_notes"] = list(self.cli_notes)
         # Either kind: discussion runs lease Docker for code-execution
         # participants (design 2026-11-24); a record without it keeps its shape.
         if self.docker is not None:

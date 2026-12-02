@@ -1651,7 +1651,7 @@ def test_the_coding_page_shows_the_skills_box(tmp_path, monkeypatch) -> None:
         + "\n".join(skills)
         + "</textarea>"
     ) in page
-    assert "Delibra keeps one copy in <code>.delibra/skills/build/</code>" in page
+    assert "Delibra keeps one copy in <code>.delibra/skills/code/</code>" in page
 
 
 def test_an_invalid_skill_list_is_refused_and_keeps_settings(tmp_path, monkeypatch) -> None:
@@ -2941,17 +2941,11 @@ def test_a_download_policy_saved_mid_run_reaches_the_next_turn(tmp_path, monkeyp
     policy = store.coding_policy()
     policy.downloads = DownloadPolicy(enabled=True, folder="raw", approval="manual")
     store.replace_coding_policy(policy)
-    manager = types.SimpleNamespace(
-        downloads=object(), settings=types.SimpleNamespace(build_tmp_root=tmp_path / "build"),
-        _outbox_root=lambda _store, _record, session_id: tmp_path / "build" / session_id,
-    )
-    record = types.SimpleNamespace(kind="build")
-    participant = types.SimpleNamespace(session_id="d" * 32, agent="codex")
-
-    first, _ = AutoManager._download_policy(manager, store, record, participant)
+    manager = types.SimpleNamespace(downloads=object())
+    first = AutoManager._download_policy(manager, store)
     policy.downloads = DownloadPolicy(enabled=True, folder="other", approval="automatic")
     store.replace_coding_policy(policy)
-    second, _ = AutoManager._download_policy(manager, store, record, participant)
+    second = AutoManager._download_policy(manager, store)
 
     assert (first.folder, first.approval) == ("raw", "manual")
     assert (second.folder, second.approval) == ("other", "automatic")

@@ -69,8 +69,7 @@ def seed_question(store: ProjectStore) -> str:
     return questions.load().questions[0].id
 
 
-@pytest.mark.parametrize("kind", ["research", "build"])
-def test_occupied_project_keeps_ended_run_question_policy(tmp_path, monkeypatch, kind) -> None:
+def test_occupied_project_keeps_ended_run_question_policy(tmp_path, monkeypatch) -> None:
     from unittest.mock import Mock
 
     from app.routes import questions
@@ -79,12 +78,9 @@ def test_occupied_project_keeps_ended_run_question_policy(tmp_path, monkeypatch,
     app, store, _prefix = lan_app(tmp_path, code=True)
     question_id = seed_question(store)
     record = store.load_auto_run_reference("1")
-    if kind == "build":
-        record.kind = "build"
-        store.save_auto_run(record)
     monkeypatch.setattr(ProjectStore, "active_auto_run_id", lambda self: "9" * 32)
     monkeypatch.setattr(questions, "is_loopback_client", lambda request: False)
-    monkeypatch.setattr(questions, "code_execution_allowed_here", lambda request: kind == "build")
+    monkeypatch.setattr(questions, "code_execution_allowed_here", lambda request: False)
     guard = Mock()
     monkeypatch.setattr(questions, "require_local_for_run", guard)
 
@@ -395,41 +391,6 @@ def test_a_stray_unreadable_run_never_blocks_answers(tmp_path, client) -> None:
     assert answered.status_code == 200, answered.text[:300]  # R2-Q2-2
 
 
-def test_the_lan_opt_in_never_lets_a_network_client_answer_a_build_run(tmp_path) -> None:
-    from app.security import CODING_ONLY_HERE
-
-    app, store, prefix = lan_app(tmp_path, code=False)
-    question_id = seed_question(store)
-    record = store.load_auto_run_reference("1")
-    record.kind = "build"
-    store.save_auto_run(record)
-    opt_in(app)
-    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
-        answered = lan.post(f"{prefix}/questions/{question_id}/answer", data={"answer": "SQLite"})
-    # R3-Q3-6: the opt-in covers code execution, never build runs.
-    assert answered.status_code == 403 and answered.json()["detail"] == CODING_ONLY_HERE
-
-
-def test_keep_going_on_a_build_run_and_the_turn_time_limit_follow_the_rules(tmp_path) -> None:
-    from app.security import CODING_ONLY_HERE
-
-    app, store, prefix = lan_app(tmp_path / "build", code=False)
-    record = seed_durable_auto(store, auto_id="8" * 32, status="stopped", publish=False)
-    record.kind = "build"
-    store.save_auto_run(record)
-    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
-        keep = lan.post(f"/projects/{store.project.id}/auto-runs/{record.number}/stop-after-turn/cancel")
-        plain_timeout = lan.post(f"{prefix}/turn-timeout", data={"turn_timeout_seconds": "600"},
-                                 follow_redirects=False)
-    assert keep.status_code == 403 and keep.json()["detail"] == CODING_ONLY_HERE  # R2 pre-existing
-    assert plain_timeout.status_code == 303
-
-    app, store, prefix = lan_app(tmp_path / "code", code=True)
-    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
-        timeout = lan.post(f"{prefix}/turn-timeout", data={"turn_timeout_seconds": "600"})
-    assert refused(timeout)
-
-
 def test_the_opt_in_is_read_once_per_request(tmp_path, monkeypatch) -> None:
     import app.routes.guards as guards
 
@@ -442,3 +403,14 @@ def test_the_opt_in_is_read_once_per_request(tmp_path, monkeypatch) -> None:
         page = lan.get(f"{prefix}/chat?agent={ALPHA}")
 
     assert page.status_code == 200 and len(reads) == 1  # R2 nit: one config read per request
+
+
+@pytest.mark.parametrize("code", [False, True])
+def test_project_turn_timeout_from_the_network_follows_code_execution(tmp_path, code) -> None:
+    app, _, prefix = lan_app(tmp_path, code=code)
+    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+        response = lan.post(f"{prefix}/turn-timeout", data={"turn_timeout_seconds": "600"}, follow_redirects=False)
+    if code:
+        assert refused(response)
+    else:
+        assert response.status_code == 303

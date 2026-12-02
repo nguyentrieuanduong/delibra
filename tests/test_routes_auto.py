@@ -17,9 +17,8 @@ from fastapi.testclient import TestClient
 
 from app.agents.base import AgentEvent, Command, RunContext
 from app.auto import AutoManager
-from app.coding import BUILD_VERIFIED_VERSIONS, CodingEnvState
+from app.coding import CODE_EXECUTION_VERIFIED_VERSIONS, CodingEnvState
 from app.security import CODING_ONLY_HERE
-from app.models import AutoBuildDocker, AutoBuildGit, AutoHandover
 from app.config import Settings
 from app.main import create_app
 from app.models import (
@@ -2195,16 +2194,11 @@ async def _verified_fake_version(self, agent: str) -> str | None:
     return "1"
 
 
-async def _working_env_python(self, project_path) -> str | None:
-    return "3.12.1"
-
-
 def build_ready(store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
     store.set_coding_enabled(True)
     store.set_coding_env(CodingEnvState(status="ready", tool="existing"))
-    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "fake", "1")
+    monkeypatch.setitem(CODE_EXECUTION_VERIFIED_VERSIONS, "fake", "1")
     monkeypatch.setattr(AutoManager, "_build_version", _verified_fake_version)
-    monkeypatch.setattr(AutoManager, "_env_python", _working_env_python)
 
 
 def build_form(session_ids: list[str], *, kind: str = "build") -> dict:
@@ -2216,16 +2210,6 @@ def build_form(session_ids: list[str], *, kind: str = "build") -> dict:
         "turn_timeout_seconds": "2",
         "kind": kind,
     }
-
-
-def start_build_run(client: TestClient, project_id: str, ids: list[str], *, max_cycles: int = 1):
-    """A build run, created the way only the manager still can (P1a removed the
-    dialog choice and refuses kind=build at the route; P1b removes build runs)."""
-
-    return client.portal.call(functools.partial(
-        client.app.state.auto_manager.create, project_id, topic="Build it", participant_ids=ids,
-        agreement_policy="first_agree", max_cycles=max_cycles, preparation_enabled=False, kind="build",
-    ))
 
 
 BUILD_REMOVED = "Build runs were removed; give agents code execution instead."
@@ -2252,23 +2236,6 @@ def test_build_runs_cannot_be_started_from_any_client(tmp_path: Path, monkeypatc
     assert [record.kind for record in store.list_auto_runs()] == ["discussion"]
 
 
-def test_build_resume_is_loopback_only(tmp_path: Path, monkeypatch) -> None:
-    app, _settings, project, store, sessions, _factory = auto_route_app(tmp_path, outputs=["One", "Two"])
-    build_ready(store, monkeypatch)
-    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
-        start_build_run(local, project.id, [s.id for s in sessions])
-        record = wait_for_auto(store, terminal=True)
-    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
-        resumed = lan.post(
-            f"/projects/{project.id}/auto-runs/{record.number}/resume",
-            data={"additional_cycles": "1", "turn_timeout_seconds": "2"},
-        )
-
-    assert record.status == "limit_reached"
-    assert resumed.status_code == 403
-    assert resumed.json()["detail"] == CODING_ONLY_HERE
-
-
 def test_no_build_choice_even_for_a_local_client_with_a_ready_project(tmp_path: Path, monkeypatch) -> None:
     app, _settings, project, store, _sessions, _factory = auto_route_app(tmp_path)
     build_ready(store, monkeypatch)
@@ -2289,87 +2256,6 @@ def _finished_run(tmp_path: Path):
     return app, project, store, sessions
 
 
-def test_build_status_shows_kind_git_and_handovers(tmp_path: Path) -> None:
-    app, project, store, sessions = _finished_run(tmp_path)
-    with TestClient(app, base_url="http://localhost") as client:
-        assert start_auto(client, project.id, [s.id for s in sessions]).status_code == 202
-        record = wait_for_auto(store, terminal=True)
-        record.kind = "build"
-        record.git = AutoBuildGit(
-            enabled=False, reason="working tree has uncommitted changes", branch=None, head=None
-        )
-        record.handovers = [
-            AutoHandover(sessions[1].id, sessions[0].id, "quota", 1, None),
-            AutoHandover(sessions[0].id, None, "retries exhausted", 1, None),
-        ]
-        store.save_auto_run(record)
-        page = client.get(f"/projects/{quote(project.name, safe='')}/auto-runs/{record.number}")
-
-    assert page.status_code == 200
-    assert "Build · " in page.text
-    assert "Commits off: working tree has uncommitted changes" in page.text
-    assert "Cycle 1 · alpha · handed over to Beta (quota)" in page.text
-    assert "Cycle 1 · Beta · no agent available (retries exhausted)" in page.text
-
-
-def test_build_status_shows_commit_branch(tmp_path: Path) -> None:
-    app, project, store, sessions = _finished_run(tmp_path)
-    with TestClient(app, base_url="http://localhost") as client:
-        assert start_auto(client, project.id, [s.id for s in sessions]).status_code == 202
-        record = wait_for_auto(store, terminal=True)
-        record.kind = "build"
-        record.git = AutoBuildGit(enabled=True, reason=None, branch="main", head="abc123")
-        store.save_auto_run(record)
-        page = client.get(f"/projects/{quote(project.name, safe='')}/auto-runs/{record.number}")
-
-    assert "Commits on main" in page.text
-
-
-def test_build_status_shows_an_unverified_newer_cli(tmp_path: Path) -> None:
-    app, project, store, sessions = _finished_run(tmp_path)
-    with TestClient(app, base_url="http://localhost") as client:
-        assert start_auto(client, project.id, [s.id for s in sessions]).status_code == 202
-        record = wait_for_auto(store, terminal=True)
-        record.kind = "build"
-        record.cli_notes = ["codex CLI codex-cli 0.163.0 is newer than the spike-verified codex-cli 0.162.1"]
-        store.save_auto_run(record)
-        page = client.get(f"/projects/{quote(project.name, safe='')}/auto-runs/{record.number}")
-
-    assert "Unverified newer CLI: codex CLI codex-cli 0.163.0 is newer than the spike-verified codex-cli 0.162.1" in page.text
-
-
-def test_build_status_labels_the_docker_backend(tmp_path: Path) -> None:
-    app, project, store, sessions = _finished_run(tmp_path)
-    with TestClient(app, base_url="http://localhost") as client:
-        assert start_auto(client, project.id, [s.id for s in sessions]).status_code == 202
-        record = wait_for_auto(store, terminal=True)
-        record.kind = "build"
-        record.docker = AutoBuildDocker("lima", "delibra-0123456789", "2.2.1", False, None, stop_failed=True)
-        store.save_auto_run(record)
-        page = client.get(f"/projects/{quote(project.name, safe='')}/auto-runs/{record.number}")
-
-    assert "Docker: Lima VM 2.2.1 · Not isolated: containers can reach this machine&#39;s 127.0.0.1, including Delibra" in page.text
-    assert "The Docker VM did not stop when this run ended" in page.text
-    lima_home = shlex.quote(str(app.state.settings.home / "lima"))
-    assert f"LIMA_HOME={lima_home} limactl stop --force delibra-0123456789" in page.text
-    assert "$DELIBRA_HOME" not in page.text
-
-
-def test_local_docker_status_says_containers_outlive_the_run(tmp_path: Path) -> None:
-    # Design §5: Delibra never stops local Docker, and the status box says so.
-    app, project, store, sessions = _finished_run(tmp_path)
-    with TestClient(app, base_url="http://localhost") as client:
-        assert start_auto(client, project.id, [s.id for s in sessions]).status_code == 202
-        record = wait_for_auto(store, terminal=True)
-        record.kind = "build"
-        record.docker = AutoBuildDocker("local", None, None, None, "/Users/me/.docker/run/docker.sock")
-        store.save_auto_run(record)
-        page = client.get(f"/projects/{quote(project.name, safe='')}/auto-runs/{record.number}")
-
-    assert "Docker: local Docker · Not isolated" in page.text
-    assert "Containers the agents started keep running in your local Docker after the run" in page.text
-
-
 def test_discussion_status_has_no_build_markup(tmp_path: Path) -> None:
     app, project, store, sessions = _finished_run(tmp_path)
     with TestClient(app, base_url="http://localhost") as client:
@@ -2380,109 +2266,6 @@ def test_discussion_status_has_no_build_markup(tmp_path: Path) -> None:
     assert "Build · " not in page.text
     assert "auto-build-git" not in page.text
     assert "handed over" not in page.text
-
-
-def test_build_acceptance_enable_handover_commit_and_lan_guard(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "no-global-gitconfig"))
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    monkeypatch.setattr("app.routes.projects.private_resolution_warnings", lambda hosts: [])
-    monkeypatch.setitem(BUILD_VERIFIED_VERSIONS, "fake", "1")
-    monkeypatch.setattr(AutoManager, "_build_version", _verified_fake_version)
-    app, _settings, project, store, sessions, _factory = auto_route_app(
-        tmp_path, outputs=["QUOTA", "WRITE Built it.\nConverged"]
-    )
-    root = store.project_path
-    for args in (("init", "-q", "-b", "main"), ("config", "user.name", "T"),
-                 ("config", "user.email", "t@example.invalid")):
-        subprocess.run(["git", "-C", str(root), *args], check=True)
-    (root / "README.md").write_text("hi\n")
-    subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
-    subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "initial"], check=True)
-    # An existing ./envs is adopted, so no real conda/venv runs in the test.
-    python = root / "envs" / "bin" / "python"
-    python.parent.mkdir(parents=True)
-    python.write_text("#!/bin/sh\necho Python 3.12.1\n")
-    python.chmod(0o755)
-    prefix = f"/projects/{quote(project.name, safe='')}"
-    alpha, beta = sessions[1], sessions[0]
-    form = build_form([alpha.id, beta.id])
-    form["max_cycles"] = "2"
-
-    # One client per peer, sequentially (amendment A4).
-    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
-        assert lan.post(f"{prefix}/coding", data={"enabled": "true"}).status_code == 403
-        assert lan.post(f"/projects/{project.id}/auto-runs", data=form).status_code == 422
-    assert store.coding_policy().enabled is False
-    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
-        assert local.post(
-            f"{prefix}/coding",
-            data={"enabled": "true"},
-            follow_redirects=False,
-        ).status_code == 303
-        for _ in range(100):
-            if store.coding_policy().env.status == "ready":
-                break
-            time.sleep(0.05)
-        assert store.coding_policy().env.tool == "existing"
-        start_build_run(local, project.id, [alpha.id, beta.id], max_cycles=2)
-        wait_for_auto(store, terminal=True)
-
-    on_disk = json.loads((root / ".delibra" / "auto-runs" / "1" / "config.json").read_text())
-    assert (on_disk["kind"], on_disk["status"]) == ("build", "converged")
-    assert [(h["from_session_id"], h["to_session_id"], h["reason"]) for h in on_disk["handovers"]] == [
-        (alpha.id, beta.id, "quota")
-    ]
-    assert on_disk["git"]["enabled"] is True
-    subjects = subprocess.run(
-        ["git", "-C", str(root), "log", "--format=%s"], check=True, capture_output=True, text=True
-    ).stdout.splitlines()
-    assert subjects == ["Auto build 1 · cycle 1 · Beta", "initial"]
-    committed = subprocess.run(
-        ["git", "-C", str(root), "show", "--name-only", "--format=", "HEAD"],
-        check=True, capture_output=True, text=True,
-    ).stdout.split()
-    assert committed == ["built.txt"]
-
-
-def test_app_gives_the_auto_manager_the_cli_commands(tmp_path: Path) -> None:
-    commands = {"claude": "/opt/x/claude", "codex": "/opt/x/codex"}
-    app = create_app(
-        settings_override=Settings(home=tmp_path / "home"),
-        provider_commands=commands,
-    )
-    with TestClient(app, base_url="http://localhost"):
-        assert app.state.auto_manager.provider_commands == commands
-
-
-def test_build_stop_works_from_a_lan_client(tmp_path: Path, monkeypatch) -> None:
-    app, _settings, project, store, sessions, _factory = auto_route_app(
-        tmp_path, outputs=["One", "Two"], sleep=True
-    )
-    build_ready(store, monkeypatch)
-    ids = [session.id for session in sessions]
-    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
-        # Starting needs loopback (tested above), so start through the
-        # manager; the stop request is this test's only LAN action.
-        record = lan.portal.call(
-            functools.partial(
-                app.state.auto_manager.create,
-                project.id,
-                topic="Build it",
-                participant_ids=ids,
-                agreement_policy="first_agree",
-                max_cycles=1,
-                preparation_enabled=False,
-                kind="build",
-            )
-        )
-        stopped = lan.post(
-            f"/projects/{quote(project.name, safe='')}/auto-runs/{record.number}/stop"
-        )
-        terminal = wait_for_auto(store, terminal=True)
-
-    assert stopped.status_code == 200
-    assert terminal.kind == "build"
-    assert terminal.status == "stopped"
 
 
 def test_start_route_records_the_blocking_pause_choice(tmp_path: Path) -> None:
@@ -2591,21 +2374,6 @@ def test_a_running_run_offers_add_cycles_and_raises_its_limit(tmp_path: Path) ->
     assert ended.status_code == 409
     assert "use Continue Auto to add cycles" in ended.json()["detail"]
     assert store.load_auto_run(active.id).max_cycles == 3
-
-
-def test_adding_cycles_to_a_build_run_is_loopback_only(tmp_path: Path, monkeypatch) -> None:
-    app, _settings, project, store, sessions, _factory = auto_route_app(tmp_path, outputs=["One", "Two"])
-    build_ready(store, monkeypatch)
-    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
-        start_build_run(local, project.id, [s.id for s in sessions])
-        record = wait_for_auto(store, terminal=True)
-    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
-        refused = lan.post(
-            f"/projects/{project.id}/auto-runs/{record.number}/cycles",
-            data={"additional_cycles": "1"},
-        )
-
-    assert refused.status_code == 403
 
 
 def test_auto_with_a_code_execution_participant_is_loopback_only(tmp_path: Path, monkeypatch) -> None:
