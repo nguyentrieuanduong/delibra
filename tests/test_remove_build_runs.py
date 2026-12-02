@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -355,7 +356,6 @@ def test_startup_keeps_the_original_index_if_its_recovery_path_is_unsafe(tmp_pat
 
 @pytest.mark.parametrize("filename", ["config.json", "config.json.bak"])
 def test_auto_listing_survives_metadata_rotation_at_open(tmp_path, monkeypatch, filename):
-    import os
     from app.storage import atomic_write_json
 
     store = auto_project_store(tmp_path)
@@ -514,9 +514,12 @@ def test_removal_keeps_a_build_whose_number_the_index_gives_a_missing_uuid(tmp_p
     assert "build_runs_removed" not in store._load_manifest()
 
 
+needs_permissions = pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file modes")
+
+
+@needs_permissions
 @pytest.mark.parametrize("filename", ["config.json", "config.json.bak"])
 def test_an_unreadable_regular_metadata_file_falls_back_to_the_other(tmp_path, filename):
-    import os
 
     store = auto_project_store(tmp_path)
     run_id = write_legacy_run(store, 1, "discussion")
@@ -529,22 +532,21 @@ def test_an_unreadable_regular_metadata_file_falls_back_to_the_other(tmp_path, f
         os.chmod(unreadable, 0o600)
 
 
+@needs_permissions
 def test_an_unreadable_primary_without_a_backup_is_not_treated_as_missing(tmp_path):
-    import os
-    from app.storage import StorageError, load_owned_json_recover
+    from app.storage import ProjectFileDisplayError, load_owned_json_recover
 
     path = tmp_path / "meta.json"
     path.write_text("{}")
     os.chmod(path, 0)
     try:
-        with pytest.raises(StorageError):
+        with pytest.raises(ProjectFileDisplayError):
             load_owned_json_recover(path, tmp_path, missing={"default": True})
     finally:
         os.chmod(path, 0o600)
 
 
 def test_a_symlinked_or_special_primary_is_still_rejected_despite_a_backup(tmp_path):
-    import os
     from app.storage import ProjectFileDisplayError, ProjectFileSecurityError, load_owned_json_recover
 
     (tmp_path / "meta.json.bak").write_text('{"ok": true}')
@@ -556,3 +558,45 @@ def test_a_symlinked_or_special_primary_is_still_rejected_despite_a_backup(tmp_p
     os.mkfifo(tmp_path / "meta.json")
     with pytest.raises(ProjectFileDisplayError):
         load_owned_json_recover(tmp_path / "meta.json", tmp_path)
+
+
+@needs_permissions
+def test_removal_keeps_everything_when_the_index_cannot_be_read(tmp_path):
+    store = auto_project_store(tmp_path)
+    write_legacy_run(store, 9, "build")
+    from app.storage import atomic_write_json
+    atomic_write_json(store.auto_index_path,
+                      {"format": "delibra-auto-index/1", "next_number": 10, "runs": {"c" * 32: 9}})
+    store.auto_index_path.with_name(f"{store.auto_index_path.name}.bak").unlink(missing_ok=True)
+    notes = NoteStore(store.root)
+    notes.add("may belong to the indexed owner", auto_run=9)
+    os.chmod(store.auto_index_path, 0)
+    try:
+        result = store.remove_build_runs()
+    finally:
+        os.chmod(store.auto_index_path, 0o600)
+    assert result.removed == 0
+    assert {store.auto_index_path.name, "9"} <= set(result.unresolved)
+    assert (store.auto_runs_root / "9" / "config.json").exists()
+    assert [note.text for note in notes.load().notes] == ["may belong to the indexed owner"]
+    assert "build_runs_removed" not in store._load_manifest()
+    assert store._load_auto_index()["runs"] == {"c" * 32: 9}
+
+
+@needs_permissions
+def test_an_unreadable_index_pair_is_an_issue_not_a_rebuild(tmp_path):
+    store = auto_project_store(tmp_path)
+    write_legacy_run(store, 1, "discussion")
+    run_id = f"{1:032x}"
+    atomic_write_json_recovery_pair(
+        store.auto_index_path, {"format": "delibra-auto-index/1", "next_number": 20, "runs": {run_id: 1}})
+    backup = store.auto_index_path.with_name(f"{store.auto_index_path.name}.bak")
+    for path in (store.auto_index_path, backup):
+        os.chmod(path, 0)
+    try:
+        status = store.migrate_auto_run_directories()
+    finally:
+        for path in (store.auto_index_path, backup):
+            os.chmod(path, 0o600)
+    assert not status.complete
+    assert store._load_auto_index()["next_number"] == 20
