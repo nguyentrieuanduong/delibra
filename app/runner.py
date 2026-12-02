@@ -323,6 +323,7 @@ class RunManager:
         *,
         source: SourceDescriptor | None = None,
         local: bool = True,
+        force_stateless: bool = False,
     ) -> RunKey:
         session_ids = [session_id]
         if source is not None:
@@ -338,7 +339,7 @@ class RunManager:
             return await self._start_locked(
                 project_id,
                 session_id,
-                RunRequest(prompt=prompt, source=source, local=local),
+                RunRequest(prompt=prompt, source=source, local=local, force_stateless=force_stateless),
             )
 
     async def clear_context(self, project_id: str, session_id: str) -> SessionConfig:

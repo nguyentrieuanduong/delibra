@@ -2917,6 +2917,18 @@ async def test_a_reply_without_code_execution_records_no_change_report(tmp_path)
 
 
 @pytest.mark.asyncio
+async def test_a_forced_stateless_reply_does_not_resume_the_native_session(tmp_path) -> None:
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
+    await manager.wait(await manager.start(project_id, session_id, "First"))
+    assert store.load_session(session_id).cli_session_id
+
+    await manager.wait(await manager.start(project_id, session_id, "Again", force_stateless=True))
+
+    assert contexts[1].resume_strategy == "stateless" and contexts[1].resume_id is None
+
+
+@pytest.mark.asyncio
 async def test_a_reply_without_code_execution_gets_no_request_spool(tmp_path) -> None:
     contexts: list[RunContext] = []
     manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
