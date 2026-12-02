@@ -183,8 +183,14 @@ async def decide_item(
     if decision not in DECISIONS:
         raise StorageError("Choose Approve for this agent, Approve for the project or Deny.")
     project = request_project(request, project_id)
-    async with request.app.state.locks.project_lock(project.id):
-        await asyncio.to_thread(RequestStore(ProjectStore(project)).decide, request_id, number - 1, decision)
+    requests = RequestStore(ProjectStore(project))
+    locks = request.app.state.locks
+    async with locks.project_lock(project.id):
+        agent = requests.load().find(request_id).agent  # never changes once filed
+    # An approval for the agent rewrites its config, which the runner saves at turn end
+    # under the session lock only: hold both (project, then session, as elsewhere).
+    async with locks.project_sessions(project.id, [agent]):
+        await asyncio.to_thread(requests.decide, request_id, number - 1, decision)
     _publish(request, project.id)
     return Response(status_code=204, headers={"HX-Trigger": CHANGED})
 
@@ -262,8 +268,9 @@ async def remove_agent_grant(
             raise NotFoundError(f"{value} is not approved for {config.name}")
         listed.remove(value)
 
-    async with request.app.state.locks.project_lock(project.id):
-        config = store.update_session_grants(validate_id(session_id, "session id"), remove)
+    session_id = validate_id(session_id, "session id")
+    async with request.app.state.locks.project_sessions(project.id, [session_id]):
+        config = await asyncio.to_thread(store.update_session_grants, session_id, remove)
     return request.app.state.templates.TemplateResponse(
         request=request, name="_code_grants.html", context={"grants": agent_grants_view(project, config, True)}
     )
