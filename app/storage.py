@@ -3398,7 +3398,10 @@ class ProjectStore:
     def update_session_grants(
         self, session_id: str, change: Callable[[SessionConfig], None]
     ) -> SessionConfig:
-        """The only writer of an agent's approved access. Callers hold the project lock."""
+        """The only writer of an agent's approved access. Callers hold the project lock
+        and the agent's session lock (`locks.project_sessions`): the runner saves the
+        whole config at turn end under the session lock only, so a grant written under
+        the project lock alone could lose the round's end, or the turn's save the grant."""
 
         config = self.load_session(session_id)
         change(config)

@@ -257,3 +257,82 @@ def test_chat_continue_resumes_natively_only_where_the_spike_passed(tmp_path, mo
         assert local.post(f"{prefix}/requests/R1/continue").status_code == 202
         _wait_idle(store, ALPHA, 2)
     assert [options.get("force_stateless", False) for options in starts] == [not resumes]
+
+
+@pytest.mark.asyncio
+async def test_a_decision_and_a_grant_removal_hold_the_agents_session_lock(tmp_path, monkeypatch) -> None:
+    import httpx
+
+    from app import access_requests
+    from app.storage import ProjectStore as Store
+
+    app, store, prefix = make_app(tmp_path)
+    add_request(store, Item("write", "corpus", "pages", "folder"))
+    held: list[tuple[str, bool, bool]] = []
+
+    def recorder(name, original):
+        def wrapped(*args, **kwargs):
+            # Runs in a worker thread: only reads the lock state the route left.
+            locks = app.state.locks
+            held.append((name, locks.project_lock(store.project.id).locked(),
+                         locks.session_lock(store.project.id, ALPHA).locked()))
+            return original(*args, **kwargs)
+        return wrapped
+
+    monkeypatch.setattr(access_requests.RequestStore, "decide",
+                        recorder("decide", access_requests.RequestStore.decide))
+    monkeypatch.setattr(Store, "update_session_grants", recorder("remove", Store.update_session_grants))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=LOCAL),
+                                     base_url="http://localhost") as client:
+            decided = await client.post(f"{prefix}/requests/R1/items/1", data={"decision": "approved_agent"})
+            removed = await client.post(f"{prefix}/sessions/{ALPHA}/code-grants",
+                                        data={"kind": "write", "value": "corpus"})
+    assert decided.status_code == 204 and removed.status_code == 200
+    # The runner saves an agent's config under its session lock only (turn finalize): a
+    # grant write under the project lock alone could lose the round's end or the grant.
+    assert ("decide", True, True) in held and ("remove", True, True) in held, held
+
+
+@pytest.mark.asyncio
+async def test_a_turn_ending_during_a_decision_keeps_both_the_round_and_the_grant(tmp_path, monkeypatch) -> None:
+    import asyncio
+    import threading
+
+    import httpx
+
+    from app.storage import ProjectStore as Store
+
+    app, store, prefix = make_app(tmp_path)
+    add_request(store, Item("write", "corpus", "pages", "folder"))
+    config = store.load_session(ALPHA)
+    config.status = "running"
+    store.save_session(config)
+    loaded, finalized = threading.Event(), threading.Event()
+    original = Store.update_session_grants
+
+    def paused_between_load_and_save(self, session_id, change):
+        def change_then_wait(config):
+            change(config)
+            loaded.set()  # the decision holds a copy of the config from before the turn ended
+            finalized.wait(5)
+        return original(self, session_id, change_then_wait)
+
+    monkeypatch.setattr(Store, "update_session_grants", paused_between_load_and_save)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=LOCAL),
+                                     base_url="http://localhost") as client:
+            lock = app.state.locks.session_lock(store.project.id, ALPHA)
+            await lock.acquire()  # the runner finalizing the turn
+            decision = asyncio.create_task(
+                client.post(f"{prefix}/requests/R1/items/1", data={"decision": "approved_agent"}))
+            await asyncio.to_thread(loaded.wait, 1)  # set at once only when the lock is not taken
+            ended = store.load_session(ALPHA)
+            ended.status, ended.cli_session_id = "idle", "native-1"
+            store.save_session(ended)
+            lock.release()
+            finalized.set()
+            response = await decision
+    assert response.status_code == 204
+    saved = store.load_session(ALPHA)
+    assert (saved.status, saved.cli_session_id, saved.code_grants) == ("idle", "native-1", ["corpus"])
