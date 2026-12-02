@@ -16,6 +16,8 @@ from fastapi.responses import HTMLResponse
 
 from app.access_requests import (
     DECISIONS,
+    OUTSIDE_SANDBOX_REASON,
+    AccessItem,
     AccessRequest,
     RequestStore,
     decisions_prompt,
@@ -83,6 +85,12 @@ def _item_label(status: str, note: str | None) -> str:
     return f"{label} ({note})" if note and status.startswith("auto_") else label
 
 
+def _sensitive(item: AccessItem) -> str | None:
+    if item.kind != "write":
+        return None
+    return sensitive_reason(item.target) or (OUTSIDE_SANDBOX_REASON if item.sensitive else None)
+
+
 def access_section(
     request: Request, project: Project, *, scope: Scope = "all", run: int | None = None,
     session: str | None = None, round_n: int | None = None,
@@ -114,7 +122,8 @@ def access_section(
             "dom_id": f"{container}-{access.id}",
             "items": [
                 {"index": index, "item": item, "label": _item_label(item.status, item.note),
-                 "sensitive": sensitive_reason(item.target) if item.sensitive else None}
+                 # From the target as it is read now; the stored flag adds the hooks folder.
+                 "sensitive": _sensitive(item)}
                 for index, item in enumerate(access.items, 1)
             ],
             "continue_refusal": refusal,

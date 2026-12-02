@@ -43,7 +43,13 @@ from app.config import Settings
 from app.pass_prompts import PassPromptTemplateError, render_pass_prompt
 from app.prompts import PromptError, Prompts, load_prompts
 from app.coding import CodingPolicyError, DownloadPolicy, build_capable, read_guidance_files
-from app.access_requests import AccessTurn, RequestStore, prepare_turn_spools, turn_spool_paths
+from app.access_requests import (
+    AccessTurn,
+    RequestStore,
+    prepare_turn_spools,
+    private_host_warnings,
+    turn_spool_paths,
+)
 from app.change_report import Snapshot, diff, snapshot
 from app.commit_requests import CommitTurn
 from app.commit_requests import Scope as CommitScope
@@ -2128,6 +2134,8 @@ class RunManager:
         async def harvest() -> None:
             async with self.locks.project_lock(project_id):
                 added = turn.harvest(final=False)
+            if added:
+                await self._note_host_warnings(project_id, turn.store, added)
             if added and self.downloads is not None:
                 self.downloads.publish(project_id)  # the page's transfer stream carries access too
 
@@ -2160,6 +2168,15 @@ class RunManager:
         await turn.harvest(final=True)
         active.warnings.extend(turn.warnings)
 
+    async def _note_host_warnings(self, project_id: str, store: ProjectStore, added: list) -> None:
+        """Where each newly requested host resolves (warn, never reject), looked up
+        outside the locks with a bounded wait, then recorded on its waiting item."""
+
+        warnings = await private_host_warnings(added)
+        if warnings:
+            async with self.locks.project_lock(project_id):
+                RequestStore(store).note_host_warnings(warnings)
+
     async def _finish_access_turn(self, active: ActiveRun) -> None:
         """Stop the request watch and take what is left, before the session lock
         (the project lock is always taken first)."""
@@ -2174,6 +2191,8 @@ class RunManager:
             active.access_watch = None
         async with self.locks.project_lock(active.key.project_id):
             added = turn.harvest(final=True)
+        if added:
+            await self._note_host_warnings(active.key.project_id, turn.store, added)
         if added and self.downloads is not None:
             self.downloads.publish(active.key.project_id)
         active.warnings.extend(turn.warnings)

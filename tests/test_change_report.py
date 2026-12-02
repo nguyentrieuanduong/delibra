@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import pytest
+
 from app import change_report as cr
 
 
@@ -89,3 +91,16 @@ def test_the_report_round_trips_through_the_round_record() -> None:
     report = cr.ChangeReport(created=("a",), modified=(), deleted=("b",), new_dirs=("n",),
                              total_created=3, total_modified=0, total_deleted=1, truncated=True)
     assert cr.ChangeReport.from_dict(report.to_dict()) == report
+
+
+@pytest.mark.parametrize(("path", "word"), [
+    (".github/workflows/ci.yml", "outside sandbox"), (".vscode/settings.json", "outside sandbox"),
+    (".claude/settings.json", "agent instructions"), ("sub/CLAUDE.md", "agent instructions"),
+    ("pkg/.env", "secrets"), ("app/.env.local", "secrets"),
+])
+def test_a_sensitive_name_anywhere_in_a_changed_path_is_highlighted(path: str, word: str) -> None:
+    assert cr.highlight(path)[0] == word
+
+
+def test_plain_config_files_are_highlighted_only_at_the_project_root() -> None:
+    assert cr.highlight("docs/pyproject.toml") is None and cr.highlight("sub/requirements.txt") is None

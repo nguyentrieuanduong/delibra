@@ -3281,3 +3281,15 @@ async def test_a_file_grant_quarantined_before_the_turn_is_named_in_its_warnings
 
     assert len(calls) == 2  # turn start and turn end
     assert "Write grant pyproject.toml is no longer a regular file and was quarantined" in record.warnings
+
+
+@pytest.mark.asyncio
+async def test_a_requested_host_that_resolves_privately_is_flagged_on_its_item(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch, mode="access-request")
+    monkeypatch.setattr(ar_module(), "system_resolve", lambda host: ["10.0.0.5"])
+
+    await manager.wait(await manager.start(project_id, session_id, "Crawl it"))
+
+    [request] = ar_module().RequestStore(store).load().requests
+    assert [(item.target, item.warning) for item in request.items] == [
+        ("corpus", None), ("api.example.org", "api.example.org resolves to a private address (10.0.0.5)")]

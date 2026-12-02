@@ -534,14 +534,14 @@ def normalize_network_allowlist(values: object) -> list[str]:
     return hosts
 
 
-def _system_resolve(host: str) -> list[str]:
+def system_resolve(host: str) -> list[str]:
     return [str(info[4][0]) for info in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)]
 
 
 def private_resolution_warnings(
     hosts: Iterable[str],
     *,
-    resolve: Callable[[str], list[str]] = _system_resolve,
+    resolve: Callable[[str], list[str]] = system_resolve,
 ) -> list[str]:
     """Warn, never reject: the user decided a listed host is trusted (D§1).
 
