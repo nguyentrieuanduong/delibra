@@ -2328,7 +2328,7 @@ class AutoManager:
     ) -> bytes:
         limit = self.settings.stateless_history_limit - reserve
         if limit <= 0:
-            raise StorageError("build context sections leave no room for the discussion")
+            raise StorageError("code execution context leaves no room for the discussion")
         material = self._context_material(store, record)
         topic = material.topic
         preparations = material.preparations

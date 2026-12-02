@@ -99,7 +99,7 @@ def is_loopback_client(request: Request) -> bool:
     return _is_loopback(_address(peer) if peer else None)
 
 
-CODING_ONLY_HERE = "Only this machine may enable coding or start build runs"
+CODING_ONLY_HERE = "Only this machine may change code execution settings"
 CODE_EXECUTION_HERE = "Only this machine can run agents with code execution."
 # Prompts that reach build runs, downloads or the model check (PromptSpec.lan_editable).
 PROMPT_ONLY_HERE = "Only this machine can change this prompt"
