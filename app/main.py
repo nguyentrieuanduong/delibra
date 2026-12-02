@@ -42,6 +42,7 @@ from app.routes.settings import router as settings_router
 from app.routes.conversions import router as conversions_router
 from app.routes.downloads import router as downloads_router
 from app.routes.questions import router as questions_router
+from app.routes.requests import router as requests_router
 from app.routes.runs import router as runs_router
 from app.routes.sessions import router as sessions_router
 from app.routes.usage import router as usage_router
@@ -382,6 +383,7 @@ def create_app(
     app.include_router(runs_router)
     app.include_router(usage_router)
     app.include_router(questions_router)
+    app.include_router(requests_router)
     app.include_router(downloads_router)
     app.include_router(conversions_router)
     app.include_router(notes_router)

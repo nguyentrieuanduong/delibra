@@ -167,6 +167,11 @@ class DownloadManager:
             except asyncio.QueueFull:
                 pass
 
+    def publish(self, project_id: str) -> None:
+        """Wake the project's transfer stream for a change it also carries (access requests)."""
+
+        self._publish(project_id)
+
     def _publish_all(self) -> None:
         for project_id in list(self._subscribers):
             self._publish(project_id)

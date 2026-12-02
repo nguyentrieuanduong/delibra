@@ -2106,7 +2106,9 @@ class RunManager:
 
         async def harvest() -> None:
             async with self.locks.project_lock(project_id):
-                turn.harvest(final=False)
+                added = turn.harvest(final=False)
+            if added and self.downloads is not None:
+                self.downloads.publish(project_id)  # the page's transfer stream carries access too
 
         return stop, asyncio.create_task(watch_spool(
             turn.spool_dir, harvest, stop,
@@ -2150,7 +2152,9 @@ class RunManager:
             await asyncio.gather(task, return_exceptions=True)
             active.access_watch = None
         async with self.locks.project_lock(active.key.project_id):
-            turn.harvest(final=True)
+            added = turn.harvest(final=True)
+        if added and self.downloads is not None:
+            self.downloads.publish(active.key.project_id)
         active.warnings.extend(turn.warnings)
 
     async def _finalize(self, active: ActiveRun, returncode: int | None) -> None:

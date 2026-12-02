@@ -246,18 +246,24 @@ def test_a_missing_default_root_is_created_when_the_request_is_stored(code_store
 
 
 def test_denied_earlier_in_the_same_run_or_chat_since_the_last_approval(code_store: CodeStore) -> None:
+    """User decision 2026-12-02: asked again, a denied item waits for the user again,
+    marked, so it can be discussed and approved later (never auto-denied)."""
+
     item = ar.Item("write", "secret", "r", "folder")
     first = _add(code_store, item, auto_run=1)
     _requests(code_store).decide(first.id, 0, "denied")
-    assert _add(code_store, item, auto_run=1).items[0].status == "auto_denied"
-    assert _add(code_store, item, auto_run=2).items[0].status == "pending"
+    again = _add(code_store, item, auto_run=1).items[0]
+    assert (again.status, again.note) == ("pending", "Denied earlier in this run.")
+    other_run = _add(code_store, item, auto_run=2).items[0]
+    assert (other_run.status, other_run.note) == ("pending", None)
     chat = _add(code_store, item)
-    assert chat.items[0].status == "pending"
+    assert (chat.items[0].status, chat.items[0].note) == ("pending", None)
     _requests(code_store).decide(chat.id, 0, "denied")
-    assert _add(code_store, item).items[0].note == "Denied earlier."
+    assert (_add(code_store, item).items[0].status, _add(code_store, item).items[0].note) == (
+        "pending", "Denied earlier in this chat.")
     other = _add(code_store, ar.Item("host", "api.example.org", "r"))
     _requests(code_store).decide(other.id, 0, "approved_agent")
-    assert _add(code_store, item).items[0].status == "pending"
+    assert _add(code_store, item).items[0].note is None
 
 
 def test_code_scope_lists_grants_that_no_longer_exist_and_skips_reserved_ones(code_store: CodeStore) -> None:

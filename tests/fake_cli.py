@@ -55,15 +55,15 @@ def main() -> int:
         emit({"kind": "init", "session_id": "fake-native-session"})
         emit({"kind": "result", "text": "```mermaid\nflowchart LR\n  Start --> Finish\n```\n"})
         return 0
-    if mode in ("access-request", "access-request-bad"):
+    if mode in ("access-request", "access-request-bad", "access-request-sensitive"):
         # A code-execution turn that files an access request, then waits (up to
         # 5 s) for Delibra to take it while the turn still runs.
         spool = Path("requests") / "outbox"
-        name = "r1.json" if mode == "access-request" else "bad.json"
-        body = (
-            {"access": [{"write": "corpus", "reason": "store pages"}, {"host": "api.example.org", "reason": "api"}]}
-            if mode == "access-request" else {"access": []}
-        )
+        name = "bad.json" if mode == "access-request-bad" else "r1.json"
+        items = [{"write": "corpus", "reason": "store pages"}, {"host": "api.example.org", "reason": "api"}]
+        if mode == "access-request-sensitive":
+            items.insert(1, {"write": ".env", "create": "file", "reason": "the API key"})
+        body = {"access": [] if mode == "access-request-bad" else items}
         (spool / name).write_text(json.dumps(body), encoding="utf-8")
         deadline = time.monotonic() + 5
         while (spool / name).exists() and time.monotonic() < deadline:

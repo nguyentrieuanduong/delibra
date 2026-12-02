@@ -144,8 +144,50 @@ function inLivePanel(source) {
   return Boolean(
     source &&
       typeof source.closest === "function" &&
-      (source.closest("#downloads-panel") || source.closest("#conversions-panel"))
+      (source.closest("#downloads-panel") ||
+        source.closest("#conversions-panel") ||
+        source.closest("[data-access-requests]") ||
+        source.closest("[data-refusal-popup]"))
   );
+}
+
+// A chat round's access line: decisions are made in the Questions panel, so
+// the line opens that panel at its request.
+function revealAccessRequest(doc, id) {
+  const request = doc.getElementById(id);
+  if (!request) {
+    return false;
+  }
+  const panel = typeof request.closest === "function" ? request.closest("#questions-panel") : null;
+  if (panel) {
+    panel.open = true;
+  }
+  request.scrollIntoView({ block: "center" });
+  return true;
+}
+
+// A change can refresh an access section twice (a decision's response, then the
+// stream): a refresh showing the same state is not swapped in, so a settled
+// request the user expanded stays open.
+function unchangedAccessSection(target, responseText) {
+  if (!target || !target.dataset || target.dataset.accessRequests === undefined) {
+    return false;
+  }
+  const incoming = /data-state="([0-9a-f]+)"/.exec(responseText || "");
+  return Boolean(incoming && incoming[1] === target.dataset.state);
+}
+
+// The transfer stream also says when access requests changed (P2); every
+// place that shows them refreshes only when the revision is not the one shown.
+function accessEventIsNew(event, doc) {
+  const section = doc.getElementById("access-requests");
+  let incoming;
+  try {
+    incoming = JSON.parse((event && event.data) || "").revision;
+  } catch (_error) {
+    return false;
+  }
+  return Boolean(section && section.dataset && typeof incoming === "string" && incoming !== section.dataset.revision);
 }
 
 function alertLiveListError(xhr, alertFn) {
@@ -203,6 +245,7 @@ function newerLiveRevision(shown, data, shownEpoch) {
 const PANEL_COUNTS = {
   "downloads-list": ["awaiting", "#downloads-panel"],
   "conversions-list": ["active", "#conversions-panel"],
+  "access-requests": ["pending", "#questions-panel"],
 };
 
 function openLivePanelForNew(list, responseText) {
@@ -1774,6 +1817,9 @@ if (typeof module !== "undefined" && module.exports) {
     applyAgentDefaults,
     formSnapshot,
     settingsFormsDirty,
+    accessEventIsNew,
+    revealAccessRequest,
+    unchangedAccessSection,
     alertLiveListError,
     inLivePanel,
     newerLiveRevision,
@@ -1961,6 +2007,12 @@ if (typeof document !== "undefined") {
   document.addEventListener("click", function (event) {
     if (event.target.closest && event.target.closest("[data-timeline-latest]")) {
       goToLatestMessage(document);
+    }
+  });
+  document.addEventListener("click", function (event) {
+    const line = event.target.closest ? event.target.closest("[data-open-access-request]") : null;
+    if (line && revealAccessRequest(document, line.dataset.openAccessRequest)) {
+      event.preventDefault();
     }
   });
   document.addEventListener("click", function (event) {
@@ -2324,6 +2376,12 @@ if (typeof document !== "undefined") {
     }
     event.preventDefault(); // the data is only a revision; nothing to swap in
     const name = event.detail && event.detail.type;
+    if (name === "access") {
+      if (accessEventIsNew(event.detail, document)) {
+        htmx.trigger(document.body, "access-requests-changed");
+      }
+      return;
+    }
     const refresh = LIVE_LISTS[name] ? document.getElementById(`${name}-refresh`) : null;
     if (refresh && liveListEventIsNewer(event.detail)) {
       htmx.trigger(refresh, `${name}-changed`);
@@ -2336,7 +2394,7 @@ if (typeof document !== "undefined") {
     }
     const detail = event.detail || {};
     const responseText = detail.xhr && detail.xhr.responseText;
-    if (staleLiveList(detail.target, responseText)) {
+    if (staleLiveList(detail.target, responseText) || unchangedAccessSection(detail.target, responseText)) {
       detail.shouldSwap = false;
     } else if (detail.shouldSwap) {
       openLivePanelForNew(detail.target, responseText);

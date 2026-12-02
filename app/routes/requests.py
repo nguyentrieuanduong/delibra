@@ -1,0 +1,215 @@
+"""Access requests (P2): each item decided from this machine, then Continue.
+
+Shown in three places: the Questions panel (every recent request), the Auto
+status while a run is paused for one, and under the chat reply that made it.
+Each place refreshes itself on `access-requests-changed`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from hashlib import sha256
+from typing import Any, Literal
+
+from fastapi import APIRouter, Form, Query, Request, Response
+from fastapi.responses import HTMLResponse
+
+from app.access_requests import (
+    DECISIONS,
+    AccessRequest,
+    RequestStore,
+    decisions_prompt,
+    sensitive_reason,
+)
+from app.auto import reconstruct_resume_cursor
+from app.models import Project
+from app.project_routing import request_project
+from app.prompts import load_prompts
+from app.routes.auto import _status_response
+from app.routes.runs import start_run_fragment
+from app.security import is_loopback_client, require_loopback_client
+from app.urls import project_url
+from app.storage import ConflictError, NotFoundError, ProjectStore, StorageError, validate_id
+
+router = APIRouter()
+
+APPROVE_HERE = "Only this machine can approve access."
+DECIDE_FIRST = "Decide every item first."
+NOT_PAUSED = "Auto is not paused for this request."
+NOT_LATEST = "Only the agent's latest reply continues."
+NOT_BLOCKING = "Only a blocking request continues a turn."
+REPLYING = "The agent is replying; wait for it to finish."
+SHOWN = 20
+CHANGED = "access-requests-changed"
+STATUS_LABELS = {
+    "pending": "waiting for you", "approved_agent": "approved for this agent",
+    "approved_project": "approved for the project", "denied": "denied",
+    "auto_approved": "approved automatically", "auto_denied": "denied automatically",
+}
+Scope = Literal["all", "run", "round"]
+
+
+def continue_refusal(store: ProjectStore, access: AccessRequest) -> str | None:
+    """Why Continue is not possible now; None when it is. Continue never decides."""
+
+    if not access.blocking:
+        return NOT_BLOCKING
+    if access.pending:
+        return DECIDE_FIRST
+    if access.auto_run is not None:
+        try:
+            record = store.load_auto_run_reference(str(access.auto_run))
+        except NotFoundError:
+            return NOT_PAUSED
+        paused = (
+            record.status == "stopped" and record.continuation_of == access.round
+            and 0 <= record.next_participant < len(record.participants)
+            and record.participants[record.next_participant].session_id == access.agent
+        )
+        return None if paused else NOT_PAUSED
+    try:
+        config = store.load_session(access.agent)
+    except NotFoundError:
+        return NOT_LATEST
+    if max((item.n for item in config.rounds), default=0) != access.round:
+        return NOT_LATEST
+    return REPLYING if config.status == "running" else None
+
+
+def _item_label(status: str, note: str | None) -> str:
+    label = STATUS_LABELS[status]
+    return f"{label} ({note})" if note and status.startswith("auto_") else label
+
+
+def access_section(
+    request: Request, project: Project, *, scope: Scope = "all", run: int | None = None,
+    session: str | None = None, round_n: int | None = None,
+) -> dict[str, Any]:
+    """One place's requests, newest first, with what this client may do."""
+
+    store = ProjectStore(project)
+    requests = RequestStore(store)
+    book = requests.load()
+    base = project_url(project.name, "/requests")
+    if scope == "run":
+        record = store.load_auto_run_reference(str(run))
+        chosen = [item for item in book.requests if item.blocking and item.auto_run == run
+                  and record.continuation_of is not None and item.round == record.continuation_of]
+        container, refresh = "auto-access-requests", f"{base}?run={run}"
+    elif scope == "round":
+        chosen = [item for item in book.requests
+                  if item.auto_run is None and item.agent == session and item.round == round_n]
+        container, refresh = f"round-access-{session}-{round_n}", f"{base}?session={session}&round={round_n}"
+    else:
+        chosen = book.requests
+        container, refresh = "access-requests", base
+    chosen = sorted(chosen, key=lambda item: item.number, reverse=True)[:SHOWN]
+    views = []
+    for access in chosen:
+        refusal = continue_refusal(store, access)
+        views.append({
+            "request": access,
+            "dom_id": f"{container}-{access.id}",
+            "items": [
+                {"index": index, "item": item, "label": _item_label(item.status, item.note),
+                 "sensitive": sensitive_reason(item.target) if item.sensitive else None}
+                for index, item in enumerate(access.items, 1)
+            ],
+            "continue_refusal": refusal,
+            "continue_target": "#auto-status" if access.auto_run is not None else ".chat-timeline",
+            "continue_swap": "outerHTML" if access.auto_run is not None else "beforeend",
+            "settled": not access.pending and refusal is not None,
+        })
+    revision = requests.revision()
+    # What the section shows beyond the history: Continue depends on the run and the replies.
+    shown = "|".join([revision, *(f"{view['request'].id}:{view['continue_refusal']}" for view in views)])
+    return {
+        "state": sha256(shown.encode()).hexdigest()[:16],
+        "container": container,
+        "refresh_url": refresh,
+        "base_url": base,
+        "views": views,
+        "pending": sum(1 for access in book.requests for item in access.items if item.status == "pending"),
+        "revision": revision,
+        # Network clients see every control disabled; the routes refuse them too (backstop).
+        "local": is_loopback_client(request),
+        "compact": scope == "round",
+    }
+
+
+def round_access_sections(request: Request, project: Project, rounds: list[dict], session_id: str) -> None:
+    """Attach each chat round's requests to its view, from one history read."""
+
+    made = {
+        item.round for item in RequestStore(ProjectStore(project)).load().requests
+        if item.auto_run is None and item.agent == session_id
+    }
+    for view in rounds:
+        if view["n"] in made:
+            view["access"] = access_section(request, project, scope="round", session=session_id, round_n=view["n"])
+
+
+def _publish(request: Request, project_id: str) -> None:
+    downloads = getattr(request.app.state, "download_manager", None)
+    if downloads is not None:
+        downloads.publish(project_id)
+
+
+@router.get("/projects/{project_id}/requests", response_class=HTMLResponse)
+async def access_requests(
+    request: Request, project_id: str, run: int | None = Query(None, ge=1),
+    session: str | None = Query(None), round_n: int | None = Query(None, ge=1, alias="round"),
+) -> HTMLResponse:
+    project = request_project(request, project_id)
+    if run is not None:
+        section = access_section(request, project, scope="run", run=run)
+    elif session is not None and round_n is not None:
+        section = access_section(request, project, scope="round", session=validate_id(session, "session id"),
+                                 round_n=round_n)
+    else:
+        section = access_section(request, project)
+    return request.app.state.templates.TemplateResponse(
+        request=request, name="_access_requests_list.html", context={"project": project, "access": section}
+    )
+
+
+@router.post("/projects/{project_id}/requests/{request_id}/items/{number}")
+async def decide_item(
+    request: Request, project_id: str, request_id: str, number: int, decision: str = Form(...)
+) -> Response:
+    require_loopback_client(request, APPROVE_HERE)
+    if decision not in DECISIONS:
+        raise StorageError("Choose Approve for this agent, Approve for the project or Deny.")
+    project = request_project(request, project_id)
+    async with request.app.state.locks.project_lock(project.id):
+        await asyncio.to_thread(RequestStore(ProjectStore(project)).decide, request_id, number - 1, decision)
+    _publish(request, project.id)
+    return Response(status_code=204, headers={"HX-Trigger": CHANGED})
+
+
+@router.post("/projects/{project_id}/requests/{request_id}/continue", response_class=HTMLResponse)
+async def continue_request(request: Request, project_id: str, request_id: str) -> HTMLResponse:
+    require_loopback_client(request, APPROVE_HERE)
+    project = request_project(request, project_id)
+    store = ProjectStore(project)
+    async with request.app.state.locks.project_lock(project.id):
+        access = RequestStore(store).load().find(request_id)
+        refusal = continue_refusal(store, access)
+    if refusal is not None:
+        raise ConflictError(refusal)
+    if access.auto_run is not None:
+        record = store.load_auto_run_reference(str(access.auto_run))
+        cursor = reconstruct_resume_cursor(record)
+        resumed = await request.app.state.auto_manager.resume(
+            project.id, record.id, max_cycles=max(record.max_cycles, cursor.current_cycle),
+            turn_timeout_seconds=record.future_turn_timeout_seconds,
+            pause_on_blocking_questions=record.pause_on_blocking_questions, local=True,
+        )
+        response = _status_response(request, project.id, resumed, status_code=202, refresh_history_index=True)
+    else:
+        prompts = await asyncio.to_thread(load_prompts, request.app.state.settings.home, store)
+        response = await start_run_fragment(
+            request, project.id, access.agent, decisions_prompt(prompts, [access]), chat_view=True
+        )
+    response.headers["HX-Trigger"] = CHANGED
+    return response

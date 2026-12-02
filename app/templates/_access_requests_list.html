@@ -1,0 +1,71 @@
+{# Access requests (P2): one row per item, decided one by one; Continue changes no access.
+   The refresh span lives outside this section (_access_requests.html), so a queued
+   refresh is never dropped with the element it was queued on. #}
+<section id="{{ access.container }}" class="access-requests" data-access-requests data-revision="{{ access.revision }}" data-state="{{ access.state }}" data-pending="{{ access.pending }}">
+  {% if access.compact|default(false) %}
+    {# Under a chat round: one line; decisions are made only in the Questions panel (user decision 2026-12-02). #}
+    {% for view in access.views %}
+      {% set waiting = view["items"]|selectattr("item.status", "equalto", "pending")|list|length %}
+      <p class="access-round-line">
+        <a href="#access-requests-{{ view.request.id }}" data-open-access-request="access-requests-{{ view.request.id }}">Access request {{ view.request.id }} · {% if waiting %}{{ waiting }} waiting{% else %}decided{% endif %}</a>
+      </p>
+    {% endfor %}
+  {% elif access.views %}
+    <h3 class="access-requests-heading">Access requests{% if access.pending and access.container == 'access-requests' %} ({{ access.pending }} waiting){% endif %}</h3>
+    {% if not access.local %}<p class="hint">Only this machine can approve access.</p>{% endif %}
+    <ol class="access-request-list">
+      {% for view in access.views %}
+        {% set access_request = view.request %}
+        {% set meta %}
+          <strong>{{ access_request.id }}</strong> · {{ access_request.agent_name }}{% if access_request.auto_run %} · Auto {{ access_request.auto_run }}{% endif %}{% if access_request.cycle %} · cycle {{ access_request.cycle }}{% endif %} · round {{ access_request.round }}
+          {% if access_request.blocking %}<span class="question-badge">blocking</span>{% endif %}
+        {% endset %}
+        {% set body %}
+          <ul class="access-items">
+            {% for entry in view["items"] %}
+              <li id="{{ view.dom_id }}-{{ entry.index }}" class="access-item access-item-{{ entry.item.status }}">
+                <p class="access-item-line">
+                  <span class="access-kind">{{ entry.item.kind }}</span>
+                  <code class="access-target">{{ entry.item.target }}</code>{% if entry.item.kind == 'write' and entry.item.create == 'file' %} <span class="access-create">(file)</span>{% endif %}
+                  · <span class="access-reason">{{ entry.item.reason }}</span>
+                  · <span class="access-status">{{ entry.label }}</span>{% if entry.item.status == 'pending' and entry.item.note %}
+                  · <span class="access-earlier">{{ entry.item.note }}</span>{% endif %}
+                </p>
+                {% if entry.sensitive %}<p class="access-sensitive">Sensitive: {{ entry.sensitive }}</p>{% endif %}
+                {% if entry.item.status == 'pending' %}
+                  {% set item_url = access.base_url ~ '/' ~ access_request.id ~ '/items/' ~ entry.index %}
+                  <div class="access-actions">
+                    <button type="button" hx-post="{{ item_url }}" hx-vals='{"decision": "approved_agent"}' hx-swap="none"{% if not access.local %} disabled{% endif %}>Approve for this agent</button>
+                    <button type="button" hx-post="{{ item_url }}" hx-vals='{"decision": "approved_project"}' hx-swap="none"{% if not access.local %} disabled{% endif %}>Approve for the project</button>
+                    <button type="button" hx-post="{{ item_url }}" hx-vals='{"decision": "denied"}' hx-swap="none"{% if not access.local %} disabled{% endif %}>Deny</button>
+                  </div>
+                {% endif %}
+              </li>
+            {% endfor %}
+          </ul>
+          {% if access_request.blocking %}
+            <div class="access-actions access-continue-row">
+              <button type="button" class="access-continue"
+                      hx-post="{{ access.base_url }}/{{ access_request.id }}/continue"
+                      hx-target="{{ view.continue_target }}" hx-swap="{{ view.continue_swap }}"
+                      {% if view.continue_refusal or not access.local %}disabled{% endif %}>Continue</button>
+              {% if view.continue_refusal and access.local %}<span class="hint">{{ view.continue_refusal }}</span>{% endif %}
+            </div>
+          {% endif %}
+        {% endset %}
+        <li id="{{ view.dom_id }}" class="access-request{% if access_request.pending %} access-request-pending{% endif %}">
+          {% if view.settled %}
+            {# Settled requests take one line until the user expands them. #}
+            <details class="question-collapsed">
+              <summary>{{ meta }}</summary>
+              {{ body }}
+            </details>
+          {% else %}
+            <p class="question-meta">{{ meta }}</p>
+            {{ body }}
+          {% endif %}
+        </li>
+      {% endfor %}
+    </ol>
+  {% endif %}
+</section>

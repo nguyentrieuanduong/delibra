@@ -133,7 +133,7 @@ def classify(
     if item.kind == "host":
         if item.target in store.coding_policy().network_allowlist:
             return Classified(item, "auto_approved", "Already allowed.")
-        return Classified(item, "pending")
+        return Classified(item, "pending", _denied_note(store, config, item, auto_run))
     try:
         parts = writable_root_parts(item.target)
     except StorageError:
@@ -155,13 +155,20 @@ def classify(
     if is_file and not FILE_ROOTS_SUPPORTED.get(config.agent, False):
         return Classified(item, "auto_denied",
                           f"Single files cannot be granted to {config.agent} agents; ask for a folder instead.")
-    if denied_before(store, config, item, auto_run=auto_run):
-        return Classified(item, "auto_denied", "Denied earlier.")
     override = store.code_roots_override()
     defaults = global_roots if override is None else override
     if found is None and relative in defaults:
         return Classified(item, "auto_approved", "A default root for code execution; created.", create=True)
-    return Classified(item, "pending", sensitive=request_only(relative))
+    return Classified(item, "pending", _denied_note(store, config, item, auto_run), sensitive=request_only(relative))
+
+
+def _denied_note(store: ProjectStore, config: SessionConfig, item: Item, auto_run: int | None) -> str | None:
+    """Asked again after a denial: the item waits for the user again, marked (user
+    decision 2026-12-02); the continuation limit still bounds a loop."""
+
+    if not denied_before(store, config, item, auto_run=auto_run):
+        return None
+    return "Denied earlier in this run." if auto_run is not None else "Denied earlier in this chat."
 
 
 def denied_before(store: ProjectStore, config: SessionConfig, item: Item, *, auto_run: int | None = None) -> bool:
@@ -317,6 +324,15 @@ class RequestStore:
         except ValueError as exc:
             raise StorageError(f"access requests history is invalid: {exc}") from exc
 
+    def revision(self) -> str:
+        """Changes whenever the history is rewritten; the page refreshes on a new one."""
+
+        try:
+            info = os.stat(self.history_path, follow_symlinks=False)
+        except FileNotFoundError:
+            return "0"
+        return f"{info.st_size}-{info.st_mtime_ns}"
+
     def _save(self, book: RequestBook) -> None:
         # History first; a stale view is rewritten by the next save.
         atomic_write_json_recovery_pair(self.history_path, book.to_dict())
@@ -440,6 +456,20 @@ def _optional_int(data: dict[str, Any], key: str) -> int | None:
     return None if data.get(key) is None else _int(data, key)
 
 
+# Why each request-only name is marked sensitive (design decision 6).
+_SECRETS = frozenset({".env", ".envrc", ".npmrc", ".pypirc", "pip.conf"})
+_OUTSIDE_SANDBOX = frozenset({".github", ".vscode", ".idea", ".devcontainer", ".pre-commit-config.yaml"})
+
+
+def sensitive_reason(target: str) -> str:
+    first = target.split("/")[0].casefold()
+    if first in _SECRETS or first.startswith(".env."):
+        return "may hold secrets"
+    if first in _OUTSIDE_SANDBOX:
+        return "runs outside the sandbox (CI, editors, hooks)"
+    return "instructs future agent sessions"
+
+
 DECISION_LABELS = {
     "pending": "not decided yet", "approved_agent": "approved for this agent",
     "approved_project": "approved for the project", "denied": "denied",
@@ -447,9 +477,9 @@ DECISION_LABELS = {
 }
 
 
-def continuation_prompt(prompts: Prompts, requests: Sequence[AccessRequest], output: bytes, files: list[str]) -> str:
-    """What a continuation turn is told: the decisions (editable `access_continue`),
-    then the continued turn's output tail and changed files."""
+def decisions_prompt(prompts: Prompts, requests: Sequence[AccessRequest]) -> str:
+    """The editable `access_continue` text: every item and its decision. A chat
+    continuation sends only this (the conversation has the rest)."""
 
     decisions = "; ".join(
         f"{item.target} ({item.kind}): "
@@ -457,7 +487,14 @@ def continuation_prompt(prompts: Prompts, requests: Sequence[AccessRequest], out
         for request in requests for item in request.items
     )
     ids = ", ".join(request.id for request in requests)
-    return prompts.render("access_continue", request_id=ids, decisions=decisions) + render_continuation(output, files)
+    return prompts.render("access_continue", request_id=ids, decisions=decisions)
+
+
+def continuation_prompt(prompts: Prompts, requests: Sequence[AccessRequest], output: bytes, files: list[str]) -> str:
+    """An Auto continuation turn: the decisions, then the continued turn's output
+    tail and changed files."""
+
+    return decisions_prompt(prompts, requests) + render_continuation(output, files)
 
 
 @dataclass(frozen=True)

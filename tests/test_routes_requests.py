@@ -1,0 +1,235 @@
+"""Deciding access requests and continuing (P2 Task 5): routes, from this machine and the LAN."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from urllib.parse import quote
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.access_requests import Item, RequestStore, classify
+from app.config import Settings
+from app.main import create_app
+from app.models import SessionConfig
+from app.storage import ProjectStore, RegistryStore
+from tests.test_auto import seed_durable_auto
+from tests.test_routes_chat import ChatAdapter
+
+LOCAL = ("127.0.0.1", 5000)
+LAN = ("192.168.1.20", 5000)
+ALPHA, BETA = "1" * 32, "2" * 32
+ROOTS = ["data", "figures"]
+
+
+def make_app(tmp_path: Path):
+    settings = Settings(home=tmp_path / "home", run_timeout=10, allowed_clients=("192.168.1.0/24",))
+    project_dir = tmp_path / "project"
+    (project_dir / "figures").mkdir(parents=True)
+    store = ProjectStore(RegistryStore(settings.home).register("Req", project_dir))
+    for session_id, name in ((ALPHA, "Alpha"), (BETA, "Beta")):
+        store.create_session(SessionConfig(
+            id=session_id, name=name, agent="claude", model="fake", effort="low", role_instructions="",
+            cli_session_id=None, status="idle", created_at="2026-12-02T00:00:00Z", rounds=[],
+        ))
+    app = create_app(settings_override=settings,
+                     provider_commands={"claude": "/missing/claude", "codex": "/missing/codex"},
+                     adapter_factory_override=lambda config: ChatAdapter("success"))
+    return app, store, f"/projects/{quote(store.project.name, safe='')}"
+
+
+def add_request(store: ProjectStore, *items: Item, auto_run: int | None = None, round_n: int = 1,
+                blocking: bool = True):
+    config = store.load_session(ALPHA)
+    classified = [classify(store, config, item, global_roots=ROOTS, auto_run=auto_run) for item in items]
+    return RequestStore(store).add(config, auto_run=auto_run, cycle=1 if auto_run else None, round_n=round_n,
+                                   blocking=blocking, classified=classified)
+
+
+def statuses(store: ProjectStore, request_id: str = "R1") -> list[str]:
+    return [item.status for item in RequestStore(store).load().find(request_id).items]
+
+
+def test_deciding_an_item_from_this_machine_grants_it(tmp_path) -> None:
+    app, store, prefix = make_app(tmp_path)
+    add_request(store, Item("write", "corpus", "pages", "folder"), Item("host", "api.example.org", "api"))
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
+        first = local.post(f"{prefix}/requests/R1/items/1", data={"decision": "approved_agent"})
+        second = local.post(f"{prefix}/requests/R1/items/2", data={"decision": "approved_project"})
+        again = local.post(f"{prefix}/requests/R1/items/1", data={"decision": "denied"})
+        bad = local.post(f"{prefix}/requests/R1/items/2", data={"decision": "auto_approved"})
+        missing = local.post(f"{prefix}/requests/R9/items/1", data={"decision": "denied"})
+    assert first.status_code == 204 and first.headers["HX-Trigger"] == "access-requests-changed"
+    assert second.status_code == 204
+    assert again.status_code == 409 and again.json()["detail"] == "R1 item 1 is already decided"
+    assert bad.status_code == 422 and missing.status_code == 404
+    assert statuses(store) == ["approved_agent", "approved_project"]
+    assert store.load_session(ALPHA).code_grants == ["corpus"]
+    assert "api.example.org" in store.coding_policy().network_allowlist
+
+
+def test_a_lan_client_sees_requests_but_cannot_decide_or_continue(tmp_path) -> None:
+    app, store, prefix = make_app(tmp_path)
+    add_request(store, Item("write", ".env", "key", "file"))
+    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+        listed = lan.get(f"{prefix}/requests")
+        decided = lan.post(f"{prefix}/requests/R1/items/1", data={"decision": "approved_agent"})
+        continued = lan.post(f"{prefix}/requests/R1/continue")
+    assert listed.status_code == 200 and "R1" in listed.text and ".env" in listed.text
+    for response in (decided, continued):
+        assert response.status_code == 403 and response.json()["detail"] == "Only this machine can approve access."
+    assert statuses(store) == ["pending"] and store.load_session(ALPHA).code_grants == []
+
+
+def test_continue_is_refused_while_an_item_is_pending_and_changes_no_decision(tmp_path) -> None:
+    app, store, prefix = make_app(tmp_path)
+    add_request(store, Item("write", "corpus", "pages", "folder"), Item("write", ".env", "key", "file"))
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
+        local.post(f"{prefix}/requests/R1/items/1", data={"decision": "approved_agent"})
+        refused = local.post(f"{prefix}/requests/R1/continue")
+        listed = local.get(f"{prefix}/requests")
+    assert refused.status_code == 409 and refused.json()["detail"] == "Decide every item first."
+    assert statuses(store) == ["approved_agent", "pending"]
+    assert "Sensitive: may hold secrets" in listed.text
+
+
+def _paused_run(store: ProjectStore):
+    record = seed_durable_auto(store, auto_id="5" * 32, status="stopped", publish=False)
+    record.current_cycle, record.next_participant = 1, 0
+    record.continuation_of, record.resume_same_speaker = 1, True
+    record.terminal_reason = "paused: Alpha needs access (R1)"
+    store.save_auto_run(record)
+    return store.load_auto_run(record.id)
+
+
+def test_continue_resumes_the_auto_run_paused_for_the_request_and_keeps_every_decision(
+    tmp_path, monkeypatch
+) -> None:
+    app, store, prefix = make_app(tmp_path)
+    record = _paused_run(store)
+    add_request(store, Item("write", "corpus", "pages", "folder"), Item("host", "api.example.org", "api"),
+                auto_run=record.number)
+    calls: list[tuple] = []
+
+    async def resume(project_id, auto_id, **options):
+        calls.append((project_id, auto_id, options))
+        return store.load_auto_run(auto_id)
+
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
+        monkeypatch.setattr(app.state.auto_manager, "resume", resume)
+        local.post(f"{prefix}/requests/R1/items/1", data={"decision": "approved_agent"})
+        local.post(f"{prefix}/requests/R1/items/2", data={"decision": "denied"})
+        continued = local.post(f"{prefix}/requests/R1/continue")
+    assert continued.status_code == 202 and 'id="auto-status"' in continued.text
+    assert calls == [(store.project.id, record.id, {
+        "max_cycles": 1, "turn_timeout_seconds": record.future_turn_timeout_seconds,
+        "pause_on_blocking_questions": True, "local": True})]
+    assert statuses(store) == ["approved_agent", "denied"]
+
+
+def test_continue_is_refused_when_the_run_is_not_paused_for_this_request(tmp_path, monkeypatch) -> None:
+    app, store, prefix = make_app(tmp_path)
+    record = _paused_run(store)
+    add_request(store, Item("write", "corpus", "pages", "folder"), auto_run=record.number, round_n=2)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
+        local.post(f"{prefix}/requests/R1/items/1", data={"decision": "denied"})
+        refused = local.post(f"{prefix}/requests/R1/continue")
+    assert refused.status_code == 409 and refused.json()["detail"] == "Auto is not paused for this request."
+
+
+def _wait_idle(store: ProjectStore, session_id: str, rounds: int) -> None:
+    for _ in range(200):
+        config = store.load_session(session_id)
+        if len(config.rounds) >= rounds and config.status != "running":
+            return
+        time.sleep(0.05)
+    raise AssertionError("the reply did not finish")
+
+
+def test_continue_in_chat_sends_the_continuation_message(tmp_path) -> None:
+    app, store, prefix = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
+        local.post(f"/projects/{store.project.id}/chat/run", data={"session_id": ALPHA, "prompt": "Crawl"})
+        _wait_idle(store, ALPHA, 1)
+        add_request(store, Item("write", "corpus", "pages", "folder"), Item("write", "secret", "no", "folder"))
+        local.post(f"{prefix}/requests/R1/items/1", data={"decision": "approved_agent"})
+        local.post(f"{prefix}/requests/R1/items/2", data={"decision": "denied"})
+        continued = local.post(f"{prefix}/requests/R1/continue")
+        _wait_idle(store, ALPHA, 2)
+        stale = local.post(f"{prefix}/requests/R1/continue")
+    assert continued.status_code == 202
+    prompt = (store.rounds_dir(ALPHA) / "round-02.prompt.md").read_text()
+    assert prompt.startswith("Your access request R1 was decided: corpus (write): approved for this agent; "
+                             "secret (write): denied.")
+    assert statuses(store) == ["approved_agent", "denied"]
+    assert stale.status_code == 409 and stale.json()["detail"] == "Only the agent's latest reply continues."
+
+
+def test_a_non_blocking_request_has_no_continue(tmp_path) -> None:
+    app, store, prefix = make_app(tmp_path)
+    add_request(store, Item("write", "corpus", "pages", "folder"), blocking=False)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
+        local.post(f"{prefix}/requests/R1/items/1", data={"decision": "denied"})
+        refused = local.post(f"{prefix}/requests/R1/continue")
+    assert refused.status_code == 409 and refused.json()["detail"] == "Only a blocking request continues a turn."
+
+
+def test_a_chat_round_shows_one_status_line_and_no_buttons(tmp_path) -> None:
+    app, store, prefix = make_app(tmp_path)
+    add_request(store, Item("write", "corpus", "pages", "folder"), Item("host", "api.example.org", "api"))
+    url = f"{prefix}/requests?session={ALPHA}&round=1"
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
+        waiting = local.get(url).text
+        local.post(f"{prefix}/requests/R1/items/1", data={"decision": "denied"})
+        local.post(f"{prefix}/requests/R1/items/2", data={"decision": "denied"})
+        decided = local.get(url).text
+    assert "Access request R1 · 2 waiting" in waiting and "<button" not in waiting
+    assert 'data-open-access-request="access-requests-R1"' in waiting
+    assert "Access request R1 · decided" in decided
+
+
+def test_network_clients_see_every_access_control_disabled(tmp_path) -> None:
+    import re
+
+    app, store, prefix = make_app(tmp_path)
+    add_request(store, Item("write", "corpus", "pages", "folder"))
+    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+        remote = lan.get(f"{prefix}/requests").text
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
+        here = local.get(f"{prefix}/requests").text
+    remote_buttons = re.findall(r"<button[^>]*>", remote)
+    assert len(remote_buttons) == 4 and all(" disabled" in tag for tag in remote_buttons)
+    assert "Only this machine can approve access." in remote
+    assert not any(" disabled" in tag for tag in re.findall(r"<button[^>]*>", here)[:3])
+
+
+def test_continue_auto_is_refused_while_the_paused_request_has_a_waiting_item(tmp_path) -> None:
+    app, store, prefix = make_app(tmp_path)
+    record = _paused_run(store)
+    add_request(store, Item("write", "corpus", "pages", "folder"), Item("write", "more", "x", "folder"),
+                auto_run=record.number)
+    form = {"additional_cycles": "1", "turn_timeout_seconds": "120", "pause_on_blocking_questions": "true"}
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
+        local.post(f"{prefix}/requests/R1/items/1", data={"decision": "approved_agent"})
+        refused = local.post(f"/projects/{store.project.id}/auto-runs/{record.number}/resume", data=form)
+    assert refused.status_code == 409 and refused.json()["detail"] == "Decide every access item first."
+    assert store.load_auto_run(record.id).status == "stopped"
+
+
+def test_every_waiting_item_shows_its_disabled_button_row_to_network_clients(tmp_path) -> None:
+    import re
+
+    app, store, prefix = make_app(tmp_path)
+    record = _paused_run(store)
+    add_request(store, Item("write", ".env", "key", "file"), auto_run=record.number)
+    add_request(store, Item("write", "notebooks", "nb", "folder"), Item("host", "pypi.org", "already"))
+    with TestClient(app, base_url="http://localhost", client=LAN) as lan:
+        html = lan.get(f"{prefix}/requests").text
+    rows = re.findall(r'class="access-item access-item-pending">(.*?)</li>', html, flags=re.DOTALL)
+    assert len(rows) == 2
+    for row in rows:
+        buttons = re.findall(r"<button[^>]*>([^<]*)</button>", row)
+        tags = re.findall(r"<button[^>]*>", row)
+        assert buttons == ["Approve for this agent", "Approve for the project", "Deny"]
+        assert all(" disabled" in tag for tag in tags)
