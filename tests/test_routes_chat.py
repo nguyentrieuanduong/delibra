@@ -2048,3 +2048,27 @@ def test_a_network_client_cannot_start_a_turn_of_a_code_execution_agent(tmp_path
         assert response.json()["detail"] == CODE_EXECUTION_HERE
     assert allowed.status_code == 202
     assert store.load_session(alpha.id).rounds == []
+
+
+def test_a_round_footer_lists_its_changes_with_reader_links(tmp_path: Path) -> None:
+    changed = record(1, "2026-07-17T00:00:02Z")
+    changed.changes = {
+        "created": ["data/raw/a.csv", "scripts/crawl.py"], "modified": ["pyproject.toml"], "deleted": ["old.txt"],
+        "new_dirs": ["data"], "total_created": 205, "total_modified": 1, "total_deleted": 1, "truncated": False,
+    }
+    alpha = session("a" * 32, "Alpha", rounds=[changed, record(2, "2026-07-17T00:00:03Z")])
+    app, project, _ = setup_project(tmp_path, [alpha])
+    with TestClient(app, base_url="http://localhost") as client:
+        html = client.get(f"/projects/{quote(project.name, safe='')}/sessions/{alpha.id}/rounds/1?view=chat").text
+        quiet = client.get(f"/projects/{quote(project.name, safe='')}/sessions/{alpha.id}/rounds/2?view=chat").text
+    assert "Changes · 205 created · 1 modified · 1 deleted" in html
+    assert "… and 203 more" in html
+    assert 'hx-get="/projects/' in html and "files/view?path=scripts%2Fcrawl.py" in html
+    assert 'hx-target="#file-reader"' in html
+    # Never colour alone: a word says why, the tooltip says it in full (user decision 2026-12-02).
+    assert re.search(r'<li class="change-highlight" title="[^"]+">.*?pyproject\.toml.*?'
+                     r'<span class="change-why">config</span>', html, flags=re.DOTALL)
+    assert re.search(r'<li class="change-highlight" title="[^"]+">.*?data/.*?<span class="change-why">new folder</span>',
+                     html, flags=re.DOTALL)
+    assert "old.txt" in html and "files/view?path=old.txt" not in html  # a deleted file has nothing to open
+    assert "Changes ·" not in quiet

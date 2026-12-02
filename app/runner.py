@@ -19,7 +19,7 @@ import shlex
 import shutil
 import signal
 import time
-from typing import Callable, Protocol
+from typing import Any, Callable, Protocol
 from uuid import uuid4
 
 from app.agents.base import (
@@ -44,6 +44,7 @@ from app.pass_prompts import PassPromptTemplateError, render_pass_prompt
 from app.prompts import PromptError, Prompts, load_prompts
 from app.coding import CodingPolicyError, DownloadPolicy, build_capable, read_guidance_files
 from app.access_requests import AccessTurn, RequestStore, prepare_turn_spools, turn_spool_paths
+from app.change_report import Snapshot, diff, snapshot
 from app.commit_requests import CommitTurn
 from app.commit_requests import Scope as CommitScope
 from app.download_store import project_download_excludes
@@ -175,6 +176,10 @@ class ActiveRun:
     # A code-execution turn's access requests (P2), and their spool watch.
     access_turn: AccessTurn | None = None
     access_watch: tuple[asyncio.Event, asyncio.Task[None]] | None = None
+    # The change report (P2): the scope snapshotted at turn start, and the result.
+    change_scope: tuple[tuple[Path, ...], tuple[Path, ...], tuple[Path, ...]] | None = None
+    changes_before: Snapshot | None = None
+    changes: dict[str, Any] | None = None
     # Its commit requests (P2), executed by Delibra as they land.
     commit_turn: CommitTurn | None = None
     commit_watch: tuple[asyncio.Event, asyncio.Task[None]] | None = None
@@ -989,6 +994,18 @@ class RunManager:
             if coding_context is not None
             else None
         )
+        # The change report's "before" (P2); the environment folder is left out:
+        # an install there is not the turn's work and would flood the report.
+        change_scope = (
+            (coding_context.write_dirs, coding_context.write_files, (coding_context.env_dir,))
+            if coding_context is not None
+            else None
+        )
+        changes_before = (
+            await asyncio.to_thread(snapshot, change_scope[0], change_scope[1], skip=change_scope[2])
+            if change_scope is not None
+            else None
+        )
         context = RunContext(
             user_prompt=execution_prompt,
             resume_id=resume_id,
@@ -1128,6 +1145,8 @@ class RunManager:
             start_roots=start_roots,
             shell=context.coding is not None,
             private_watch=private_watch,
+            change_scope=change_scope,
+            changes_before=changes_before,
         )
         self._active[key] = active
         try:
@@ -2168,6 +2187,14 @@ class RunManager:
         except Exception:
             LOGGER.exception("Commit request harvest failed for %s", active.key)
             active.warnings.append("commit requests could not be read at turn end")
+        if active.change_scope is not None and active.changes_before is not None:
+            dirs, files, skip = active.change_scope
+            try:
+                after = await asyncio.to_thread(snapshot, dirs, files, skip=skip)
+                active.changes = diff(active.changes_before, after, root=active.store.project_path).to_dict()
+            except Exception:
+                LOGGER.exception("Change report failed for %s", active.key)
+                active.warnings.append("the change report could not be made")
         async with self.locks.sessions(
             active.key.project_id,
             [active.key.session_id],
@@ -2323,6 +2350,7 @@ class RunManager:
         record.warnings = list(dict.fromkeys(active.warnings))
         if active.commit_turn is not None and active.commit_turn.commits:
             record.commits = list(active.commit_turn.commits)
+        record.changes = active.changes
         record.finished_at = utc_now()
         record.usage = active.usage
         if active.context_reading is not None:

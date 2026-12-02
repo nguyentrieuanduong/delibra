@@ -1,0 +1,29 @@
+{# The per-turn change report (P2): what a code-execution turn changed in its write scope. #}
+{% set changes = round.changes %}
+<details class="round-changes">
+  <summary>Changes{% for kind in changes.kinds %} · {{ kind.total }} {{ kind.name }}{% endfor %}{% if changes.truncated %} · scan stopped early{% endif %}</summary>
+  {% if changes.new_dirs %}
+    <p class="change-kind">New folders</p>
+    <ul class="change-paths">
+      {% for item in changes.new_dirs %}<li{% if item.highlight %} class="change-highlight" title="{{ item.highlight[1] }}"{% endif %}><code>{{ item.path }}/</code>{% if item.highlight %} <span class="change-why">{{ item.highlight[0] }}</span>{% endif %}</li>{% endfor %}
+    </ul>
+  {% endif %}
+  {% for kind in changes.kinds if kind.total %}
+    <p class="change-kind">{{ kind.name|capitalize }}</p>
+    <ul class="change-paths">
+      {% for item in kind.paths %}
+        <li{% if item.highlight %} class="change-highlight" title="{{ item.highlight[1] }}"{% endif %}>
+          {%- if item.openable -%}
+            {% set file_url = project_url(project.name, '/files/view?' ~ {'path': item.path}|urlencode) %}
+            <a href="{{ file_url }}" hx-get="{{ file_url }}" hx-target="#file-reader" hx-swap="innerHTML"><code>{{ item.path }}</code></a>
+          {%- else -%}
+            <code>{{ item.path }}</code>
+          {%- endif -%}
+          {% if item.highlight %} <span class="change-why">{{ item.highlight[0] }}</span>{% endif %}
+        </li>
+      {% endfor %}
+      {% if kind.more %}<li class="hint">… and {{ kind.more }} more</li>{% endif %}
+    </ul>
+  {% endfor %}
+  {% if changes.truncated %}<p class="hint">The scan stopped after 50,000 entries; the lists may be incomplete.</p>{% endif %}
+</details>

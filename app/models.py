@@ -1228,6 +1228,9 @@ class RoundRecord:
     # Commit requests this code-execution turn made (P2): {name, sha, subject,
     # files} or {name, refused}. Absent when it made none.
     commits: list[dict[str, Any]] | None = None
+    # What a code-execution turn changed in its write scope (P2 change report,
+    # app/change_report.ChangeReport.to_dict). Absent on every other turn.
+    changes: dict[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RoundRecord":
@@ -1268,12 +1271,15 @@ class RoundRecord:
                 else None
             ),
             commits=_round_commits(data.get("commits")),
+            changes=_round_changes(data.get("changes")),
         )
 
     def to_dict(self) -> dict[str, Any]:
         result = asdict(self)
         if self.commits is None:
             result.pop("commits", None)
+        if self.changes is None:
+            result.pop("changes", None)
         result["source"] = self.source.to_dict()
         if self.error_category is None:
             result.pop("error_category", None)
@@ -1292,6 +1298,13 @@ class RoundRecord:
         else:
             result["usage"] = self.usage.to_dict()
         return result
+
+
+def _round_changes(value: Any) -> dict[str, Any] | None:
+    # Shape only here; app/change_report validates the fields where it renders them.
+    if value is not None and not isinstance(value, dict):
+        raise ValueError("round changes are invalid")
+    return value
 
 
 def _round_commits(value: Any) -> list[dict[str, Any]] | None:

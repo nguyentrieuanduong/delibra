@@ -24,6 +24,7 @@ from app.storage import (
     TERMINAL_AUTO_STATUSES,
     validate_id,
 )
+from app.change_report import ChangeReport, dir_highlight, highlight
 from app.urls import project_url
 
 
@@ -116,6 +117,7 @@ def round_views(
                     else ""
                 ),
                 "orphan": False,
+                "changes": change_view(record.changes),
                 "dom_id": round_dom_id(session_id, record.n),
                 "auto_number": auto_number,
                 "auto_url": (
@@ -153,6 +155,31 @@ def round_views(
             }
         )
     return sorted(views, key=lambda item: item["n"])
+
+
+def change_view(data: dict[str, Any] | None) -> dict[str, Any] | None:
+    """A round's change report for its footer; None when absent, empty or unreadable."""
+
+    if data is None:
+        return None
+    try:
+        report = ChangeReport.from_dict(data)
+    except ValueError:
+        return None
+    if report.empty and not report.truncated:
+        return None
+    kinds = []
+    for name, paths, total in (("created", report.created, report.total_created),
+                               ("modified", report.modified, report.total_modified),
+                               ("deleted", report.deleted, report.total_deleted)):
+        kinds.append({"name": name, "total": total, "more": total - len(paths),
+                      "paths": [{"path": path, "highlight": highlight(path), "openable": name != "deleted"}
+                                for path in paths]})
+    return {
+        "kinds": kinds,
+        "new_dirs": [{"path": path, "highlight": dir_highlight(path)} for path in report.new_dirs],
+        "truncated": report.truncated,
+    }
 
 
 def conversation_round_views(
