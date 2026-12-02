@@ -624,6 +624,9 @@ class AutoTurn:
     notes_seen: list[str] | None = None
     # The pending notes this turn's read marks credited.
     notes_marked: list[str] | None = None
+    # A continuation turn (P2): the round of the same agent it continues, whose
+    # verdict no longer counts. Absent on every other turn.
+    continues: int | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AutoTurn":
@@ -649,6 +652,7 @@ class AutoTurn:
             notes_sha256=_optional_strict_str(data, "notes_sha256"),
             notes_seen=_optional_str_list(data, "notes_seen"),
             notes_marked=_optional_str_list(data, "notes_marked"),
+            continues=_strict_int(data, "continues") if data.get("continues") is not None else None,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1463,6 +1467,11 @@ class AutoRunRecord:
     docker: AutoBuildDocker | None = None
     # Absent means on: every run that never turned it off keeps its shape.
     pause_on_blocking_questions: bool = True
+    # Access requests (P2): paused for the same speaker, the round its next turn
+    # continues, and continuations per "<session id>:<cycle>". Absent when unused.
+    resume_same_speaker: bool = False
+    continuation_of: int | None = None
+    continuations: dict[str, int] = field(default_factory=dict)
 
     @property
     def effective_context_policy(self) -> AutoContextPolicy:
@@ -1605,6 +1614,11 @@ class AutoRunRecord:
                 if data.get("docker") is not None
                 else None
             ),
+            resume_same_speaker=_strict_bool(data, "resume_same_speaker") if "resume_same_speaker" in data else False,
+            continuation_of=(
+                _strict_int(data, "continuation_of") if data.get("continuation_of") is not None else None
+            ),
+            continuations=_continuation_counts(data.get("continuations", {})),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1672,4 +1686,18 @@ class AutoRunRecord:
             payload["skills_digest"] = self.skills_digest
         if not self.pause_on_blocking_questions:
             payload["pause_on_blocking_questions"] = False
+        if self.resume_same_speaker:
+            payload["resume_same_speaker"] = True
+        if self.continuation_of is not None:
+            payload["continuation_of"] = self.continuation_of
+        if self.continuations:
+            payload["continuations"] = dict(self.continuations)
         return payload
+
+
+def _continuation_counts(value: Any) -> dict[str, int]:
+    if not isinstance(value, dict) or any(
+        type(key) is not str or type(count) is not int or count < 0 for key, count in value.items()
+    ):
+        raise ValueError("continuations must map text to non-negative integers")
+    return dict(value)

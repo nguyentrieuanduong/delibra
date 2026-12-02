@@ -68,7 +68,7 @@ def test_validation_on_generated_text_returns_it_or_raises_prompt_error() -> Non
 
 IDS = (
     "pass", "compact", "stateless_claude", "stateless_codex", "chat_skills", "auto_preparation",
-    "auto_discussion", "auto_compaction", "code_execution", "docker_lima", "docker_local",
+    "auto_discussion", "auto_compaction", "code_execution", "access_continue", "docker_lima", "docker_local",
     "skills_turn", "guidance_gate", "disagreement", "questions_read",
     "questions_ask", "notes", "notes_reading_live", "notes_reading_copy", "downloads",
     "downloads_manual", "downloads_reread", "convert", "convert_reread", "model_check", "global_header",
@@ -235,6 +235,7 @@ def _call_sites(prompts, w):
 
     from pathlib import Path
 
+    from app.access_requests import continuation_prompt
     from app.agents.base import RunContext
     from app.agents.claude import ClaudeAdapter
     from app.agents.codex import CodexAdapter
@@ -265,6 +266,7 @@ def _call_sites(prompts, w):
         "code_execution": render_code_execution_note(
             prompts, project=w, env=w / ".venv", scope=CodeScope((w / "figures",), (), ()), hosts=(),
             request_spool=w / "requests" / "outbox", requests_view=w / "requests.json"),
+        "access_continue": continuation_prompt(prompts, [_request()], b"output", ["a.txt"]),
         "docker_lima": docker_note("lima", prompts=prompts),
         "docker_local": docker_note("local", prompts=prompts),
         "skills_turn": skills_turn_note(w / "s", "c.md", prompts=prompts),
@@ -286,6 +288,29 @@ def _call_sites(prompts, w):
         "model_check": check_prompt([("D1", "https://example.org")], prompts=prompts),
         "global_header": ClaudeAdapter().build_command(_config("claude"), context).stdin,
     }
+
+
+def _request():
+    from app.access_requests import AccessItem, AccessRequest
+
+    return AccessRequest("R3", "a" * 32, "Alpha", 1, 1, 2, "2026-12-02T00:00:00Z", True,
+                         [AccessItem("write", "data/raw", "r", "folder", "approved_agent")])
+
+
+def test_the_continuation_prompt_lists_every_decision(tmp_path) -> None:
+    from app.access_requests import AccessItem, AccessRequest, continuation_prompt
+    from app.prompts import BUILT_IN
+
+    second = AccessRequest("R4", "a" * 32, "Alpha", 1, 1, 2, "2026-12-02T00:00:00Z", True, [
+        AccessItem("host", "api.example.org", "r", None, "approved_project"),
+        AccessItem("write", ".git/x", "r", "folder", "auto_denied", "This path can never be writable."),
+        AccessItem("write", "secret", "r", "folder", "denied"),
+    ])
+    text = continuation_prompt(BUILT_IN, [_request(), second], b"half", ["data/raw/a.csv"])
+    assert text.startswith("Your access request R3, R4 was decided: data/raw (write): approved for this agent; "
+                           "api.example.org (host): approved for the project; .git/x (write): This path can never "
+                           "be writable.; secret (write): denied.")
+    assert "half" in text and "- data/raw/a.csv" in text
 
 
 def test_an_edited_template_reaches_every_call_site(tmp_path) -> None:

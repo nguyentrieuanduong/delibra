@@ -1,4 +1,4 @@
-"""Material a build agent inherits when the previous agent could not finish."""
+"""Material a continuation turn inherits from the turn it continues (P2)."""
 
 from __future__ import annotations
 
@@ -12,8 +12,8 @@ from pathlib import Path
 SKIPPED_EVERYWHERE = frozenset({".git"})
 SKIPPED_AT_ROOT = frozenset({".delibra"})
 MAX_SCANNED_ENTRIES = 50_000
-# Only the tail of a failed turn's output: the end is where it stopped.
-HANDOVER_PARTIAL_LIMIT = 65_536
+# Only the tail of the continued turn's output: the end is where it stopped.
+CONTINUATION_OUTPUT_LIMIT = 65_536
 
 
 def modified_files_since(
@@ -24,10 +24,10 @@ def modified_files_since(
     *,
     env_dir: str = "envs",
 ) -> list[str]:
-    """Paths changed since a failed turn started, for the next agent.
+    """Paths changed since a turn started, for the turn that continues it.
 
     Bounded twice, by `limit` reported paths and `max_entries` walked
-    entries: a large tree must not stall a handover. `os.scandir` streams
+    entries: a large tree must not stall a continuation. `os.scandir` streams
     entries, where `os.walk` would list a whole directory before any budget
     check. Symlinks are never followed or listed.
     """
@@ -68,13 +68,12 @@ def modified_files_since(
     return sorted(found)
 
 
-def render_handover(
-    name: str, reason: str, partial: bytes, files: list[str]
-) -> bytes:
+def render_continuation(output: bytes, files: list[str]) -> str:
+    """The continued turn's output tail and the project files it changed."""
+
     listing = "\n".join(f"- {item}" for item in files) or "- none"
+    tail = output[-CONTINUATION_OUTPUT_LIMIT:].decode("utf-8", errors="replace")
     return (
-        f"{name} could not finish its turn ({reason}). Continue the same step.\n\n"
-        "Partial output of that turn:\n\n"
-    ).encode() + partial[-HANDOVER_PARTIAL_LIMIT:] + (
+        f"\n\nOutput of that turn (its last {CONTINUATION_OUTPUT_LIMIT // 1024} KiB at most):\n\n{tail}"
         f"\n\nProject files modified during that turn:\n{listing}\n"
-    ).encode()
+    )

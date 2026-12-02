@@ -1,7 +1,7 @@
 import os
 from pathlib import Path
 
-from app.build_handover import modified_files_since, render_handover
+from app.continuation import modified_files_since, render_continuation
 
 SINCE = 1_000_000.0
 
@@ -42,12 +42,17 @@ def test_caps_the_list(tmp_path: Path) -> None:
     assert result[-1] == "... (truncated)"
 
 
-def test_render_handover_contains_name_reason_output_and_files() -> None:
-    text = render_handover("Alpha", "quota", b"half done", ["src/new.py"]).decode()
-    assert "Alpha could not finish its turn (quota)" in text
-    assert "half done" in text
+def test_render_continuation_contains_the_output_tail_and_files() -> None:
+    text = render_continuation(b"x" * 70_000 + b"half done", ["src/new.py"])
+    assert "half done" in text and len(text) < 66_000
     assert "- src/new.py" in text
-    assert "- none" in render_handover("Alpha", "quota", b"", []).decode()
+    assert "- none" in render_continuation(b"", [])
+
+
+def test_render_continuation_survives_a_cut_inside_a_character() -> None:
+    # 'a' + 2-byte characters + 'b': the 64 KiB tail starts in the middle of one.
+    text = render_continuation(b"a" + ("é" * 40_000).encode() + b"b", [])
+    assert "\ufffd" in text and "éb" in text
 
 
 def test_skips_git_at_every_depth_but_envs_and_delibra_only_at_the_root(tmp_path: Path) -> None:
