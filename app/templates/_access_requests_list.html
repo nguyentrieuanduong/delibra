@@ -32,6 +32,7 @@
                   · <span class="access-earlier">{{ entry.item.note }}</span>{% endif %}
                 </p>
                 {% if entry.sensitive %}<p class="access-sensitive">Sensitive: {{ entry.sensitive }}</p>{% endif %}
+                {% if entry.item.warning and entry.item.status == 'pending' %}<p class="access-sensitive">Warning: {{ entry.item.warning }}</p>{% endif %}
                 {% if entry.item.status == 'pending' %}
                   {% set item_url = access.base_url ~ '/' ~ access_request.id ~ '/items/' ~ entry.index %}
                   <div class="access-actions">

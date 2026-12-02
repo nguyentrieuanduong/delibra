@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 
 from app.access_requests import sensitive_reason
-from app.code_execution import REQUEST_ONLY
 
 MAX_ENTRIES = 50_000
 MAX_PATHS = 200
@@ -134,16 +133,18 @@ NEW_FOLDER = ("new folder", "A new folder directly in the project")
 
 
 def highlight(relative: str) -> tuple[str, str] | None:
-    """A changed root file that steers tools or agents (design "Change report"), and why."""
+    """A changed path that steers tools or agents (design "Change report"), and why: a
+    request-only name anywhere in the path (`.github/workflows/ci.yml`), or one of the
+    plain config files at the project root."""
 
+    reason = sensitive_reason(relative)
+    if reason is not None:
+        return SECRETS if reason == "may hold secrets" else OUTSIDE if reason.startswith("runs") else INSTRUCTIONS
     if "/" in relative:
         return None
     name = relative.casefold()
     if name in ROOT_FILES or name.startswith("requirements"):
         return CONFIG
-    if name in REQUEST_ONLY or name.startswith(".env."):
-        reason = sensitive_reason(name)
-        return SECRETS if reason == "may hold secrets" else OUTSIDE if reason.startswith("runs") else INSTRUCTIONS
     return None
 
 

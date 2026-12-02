@@ -336,3 +336,30 @@ async def test_a_turn_ending_during_a_decision_keeps_both_the_round_and_the_gran
     assert response.status_code == 204
     saved = store.load_session(ALPHA)
     assert (saved.status, saved.cli_session_id, saved.code_grants) == ("idle", "native-1", ["corpus"])
+
+
+def test_sensitivity_is_read_from_the_target_when_shown(tmp_path) -> None:
+    app, store, prefix = make_app(tmp_path)
+    add_request(store, Item("write", "sub/.env", "key", "file"), Item("write", "notes", "n", "folder"))
+    requests = RequestStore(store)
+    book = requests.load()
+    for item in book.requests[0].items:
+        item.sensitive = False  # as stored before nested names were flagged
+    requests._save(book)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
+        listed = local.get(f"{prefix}/requests")
+    assert listed.text.count("Sensitive: may hold secrets") == 1
+
+
+def test_a_waiting_hosts_private_resolution_warning_is_shown_in_its_row(tmp_path) -> None:
+    app, store, prefix = make_app(tmp_path)
+    add_request(store, Item("host", "intranet.example.org", "wiki"))
+    RequestStore(store).note_host_warnings(
+        {"intranet.example.org": "intranet.example.org resolves to a private address (10.0.0.5)"})
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
+        listed = local.get(f"{prefix}/requests")
+        local.post(f"{prefix}/requests/R1/items/1", data={"decision": "denied"})
+        decided = local.get(f"{prefix}/requests")
+    row = listed.text.split('id="access-requests-R1-1"', 1)[1].split("</li>", 1)[0]
+    assert "Warning: intranet.example.org resolves to a private address (10.0.0.5)" in row
+    assert "resolves to a private address" not in decided.text

@@ -384,3 +384,105 @@ def test_an_oversized_file_is_refused(code_store: CodeStore) -> None:
     (turn.spool_dir / "big.json").write_bytes(b" " * (512 * 1024 + 1))
     turn.harvest(final=False)
     assert turn.warnings == ["access request big.json: larger than 524288 bytes"]
+
+
+# --- Review round 1: classification, sensitivity and host warnings --------------------------
+
+
+def test_a_host_already_approved_for_the_agent_is_already_allowed(code_store: CodeStore) -> None:
+    store = code_store.store
+    store.update_session_grants(code_store.agent.id, lambda config: config.code_hosts.append("api.example.org"))
+    config = store.load_session(code_store.agent.id)
+    result = ar.classify(store, config, ar.Item("host", "api.example.org", "r"), global_roots=ROOTS)
+    assert (result.status, result.note) == ("auto_approved", "Already allowed.")
+
+
+@pytest.mark.parametrize(("target", "reason"), [
+    ("sub/.env", "may hold secrets"), ("sub/.env.local", "may hold secrets"),
+    ("docs/CLAUDE.md", "instructs future agent sessions"), ("pkg/AGENTS.md", "instructs future agent sessions"),
+    ("web/.github/workflows", "runs outside the sandbox (CI, editors, hooks)"),
+])
+def test_a_request_only_name_anywhere_in_the_path_is_sensitive(code_store: CodeStore, target, reason) -> None:
+    result = ar.classify(code_store.store, code_store.agent, ar.Item("write", target, "r", "file"), global_roots=ROOTS)
+    assert result.status == "pending" and result.sensitive
+    assert ar.sensitive_reason(target) == reason
+
+
+def test_plain_names_are_not_sensitive_anywhere(code_store: CodeStore) -> None:
+    result = ar.classify(code_store.store, code_store.agent, ar.Item("write", "docs/notes", "r"), global_roots=ROOTS)
+    assert result.status == "pending" and not result.sensitive
+    assert ar.sensitive_reason("docs/notes") is None and ar.sensitive_reason("sub/pyproject.toml") is None
+
+
+def test_a_target_longer_than_the_cap_is_refused_at_parse_time() -> None:
+    target = "a" * (ar.TARGET_MAX + 1)
+    with pytest.raises(ar.RequestFileError, match="1024"):
+        ar.parse_request(json.dumps({"access": [{"write": target, "reason": "r"}]}).encode())
+    assert ar.parse_request(json.dumps({"access": [{"write": "a" * ar.TARGET_MAX, "reason": "r"}]}).encode())
+
+
+def test_an_auto_denied_target_is_stored_truncated(code_store: CodeStore) -> None:
+    target = "x/" + "/".join(["d" * 60] * 15) + "/.git"
+    result = ar.classify(code_store.store, code_store.agent, ar.Item("write", target, "r"), global_roots=ROOTS)
+    assert result.status == "auto_denied"
+    assert len(result.item.target) <= ar.SHOWN_TARGET_MAX + 1 and result.item.target.endswith("…")
+
+
+def test_a_harvest_reads_the_history_once(code_store: CodeStore, monkeypatch) -> None:
+    turn = _turn(code_store)
+    items = [{"write": f"dir{index}", "reason": "r"} for index in range(5)]
+    (turn.spool_dir / "a.json").write_text(json.dumps({"access": items}))
+    (turn.spool_dir / "b.json").write_text(json.dumps({"access": items}))
+    loads: list[int] = []
+    original = ar.RequestStore.load
+
+    def counted(self):
+        loads.append(1)
+        return original(self)
+
+    monkeypatch.setattr(ar.RequestStore, "load", counted)
+    assert len(turn.harvest(final=False)) == 2
+    # One read for the "denied earlier" checks, one per stored file (add).
+    assert len(loads) == 1 + 2, loads
+
+
+def test_resetting_code_execution_closes_waiting_requests(code_store: CodeStore) -> None:
+    request = _add(code_store, ar.Item("write", "newdir", "r", "folder"), ar.Item("host", "api.example.org", "r"),
+                   ar.Item("write", "figures/x", "r"))
+    _requests(code_store).decide(request.id, 0, "denied")
+    code_store.store.reset_code_execution()
+    items = _requests(code_store).load().find(request.id).items
+    # A history that came with an adopted folder may have been planted: nothing waits.
+    assert [item.status for item in items] == ["denied", "auto_denied", "auto_approved"]
+    assert items[1].note == ar.RESET_NOTE
+
+
+def test_a_host_warning_is_kept_on_the_item_and_joins_the_project_list_on_approval(code_store: CodeStore) -> None:
+    request = _add(code_store, ar.Item("host", "intranet.example.org", "r"), ar.Item("host", "api.example.org", "r"))
+    requests = _requests(code_store)
+    requests.note_host_warnings({"intranet.example.org": "intranet.example.org resolves to a private address (10.0.0.5)"})
+    items = requests.load().find(request.id).items
+    assert items[0].warning == "intranet.example.org resolves to a private address (10.0.0.5)"
+    assert items[1].warning is None
+    requests.decide(request.id, 0, "approved_project")
+    policy = code_store.store.coding_policy()
+    assert "intranet.example.org" in policy.network_allowlist
+    assert policy.network_warnings == ["intranet.example.org resolves to a private address (10.0.0.5)"]
+
+
+@pytest.mark.asyncio
+async def test_host_warnings_resolve_off_the_loop_with_a_bounded_wait(code_store: CodeStore) -> None:
+    import time
+
+    request = _add(code_store, ar.Item("host", "intranet.example.org", "r"), ar.Item("host", "slow.example.org", "r"),
+                   ar.Item("write", "newdir", "r"))
+
+    def resolve(host: str) -> list[str]:
+        if host == "slow.example.org":
+            time.sleep(1)
+            return ["93.184.216.34"]
+        return ["10.0.0.5"]
+
+    found = await ar.private_host_warnings([request], resolve=resolve, timeout=0.3)
+    assert found == {"intranet.example.org": "intranet.example.org resolves to a private address (10.0.0.5)",
+                     "slow.example.org": "Could not check where slow.example.org resolves (DNS timed out)"}

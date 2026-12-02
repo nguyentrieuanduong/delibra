@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import re
 from hashlib import sha256
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
-from app.code_execution import FILE_ROOTS_SUPPORTED, code_scope, files_supported, request_only
-from app.coding import CodingPolicyError, normalize_network_allowlist
+from app.code_execution import (
+    FILE_ROOTS_SUPPORTED,
+    code_scope,
+    effective_hosts,
+    files_supported,
+    sensitive_name,
+)
+from app.coding import CodingPolicyError, normalize_network_allowlist, private_resolution_warnings, system_resolve
 from app.continuation import render_continuation
 from app.models import SessionConfig
 from app.prompts import Prompts
@@ -49,6 +56,11 @@ ITEMS_PER_FILE = 32
 ITEMS_PER_TURN = 64
 FILES_PER_TURN = 8
 REASON_MAX = 500
+# A target no grant could need; an auto-denied one is stored shortened (it is only shown).
+TARGET_MAX = 1024
+SHOWN_TARGET_MAX = 200
+HOST_CHECK_SECONDS = 5
+RESET_NOTE = "Code execution was reset when this project was adopted."
 Status = Literal["pending", "approved_agent", "approved_project", "denied", "auto_approved", "auto_denied"]
 STATUSES = frozenset({"pending", "approved_agent", "approved_project", "denied", "auto_approved", "auto_denied"})
 DECISIONS = frozenset({"approved_agent", "approved_project", "denied"})
@@ -119,6 +131,8 @@ def _parse_item(entry: object) -> Item:
     target = entry[kind]
     if not isinstance(target, str):
         raise RequestFileError(f"{kind} must be a string")
+    if len(target) > TARGET_MAX:
+        raise RequestFileError(f"{kind} must be at most {TARGET_MAX} characters")
     if kind == "host":
         try:
             target = normalize_network_allowlist([target])[0]
@@ -128,25 +142,29 @@ def _parse_item(entry: object) -> Item:
 
 
 def classify(
-    store: ProjectStore, config: SessionConfig, item: Item, *, global_roots: list[str], auto_run: int | None = None
+    store: ProjectStore, config: SessionConfig, item: Item, *, global_roots: list[str], auto_run: int | None = None,
+    book: "RequestBook | None" = None,
 ) -> Classified:
+    """`book`: the history, read once per harvest by the caller (read here when None)."""
+
     if item.kind == "host":
-        if item.target in store.coding_policy().network_allowlist:
+        # The project list and the hosts already approved for this agent (as the turn sees them).
+        if item.target in effective_hosts(store.coding_policy(), config):
             return Classified(item, "auto_approved", "Already allowed.")
-        return Classified(item, "pending", _denied_note(store, config, item, auto_run))
+        return Classified(item, "pending", _denied_note(store, config, item, auto_run, book))
     try:
         parts = writable_root_parts(item.target)
     except StorageError:
-        return Classified(item, "auto_denied", NEVER_WRITABLE)
+        return _auto_denied(item, NEVER_WRITABLE)
     # Nested metadata folders stay read-only too (P1a: nested .git/.delibra).
     if any(part.casefold() in RESERVED_SHARED_ROOTS for part in parts):
-        return Classified(item, "auto_denied", NEVER_WRITABLE)
+        return _auto_denied(item, NEVER_WRITABLE)
     relative = "/".join(parts)
     item = replace(item, target=relative)
     try:
         found = resolve_project_entry(store.project_path, relative)
     except StorageError as exc:
-        return Classified(item, "auto_denied", str(exc))
+        return _auto_denied(item, str(exc))
     scope = code_scope(store, config, global_roots)
     path = store.project_path.joinpath(*parts)
     if any(path == root or root in path.parents for root in (*scope.dirs, *scope.files)):
@@ -159,23 +177,38 @@ def classify(
     defaults = global_roots if override is None else override
     if found is None and relative in defaults:
         return Classified(item, "auto_approved", "A default root for code execution; created.", create=True)
-    return Classified(item, "pending", _denied_note(store, config, item, auto_run), sensitive=request_only(relative))
+    return Classified(item, "pending", _denied_note(store, config, item, auto_run, book),
+                      sensitive=sensitive_name(relative) is not None)
 
 
-def _denied_note(store: ProjectStore, config: SessionConfig, item: Item, auto_run: int | None) -> str | None:
+def _shorten(text: str) -> str:
+    return text if len(text) <= SHOWN_TARGET_MAX else text[:SHOWN_TARGET_MAX] + "…"
+
+
+def _auto_denied(item: Item, note: str) -> Classified:
+    return Classified(replace(item, target=_shorten(item.target)), "auto_denied", _shorten(note))
+
+
+def _denied_note(
+    store: ProjectStore, config: SessionConfig, item: Item, auto_run: int | None, book: "RequestBook | None",
+) -> str | None:
     """Asked again after a denial: the item waits for the user again, marked (user
     decision 2026-12-02); the continuation limit still bounds a loop."""
 
-    if not denied_before(store, config, item, auto_run=auto_run):
+    if not denied_before(store, config, item, auto_run=auto_run, book=book):
         return None
     return "Denied earlier in this run." if auto_run is not None else "Denied earlier in this chat."
 
 
-def denied_before(store: ProjectStore, config: SessionConfig, item: Item, *, auto_run: int | None = None) -> bool:
+def denied_before(
+    store: ProjectStore, config: SessionConfig, item: Item, *, auto_run: int | None = None,
+    book: "RequestBook | None" = None,
+) -> bool:
     """The user denied this kind and target to this agent in the same Auto run, or in
     chat since the agent's last chat approval: the agent is not asked twice."""
 
-    mine = [request for request in RequestStore(store).load().requests
+    book = RequestStore(store).load() if book is None else book
+    mine = [request for request in book.requests
             if request.agent == config.id and request.auto_run == auto_run]
     decided = [entry for request in mine for entry in request.items if entry.decided_at is not None]
     since = "" if auto_run is not None else max(
@@ -198,6 +231,8 @@ class AccessItem:
     sensitive: bool = False
     default_root: bool = False
     decided_at: str | None = None
+    # A host that resolves to a private address (warn, never reject, as the project list).
+    warning: str | None = None
 
     @classmethod
     def from_classified(cls, classified: Classified) -> "AccessItem":
@@ -213,7 +248,7 @@ class AccessItem:
             kind=data["kind"], target=_text(data, "target"), reason=_text(data, "reason"),
             create=data.get("create"), status=_text(data, "status"), note=_optional_text(data, "note"),
             sensitive=data.get("sensitive", False), default_root=data.get("default_root", False),
-            decided_at=_optional_text(data, "decided_at"),
+            decided_at=_optional_text(data, "decided_at"), warning=_optional_text(data, "warning"),
         )
         if entry.status not in STATUSES or entry.create not in (None, "folder", "file") \
                 or type(entry.sensitive) is not bool or type(entry.default_root) is not bool:
@@ -223,7 +258,7 @@ class AccessItem:
     def to_dict(self) -> dict[str, Any]:
         return {"kind": self.kind, "target": self.target, "reason": self.reason, "create": self.create,
                 "status": self.status, "note": self.note, "sensitive": self.sensitive,
-                "default_root": self.default_root, "decided_at": self.decided_at}
+                "default_root": self.default_root, "decided_at": self.decided_at, "warning": self.warning}
 
 
 @dataclass
@@ -378,14 +413,73 @@ class RequestStore:
         self._save(book)
         return request
 
+    def note_host_warnings(self, warnings: Mapping[str, str]) -> None:
+        """Record each waiting host item's resolution warning (shown in its row)."""
+
+        book = self.load()
+        changed = False
+        for request in book.requests:
+            for item in request.items:
+                if item.kind == "host" and item.status == "pending" and item.target in warnings \
+                        and item.warning != warnings[item.target]:
+                    item.warning, changed = warnings[item.target], True
+        if changed:
+            self._save(book)
+
+    def close_pending(self, note: str) -> None:
+        """Every waiting item auto-denied with `note` (an adopted project's history may
+        have been planted). An unreadable history is left alone: nothing in it is shown."""
+
+        try:
+            book = self.load()
+        except StorageError:
+            return
+        changed = False
+        for request in book.requests:
+            for item in request.items:
+                if item.status == "pending":
+                    item.status, item.note, item.decided_at, changed = "auto_denied", note, utc_now(), True
+        if changed:
+            self._save(book)
+
+
+def _waiting_hosts(requests: Sequence["AccessRequest"]) -> list[str]:
+    return list(dict.fromkeys(
+        item.target for request in requests for item in request.items
+        if item.kind == "host" and item.status == "pending"
+    ))
+
+
+async def private_host_warnings(
+    requests: Sequence["AccessRequest"], *, resolve: Callable[[str], list[str]] | None = None,
+    timeout: float = HOST_CHECK_SECONDS,
+) -> dict[str, str]:
+    """Where each waiting host resolves, as the project network form checks it: off the
+    event loop, each lookup bounded (a timeout replaces the warning). Call outside locks."""
+
+    def check(host: str) -> list[str]:
+        return private_resolution_warnings([host], resolve=resolve or system_resolve)
+
+    async def one(host: str) -> str | None:
+        try:
+            found = await asyncio.wait_for(asyncio.to_thread(check, host), timeout=timeout)
+        except TimeoutError:
+            return f"Could not check where {host} resolves (DNS timed out)"
+        return found[0] if found else None
+
+    hosts = _waiting_hosts(requests)
+    results = await asyncio.gather(*(one(host) for host in hosts))
+    return {host: warning for host, warning in zip(hosts, results) if warning is not None}
+
 
 def _grant(store: ProjectStore, agent_id: str, item: AccessItem, *, for_project: bool) -> None:
     if item.kind == "host":
         if for_project:
             policy = store.coding_policy()
             if item.target not in policy.network_allowlist:
+                warnings = [*policy.network_warnings, *([item.warning] if item.warning else [])]
                 store.set_network_allowlist([*policy.network_allowlist, item.target],
-                                            warnings=policy.network_warnings)
+                                            warnings=list(dict.fromkeys(warnings)))
         else:
             store.update_session_grants(agent_id, lambda config: config.code_hosts.extend(
                 [item.target] if item.target not in config.code_hosts else []))
@@ -459,14 +553,19 @@ def _optional_int(data: dict[str, Any], key: str) -> int | None:
 # Why each request-only name is marked sensitive (design decision 6).
 _SECRETS = frozenset({".env", ".envrc", ".npmrc", ".pypirc", "pip.conf"})
 _OUTSIDE_SANDBOX = frozenset({".github", ".vscode", ".idea", ".devcontainer", ".pre-commit-config.yaml"})
+OUTSIDE_SANDBOX_REASON = "runs outside the sandbox (CI, editors, hooks)"
 
 
-def sensitive_reason(target: str) -> str:
-    first = target.split("/")[0].casefold()
-    if first in _SECRETS or first.startswith(".env."):
+def sensitive_reason(target: str) -> str | None:
+    """Why a write target deserves a look: a request-only name anywhere in its path."""
+
+    name = sensitive_name(target)
+    if name is None:
+        return None
+    if name in _SECRETS or name.startswith(".env."):
         return "may hold secrets"
-    if first in _OUTSIDE_SANDBOX:
-        return "runs outside the sandbox (CI, editors, hooks)"
+    if name in _OUTSIDE_SANDBOX:
+        return OUTSIDE_SANDBOX_REASON
     return "instructs future agent sessions"
 
 
@@ -535,6 +634,7 @@ class AccessTurn:
     _warnings: dict[str, None] = field(default_factory=dict)
     _consumed: set[tuple[str, str]] = field(default_factory=set)
     _unparsed: dict[str, tuple[int, int]] = field(default_factory=dict)
+    _book: RequestBook | None = None
 
     @property
     def warnings(self) -> list[str]:
@@ -553,6 +653,7 @@ class AccessTurn:
             self.warn(f"access requests outbox unreadable: {exc}")
             return []
         added: list[AccessRequest] = []
+        self._book = None  # the history, read once per harvest for the "denied earlier" checks
         for entry in entries:
             if not entry.valid:
                 if final:
@@ -600,8 +701,10 @@ class AccessTurn:
             return None
         try:
             config = self.store.load_session(self.session_id)
-            classified = [classify(self.store, config, item, global_roots=self.global_roots, auto_run=self.auto_run)
-                          for item in batch.items]
+            if self._book is None:
+                self._book = RequestStore(self.store).load()
+            classified = [classify(self.store, config, item, global_roots=self.global_roots, auto_run=self.auto_run,
+                                   book=self._book) for item in batch.items]
             request = RequestStore(self.store).add(config, auto_run=self.auto_run, cycle=self.cycle,
                                                    round_n=self.round_n, blocking=batch.blocking,
                                                    classified=classified)

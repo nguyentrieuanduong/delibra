@@ -72,6 +72,17 @@ def request_only(relative_path: str) -> bool:
     return first in REQUEST_ONLY or first.startswith(".env.")
 
 
+def sensitive_name(relative_path: str) -> str | None:
+    """The request-only name anywhere in the path (casefolded), or None. Only flags and
+    highlights use it; what is grantable follows `request_only` (first component)."""
+
+    for part in relative_path.split("/"):
+        name = part.casefold()
+        if name in REQUEST_ONLY or name.startswith(".env."):
+            return name
+    return None
+
+
 def normalize_code_roots(values: object) -> list[str]:
     roots = normalize_writable_roots(values)
     for root in roots:

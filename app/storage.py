@@ -2046,7 +2046,8 @@ class ProjectStore:
         """Code execution off for an adopted project (R2-S2-1): a manifest that
         came with the folder, from a network client, could have been planted by
         an agent. The switch, every agent's flag, the environment's grants and
-        readiness are reset; this machine turns them on again."""
+        readiness are reset, and waiting access requests are closed; this machine
+        turns them on again."""
 
         policy = self.coding_policy()
         policy.enabled = False
@@ -2064,6 +2065,11 @@ class ProjectStore:
                 config = self.load_session(session.id)
                 config.code_grants, config.code_hosts = [], []
                 self.save_session(config, replace_recovery=True, grants=True)
+        # A request history that came with the folder could hold planted waiting items.
+        # Imported here: access_requests builds on this module.
+        from app.access_requests import RESET_NOTE, RequestStore
+
+        RequestStore(self).close_pending(RESET_NOTE)
 
     def set_coding_env(self, state: CodingEnvState) -> CodingPolicy:
         policy = self.coding_policy()

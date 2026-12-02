@@ -60,6 +60,16 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_dns_for_access_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Requested hosts are looked up for private-address warnings: never on the real
+    network in tests (a test that checks the warning passes its own resolver)."""
+
+    from app import access_requests
+
+    monkeypatch.setattr(access_requests, "system_resolve", lambda host: [])
+
+
+@pytest.fixture(autouse=True)
 def _private_delibra_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Point DELIBRA_HOME at this test's own (absent) folder.
 
