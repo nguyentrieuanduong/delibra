@@ -17,7 +17,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal
 
-from app.project_git import _git, repository_refusal
+from app.project_git import _git, repository_refusal, trusted_git
 from app.questions import (
     SPOOL_FILE,
     SPOOL_FILE_MAX_BYTES,
@@ -136,17 +136,6 @@ def scope_refusal(root: Path, relative: str, scope: Scope) -> str | None:
     return None
 
 
-def trusted_git(root: Path) -> str | None:
-    """Git by absolute path from the server's own PATH, never from inside the project
-    (every agent-writable place is there); None when there is no such git."""
-
-    found = shutil.which("git", path=os.environ.get("PATH", ""))
-    if found is None:
-        return None
-    resolved = Path(found).resolve()
-    return None if resolved.is_relative_to(root.resolve()) else str(resolved)
-
-
 async def execute(
     root: Path, request: CommitRequest, *, scope: Scope, agent: str, auto_id: str | None
 ) -> CommitResult:
@@ -171,7 +160,9 @@ async def _commit(root: Path, request: CommitRequest, scope: Scope, agent: str, 
                            "--pathspec-file-nul", executable=git, stdin=pathspec)
     if code != 0:
         return _refused(out or "git add failed")
-    trailers = ["-m", f"Delibra-Agent: {agent}", *(["-m", f"Delibra-Auto-Run: {auto_id}"] if auto_id else [])]
+    # One final paragraph, so `git interpret-trailers` and %(trailers) see both (never --trailer:
+    # its separators and placement follow the repository's trailer.* config).
+    trailers = ["-m", "\n".join([f"Delibra-Agent: {agent}", *([f"Delibra-Auto-Run: {auto_id}"] if auto_id else [])])]
     # --only leaves whatever the user staged alone; --no-verify plus hooksPath=/dev/null: no hook runs.
     code, out = await _git(root, "--literal-pathspecs", "commit", "--no-verify", "--only", "-m", request.message,
                            *trailers, "--pathspec-from-file=-", "--pathspec-file-nul", executable=git,
@@ -221,6 +212,9 @@ def write_result(results_dir: Path, name: str, result: CommitResult) -> bool:
     return True
 
 
+INVALID_NAME = "ignored; name a commit file with letters, digits, _ or - (at most 64) and .json"
+
+
 @dataclass
 class CommitTurn:
     """One code-execution turn's commit spool, taken mid-turn and at its end."""
@@ -255,6 +249,8 @@ class CommitTurn:
         for entry in entries:
             if not entry.valid:
                 if final:
+                    # The agent polls for a result that never comes: say why in the turn.
+                    self.warn(f"commit request {entry.name}: {INVALID_NAME}")
                     self._remove(entry.name)
                 continue
             if not final and self._unparsed.get(entry.name) == entry.signature:

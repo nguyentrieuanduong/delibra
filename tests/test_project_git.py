@@ -1,4 +1,5 @@
 import asyncio
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -12,8 +13,13 @@ from app.project_git import _git, ensure_local_excludes, git_preflight, pathspec
 def isolated_git_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # The filter check reads every config scope. Isolate it, or a machine
     # with Git LFS installed globally would disable commits in every test.
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "no-global-gitconfig"))
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    # By HOME, not GIT_CONFIG_*: Delibra drops inherited GIT_* variables when it runs git.
+    home = tmp_path / "git-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        monkeypatch.delenv(name)
 
 
 def git(root: Path, *args: str) -> str:

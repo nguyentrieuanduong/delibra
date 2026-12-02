@@ -9,6 +9,7 @@ from pathlib import Path
 from app.coding import CodingPolicy, CodingPolicyError, normalize_network_allowlist
 from app.config import read_config_file, write_config_file
 from app.models import SessionConfig
+from app.project_git import hooks_folder
 from app.prompts import CODE_REQUESTS, Prompts
 from app.storage import (
     RESERVED_SHARED_ROOTS,
@@ -17,6 +18,7 @@ from app.storage import (
     merge_writable_roots,
     normalize_code_grants,
     normalize_writable_roots,
+    path_overlaps,
     resolve_project_entry,
     writable_root_parts,
 )
@@ -36,6 +38,8 @@ REQUEST_ONLY = frozenset({
     ".mcp.json", "claude.md", "agents.md", "gemini.md", ".cursor",
 })
 CONFIG_KEY = "code_execution_roots"
+# core.hooksPath inside the project: hooks there run as the user on their own commits.
+HOOKS_REASON = "holds the repository's hooks folder (core.hooksPath); never writable"
 # Spike outcomes (P1a Task 5.5, spike/FINDINGS.md 2026-11-24): both CLIs enforce a
 # single-file write grant, and Codex accepts `exec resume` with the permission profile.
 FILE_ROOTS_SUPPORTED = {"claude": True, "codex": True}
@@ -196,9 +200,13 @@ def code_scope(store: ProjectStore, config: SessionConfig, global_roots: list[st
     missing: list[str] = []
     covered = [path.as_posix() for path in base]
     skipped: list[str] = []
+    hooks = hooks_folder(store.project_path)
     for relative in merge_writable_roots(defaults, []):
         if writable_root_parts(relative)[0].casefold() in RESERVED_SHARED_ROOTS or request_only(relative):
             continue  # defence in depth: a hand-edited list never grants these (R1-R9)
+        if hooks is not None and path_overlaps(relative, hooks):
+            skipped.append(f"{relative}: {HOOKS_REASON} ({hooks})")
+            continue
         try:
             found = resolve_project_entry(store.project_path, relative)
         except StorageError as exc:
@@ -220,19 +228,19 @@ def code_scope(store: ProjectStore, config: SessionConfig, global_roots: list[st
     if env is not None and env[1] == "dir" and env[0] not in dirs:
         dirs.append(env[0])
     for relative in [*policy.code_grants, *config.code_grants]:
-        _add_grant(store.project_path, relative, config.agent, dirs, files, missing, skipped)
+        _add_grant(store.project_path, relative, config.agent, dirs, files, missing, skipped, hooks)
     return CodeScope(tuple(sorted(set(dirs))), tuple(sorted(set(files))), tuple(missing), tuple(skipped))
 
 
 def _add_grant(
     project: Path, relative: str, agent: str,
-    dirs: list[Path], files: list[Path], missing: list[str], skipped: list[str],
+    dirs: list[Path], files: list[Path], missing: list[str], skipped: list[str], hooks: str | None,
 ) -> None:
     """An approved grant (P2): never created here (approval created it); one that is
     gone is only listed, and a hand-edited one that could never be granted is skipped."""
 
     try:
-        normalize_code_grants([relative])
+        normalize_code_grants([relative], reserved=[hooks] if hooks is not None else [])
         found = resolve_project_entry(project, relative)
     except StorageError as exc:
         skipped.append(f"{relative}: {exc}")

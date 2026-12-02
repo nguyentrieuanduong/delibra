@@ -486,3 +486,77 @@ async def test_host_warnings_resolve_off_the_loop_with_a_bounded_wait(code_store
     found = await ar.private_host_warnings([request], resolve=resolve, timeout=0.3)
     assert found == {"intranet.example.org": "intranet.example.org resolves to a private address (10.0.0.5)",
                      "slow.example.org": "Could not check where slow.example.org resolves (DNS timed out)"}
+
+
+# --- Review round 1: a repository hooks folder inside the project is never writable ---------
+
+import subprocess  # noqa: E402
+
+
+def _hooks_repo(code_store: CodeStore, monkeypatch: pytest.MonkeyPatch, hooks: str) -> None:
+    home = code_store.store.project_path.parent / "git-home"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    root = code_store.store.project_path
+    subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "core.hooksPath", hooks], check=True)
+
+
+def test_the_hooks_folder_is_read_from_the_repository_config(code_store: CodeStore, monkeypatch) -> None:
+    from app.project_git import hooks_folder
+
+    root = code_store.store.project_path
+    assert hooks_folder(root) is None  # not a repository
+    _hooks_repo(code_store, monkeypatch, "scripts/hooks")
+    assert hooks_folder(root) == "scripts/hooks"
+    subprocess.run(["git", "-C", str(root), "config", "core.hooksPath", str(root / ".husky" / "_")], check=True)
+    assert hooks_folder(root) == ".husky/_"
+    subprocess.run(["git", "-C", str(root), "config", "core.hooksPath", "/usr/local/share/hooks"], check=True)
+    assert hooks_folder(root) is None  # outside the project: nothing an agent writes
+
+
+def test_an_included_hooks_path_counts(code_store: CodeStore, monkeypatch) -> None:
+    from app.project_git import hooks_folder
+
+    _hooks_repo(code_store, monkeypatch, "unused")
+    root = code_store.store.project_path
+    subprocess.run(["git", "-C", str(root), "config", "--unset", "core.hooksPath"], check=True)
+    (root / "shared.gitconfig").write_text("[core]\n\thooksPath = tools/githooks\n")
+    subprocess.run(["git", "-C", str(root), "config", "include.path", "../shared.gitconfig"], check=True)
+    assert hooks_folder(root) == "tools/githooks"
+
+
+@pytest.mark.parametrize("target", ["scripts/hooks", "scripts/hooks/pre-commit", "scripts", "SCRIPTS/Hooks"])
+def test_a_request_touching_the_hooks_folder_is_never_granted(code_store: CodeStore, monkeypatch, target) -> None:
+    _hooks_repo(code_store, monkeypatch, "scripts/hooks")
+    result = ar.classify(code_store.store, code_store.agent, ar.Item("write", target, "r"), global_roots=ROOTS)
+    assert result.status == "auto_denied" and result.sensitive
+    assert "hooks" in result.note
+
+
+def test_a_default_root_holding_the_hooks_folder_is_skipped(code_store: CodeStore, monkeypatch) -> None:
+    root = code_store.store.project_path
+    (root / "scripts" / "hooks").mkdir(parents=True)
+    _hooks_repo(code_store, monkeypatch, "scripts/hooks")
+    scope = code_scope(code_store.store, code_store.agent, ["scripts", "figures"])
+    assert root / "scripts" not in scope.dirs and root / "figures" in scope.dirs
+    assert any(item.startswith("scripts:") and "hooks" in item for item in scope.skipped), scope.skipped
+
+
+def test_a_hand_edited_grant_over_the_hooks_folder_is_skipped(code_store: CodeStore, monkeypatch) -> None:
+    root = code_store.store.project_path
+    (root / ".husky" / "_").mkdir(parents=True)
+    _hooks_repo(code_store, monkeypatch, ".husky/_")
+    code_store.store.update_session_grants(code_store.agent.id, lambda config: config.code_grants.append(".husky"))
+    scope = code_scope(code_store.store, code_store.store.load_session(code_store.agent.id), ROOTS)
+    assert root / ".husky" not in scope.dirs
+    assert any(item.startswith(".husky:") for item in scope.skipped), scope.skipped
+
+
+def test_normalize_code_grants_refuses_a_reserved_folder() -> None:
+    from app.storage import normalize_code_grants
+
+    with pytest.raises(StorageError, match="hooks"):
+        normalize_code_grants(["tools"], reserved=["tools/githooks"])
+    assert normalize_code_grants(["tools2"], reserved=["tools/githooks"]) == ["tools2"]

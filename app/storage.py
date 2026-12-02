@@ -489,15 +489,27 @@ def normalize_writable_roots(values: object) -> list[str]:
     return ["/".join(parts) for parts in kept]
 
 
-def normalize_code_grants(values: object) -> list[str]:
+def normalize_code_grants(values: object, *, reserved: Iterable[str] = ()) -> list[str]:
     """Access approved from requests (P2): writable-root rules, request-only
-    names allowed, but never a metadata folder at any depth."""
+    names allowed, but never a metadata folder at any depth, nor a `reserved`
+    folder (the repository's hooks folder), anything in it or holding it."""
 
     grants = normalize_writable_roots(values)
+    reserved = list(reserved)
     for grant in grants:
         if any(part.casefold() in RESERVED_SHARED_ROOTS for part in grant.split("/")):
             raise StorageError(f"{grant!r} can never be writable")
+        if any(path_overlaps(grant, folder) for folder in reserved):
+            raise StorageError(f"{grant!r} holds the repository's hooks folder; it can never be writable")
     return grants
+
+
+def path_overlaps(relative: str, folder: str) -> bool:
+    """Whether a project-relative path is, contains or lies inside `folder`
+    (case-insensitively, as most macOS disks compare names; "." is the project)."""
+
+    path, folder = relative.casefold().strip("/"), folder.casefold().strip("/")
+    return folder in ("", ".") or path == folder or path.startswith(folder + "/") or folder.startswith(path + "/")
 
 
 def merge_writable_roots(

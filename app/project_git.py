@@ -6,8 +6,10 @@ import asyncio
 from collections.abc import Sequence
 import os
 from pathlib import Path
+import shutil
 import signal
 import stat
+import subprocess
 import tempfile
 
 from dataclasses import dataclass
@@ -36,10 +38,71 @@ def pathspec(extra: Sequence[str] = ()) -> list[str]:
     return [*PATHSPEC, *(f":(exclude,icase){folder}" for folder in extra)]
 
 
+def git_environment() -> dict[str, str]:
+    """The server's environment without any GIT_* variable: an inherited GIT_DIR,
+    GIT_INDEX_FILE, GIT_CONFIG_* or similar would point git at another repository,
+    index or configuration than the project's."""
+
+    return {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
+
+
+def trusted_git(root: Path) -> str | None:
+    """Git by absolute path from the server's own PATH, never from inside the project
+    (every agent-writable place is there); None when there is no such git."""
+
+    found = shutil.which("git", path=os.environ.get("PATH", ""))
+    if found is None:
+        return None
+    resolved = Path(found).resolve()
+    return None if resolved.is_relative_to(root.resolve()) else str(resolved)
+
+
+HOOKS_TIMEOUT_SECONDS = 5
+
+
+def _git_output(git: str, root: Path, *args: str) -> str | None:
+    try:
+        completed = subprocess.run(
+            [git, "-C", str(root), *args], env=git_environment(), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=HOOKS_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    value = completed.stdout.strip()
+    return value if completed.returncode == 0 and value else None
+
+
+def hooks_folder(root: Path) -> str | None:
+    """The repository's `core.hooksPath` (includes followed) as a project-relative
+    path when it lies inside the project, else None. Hooks there run as the user on
+    their own commits, so no agent may write that folder. Blocking (two git calls)."""
+
+    git = trusted_git(root)
+    if git is None:
+        return None
+    value = _git_output(git, root, "config", "--includes", "--get", "core.hooksPath")
+    if value is None:
+        return None
+    path = Path(os.path.expanduser(value))
+    if not path.is_absolute():
+        # Relative to where hooks run: the top of the working tree.
+        top = _git_output(git, root, "rev-parse", "--show-toplevel")
+        if top is None:
+            return None
+        path = Path(top) / path
+    project = Path(os.path.realpath(root))
+    resolved = Path(os.path.realpath(os.path.normpath(path)))
+    if resolved != project and not resolved.is_relative_to(project):
+        return None
+    relative = resolved.relative_to(project).as_posix()
+    return relative or "."
+
+
 async def _git(root: Path, *args: str, executable: str = "git", stdin: bytes | None = None) -> tuple[int, str]:
     try:
         process = await asyncio.create_subprocess_exec(
             executable, "-C", str(root), *SAFE, *args,
+            env=git_environment(),
             stdin=asyncio.subprocess.DEVNULL if stdin is None else asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
