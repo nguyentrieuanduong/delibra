@@ -137,6 +137,21 @@ MARKING = (
     " After you read a note, record it in {marks} as JSON "
     '{{"read": ["N1"]}}, listing every note id you read this turn.'
 )
+# The Code execution note's {requests} part for turns with the request spool (P2). Python
+# format: {request_spool}, {requests_view}.
+CODE_REQUESTS = (
+    " To get write access to another place in the project, or shell network access to another "
+    "host, write one new JSON file in {request_spool}/ named like r1.json (letters, digits, - and "
+    '_ only): {{"access": [{{"write": "data/raw", "reason": "store the crawled pages"}}, '
+    '{{"write": "pyproject.toml", "create": "file", "reason": "add requests as a dependency"}}, '
+    '{{"host": "api.example.org", "reason": "the dataset API"}}], "blocking": true}}. Each item has '
+    "exactly one of write (a path relative to the project; for one that does not exist yet, add "
+    '"create": "folder" or "file", folder by default) or host (one exact host name), and a reason. '
+    "Plan first and ask for everything you expect to need in one file, as early as you can; at "
+    "most 32 items. Never edit, rename or reuse a file. If you cannot continue without the access, "
+    "set blocking true and end your turn with a one-line status; otherwise set blocking false and "
+    "go on. Decisions appear in {requests_view}; approved access applies from your next turn."
+)
 DOWNLOAD_REQUEST_FILE = (
     "write a new JSON file in {spool}/ named like d1.json (letters, digits, - and _ only): "
     '{{"url": "...", "purpose": "...", "filename": "optional"}}'
@@ -324,10 +339,9 @@ _SPECS = (
             _p("roots", "the absolute places this agent may write",
                sample="/Users/me/research/project/figures, /Users/me/research/project/pyproject.toml"),
             _p("hosts", "the hosts shell commands may reach", sample="pypi.org, files.pythonhosted.org"),
-            # Empty until access and commit requests exist (P2); a locked
-            # placeholder needs a sample for the editor's preview.
-            _p("requests", "how to request access and commits (empty for now)", locked=True,
-               sample=" (Access and commit requests are not available yet.)"),
+            _p("requests", "how to request access", locked=True,
+               sample=CODE_REQUESTS.format(request_spool="/path/to/workspace/requests/outbox",
+                                           requests_view="/path/to/project/.delibra/requests.json")),
         ),
     ),
     PromptSpec(

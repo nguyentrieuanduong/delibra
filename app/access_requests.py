@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
+from hashlib import sha256
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -13,6 +15,15 @@ from typing import Any, Literal
 from app.code_execution import FILE_ROOTS_SUPPORTED, code_scope, files_supported, request_only
 from app.coding import CodingPolicyError, normalize_network_allowlist
 from app.models import SessionConfig
+from app.questions import (
+    SPOOL_FILE_MAX_BYTES,
+    OutboxError,
+    SpoolEntry,
+    prepare_spool,
+    read_spool_file,
+    remove_spool_entry,
+    scan_spool,
+)
 from app.storage import (
     RESERVED_SHARED_ROOTS,
     ConflictError,
@@ -45,6 +56,9 @@ REQUEST_ID = re.compile(r"R[1-9][0-9]{0,8}")
 HISTORY_FORMAT = "delibra-requests/1"
 VIEW_FORMAT = "delibra-requests-view/1"
 VIEW_PER_AGENT = 50
+LOGGER = logging.getLogger(__name__)
+REQUESTS_DIR, COMMITS_DIR = "requests", "commits"
+OUTBOX, RESULTS = "outbox", "results"
 
 
 class RequestFileError(ValueError):
@@ -422,3 +436,133 @@ def _int(data: dict[str, Any], key: str) -> int:
 
 def _optional_int(data: dict[str, Any], key: str) -> int | None:
     return None if data.get(key) is None else _int(data, key)
+
+
+@dataclass(frozen=True)
+class TurnSpools:
+    requests: Path
+    commits: Path
+    commit_results: Path
+
+
+def turn_spool_paths(workspace: Path) -> TurnSpools:
+    return TurnSpools(workspace / REQUESTS_DIR / OUTBOX, workspace / COMMITS_DIR / OUTBOX,
+                      workspace / COMMITS_DIR / RESULTS)
+
+
+def prepare_turn_spools(workspace: Path) -> TurnSpools:
+    """Empty request and commit spools for a code-execution turn; a previous turn's
+    files are dropped and a planted symlink is replaced, never followed."""
+
+    prepare_spool(workspace, REQUESTS_DIR, OUTBOX)
+    prepare_spool(workspace, COMMITS_DIR, OUTBOX)
+    prepare_spool(workspace, COMMITS_DIR, RESULTS)
+    return turn_spool_paths(workspace)
+
+
+@dataclass
+class AccessTurn:
+    """One code-execution turn's request spool, harvested mid-turn and at its end.
+    Callers hold the project lock around each harvest."""
+
+    store: ProjectStore
+    spool_dir: Path
+    session_id: str
+    auto_run: int | None
+    cycle: int | None
+    round_n: int
+    global_roots: list[str]
+    requests: list[AccessRequest] = field(default_factory=list)
+    _warnings: dict[str, None] = field(default_factory=dict)
+    _consumed: set[tuple[str, str]] = field(default_factory=set)
+    _unparsed: dict[str, tuple[int, int]] = field(default_factory=dict)
+
+    @property
+    def warnings(self) -> list[str]:
+        return list(self._warnings)
+
+    def warn(self, text: str) -> None:
+        self._warnings.setdefault(text, None)
+
+    def harvest(self, *, final: bool) -> list[AccessRequest]:
+        """Store every complete request file; never raises. Mid-turn, an unparsable
+        file may still be being written, so it waits until it changes."""
+
+        try:
+            entries = scan_spool(self.spool_dir)
+        except (OutboxError, OSError) as exc:
+            self.warn(f"access requests outbox unreadable: {exc}")
+            return []
+        added: list[AccessRequest] = []
+        for entry in entries:
+            if not entry.valid:
+                if final:
+                    self._remove(entry.name)
+                continue
+            if not final and self._unparsed.get(entry.name) == entry.signature:
+                continue
+            saved = self._take(entry, final=final)
+            if saved is False:
+                break
+            if saved is not None:
+                added.append(saved)
+        return added
+
+    def _take(self, entry: SpoolEntry, *, final: bool) -> AccessRequest | None | Literal[False]:
+        """Store one file; None when it held nothing to store, False when the store failed."""
+
+        try:
+            data = read_spool_file(self.spool_dir, entry.name)
+        except (OutboxError, OSError) as exc:
+            self._reject(entry.name, str(exc))
+            return None
+        if data is None:
+            return None
+        consumed = (entry.name, sha256(data).hexdigest())
+        if consumed in self._consumed:
+            self._remove(entry.name)
+            return None
+        if len(data) > SPOOL_FILE_MAX_BYTES:
+            self._reject(entry.name, f"larger than {SPOOL_FILE_MAX_BYTES} bytes")
+            return None
+        try:
+            batch = parse_request(data)
+        except RequestFileError as exc:
+            if final:
+                self._reject(entry.name, str(exc))
+            else:
+                self._unparsed[entry.name] = entry.signature
+            return None
+        if len(self.requests) >= FILES_PER_TURN:
+            self._reject(entry.name, f"more than {FILES_PER_TURN} request files in one turn")
+            return None
+        if sum(len(request.items) for request in self.requests) + len(batch.items) > ITEMS_PER_TURN:
+            self._reject(entry.name, f"more than {ITEMS_PER_TURN} items in one turn")
+            return None
+        try:
+            config = self.store.load_session(self.session_id)
+            classified = [classify(self.store, config, item, global_roots=self.global_roots, auto_run=self.auto_run)
+                          for item in batch.items]
+            request = RequestStore(self.store).add(config, auto_run=self.auto_run, cycle=self.cycle,
+                                                   round_n=self.round_n, blocking=batch.blocking,
+                                                   classified=classified)
+        except StorageError:
+            LOGGER.exception("could not save access request %s", entry.name)
+            self.warn("access requests store unavailable; some requests were not saved")
+            return False
+        self._consumed.add(consumed)
+        self._unparsed.pop(entry.name, None)
+        self.requests.append(request)
+        self._remove(entry.name)
+        return request
+
+    def _reject(self, name: str, reason: str) -> None:
+        self.warn(f"access request {name}: {reason}")
+        self._remove(name)
+
+    def _remove(self, name: str) -> None:
+        try:
+            remove_spool_entry(self.spool_dir, name)
+        except (OutboxError, OSError):
+            LOGGER.warning("could not remove access request file %s", name, exc_info=True)
+

@@ -9,7 +9,7 @@ from pathlib import Path
 from app.coding import CodingPolicy, CodingPolicyError, normalize_network_allowlist
 from app.config import read_config_file, write_config_file
 from app.models import SessionConfig
-from app.prompts import Prompts
+from app.prompts import CODE_REQUESTS, Prompts
 from app.storage import (
     RESERVED_SHARED_ROOTS,
     ProjectStore,
@@ -271,7 +271,8 @@ def project_code_reason(store: ProjectStore) -> str | None:
 
 
 def render_code_execution_note(
-    prompts: Prompts, *, project: Path, env: Path, scope: CodeScope, hosts: Sequence[str]
+    prompts: Prompts, *, project: Path, env: Path, scope: CodeScope, hosts: Sequence[str],
+    request_spool: Path, requests_view: Path,
 ) -> str:
     """The Code execution note with every path absolute: the turn's cwd is the
     workspace, so a project-relative name would point inside it (Codex review B1)."""
@@ -283,7 +284,7 @@ def render_code_execution_note(
         env=str(env),
         roots=roots or "nothing else",
         hosts=", ".join(hosts) or "no hosts",
-        requests="",
+        requests=CODE_REQUESTS.format(request_spool=request_spool, requests_view=requests_view),
     )
 
 

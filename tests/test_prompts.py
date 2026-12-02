@@ -263,7 +263,8 @@ def _call_sites(prompts, w):
         "auto_discussion": discussion_prompt("c.md", prompts=prompts),
         "auto_compaction": compaction_prompt("c.md", prompts=prompts),
         "code_execution": render_code_execution_note(
-            prompts, project=w, env=w / ".venv", scope=CodeScope((w / "figures",), (), ()), hosts=()),
+            prompts, project=w, env=w / ".venv", scope=CodeScope((w / "figures",), (), ()), hosts=(),
+            request_spool=w / "requests" / "outbox", requests_view=w / "requests.json"),
         "docker_lima": docker_note("lima", prompts=prompts),
         "docker_local": docker_note("local", prompts=prompts),
         "skills_turn": skills_turn_note(w / "s", "c.md", prompts=prompts),
