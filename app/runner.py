@@ -44,6 +44,7 @@ from app.pass_prompts import PassPromptTemplateError, render_pass_prompt
 from app.prompts import PromptError, Prompts, load_prompts
 from app.coding import CodingPolicyError, DownloadPolicy, build_capable, read_guidance_files
 from app.access_requests import (
+    CLEARED_CONTEXT,
     AccessTurn,
     RequestStore,
     prepare_turn_spools,
@@ -237,6 +238,9 @@ class RunRequest:
     source: SourceDescriptor | None = None
     retry_of: int | None = None
     force_stateless: bool = False
+    # A chat access continuation: the round whose work it continues. Refused once
+    # Clear context retired that round (checked under the session lock).
+    continues_round: int | None = None
     expected_source_sha256: str | None = None
     auto: AutoRunRequest | None = None
     compact: bool = False
@@ -330,6 +334,7 @@ class RunManager:
         source: SourceDescriptor | None = None,
         local: bool = True,
         force_stateless: bool = False,
+        continues_round: int | None = None,
     ) -> RunKey:
         session_ids = [session_id]
         if source is not None:
@@ -345,7 +350,8 @@ class RunManager:
             return await self._start_locked(
                 project_id,
                 session_id,
-                RunRequest(prompt=prompt, source=source, local=local, force_stateless=force_stateless),
+                RunRequest(prompt=prompt, source=source, local=local, force_stateless=force_stateless,
+                           continues_round=continues_round),
             )
 
     async def clear_context(self, project_id: str, session_id: str) -> SessionConfig:
@@ -735,6 +741,8 @@ class RunManager:
             for key in self._active
         ):
             raise SessionBusy("session already has a running agent")
+        if request.continues_round is not None and request.continues_round <= config.context_baseline_round:
+            raise ConflictError(CLEARED_CONTEXT)
 
         # Re-creates flagged missing roots first (design 2026-11-09).
         writable_roots = store.prepare_session_writable_roots(session_id)

@@ -1095,10 +1095,13 @@ access (a default root was created, or you approved an item while the turn ran);
 otherwise the run simply moves on. An agent gets at most 2 continuations per cycle; a
 third blocking request pauses the run with `paused: <agent> asked for access 3 times in
 cycle <c>`, and Continue Auto then moves on to the next speaker. In chat the reply ends
-normally; **Continue** sends the agent the decisions as its next message (natively
-resumed, since both CLIs apply a widened sandbox on resume; see `spike/FINDINGS.md`
-2026-12-02). A non-blocking request never pauses anything; its approvals apply from the
-next turn. The continuation text is the editable **Access continuation** prompt.
+normally; **Continue** sends the agent the decisions and "Continue the work from your
+reply in round <n>." as its next message (natively resumed, since both CLIs apply a widened
+sandbox on resume; see `spike/FINDINGS.md` 2026-12-02). It is refused for a request filed
+before the agent's **Clear context**: "This request belongs to a cleared context. Start a
+new message to continue the work." A non-blocking request never pauses anything; its
+approvals apply from the next turn. The continuation texts are the editable **Access
+continuation** (Auto) and **Access continuation in chat** prompts.
 
 ### Commit requests
 

@@ -363,6 +363,18 @@ _SPECS = (
         ),
     ),
     PromptSpec(
+        "access_continue_chat", "Access continuation in chat", "Code execution",
+        "The chat reply Continue sends after an access request is decided",
+        "Your access request {request_id} was decided: {decisions}. Continue the work from your reply "
+        "in round {round}.",
+        (
+            _p("request_id", "the request ids, like R3", sample="R3"),
+            _p("decisions", "each item and its decision",
+               sample="data/raw (write): approved for this agent; api.example.org (host): denied"),
+            _p("round", "the round of the reply that filed the request", sample="4"),
+        ),
+    ),
+    PromptSpec(
         "docker_lima", "Docker note (Lima VM)", "Code execution", "Turns with a Lima Docker VM",
         "Docker is available: docker and docker compose reach this project's Docker VM through "
         "the preset DOCKER_HOST; do not change Docker contexts. Containers see the project "

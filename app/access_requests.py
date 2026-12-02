@@ -63,6 +63,7 @@ TARGET_MAX = 1024
 SHOWN_TARGET_MAX = 200
 HOST_CHECK_SECONDS = 5
 RESET_NOTE = "Code execution was reset when this project was adopted."
+CLEARED_CONTEXT = "This request belongs to a cleared context. Start a new message to continue the work."
 Status = Literal["pending", "approved_agent", "approved_project", "denied", "auto_approved", "auto_denied"]
 STATUSES = frozenset({"pending", "approved_agent", "approved_project", "denied", "auto_approved", "auto_denied"})
 DECISIONS = frozenset({"approved_agent", "approved_project", "denied"})
@@ -583,17 +584,30 @@ DECISION_LABELS = {
 }
 
 
-def decisions_prompt(prompts: Prompts, requests: Sequence[AccessRequest]) -> str:
-    """The editable `access_continue` text: every item and its decision. A chat
-    continuation sends only this (the conversation has the rest)."""
-
+def _decisions(requests: Sequence[AccessRequest]) -> tuple[str, str]:
     decisions = "; ".join(
         f"{item.target} ({item.kind}): "
         + (item.note if item.status.startswith("auto_") and item.note else DECISION_LABELS[item.status])
         for request in requests for item in request.items
     )
-    ids = ", ".join(request.id for request in requests)
+    return ", ".join(request.id for request in requests), decisions
+
+
+def decisions_prompt(prompts: Prompts, requests: Sequence[AccessRequest]) -> str:
+    """The editable `access_continue` text: every item and its decision (an Auto
+    continuation appends the output tail and changed files)."""
+
+    ids, decisions = _decisions(requests)
     return prompts.render("access_continue", request_id=ids, decisions=decisions)
+
+
+def chat_continuation_prompt(prompts: Prompts, request: AccessRequest) -> str:
+    """The editable `access_continue_chat` text: the decisions, then the round whose
+    work continues. Nothing else follows: a native resume has the conversation, and
+    a stateless reply is staged the newest rounds (user decision 2026-12-03)."""
+
+    ids, decisions = _decisions([request])
+    return prompts.render("access_continue_chat", request_id=ids, decisions=decisions, round=str(request.round))
 
 
 def continuation_prompt(prompts: Prompts, requests: Sequence[AccessRequest], output: bytes, files: list[str]) -> str:

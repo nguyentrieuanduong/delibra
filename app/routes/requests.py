@@ -20,7 +20,8 @@ from app.access_requests import (
     AccessItem,
     AccessRequest,
     RequestStore,
-    decisions_prompt,
+    CLEARED_CONTEXT,
+    chat_continuation_prompt,
     sensitive_reason,
 )
 from app.auto import reconstruct_resume_cursor
@@ -75,6 +76,8 @@ def continue_refusal(store: ProjectStore, access: AccessRequest) -> str | None:
         config = store.load_session(access.agent)
     except NotFoundError:
         return NOT_LATEST
+    if access.round <= config.context_baseline_round:
+        return CLEARED_CONTEXT
     if max((item.n for item in config.rounds), default=0) != access.round:
         return NOT_LATEST
     return REPLYING if config.status == "running" else None
@@ -256,8 +259,8 @@ async def continue_request(request: Request, project_id: str, request_id: str) -
         # A native resume keeps the conversation; only a CLI whose resume ignores the grown
         # sandbox (P2 Task 0) gets a stateless reply with the staged history instead.
         response = await start_run_fragment(
-            request, project.id, access.agent, decisions_prompt(prompts, [access]), chat_view=True,
-            force_stateless=not RESUME_NEW_SANDBOX.get(agent, False),
+            request, project.id, access.agent, chat_continuation_prompt(prompts, access), chat_view=True,
+            force_stateless=not RESUME_NEW_SANDBOX.get(agent, False), continues_round=access.round,
         )
     response.headers["HX-Trigger"] = CHANGED
     return response

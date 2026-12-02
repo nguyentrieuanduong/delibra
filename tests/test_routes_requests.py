@@ -160,8 +160,9 @@ def test_continue_in_chat_sends_the_continuation_message(tmp_path) -> None:
         stale = local.post(f"{prefix}/requests/R1/continue")
     assert continued.status_code == 202
     prompt = (store.rounds_dir(ALPHA) / "round-02.prompt.md").read_text()
-    assert prompt.startswith("Your access request R1 was decided: corpus (write): approved for this agent; "
-                             "secret (write): denied.")
+    # In chat nothing follows the decisions: the round names the work (user decision 2026-12-03).
+    assert prompt.strip() == ("Your access request R1 was decided: corpus (write): approved for this agent; "
+                              "secret (write): denied. Continue the work from your reply in round 1.")
     assert statuses(store) == ["approved_agent", "denied"]
     assert stale.status_code == 409 and stale.json()["detail"] == "Only the agent's latest reply continues."
 
@@ -401,3 +402,39 @@ def test_the_list_revision_follows_what_continue_allows(tmp_path) -> None:
     # The stream sends access_state; the page compares it with the section's data-revision.
     assert f'data-revision="{replying}"' in shown
     assert ended != replying
+
+
+def test_continue_is_refused_for_a_request_from_a_cleared_context(tmp_path) -> None:
+    from app.access_requests import CLEARED_CONTEXT
+
+    app, store, prefix = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
+        local.post(f"/projects/{store.project.id}/chat/run", data={"session_id": ALPHA, "prompt": "Crawl"})
+        _wait_idle(store, ALPHA, 1)
+        add_request(store, Item("write", "corpus", "pages", "folder"))
+        local.post(f"{prefix}/requests/R1/items/1", data={"decision": "approved_agent"})
+        cleared = local.post(f"/projects/{store.project.id}/sessions/{ALPHA}/context/clear")
+        refused = local.post(f"{prefix}/requests/R1/continue")
+        listed = local.get(f"{prefix}/requests")
+    assert cleared.status_code < 400, cleared.text
+    assert CLEARED_CONTEXT == "This request belongs to a cleared context. Start a new message to continue the work."
+    assert refused.status_code == 409 and refused.json()["detail"] == CLEARED_CONTEXT
+    assert CLEARED_CONTEXT in listed.text
+    assert len(store.load_session(ALPHA).rounds) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_continuation_turn_refuses_when_the_context_was_cleared_meanwhile(tmp_path) -> None:
+    from app.access_requests import CLEARED_CONTEXT
+    from app.storage import ConflictError
+
+    app, store, prefix = make_app(tmp_path)
+    async with app.router.lifespan_context(app):
+        manager = app.state.manager
+        await manager.wait(await manager.start(store.project.id, ALPHA, "Crawl"))
+        # Continue passed its check, then Clear context won the lock before the turn started.
+        await manager.clear_context(store.project.id, ALPHA)
+        with pytest.raises(ConflictError, match="cleared context"):
+            await manager.start(store.project.id, ALPHA, "continue", continues_round=1)
+    assert len(store.load_session(ALPHA).rounds) == 1
+    assert CLEARED_CONTEXT
