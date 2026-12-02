@@ -132,6 +132,7 @@
         {% endif %}
         {{ writable_roots_field("Additional writable roots", agent.writable_roots|join('\n'), coding_local, agent.create_missing_writable_roots) }}
         {{ code_execution_field(agent.code_execution, coding_local, agent_view.code_reason) }}
+        {% with grants=agent_grants_view(project, agent, coding_local) %}{% include "_code_grants.html" %}{% endwith %}
         <button type="submit" data-disable-during-auto{% if agent.status == 'running' or auto_active %} disabled{% endif %}{% if auto_active %} data-auto-disabled="true"{% endif %}>Save</button>
       </form>
     </details>

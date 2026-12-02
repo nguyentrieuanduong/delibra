@@ -23,12 +23,13 @@ from app.access_requests import (
 )
 from app.auto import reconstruct_resume_cursor
 from app.code_execution import RESUME_NEW_SANDBOX
-from app.models import Project
+from app.coding import CodingPolicy
+from app.models import Project, SessionConfig
 from app.project_routing import request_project
 from app.prompts import load_prompts
 from app.routes.auto import _status_response
 from app.routes.runs import start_run_fragment
-from app.security import is_loopback_client, require_loopback_client
+from app.security import CODING_ONLY_HERE, is_loopback_client, require_loopback_client
 from app.urls import project_url
 from app.storage import ConflictError, NotFoundError, ProjectStore, StorageError, validate_id
 
@@ -218,3 +219,72 @@ async def continue_request(request: Request, project_id: str, request_id: str) -
         )
     response.headers["HX-Trigger"] = CHANGED
     return response
+
+
+# --- Approved access, listed and removable (P2 Task 9) -------------------------------------
+
+
+def agent_grants_view(project: Project, config: SessionConfig, local: bool) -> dict[str, Any]:
+    return {
+        "dom_id": f"code-grants-{config.id}", "heading": "Approved for this agent",
+        "url": project_url(project.name, f"/sessions/{config.id}/code-grants"),
+        "paths": list(config.code_grants), "hosts": list(config.code_hosts), "local": local,
+    }
+
+
+def project_grants_view(project: Project, policy: CodingPolicy, local: bool) -> dict[str, Any]:
+    return {
+        # Approved hosts join the project network list above, where they are edited.
+        "dom_id": "project-code-grants", "heading": "Folders and files every agent with code execution may write",
+        "url": project_url(project.name, "/coding/code-grants"),
+        "paths": list(policy.code_grants), "hosts": [], "local": local,
+    }
+
+
+def _grant_kind(kind: str) -> Literal["write", "host"]:
+    if kind not in ("write", "host"):
+        raise StorageError("Choose a write grant or a host to remove.")
+    return kind  # type: ignore[return-value]
+
+
+@router.post("/projects/{project_id}/sessions/{session_id}/code-grants", response_class=HTMLResponse)
+async def remove_agent_grant(
+    request: Request, project_id: str, session_id: str, kind: str = Form(...), value: str = Form(...)
+) -> HTMLResponse:
+    require_loopback_client(request, CODING_ONLY_HERE)
+    kind = _grant_kind(kind)
+    project = request_project(request, project_id)
+    store = ProjectStore(project)
+
+    def remove(config: SessionConfig) -> None:
+        listed = config.code_grants if kind == "write" else config.code_hosts
+        if value not in listed:
+            raise NotFoundError(f"{value} is not approved for {config.name}")
+        listed.remove(value)
+
+    async with request.app.state.locks.project_lock(project.id):
+        config = store.update_session_grants(validate_id(session_id, "session id"), remove)
+    return request.app.state.templates.TemplateResponse(
+        request=request, name="_code_grants.html", context={"grants": agent_grants_view(project, config, True)}
+    )
+
+
+@router.post("/projects/{project_id}/coding/code-grants", response_class=HTMLResponse)
+async def remove_project_grant(
+    request: Request, project_id: str, kind: str = Form(...), value: str = Form(...)
+) -> HTMLResponse:
+    require_loopback_client(request, CODING_ONLY_HERE)
+    if _grant_kind(kind) != "write":
+        raise StorageError("Approved hosts are edited in the project network list.")
+    project = request_project(request, project_id)
+    store = ProjectStore(project)
+    async with request.app.state.locks.project_lock(project.id):
+        policy = store.coding_policy()
+        if value not in policy.code_grants:
+            raise NotFoundError(f"{value} is not approved for the project")
+        policy.code_grants = [item for item in policy.code_grants if item != value]
+        store.replace_coding_policy(policy)
+    return request.app.state.templates.TemplateResponse(
+        request=request, name="_code_grants.html", context={"grants": project_grants_view(project, policy, True)}
+    )
+

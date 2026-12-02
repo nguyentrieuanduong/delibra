@@ -93,6 +93,9 @@
     <button type="submit" name="action" value="reset"{% if not coding_local or coding.code_roots is none %} disabled{% endif %}>Reset to global</button>
   </form>
 
+  <h3 id="coding-grants-heading">Approved for the project</h3>
+  {% with grants=project_grants_view(project, coding, coding_local) %}{% include "_code_grants.html" %}{% endwith %}
+
   <h3 id="coding-guidance-heading">Guidance and skills for code execution</h3>
   <form method="post" action="{{ project_url(project.name, '/coding/guidance') }}">
     <label>Guidance for code execution
