@@ -68,7 +68,7 @@ def test_validation_on_generated_text_returns_it_or_raises_prompt_error() -> Non
 
 IDS = (
     "pass", "compact", "stateless_claude", "stateless_codex", "chat_skills", "auto_preparation",
-    "auto_discussion", "auto_compaction", "code_execution", "access_continue", "docker_lima", "docker_local",
+    "auto_discussion", "auto_compaction", "code_execution", "access_continue", "access_continue_chat", "docker_lima", "docker_local",
     "skills_turn", "guidance_gate", "disagreement", "questions_read",
     "questions_ask", "notes", "notes_reading_live", "notes_reading_copy", "downloads",
     "downloads_manual", "downloads_reread", "convert", "convert_reread", "model_check", "global_header",
@@ -235,7 +235,7 @@ def _call_sites(prompts, w):
 
     from pathlib import Path
 
-    from app.access_requests import continuation_prompt
+    from app.access_requests import chat_continuation_prompt, continuation_prompt
     from app.agents.base import RunContext
     from app.agents.claude import ClaudeAdapter
     from app.agents.codex import CodexAdapter
@@ -268,6 +268,7 @@ def _call_sites(prompts, w):
             request_spool=w / "requests" / "outbox", requests_view=w / "requests.json",
             commit_spool=w / "commits" / "outbox", commit_results=w / "commits" / "results"),
         "access_continue": continuation_prompt(prompts, [_request()], b"output", ["a.txt"]),
+        "access_continue_chat": chat_continuation_prompt(prompts, _request()),
         "docker_lima": docker_note("lima", prompts=prompts),
         "docker_local": docker_note("local", prompts=prompts),
         "skills_turn": skills_turn_note(w / "s", "c.md", prompts=prompts),
