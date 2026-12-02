@@ -24,6 +24,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import os
+import stat
 import sys
 import unicodedata
 from collections import Counter, defaultdict
@@ -304,10 +305,44 @@ def quarantine_new_entries(
     return warnings
 
 
+def quarantine_replaced_files(files: Sequence[Path], project_root: Path, *, stamp: str) -> list[str]:
+    """A file write grant that is no longer a regular file (a folder, which could
+    hold a nested repository, or a symlink) is renamed aside like a nested `.git`.
+    The sandboxes refuse every path beneath a file grant; this covers what a
+    replacement left anyway. Symlinks are never followed; a removed file is fine."""
+
+    warnings: list[str] = []
+    for path in files:
+        label = _label(path, project_root)
+        try:
+            with ExitStack() as stack:
+                parent, chain = _open_chain(stack, path.parent)
+                try:
+                    info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    continue
+                entry = ScannedEntry(_identity(info), (chain[-1][2],))
+            moved = _quarantine(path, entry, stamp)
+        except OSError as exc:
+            warnings.append(f"Write grant {label} is no longer a regular file and could not be "
+                            f"quarantined ({exc.strerror or exc}); remove it by hand")
+            continue
+        warnings.append(f"Write grant {label} is no longer a regular file and was quarantined: "
+                        f"renamed to {moved}")
+    return warnings
+
+
+def _stamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
 @dataclass(frozen=True)
 class PrivateWatch:
     """One turn's check: the places it writes (the roots and the workspace; the
-    project for a build turn) and what was there before. The temp dir is left
+    project for a build turn), what was there before, and that every file grant
+    is still a regular file. The temp dir is left
     out: it is emptied before the agent's next turn and nothing moves out of it
     into a root (the sandboxes deny `.git`/`.delibra` there too)."""
 
@@ -315,14 +350,23 @@ class PrivateWatch:
     excluded: tuple[Path, ...]
     project_root: Path
     before: PrivateScan
+    # File write grants: each must still be a regular file (or gone) at the end.
+    files: tuple[Path, ...] = ()
+    # A file grant found replaced before the turn, quarantined then.
+    start_warnings: tuple[str, ...] = ()
 
     @classmethod
     def start(cls, coding: "CodingContext", workspace: Path) -> "PrivateWatch":
         project = coding.project_root
         roots = (*coding.write_dirs, workspace)
         excluded = (project / ".git", project / ".delibra")
-        return cls(roots, excluded, project, scan_private_entries(roots, excluded))
+        files = tuple(coding.write_files)
+        start_warnings = tuple(quarantine_replaced_files(files, project, stamp=_stamp()))
+        return cls(roots, excluded, project, scan_private_entries(roots, excluded), files, start_warnings)
 
     def finish(self) -> list[str]:
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        return quarantine_new_entries(self.before, self.roots, self.excluded, self.project_root, stamp=stamp)
+        stamp = _stamp()
+        return [
+            *quarantine_replaced_files(self.files, self.project_root, stamp=stamp),
+            *quarantine_new_entries(self.before, self.roots, self.excluded, self.project_root, stamp=stamp),
+        ]

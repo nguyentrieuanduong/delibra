@@ -947,3 +947,25 @@ new root. Outcomes recorded in `app/code_execution.py`: `CLAUDE_RESUME_NEW_SANDB
 | resume_same_session | PASS |
 | resume_grown_root_writable | PASS |
 <!-- CODE-EXEC-SPIKE-TIER2-GROW-CODEX:END -->
+
+## File write grants: nothing beneath the file (P2 review fix, 2026-12-03)
+
+Finding: a file grant (`pyproject.toml`) could be replaced by a folder holding a nested
+repository (`pyproject.toml/a/b/.git/config`, honoured by `git -C` outside the sandbox); the
+nested `.git`/`.delibra` deny rules covered only folder roots, the temp dir and the workspace.
+Probes (throwaway scripts under `tmp/p2-probe/`), Delibra's own code-execution argv:
+
+| Probe | Codex 0.172.0 `codex sandbox`, before / after | Claude 2.1.322 haiku turn, before / after |
+|---|---|---|
+| write the file (shell) | allowed / allowed | allowed / allowed |
+| write the file (Write tool) | n/a | not probed / allowed |
+| `rm <file> && mkdir <file>` | allowed / allowed | allowed / refused |
+| `<file>/x`, `<file>/a/b/.git/hooks`, `<file>/.git`, `<file>/y/.delibra` | allowed (only `<file>/.git` refused) / refused | allowed / refused |
+| folder moved onto the file, then `<file>/k/x` renamed to `.git` | n/a / refused | n/a / refused |
+| Write tool `<file>/w.txt` | n/a | allowed / refused |
+
+Rules: Codex `"<file>/**"="deny"`. Claude `denyWrite` `<file>/*` plus the nested
+`.git`/`.delibra` globs, and `--disallowedTools Edit(/<file>/*),Edit(/<file>/**/*)`: Claude reads
+a trailing `/**` as the path itself (`<file>/**` refused the file too, in the sandbox and for the
+Write tool; seen in a probe turn and in the CLI's rule normalisation). Turn start and end also
+rename aside a file grant that is no longer a regular file (`PrivateWatch`). Three haiku turns.

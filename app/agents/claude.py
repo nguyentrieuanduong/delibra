@@ -279,6 +279,13 @@ class ClaudeAdapter:
                 # /var/tmp is a second world-writable staging place (R3-S2-4).
                 "denyWrite": [f"{project}/.git", "/private/var/tmp", "/var/tmp", *(
                     f"{path}{suffix}" for path in private_bases for suffix in NESTED_PRIVATE
+                ), *(
+                    # A file grant never needs children: a folder put in its
+                    # place could otherwise hold a nested repository. Not
+                    # `<file>/**`: Claude reads a trailing `/**` as the path
+                    # itself, which would refuse the file too (probed, 2.1.322).
+                    rule for path in files
+                    for rule in (f"{path}/*", *(f"{path}{suffix}" for suffix in NESTED_PRIVATE))
                 )],
             },
             "credentials": {"envVars": [{"name": name, "mode": "deny"} for name in CREDENTIAL_VARS]},
@@ -299,7 +306,9 @@ class ClaudeAdapter:
             "--allowedTools", rules,
             # The file tools follow permission rules, not the sandbox (R2-S2-4).
             "--disallowedTools", ",".join(
-                f"Edit(/{base}/**/{name}/**)" for base in private_bases for name in (".git", ".delibra")
+                [f"Edit(/{base}/**/{name}/**)" for base in private_bases for name in (".git", ".delibra")]
+                # Not `<file>/**`: Claude reads a trailing `/**` as the path itself.
+                + [rule for path in files for rule in (f"Edit(/{path}/*)", f"Edit(/{path}/**/*)")]
             ),
             "--settings", json.dumps(settings, separators=(",", ":")),
             "--safe-mode", "--setting-sources", "", "--strict-mcp-config",

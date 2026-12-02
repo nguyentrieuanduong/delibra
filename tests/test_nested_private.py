@@ -386,7 +386,7 @@ def test_a_code_turn_watches_the_workspace_and_granted_roots(tree) -> None:
 
     from app.nested_private import PrivateWatch
 
-    coding = SimpleNamespace(project_root=tree["project"], write_dirs=(tree["figures"],))
+    coding = SimpleNamespace(project_root=tree["project"], write_dirs=(tree["figures"],), write_files=())
     watch = PrivateWatch.start(coding, tree["workspace"])
     outside = tree["project"] / "docs" / ".git"
     inside = tree["figures"] / ".git"
@@ -398,3 +398,66 @@ def test_a_code_turn_watches_the_workspace_and_granted_roots(tree) -> None:
     assert outside.is_dir()
     assert not inside.exists()
     assert list(tree["figures"].glob(".git.quarantined-*"))
+
+
+def _file_root_watch(tree):
+    from types import SimpleNamespace
+
+    from app.nested_private import PrivateWatch
+
+    pyproject = tree["project"] / "pyproject.toml"
+    pyproject.write_text("seed\n")
+    coding = SimpleNamespace(project_root=tree["project"], write_dirs=(tree["figures"],), write_files=(pyproject,))
+    return PrivateWatch.start(coding, tree["workspace"]), pyproject
+
+
+def test_a_file_root_replaced_by_a_folder_with_a_nested_repository_is_quarantined(tree) -> None:
+    watch, pyproject = _file_root_watch(tree)
+    pyproject.unlink()
+    (pyproject / "a" / "b" / ".git" / "hooks").mkdir(parents=True)
+    (pyproject / "a" / "b" / ".git" / "config").write_text("[delibra]\nprobe = planted\n")
+
+    warnings = watch.finish()
+
+    assert not pyproject.exists()
+    moved = list(tree["project"].glob("pyproject.toml.quarantined-*"))
+    assert len(moved) == 1 and (moved[0] / "a" / "b" / ".git" / "config").is_file()
+    assert any("pyproject.toml" in item and "no longer a regular file" in item for item in warnings), warnings
+
+
+def test_a_file_root_replaced_by_a_symlink_is_quarantined_and_never_followed(tree, tmp_path) -> None:
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    watch, pyproject = _file_root_watch(tree)
+    pyproject.unlink()
+    pyproject.symlink_to(target)
+
+    warnings = watch.finish()
+
+    assert not os.path.lexists(pyproject)
+    assert target.is_dir()  # the link moved, not what it points at
+    assert any("pyproject.toml" in item and "no longer a regular file" in item for item in warnings), warnings
+
+
+def test_a_file_root_still_a_file_or_removed_is_left_alone(tree) -> None:
+    watch, pyproject = _file_root_watch(tree)
+    pyproject.write_text("edited\n")
+    assert watch.finish() == []
+    assert pyproject.read_text() == "edited\n"
+    pyproject.unlink()
+    assert watch.finish() == []
+
+
+def test_a_file_root_that_is_not_a_regular_file_at_turn_start_is_quarantined_before_the_turn(tree) -> None:
+    from types import SimpleNamespace
+
+    from app.nested_private import PrivateWatch
+
+    pyproject = tree["project"] / "pyproject.toml"
+    (pyproject / "x" / ".git").mkdir(parents=True)
+    coding = SimpleNamespace(project_root=tree["project"], write_dirs=(), write_files=(pyproject,))
+
+    watch = PrivateWatch.start(coding, tree["workspace"])
+
+    assert not pyproject.exists()
+    assert any("no longer a regular file" in item for item in watch.start_warnings), watch.start_warnings

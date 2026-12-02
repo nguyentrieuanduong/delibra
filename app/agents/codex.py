@@ -182,6 +182,11 @@ def codex_code_overrides(coding: CodingContext, workspace: Path) -> list[str]:
     nested_git = "".join(
         f"{_toml_string(path.as_posix() + suffix)}=\"deny\", "
         for path in (*coding.write_dirs, coding.temp_dir, workspace) for suffix in NESTED_PRIVATE
+    ) + "".join(
+        # A file grant never needs children. Replaced by a folder, it could
+        # otherwise hold a nested repository (`<file>/a/.git`); `<file>/**`
+        # refuses every child (proven under `codex sandbox`, Codex 0.172.0).
+        f"{_toml_string(path.as_posix() + '/**')}=\"deny\", " for path in coding.write_files
     )
     profile = (
         f"permissions={{{BUILD_PROFILE}={{extends=\":workspace\", "

@@ -3238,3 +3238,46 @@ async def test_a_network_retry_is_refused_under_the_lock_for_a_code_execution_ag
     manager.adapter_factory = lambda config: FakeAdapter("success")
     retried = await manager.wait(await manager.retry(project_id, session_id, failed.n, local=False))
     assert retried.status == "complete"
+
+
+@pytest.mark.asyncio
+async def test_a_file_grant_replaced_by_a_folder_during_a_code_turn_is_quarantined(tmp_path, monkeypatch) -> None:
+    from app import code_execution
+
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    monkeypatch.setitem(code_execution.FILE_ROOTS_SUPPORTED, "fake", True)
+    root = store.project_path
+    pyproject = root / "pyproject.toml"
+    pyproject.write_text("[project]\n")
+    # The reproduction: the file grant becomes a folder holding a nested repository.
+    plant = (f"rm {shlex.quote(str(pyproject))} && "
+             f"mkdir -p {shlex.quote(str(pyproject / 'a' / 'b' / '.git' / 'hooks'))}")
+    manager.adapter_factory = lambda config: PlantsNestedFoldersAdapter(plant)
+
+    await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    [record] = store.load_session(session_id).rounds
+    assert not pyproject.exists()
+    [moved] = [item for item in root.iterdir() if item.name.startswith("pyproject.toml.quarantined-")]
+    assert (moved / "a" / "b" / ".git" / "hooks").is_dir()
+    assert any("pyproject.toml is no longer a regular file" in item and moved.name in item
+               for item in record.warnings), record.warnings
+
+
+@pytest.mark.asyncio
+async def test_a_file_grant_quarantined_before_the_turn_is_named_in_its_warnings(tmp_path, monkeypatch) -> None:
+    from app import nested_private
+
+    manager, project_id, session_id, store, _contexts = code_project(tmp_path, monkeypatch)
+    calls: list[int] = []
+
+    def quarantine(files, project_root, *, stamp):
+        calls.append(1)
+        return ["Write grant pyproject.toml is no longer a regular file and was quarantined"] if len(calls) == 1 else []
+
+    monkeypatch.setattr(nested_private, "quarantine_replaced_files", quarantine)
+
+    record = await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    assert len(calls) == 2  # turn start and turn end
+    assert "Write grant pyproject.toml is no longer a regular file and was quarantined" in record.warnings
