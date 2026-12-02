@@ -6710,3 +6710,44 @@ async def test_a_blocking_question_and_access_pause_together_for_the_same_speake
     assert record.resume_same_speaker is True
     assert reconstruct_resume_cursor(record) == ResumeCursor("discussing", 1, 0)
 
+
+
+@pytest.mark.asyncio
+async def test_blocking_access_pauses_even_with_blocking_questions_not_pausing(tmp_path, monkeypatch) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path,
+        [PlannedOutput("A", access=_access(_write("corpus")),
+                       outbox=_outbox({"question": "Which source?", "blocking": True})),
+         PlannedOutput("no")],
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+
+    created = await manager.create(
+        project_id, topic="Chart the data", participant_ids=session_ids, agreement_policy="all_agree",
+        max_cycles=2, preparation_enabled=False, pause_on_blocking_questions=False,
+    )
+    record = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    # An undecided access item cannot be assumed (user decision); the question part
+    # of the reason follows the option, so only the access part is named.
+    assert (record.status, record.terminal_reason) == ("stopped", "paused: Agent 1 needs access (R1)")
+    assert record.resume_same_speaker is True
+
+
+@pytest.mark.asyncio
+async def test_an_access_pause_wakes_the_pages_request_lists(tmp_path, monkeypatch) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path,
+        [PlannedOutput("A", access=_access(_write("corpus"))), PlannedOutput("no")],
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    published: list[str] = []
+    manager.downloads = __import__("types").SimpleNamespace(publish=published.append)
+    monkeypatch.setattr(manager, "_download_policy", lambda store: None)  # no download turns here
+
+    created = await start_discussion(manager, project_id, session_ids, max_cycles=2)
+    record = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert record.terminal_reason == "paused: Agent 1 needs access (R1)"
+    # Continue depends on the pause, which changes no request: the stream must wake.
+    assert published and published[-1] == project_id

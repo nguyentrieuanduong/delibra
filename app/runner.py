@@ -2221,6 +2221,25 @@ class RunManager:
             [active.key.session_id],
         ):
             await self._finalize_safely_locked(active, returncode)
+        await self._publish_reply_ended(active)
+
+    async def _publish_reply_ended(self, active: ActiveRun) -> None:
+        """A chat request's Continue waits for the agent's reply to end, which changes
+        no request: wake the page's stream so it shows Continue available."""
+
+        if self.downloads is None:
+            return
+        session_id = active.key.session_id
+
+        def has_chat_requests() -> bool:
+            return any(request.agent == session_id and request.auto_run is None
+                       for request in RequestStore(active.store).load().requests)
+
+        try:
+            if await asyncio.to_thread(has_chat_requests):
+                self.downloads.publish(active.key.project_id)
+        except StorageError:
+            LOGGER.warning("access requests unreadable after %s", active.key, exc_info=True)
 
     async def _finalize_safely_locked(self, active: ActiveRun, returncode: int | None) -> None:
         """Finalize, and if that fails unexpectedly, still end the round.

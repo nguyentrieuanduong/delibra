@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 
@@ -9,11 +10,11 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from sse_starlette.sse import EventSourceResponse
 
-from app.access_requests import RequestStore
 from app.download_store import DownloadBook, DownloadStore
 from app.models import Project
 from app.project_routing import request_project
 from app.routes.conversions import conversions_revision
+from app.routes.requests import access_state
 from app.security import is_loopback_client
 from app.storage import NotFoundError, ProjectStore, StorageError
 
@@ -101,7 +102,11 @@ async def downloads_stream(request: Request, project_id: str) -> EventSourceResp
             revision, epoch = conversions_revision(request, project_store)
             yield {"event": "conversions", "data": json.dumps({"revision": revision, "epoch": epoch})}
             # Access requests ride this stream too (P2): no extra connection per tab.
-            yield {"event": "access", "data": json.dumps({"revision": RequestStore(project_store).revision()})}
+            try:
+                state = await asyncio.to_thread(access_state, project_store)
+            except StorageError:
+                continue
+            yield {"event": "access", "data": json.dumps({"revision": state})}
 
     return EventSourceResponse(events(), ping=15)
 

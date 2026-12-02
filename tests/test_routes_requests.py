@@ -363,3 +363,41 @@ def test_a_waiting_hosts_private_resolution_warning_is_shown_in_its_row(tmp_path
     row = listed.text.split('id="access-requests-R1-1"', 1)[1].split("</li>", 1)[0]
     assert "Warning: intranet.example.org resolves to a private address (10.0.0.5)" in row
     assert "resolves to a private address" not in decided.text
+
+
+def test_every_waiting_request_is_listed_even_behind_many_settled_ones(tmp_path) -> None:
+    from app.routes.requests import SHOWN
+
+    app, store, prefix = make_app(tmp_path)
+    add_request(store, Item("write", "oldest", "r", "folder"))  # R1 stays waiting
+    for index in range(SHOWN + 3):
+        add_request(store, Item("write", f"later{index}", "r", "folder"))
+        RequestStore(store).decide(f"R{index + 2}", 0, "denied")
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
+        listed = local.get(f"{prefix}/requests")
+    assert 'id="access-requests-R1-1"' in listed.text
+    shown = listed.text.count('class="access-request ') + listed.text.count('class="access-request"')
+    assert shown == SHOWN
+    assert f'id="access-requests-R{SHOWN + 4}"' in listed.text and 'id="access-requests-R5"' not in listed.text
+
+
+def test_the_list_revision_follows_what_continue_allows(tmp_path) -> None:
+    from app.routes.requests import access_state
+
+    app, store, prefix = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
+        local.post(f"/projects/{store.project.id}/sessions/{ALPHA}/run", data={"prompt": "Hi"})
+        _wait_idle(store, ALPHA, 1)
+        add_request(store, Item("write", "corpus", "pages", "folder"))
+        RequestStore(store).decide("R1", 0, "approved_agent")
+        config = store.load_session(ALPHA)
+        config.status = "running"  # the reply that filed it still runs
+        store.save_session(config)
+        replying = access_state(store)
+        shown = local.get(f"{prefix}/requests").text
+        config.status = "idle"
+        store.save_session(config)
+        ended = access_state(store)
+    # The stream sends access_state; the page compares it with the section's data-revision.
+    assert f'data-revision="{replying}"' in shown
+    assert ended != replying

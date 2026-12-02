@@ -4,4 +4,6 @@
     {% include "_downloads_panel.html" %}
   {% endwith %}
   {% include "_conversions_panel.html" %}
+  {# Access requests ride the same stream (P2); the sse extension only hands over named events. #}
+  <span hidden sse-swap="access"></span>
 </div>

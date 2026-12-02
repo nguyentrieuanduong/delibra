@@ -55,6 +55,18 @@ def main() -> int:
         emit({"kind": "init", "session_id": "fake-native-session"})
         emit({"kind": "result", "text": "```mermaid\nflowchart LR\n  Start --> Finish\n```\n"})
         return 0
+    if mode == "access-request-hold":
+        # A chat reply that files a blocking request, then keeps replying until the
+        # test writes `release` in the workspace (at most 60 s).
+        (Path("requests") / "outbox" / "r1.json").write_text(json.dumps({"access": [
+            {"write": "corpus", "reason": "store pages"}, {"host": "api.example.org", "reason": "api"}]}),
+            encoding="utf-8")
+        deadline = time.monotonic() + 60
+        while not Path("release").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        emit({"kind": "init", "session_id": "fake-native-session"})
+        emit({"kind": "result", "text": "released"})
+        return 0
     if mode in ("access-request", "access-request-bad", "access-request-sensitive"):
         # A code-execution turn that files an access request, then waits (up to
         # 5 s) for Delibra to take it while the turn still runs.
