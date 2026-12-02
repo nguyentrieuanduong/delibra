@@ -600,3 +600,34 @@ def test_an_unreadable_index_pair_is_an_issue_not_a_rebuild(tmp_path):
             os.chmod(path, 0o600)
     assert not status.complete
     assert store._load_auto_index()["next_number"] == 20
+
+
+def test_removal_keeps_everything_when_reading_the_index_fails(tmp_path, monkeypatch):
+    import errno
+    import app.storage as storage
+
+    store = auto_project_store(tmp_path)
+    write_legacy_run(store, 9, "build")
+    storage.atomic_write_json(store.auto_index_path,
+                              {"format": "delibra-auto-index/1", "next_number": 12, "runs": {"c" * 32: 9}})
+    store.auto_index_path.with_name(f"{store.auto_index_path.name}.bak").unlink(missing_ok=True)
+    notes = NoteStore(store.root)
+    notes.add("may belong to the indexed owner", auto_run=9)
+    real_loads = json.loads
+
+    def load(source):
+        data = source.read()
+        if b"delibra-auto-index" in data:
+            raise OSError(errno.EIO, "I/O error")
+        return real_loads(data)
+
+    monkeypatch.setattr(storage.json, "load", load)
+    result = store.remove_build_runs()
+    monkeypatch.undo()
+    assert result.removed == 0
+    assert store.auto_index_path.name in result.unresolved
+    assert store._load_auto_index() == {
+        "format": "delibra-auto-index/1", "next_number": 12, "runs": {"c" * 32: 9}}
+    assert store.remove_build_runs().removed == 0
+    assert (store.auto_runs_root / "9" / "config.json").exists()
+    assert [note.text for note in notes.load().notes] == ["may belong to the indexed owner"]
