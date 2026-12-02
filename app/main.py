@@ -30,6 +30,7 @@ from app.image_view import ImageService
 from app.log_setup import LOG_DIRNAME, LOG_FILENAME, install_logging
 from app.markdown import render_markdown
 from app.project_list import DEFAULT_SORT, SORTS, list_projects
+from app.remove_build_runs import remove_build_runs_locked
 from app.project_routing import CanonicalProjectMiddleware, request_project
 from app.routes.auto import router as auto_router
 from app.routes.chat import router as chat_router
@@ -282,7 +283,7 @@ def create_app(
                     auto_migration = await auto_manager.reconcile_project(project.id)
                     session_ids = [session.id for session in store.list_sessions()]
                     async with locks.project_sessions(project.id, session_ids):
-                        removal = await asyncio.to_thread(store.remove_build_runs, app_settings.auto_questions_view_limit, reconcile_interrupted=True)
+                        removal = await remove_build_runs_locked(store, app_settings.auto_questions_view_limit)
                     if removal.removed:
                         LOGGER.info("Removed %d build runs from project %s", removal.removed, project.id)
                     if removal.unresolved:

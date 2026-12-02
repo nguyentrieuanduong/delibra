@@ -292,7 +292,7 @@ _SPECS = (
         ),
     ),
     PromptSpec(
-        "docker_lima", "Docker note (Lima VM)", "Auto build", "Build turns with a Lima Docker VM",
+        "docker_lima", "Docker note (Lima VM)", "Code execution", "Turns with a Lima Docker VM",
         "Docker is available: docker and docker compose reach this project's Docker VM through "
         "the preset DOCKER_HOST; do not change Docker contexts. Containers see the project "
         "read-only, so write files from your own shell. Published ports are not reachable from "
@@ -300,7 +300,7 @@ _SPECS = (
         "Docker is rootless, so --privileged and some kernel features are limited.",
     ),
     PromptSpec(
-        "docker_local", "Docker note (local Docker)", "Auto build", "Build turns with local Docker",
+        "docker_local", "Docker note (local Docker)", "Code execution", "Turns with local Docker",
         "Docker is available: docker and docker compose reach this machine's Docker through the "
         "preset DOCKER_HOST; do not change Docker contexts. Bind-mount only paths inside this "
         "project.",

@@ -16,7 +16,7 @@ from app.coding import download_excludes
 from app.convert_store import ACTIVE as ACTIVE_CONVERSIONS, ConversionStore
 from app.download_rules import DOWNLOADS_DIR, MASKED_URL, url_host
 from app.storage import (
-    ProjectStore, StorageError, atomic_write_bytes, ensure_project_subdirectory,
+    ProjectStore, StorageError, atomic_write_bytes, read_owned_json, ensure_project_subdirectory,
     open_project_directory, utc_now, writable_root_parts,
 )
 
@@ -101,7 +101,7 @@ class DownloadStore:
 
     def load(self) -> DownloadBook:
         try:
-            data = json.loads(self.path.read_bytes())
+            data = read_owned_json(self.path, self.root)
         except FileNotFoundError:
             return DownloadBook()
         except (OSError, ValueError) as exc:

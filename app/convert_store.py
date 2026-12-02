@@ -8,7 +8,7 @@ from pathlib import Path
 import secrets
 from typing import Any
 
-from app.storage import StorageError, atomic_write_bytes, utc_now
+from app.storage import StorageError, atomic_write_bytes, read_owned_json, utc_now
 
 FORMAT = "delibra-conversions/1"
 STATUS_FORMAT = "delibra-conversions-status/1"
@@ -60,7 +60,7 @@ class ConversionStore:
 
     def _book(self) -> _Book:
         try:
-            data = json.loads(self.path.read_bytes())
+            data = read_owned_json(self.path, self.root)
         except FileNotFoundError:
             return _Book()
         except (OSError, ValueError) as exc:
