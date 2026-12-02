@@ -39,6 +39,11 @@ CONFIG_KEY = "code_execution_roots"
 # single-file write grant, and Codex accepts `exec resume` with the permission profile.
 FILE_ROOTS_SUPPORTED = {"claude": True, "codex": True}
 CODEX_RESUME_WITH_PROFILE = True
+# P2 Task 0 (spike/FINDINGS.md 2026-12-02): a native resume applies a grown sandbox
+# (one more write root) on both CLIs, so a chat continuation keeps the session.
+CLAUDE_RESUME_NEW_SANDBOX = True
+CODEX_RESUME_NEW_SANDBOX = True
+RESUME_NEW_SANDBOX = {"claude": CLAUDE_RESUME_NEW_SANDBOX, "codex": CODEX_RESUME_NEW_SANDBOX}
 # Guidance files sit beside the code-execution skills, read by the agent, never
 # pasted into the system prompt (a changed one may not apply on native resume).
 GUIDANCE_DIR = "guidance"
