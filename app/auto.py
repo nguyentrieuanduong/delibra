@@ -2915,6 +2915,10 @@ class AutoManager:
         self._transition_terminal_locked(
             store, record, "stopped", f"paused: {participant.name} needs {' and '.join(needs)}"
         )
+        if self.downloads is not None:
+            # Continue on the request now depends on this pause, which changed no
+            # request (paused for questions only, every item decided): wake the page.
+            self.downloads.publish(store.project.id)
 
     @staticmethod
     def _access_waiting(store: ProjectStore, record: AutoRunRecord) -> bool:

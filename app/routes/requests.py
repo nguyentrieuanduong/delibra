@@ -80,6 +80,32 @@ def continue_refusal(store: ProjectStore, access: AccessRequest) -> str | None:
     return REPLYING if config.status == "running" else None
 
 
+def listed(requests: list[AccessRequest]) -> list[AccessRequest]:
+    """Every request with a waiting item (each must stay decidable), then the newest
+    settled ones up to SHOWN; newest first."""
+
+    newest = sorted(requests, key=lambda item: item.number, reverse=True)
+    waiting = [item for item in newest if item.pending]
+    settled = [item for item in newest if not item.pending][:max(0, SHOWN - len(waiting))]
+    return sorted([*waiting, *settled], key=lambda item: item.number, reverse=True)
+
+
+def _state(revision: str, refusals: dict[str, str | None]) -> str:
+    # What a section shows beyond the history: Continue depends on the run and the replies.
+    shown = "|".join([revision, *(f"{request_id}:{refusal}" for request_id, refusal in refusals.items())])
+    return sha256(shown.encode()).hexdigest()[:16]
+
+
+def access_state(store: ProjectStore) -> str:
+    """The project list's state, as its section's `data-revision`: the transfer stream
+    sends it, and the page refreshes only on a value it has not shown."""
+
+    requests = RequestStore(store)
+    revision = requests.revision()
+    return _state(revision, {access.id: continue_refusal(store, access)
+                             for access in listed(requests.load().requests)})
+
+
 def _item_label(status: str, note: str | None) -> str:
     label = STATUS_LABELS[status]
     return f"{label} ({note})" if note and status.startswith("auto_") else label
@@ -113,10 +139,11 @@ def access_section(
     else:
         chosen = book.requests
         container, refresh = "access-requests", base
-    chosen = sorted(chosen, key=lambda item: item.number, reverse=True)[:SHOWN]
     views = []
-    for access in chosen:
-        refusal = continue_refusal(store, access)
+    revision = requests.revision()
+    refusals = {access.id: continue_refusal(store, access) for access in listed(chosen)}
+    for access in listed(chosen):
+        refusal = refusals[access.id]
         views.append({
             "request": access,
             "dom_id": f"{container}-{access.id}",
@@ -131,17 +158,17 @@ def access_section(
             "continue_swap": "outerHTML" if access.auto_run is not None else "beforeend",
             "settled": not access.pending and refusal is not None,
         })
-    revision = requests.revision()
-    # What the section shows beyond the history: Continue depends on the run and the replies.
-    shown = "|".join([revision, *(f"{view['request'].id}:{view['continue_refusal']}" for view in views)])
+    state = _state(revision, refusals)
     return {
-        "state": sha256(shown.encode()).hexdigest()[:16],
+        "state": state,
         "container": container,
         "refresh_url": refresh,
         "base_url": base,
         "views": views,
         "pending": sum(1 for access in book.requests for item in access.items if item.status == "pending"),
-        "revision": revision,
+        # The stream sends the main list's state (`access_state`): a change in what
+        # Continue allows (a reply ended, a run paused) refreshes the page too.
+        "revision": state,
         # Network clients see every control disabled; the routes refuse them too (backstop).
         "local": is_loopback_client(request),
         "compact": scope == "round",

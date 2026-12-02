@@ -110,3 +110,38 @@ def test_decisions_clicked_right_after_each_refresh_all_land(
         panel.locator(f"#access-requests-R1-{number}").get_by_role("button", name="Deny").click()
         expect(panel.locator(f"#access-requests-R1-{number} .access-status")).to_have_text("denied", timeout=3_000)
     assert [item.status for item in RequestStore(store).load().find("R1").items] == ["denied"] * 6
+
+
+@pytest.mark.browser
+def test_chat_continue_becomes_available_when_the_reply_that_filed_the_request_ends(
+    live_server: LiveServer, page: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reply ending changes no request, so only the Continue state tells the page
+    to refresh (review round 1: Continue stayed disabled)."""
+
+    from app.runner import RunManager
+
+    app = live_server(["access-request-hold"], tmp_path)
+    store, (alpha, _beta) = app["store"], app["session_ids"]
+    enable_code(store, monkeypatch, alpha)
+
+    async def cli_version(self, agent: str) -> str:
+        return "1"
+
+    monkeypatch.setattr(RunManager, "_cli_version", cli_version)
+    app["run"](app["app"].state.manager.start(app["project_id"], alpha, "Crawl it"))
+    wait_for(lambda: bool(RequestStore(store).load().requests))
+
+    page.goto(f"{app['base_url']}/projects/Verify/chat")
+    panel = page.locator("#access-requests")
+    panel.locator("#access-requests-R1-1").get_by_role("button", name="Approve for this agent").click()
+    expect(panel.locator("#access-requests-R1-1 .access-status")).to_have_text("approved for this agent")
+    panel.locator("#access-requests-R1-2").get_by_role("button", name="Deny").click()
+    expect(panel.locator("#access-requests-R1-2 .access-status")).to_have_text("denied")
+    continue_button = panel.locator("#access-requests-R1 button.access-continue")
+    expect(continue_button).to_be_disabled()  # the reply is still running
+
+    (store.workspace_dir(alpha) / "release").write_text("done")
+    wait_for(lambda: store.load_session(alpha).status == "idle")
+    expect(continue_button).to_be_visible(timeout=10_000)
+    expect(continue_button).to_be_enabled()
