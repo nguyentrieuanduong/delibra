@@ -71,6 +71,16 @@ def main() -> int:
         emit({"kind": "init", "session_id": "fake-native-session"})
         emit({"kind": "result", "text": "taken live" if not (spool / name).exists() else "never taken"})
         return 0
+    if mode == "write-files":
+        # A code-execution turn that creates, modifies and deletes files in figures/,
+        # and installs into the environment (which the change report leaves out).
+        project = Path.cwd().parents[3]
+        (project / "figures" / "new").mkdir()
+        (project / "figures" / "new" / "chart.png").write_bytes(b"png")
+        (project / "figures" / "old.txt").write_text("changed, longer\n", encoding="utf-8")
+        (project / "figures" / "gone.txt").unlink()
+        (project / ".venv" / "lib.py").write_text("installed\n", encoding="utf-8")
+        mode = "success"
     if mode == "commit-request":
         # A code-execution turn that writes a file into figures/, asks Delibra to
         # commit it and to commit README.md (outside its scope), then reads both results.

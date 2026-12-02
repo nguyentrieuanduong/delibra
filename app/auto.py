@@ -41,6 +41,7 @@ from app.docker_backend import DockerController, DockerStopFailed, DockerUnavail
 from app.health import probe_build_version
 from app.security import CODE_EXECUTION_HERE
 from app.access_requests import APPROVED, RequestStore, continuation_prompt, turn_spool_paths
+from app.change_report import ChangeReport
 from app.continuation import modified_files_since
 from app.live_questions import LIVE_UNAVAILABLE, LiveQuestions, watch_spool
 from app.agents.base import DockerAccess
@@ -2948,10 +2949,18 @@ class AutoManager:
         output = store.load_round_artifact(
             session_id, continued.n, "output", self.settings.captured_output_limit
         )
-        since = datetime.fromisoformat(continued.started_at.replace("Z", "+00:00")).timestamp()
-        files = await asyncio.to_thread(
-            modified_files_since, store.project_path, since, env_dir=store.coding_policy().env.dir
-        )
+        try:
+            report = ChangeReport.from_dict(continued.changes) if continued.changes is not None else None
+        except ValueError:
+            report = None
+        if report is not None:
+            files = [f"{path} ({kind})" for kind, paths in (("created", report.created), ("modified", report.modified),
+                                                             ("deleted", report.deleted)) for path in paths]
+        else:  # a round from before the change report
+            since = datetime.fromisoformat(continued.started_at.replace("Z", "+00:00")).timestamp()
+            files = await asyncio.to_thread(
+                modified_files_since, store.project_path, since, env_dir=store.coding_policy().env.dir
+            )
         return continuation_prompt(prompts, requests, output, files) + "\n\n"
 
     def _pause_for_blocking_questions_locked(

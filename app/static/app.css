@@ -510,3 +510,13 @@ textarea { min-height: 7rem; }
 .compare-project { background: #fdecea; }
 .compare-global { background: #e6f4ea; }
 .prompt-actions { display: flex; gap: .5rem; }
+
+/* The per-turn change report (P2), under the message. */
+.round-changes { margin: .5rem 0; }
+.round-changes > summary { cursor: pointer; }
+.change-kind { font-weight: 600; margin: .35rem 0 .15rem; }
+.change-paths { list-style: none; margin: 0; max-height: 30vh; overflow: auto; padding: 0 0 0 .75rem; }
+.change-paths code { word-break: break-all; }
+.change-highlight { color: #b47b20; font-weight: 600; }
+.change-why { border: 1px solid #b47b20; border-radius: .25rem; color: #b47b20; font-size: .8em; padding: 0 .25rem; }
+.change-why::before { content: "● "; }

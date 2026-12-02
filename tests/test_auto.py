@@ -6610,7 +6610,7 @@ async def test_continue_after_decisions_runs_a_continuation_turn_whose_verdict_c
     prompt = factory.calls[1]["prompt"]
     assert prompt.startswith("Your access request R1 was decided: ")
     assert "corpus (write): approved for this agent" in prompt and "api.example.org (host): denied" in prompt
-    assert "Alpha first half" in prompt and "- figures/chart.txt" in prompt
+    assert "Alpha first half" in prompt and "- figures/chart.txt (created)" in prompt
     assert store.project_path / "corpus" in factory.calls[1]["coding"].write_dirs
     assert [item.status for item in requests.load().find("R1").items] == ["approved_agent", "denied"]
     assert paused.discussion[0].verdict == "continue"

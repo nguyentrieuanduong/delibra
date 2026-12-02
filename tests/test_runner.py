@@ -2893,6 +2893,30 @@ async def test_commit_requests_are_executed_live_and_recorded_on_the_round(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_a_code_execution_turn_records_what_it_changed(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch, mode="write-files")
+    (store.project_path / "figures" / "old.txt").write_text("old\n")
+    (store.project_path / "figures" / "gone.txt").write_text("bye\n")
+
+    completed = await manager.wait(await manager.start(project_id, session_id, "Chart it"))
+
+    record = next(item for item in store.load_session(session_id).rounds if item.n == completed.n)
+    assert record.changes is not None
+    assert (record.changes["created"], record.changes["modified"], record.changes["deleted"]) == (
+        ["figures/new/chart.png"], ["figures/old.txt"], ["figures/gone.txt"])
+    assert record.changes["new_dirs"] == ["figures/new"]
+
+
+@pytest.mark.asyncio
+async def test_a_reply_without_code_execution_records_no_change_report(tmp_path) -> None:
+    manager, project_id, session_id, store = setup_manager(tmp_path)
+
+    completed = await manager.wait(await manager.start(project_id, session_id, "Hello"))
+
+    assert next(item for item in store.load_session(session_id).rounds if item.n == completed.n).changes is None
+
+
+@pytest.mark.asyncio
 async def test_a_reply_without_code_execution_gets_no_request_spool(tmp_path) -> None:
     contexts: list[RunContext] = []
     manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
