@@ -1225,6 +1225,9 @@ class RoundRecord:
     # What the provider billed for this round; absent on legacy records and
     # whenever the provider reported nothing.
     usage: TurnUsage | None = None
+    # Commit requests this code-execution turn made (P2): {name, sha, subject,
+    # files} or {name, refused}. Absent when it made none.
+    commits: list[dict[str, Any]] | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RoundRecord":
@@ -1264,10 +1267,13 @@ class RoundRecord:
                 if data.get("usage") is not None
                 else None
             ),
+            commits=_round_commits(data.get("commits")),
         )
 
     def to_dict(self) -> dict[str, Any]:
         result = asdict(self)
+        if self.commits is None:
+            result.pop("commits", None)
         result["source"] = self.source.to_dict()
         if self.error_category is None:
             result.pop("error_category", None)
@@ -1286,6 +1292,19 @@ class RoundRecord:
         else:
             result["usage"] = self.usage.to_dict()
         return result
+
+
+def _round_commits(value: Any) -> list[dict[str, Any]] | None:
+    if value is None:
+        return None
+    allowed = {"name": str, "sha": (str, type(None)), "subject": (str, type(None)), "files": int, "refused": str}
+    if not isinstance(value, list) or any(
+        not isinstance(entry, dict) or "name" not in entry
+        or any(key not in allowed or not isinstance(item, allowed[key]) for key, item in entry.items())
+        for entry in value
+    ):
+        raise ValueError("round commits are invalid")
+    return [dict(entry) for entry in value]
 
 
 @dataclass

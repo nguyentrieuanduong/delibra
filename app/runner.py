@@ -44,6 +44,9 @@ from app.pass_prompts import PassPromptTemplateError, render_pass_prompt
 from app.prompts import PromptError, Prompts, load_prompts
 from app.coding import CodingPolicyError, DownloadPolicy, build_capable, read_guidance_files
 from app.access_requests import AccessTurn, RequestStore, prepare_turn_spools, turn_spool_paths
+from app.commit_requests import CommitTurn
+from app.commit_requests import Scope as CommitScope
+from app.download_store import project_download_excludes
 from app.download_manager import DownloadManager, DownloadTurn, turn_spool_notes
 from app.live_questions import watch_spool
 from app.download_rules import CONVERT_DIR, CONVERT_SPOOL, DOWNLOAD_SPOOL, DOWNLOADS_DIR
@@ -172,6 +175,9 @@ class ActiveRun:
     # A code-execution turn's access requests (P2), and their spool watch.
     access_turn: AccessTurn | None = None
     access_watch: tuple[asyncio.Event, asyncio.Task[None]] | None = None
+    # Its commit requests (P2), executed by Delibra as they land.
+    commit_turn: CommitTurn | None = None
+    commit_watch: tuple[asyncio.Event, asyncio.Task[None]] | None = None
     # A turn with a shell (code execution or build): its process group is
     # killed when the turn ends, so nothing it started outlives it (R1-S4).
     shell: bool = False
@@ -283,6 +289,8 @@ class RunManager:
         self._developer_tools_cache: tuple[Path | None, float] | None = None
         # Set by the app; chat replies get Delibra downloads only when present.
         self.downloads: DownloadManager | None = None
+        # One commit at a time per project (P2 commit requests).
+        self._commit_locks: dict[str, asyncio.Lock] = {}
 
     def has_active_project(self, project_id: str) -> bool:
         validate_id(project_id, "project id")
@@ -770,6 +778,7 @@ class RunManager:
                         env=store.project_path / policy.env.dir, scope=code_paths,
                         hosts=effective_hosts(policy, config),
                         request_spool=spools.requests, requests_view=RequestStore(store).view_path,
+                        commit_spool=spools.commits, commit_results=spools.commit_results,
                     ),
                 ) if part)
             notes = chat_note_store(store, session_id)
@@ -1150,6 +1159,19 @@ class RunManager:
                 round_n=round_n, global_roots=await asyncio.to_thread(global_code_roots, self.settings.home),
             )
             active.access_watch = self._start_access_watch(project_id, active.access_turn)
+            excluded = project_download_excludes(store)
+            active.commit_turn = CommitTurn(
+                store.project_path, spools.commits, spools.commit_results,
+                scope=(
+                    CommitScope(code_paths.dirs, code_paths.files, env_dir=store.coding_policy().env.dir,
+                                excluded=excluded)
+                    if excluded is not None and code_paths is not None
+                    else None
+                ),
+                agent=config.name, auto_id=auto_request.auto_id if auto_request is not None else None,
+                lock=self._commit_locks.setdefault(project_id, asyncio.Lock()),
+            )
+            active.commit_watch = self._start_commit_watch(active.commit_turn)
         if download_policy is not None and self.downloads is not None:
             active.download_turn = DownloadTurn(
                 project_id=project_id, project_root=store.project_path, store_root=store.root,
@@ -2091,6 +2113,30 @@ class RunManager:
             on_failure=lambda: turn.warn("live access requests unavailable; requests arrive at turn end"),
         ))
 
+    @staticmethod
+    def _start_commit_watch(turn: CommitTurn) -> tuple[asyncio.Event, asyncio.Task[None]]:
+        stop = asyncio.Event()
+
+        async def harvest() -> None:
+            await turn.harvest(final=False)
+
+        return stop, asyncio.create_task(watch_spool(
+            turn.spool_dir, harvest, stop,
+            on_failure=lambda: turn.warn("live commit requests unavailable; commits run at turn end"),
+        ))
+
+    async def _finish_commit_turn(self, active: ActiveRun) -> None:
+        turn = active.commit_turn
+        if turn is None:
+            return
+        if active.commit_watch is not None:
+            stop, task = active.commit_watch
+            stop.set()
+            await asyncio.gather(task, return_exceptions=True)
+            active.commit_watch = None
+        await turn.harvest(final=True)
+        active.warnings.extend(turn.warnings)
+
     async def _finish_access_turn(self, active: ActiveRun) -> None:
         """Stop the request watch and take what is left, before the session lock
         (the project lock is always taken first)."""
@@ -2113,6 +2159,11 @@ class RunManager:
         except Exception:
             LOGGER.exception("Access request harvest failed for %s", active.key)
             active.warnings.append("access requests could not be read at turn end")
+        try:
+            await self._finish_commit_turn(active)
+        except Exception:
+            LOGGER.exception("Commit request harvest failed for %s", active.key)
+            active.warnings.append("commit requests could not be read at turn end")
         async with self.locks.sessions(
             active.key.project_id,
             [active.key.session_id],
@@ -2266,6 +2317,8 @@ class RunManager:
                 LOGGER.exception("Nested .git/.delibra check failed for %s", active.key)
                 active.warnings.append("Nested .git/.delibra check failed; look for new ones in the roots")
         record.warnings = list(dict.fromkeys(active.warnings))
+        if active.commit_turn is not None and active.commit_turn.commits:
+            record.commits = list(active.commit_turn.commits)
         record.finished_at = utc_now()
         record.usage = active.usage
         if active.context_reading is not None:

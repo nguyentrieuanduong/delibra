@@ -265,7 +265,8 @@ def _call_sites(prompts, w):
         "auto_compaction": compaction_prompt("c.md", prompts=prompts),
         "code_execution": render_code_execution_note(
             prompts, project=w, env=w / ".venv", scope=CodeScope((w / "figures",), (), ()), hosts=(),
-            request_spool=w / "requests" / "outbox", requests_view=w / "requests.json"),
+            request_spool=w / "requests" / "outbox", requests_view=w / "requests.json",
+            commit_spool=w / "commits" / "outbox", commit_results=w / "commits" / "results"),
         "access_continue": continuation_prompt(prompts, [_request()], b"output", ["a.txt"]),
         "docker_lima": docker_note("lima", prompts=prompts),
         "docker_local": docker_note("local", prompts=prompts),

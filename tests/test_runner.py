@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import subprocess
 import sys
 import time
 from typing import Callable
@@ -2855,6 +2856,40 @@ async def test_an_invalid_request_file_warns_and_is_removed(tmp_path, monkeypatc
                for warning in completed.warnings)
     assert not (store.workspace_dir(session_id) / "requests" / "outbox" / "bad.json").exists()
     assert ar_module().RequestStore(store).load().requests == []
+
+
+@pytest.mark.asyncio
+async def test_commit_requests_are_executed_live_and_recorded_on_the_round(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch, mode="commit-request")
+    root = store.project_path
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True).stdout
+
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Tester")
+    git("config", "user.email", "tester@example.com")
+    (root / "README.md").write_text("readme\n")
+    git("add", "README.md")
+    git("commit", "-qm", "init")
+
+    completed = await manager.wait(await manager.start(project_id, session_id, "Chart it"))
+
+    results = json.loads(store.load_round_artifact(session_id, completed.n, "output", 10_000))
+    sha = git("rev-parse", "HEAD").strip()
+    assert results["c1.json"] == {"status": "committed", "commit": sha, "files": 1}
+    assert results["c2.json"] == {"status": "refused", "reason": "README.md: outside your write scope"}
+    assert git("show", "--name-only", "--format=", "HEAD").split() == ["figures/out.txt"]
+    assert f"Delibra-Agent: {store.load_session(session_id).name}" in git("log", "-1", "--format=%B")
+    record = next(item for item in store.load_session(session_id).rounds if item.n == completed.n)
+    assert record.commits == [
+        {"name": "c1.json", "sha": sha, "subject": "Add c1.json", "files": 1},
+        {"name": "c2.json", "refused": "README.md: outside your write scope"},
+    ]
+    note = contexts[0].system_note
+    assert f"{store.workspace_dir(session_id) / 'commits' / 'outbox'}/" in note
+    assert f"{store.workspace_dir(session_id) / 'commits' / 'results'}/" in note
 
 
 @pytest.mark.asyncio

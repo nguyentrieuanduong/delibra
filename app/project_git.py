@@ -36,11 +36,11 @@ def pathspec(extra: Sequence[str] = ()) -> list[str]:
     return [*PATHSPEC, *(f":(exclude,icase){folder}" for folder in extra)]
 
 
-async def _git(root: Path, *args: str) -> tuple[int, str]:
+async def _git(root: Path, *args: str, executable: str = "git", stdin: bytes | None = None) -> tuple[int, str]:
     try:
         process = await asyncio.create_subprocess_exec(
-            "git", "-C", str(root), *SAFE, *args,
-            stdin=asyncio.subprocess.DEVNULL,
+            executable, "-C", str(root), *SAFE, *args,
+            stdin=asyncio.subprocess.DEVNULL if stdin is None else asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             start_new_session=True,
@@ -48,7 +48,8 @@ async def _git(root: Path, *args: str) -> tuple[int, str]:
     except OSError as exc:
         return 127, f"Git executable is unavailable: {exc}"
     try:
-        out, _ = await asyncio.wait_for(process.communicate(), timeout=COMMAND_TIMEOUT_SECONDS)
+        exchange = process.communicate() if stdin is None else process.communicate(stdin)
+        out, _ = await asyncio.wait_for(exchange, timeout=COMMAND_TIMEOUT_SECONDS)
     except (TimeoutError, asyncio.CancelledError) as exc:
         # Git helpers can inherit stdout. Kill the entire process group,
         # including a child that outlives its parent.
@@ -81,10 +82,10 @@ def _off(reason: str) -> GitPreflight:
     return GitPreflight(enabled=False, reason=reason, branch=None, head=None)
 
 
-async def _unsafe_filter_reason(root: Path) -> str | None:
+async def _unsafe_filter_reason(root: Path, executable: str = "git") -> str | None:
     code, configured = await _git(
         root, "config", "--includes", "--get-regexp",
-        r"^filter\..*\.(clean|process)$",
+        r"^filter\..*\.(clean|process)$", executable=executable,
     )
     if code == 0 and configured:
         return "executable Git clean/process filter is configured"
@@ -93,38 +94,46 @@ async def _unsafe_filter_reason(root: Path) -> str | None:
     return "could not inspect Git filters"
 
 
-async def git_preflight(root: Path, extra_excludes: Sequence[str] = ()) -> GitPreflight:
-    code, top = await _git(root, "rev-parse", "--show-toplevel")
+async def repository_refusal(root: Path, executable: str = "git") -> str | None:
+    """Why Delibra must not commit in this project now: not the worktree root, an
+    executable filter, a detached HEAD, a merge/rebase/… in progress, no identity."""
+
+    code, top = await _git(root, "rev-parse", "--show-toplevel", executable=executable)
     if code != 0:
-        return _off(
-            top if code == 127 else "project is not a git repository"
-        )
+        return top if code == 127 else "project is not a git repository"
     if Path(top).resolve() != root.resolve():
-        return _off("project is not the Git worktree root")
-    if reason := await _unsafe_filter_reason(root):
-        return _off(reason)
-    code, branch = await _git(root, "symbolic-ref", "--quiet", "--short", "HEAD")
+        return "project is not the Git worktree root"
+    if reason := await _unsafe_filter_reason(root, executable):
+        return reason
+    code, _branch = await _git(root, "symbolic-ref", "--quiet", "--short", "HEAD", executable=executable)
     if code != 0:
-        return _off("HEAD is detached")
-    code, git_dir = await _git(root, "rev-parse", "--absolute-git-dir")
+        return "HEAD is detached"
+    code, git_dir = await _git(root, "rev-parse", "--absolute-git-dir", executable=executable)
     if code != 0:
-        return _off("could not locate the Git directory")
+        return "could not locate the Git directory"
     busy = (
         "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
         "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer",
     )
     if any((Path(git_dir) / name).exists() for name in busy):
-        return _off("a merge, rebase, cherry-pick, revert or bisect is in progress")
+        return "a merge, rebase, cherry-pick, revert or bisect is in progress"
+    for key in ("user.name", "user.email"):
+        code, value = await _git(root, "config", key, executable=executable)
+        if code != 0 or not value:
+            return f"git {key} is not configured"
+    return None
+
+
+async def git_preflight(root: Path, extra_excludes: Sequence[str] = ()) -> GitPreflight:
+    if reason := await repository_refusal(root):
+        return _off(reason)
+    code, branch = await _git(root, "symbolic-ref", "--quiet", "--short", "HEAD")
     code, status = await _git(root, "status", "--porcelain", *pathspec(extra_excludes))
     if code != 0 or status:
         return _off("working tree has uncommitted changes")
     code, _ = await _git(root, "diff", "--cached", "--quiet")
     if code != 0:
         return _off("Git index has staged changes or could not be inspected")
-    for key in ("user.name", "user.email"):
-        code, value = await _git(root, "config", key)
-        if code != 0 or not value:
-            return _off(f"git {key} is not configured")
     code, head = await _git(root, "rev-parse", "HEAD")
     if code != 0:
         return _off("repository has no commits yet")

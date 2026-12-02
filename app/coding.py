@@ -287,7 +287,7 @@ def preset_guidance_lists(preset: GuidancePreset) -> tuple[list[str], list[str]]
 
 GIT_EXCLUDE_MAX_LINES = 2_000
 GIT_EXCLUDE_MAX_BYTES = 65_536
-# Delibra's managed-block markers in .git/info/exclude (app/build_git.py).
+# Delibra's managed-block markers in .git/info/exclude (app/project_git.py).
 GIT_EXCLUDE_RESERVED = ("# >>> Delibra coding mode", "# <<< Delibra coding mode")
 
 
