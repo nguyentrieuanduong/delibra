@@ -43,7 +43,9 @@ from app.config import Settings
 from app.pass_prompts import PassPromptTemplateError, render_pass_prompt
 from app.prompts import PromptError, Prompts, load_prompts
 from app.coding import CodingPolicyError, DownloadPolicy, build_capable, read_guidance_files
+from app.access_requests import AccessTurn, RequestStore, prepare_turn_spools, turn_spool_paths
 from app.download_manager import DownloadManager, DownloadTurn, turn_spool_notes
+from app.live_questions import watch_spool
 from app.download_rules import CONVERT_DIR, CONVERT_SPOOL, DOWNLOAD_SPOOL, DOWNLOADS_DIR
 from app.questions import QUESTIONS_DIR, SPOOL_NAME
 from app.models import (
@@ -167,6 +169,9 @@ class ActiveRun:
     start_roots: tuple[str, ...] | None = None
     # A chat reply's Delibra downloads turn; None when downloads are off.
     download_turn: DownloadTurn | None = None
+    # A code-execution turn's access requests (P2), and their spool watch.
+    access_turn: AccessTurn | None = None
+    access_watch: tuple[asyncio.Event, asyncio.Task[None]] | None = None
     # A turn with a shell (code execution or build): its process group is
     # killed when the turn ends, so nothing it started outlives it (R1-S4).
     shell: bool = False
@@ -751,10 +756,12 @@ class RunManager:
                 if auto_request.code_scope is not None
                 else code_scope(store, config, global_code_roots(self.settings.home))
             )
+        spools = turn_spool_paths(store.workspace_dir(session_id)) if code_paths is not None else None
         if chat_turn:
             if code_paths is None:
                 skills_note = await self._chat_skills_note(store, project_id, session_id, prompts)
             else:
+                assert spools is not None
                 policy = store.coding_policy()
                 skills_note = " ".join(part for part in (
                     await self._code_skills_note(store, project_id, session_id, prompts),
@@ -762,6 +769,7 @@ class RunManager:
                         prompts, project=store.project_path,
                         env=store.project_path / policy.env.dir, scope=code_paths,
                         hosts=effective_hosts(policy, config),
+                        request_spool=spools.requests, requests_view=RequestStore(store).view_path,
                     ),
                 ) if part)
             notes = chat_note_store(store, session_id)
@@ -789,6 +797,9 @@ class RunManager:
                 part.strip() for part in (skills_note, notes_note, *spool_notes) if part.strip()
             )
 
+        if spools is not None:
+            # Before the round exists, so a failure here orphans nothing.
+            prepare_turn_spools(store.workspace_dir(session_id))
         round_n = store.allocate_round(session_id)
         key = RunKey(project_id, session_id, round_n)
         workspace = store.workspace_dir(session_id)
@@ -1131,6 +1142,14 @@ class RunManager:
             await self._finalize_safely_locked(active, None)
             return key
 
+        if spools is not None:
+            active.access_turn = AccessTurn(
+                store, spools.requests, session_id=session_id,
+                auto_run=auto_record.number if auto_record is not None else None,
+                cycle=auto_request.cycle if auto_request is not None else None,
+                round_n=round_n, global_roots=await asyncio.to_thread(global_code_roots, self.settings.home),
+            )
+            active.access_watch = self._start_access_watch(project_id, active.access_turn)
         if download_policy is not None and self.downloads is not None:
             active.download_turn = DownloadTurn(
                 project_id=project_id, project_root=store.project_path, store_root=store.root,
@@ -2058,7 +2077,42 @@ class RunManager:
         except ProcessLookupError:
             pass
 
+    def _start_access_watch(
+        self, project_id: str, turn: AccessTurn
+    ) -> tuple[asyncio.Event, asyncio.Task[None]]:
+        stop = asyncio.Event()
+
+        async def harvest() -> None:
+            async with self.locks.project_lock(project_id):
+                turn.harvest(final=False)
+
+        return stop, asyncio.create_task(watch_spool(
+            turn.spool_dir, harvest, stop,
+            on_failure=lambda: turn.warn("live access requests unavailable; requests arrive at turn end"),
+        ))
+
+    async def _finish_access_turn(self, active: ActiveRun) -> None:
+        """Stop the request watch and take what is left, before the session lock
+        (the project lock is always taken first)."""
+
+        turn = active.access_turn
+        if turn is None:
+            return
+        if active.access_watch is not None:
+            stop, task = active.access_watch
+            stop.set()
+            await asyncio.gather(task, return_exceptions=True)
+            active.access_watch = None
+        async with self.locks.project_lock(active.key.project_id):
+            turn.harvest(final=True)
+        active.warnings.extend(turn.warnings)
+
     async def _finalize(self, active: ActiveRun, returncode: int | None) -> None:
+        try:
+            await self._finish_access_turn(active)
+        except Exception:
+            LOGGER.exception("Access request harvest failed for %s", active.key)
+            active.warnings.append("access requests could not be read at turn end")
         async with self.locks.sessions(
             active.key.project_id,
             [active.key.session_id],

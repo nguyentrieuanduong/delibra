@@ -120,14 +120,19 @@ def test_the_note_names_every_path_absolutely(tmp_path: Path) -> None:
 
     project = tmp_path / "project"
     scope = ce.CodeScope((project / "figures", project / ".venv"), (project / "pyproject.toml",), ("data",))
+    spool, view = tmp_path / "ws" / "requests" / "outbox", project / ".delibra" / "requests.json"
     text = ce.render_code_execution_note(
-        BUILT_IN, project=project, env=project / ".venv", scope=scope, hosts=("pypi.org",))
+        BUILT_IN, project=project, env=project / ".venv", scope=scope, hosts=("pypi.org",),
+        request_spool=spool, requests_view=view)
     assert f"the project is at {project}." in text
     assert f"({project / '.venv'})" in text
     assert f"{project / 'figures'}, {project / '.venv'}, {project / 'pyproject.toml'}." in text
     assert "reach only: pypi.org;" in text
+    assert f"write one new JSON file in {spool}/ named like r1.json" in text
+    assert f"Decisions appear in {view};" in text
     empty = ce.render_code_execution_note(
-        BUILT_IN, project=project, env=project / ".venv", scope=ce.CodeScope((), (), ()), hosts=())
+        BUILT_IN, project=project, env=project / ".venv", scope=ce.CodeScope((), (), ()), hosts=(),
+        request_spool=spool, requests_view=view)
     assert "these places: nothing else." in empty and "reach only: no hosts;" in empty
 
 

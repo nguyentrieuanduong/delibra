@@ -321,3 +321,60 @@ def test_the_view_lists_each_agents_requests_newest_first(code_store: CodeStore)
     assert [entry["id"] for entry in alpha] == ["R2", "R1"]
     assert alpha[1]["items"][0] == {"write": "newdir", "status": "denied", "note": None}
     assert view["agents"]["Beta"][0]["items"][0]["status"] == "auto_approved"
+
+
+# --- Task 3: harvesting a turn's request spool ---------------------------------------------
+
+
+def _turn(code_store: CodeStore) -> ar.AccessTurn:
+    workspace = code_store.store.workspace_dir(code_store.agent.id)
+    spools = ar.prepare_turn_spools(workspace)
+    return ar.AccessTurn(code_store.store, spools.requests, session_id=code_store.agent.id, auto_run=None,
+                         cycle=None, round_n=4, global_roots=ROOTS)
+
+
+def _request_file(turn: ar.AccessTurn, name: str, count: int, *, blocking: bool = True) -> None:
+    items = [{"write": f"dir{index}", "reason": "r"} for index in range(count)]
+    (turn.spool_dir / name).write_text(json.dumps({"access": items, "blocking": blocking}))
+
+
+def test_harvest_saves_and_removes_each_file(code_store: CodeStore) -> None:
+    turn = _turn(code_store)
+    _request_file(turn, "a.json", 2, blocking=False)
+    (turn.spool_dir / "notes.txt").write_text("x")
+    saved = turn.harvest(final=False)
+    assert [(request.id, request.round, request.blocking, len(request.items)) for request in saved] == [
+        ("R1", 4, False, 2)]
+    assert not (turn.spool_dir / "a.json").exists() and turn.requests == saved
+    turn.harvest(final=True)
+    assert not (turn.spool_dir / "notes.txt").exists() and turn.warnings == []
+
+
+def test_a_half_written_file_waits_mid_turn_and_is_refused_at_the_end(code_store: CodeStore) -> None:
+    turn = _turn(code_store)
+    (turn.spool_dir / "a.json").write_text('{"access": [')
+    assert turn.harvest(final=False) == [] and (turn.spool_dir / "a.json").exists()
+    assert turn.harvest(final=True) == []
+    assert turn.warnings == ["access request a.json: not JSON"] and not (turn.spool_dir / "a.json").exists()
+
+
+def test_per_turn_limits(code_store: CodeStore) -> None:
+    turn = _turn(code_store)
+    for index in range(ar.FILES_PER_TURN + 1):
+        _request_file(turn, f"f{index}.json", 1)
+        turn.harvest(final=False)
+    assert len(turn.requests) == ar.FILES_PER_TURN
+    assert turn.warnings == [f"access request f8.json: more than {ar.FILES_PER_TURN} request files in one turn"]
+    other = _turn(code_store)
+    for name in ("a.json", "b.json", "c.json"):
+        _request_file(other, name, 30)
+        other.harvest(final=False)
+    assert sum(len(request.items) for request in other.requests) == 60
+    assert other.warnings == [f"access request c.json: more than {ar.ITEMS_PER_TURN} items in one turn"]
+
+
+def test_an_oversized_file_is_refused(code_store: CodeStore) -> None:
+    turn = _turn(code_store)
+    (turn.spool_dir / "big.json").write_bytes(b" " * (512 * 1024 + 1))
+    turn.harvest(final=False)
+    assert turn.warnings == ["access request big.json: larger than 524288 bytes"]

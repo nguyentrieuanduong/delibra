@@ -2734,11 +2734,14 @@ async def test_an_invalid_stored_prompt_refuses_the_chat_turn_before_a_round(tmp
 # --- Code execution in chat replies (P1a Task 6) ----------------------------
 
 
-def code_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, version: str = "1"):
+def code_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, version: str = "1", mode: str = "success"):
     from app.coding import CODE_EXECUTION_VERIFIED_VERSIONS
 
     contexts: list[RunContext] = []
-    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
+    manager, project_id, session_id, store = setup_manager(
+        tmp_path, contexts=contexts, mode=mode,
+        settings_transform=lambda settings: replace(settings, run_timeout=15),
+    )
     store.set_coding_enabled(True)
     store.set_network_allowlist(["pypi.org"])
     store.set_coding_env(CodingEnvState(status="ready", tool="venv", dir=".venv"))
@@ -2801,6 +2804,68 @@ async def test_approved_grants_and_hosts_reach_the_code_execution_turn(tmp_path,
     assert context.coding.write_dirs == (root / ".venv", root / "corpus" / "raw", root / "figures", root / "shared")
     assert context.coding.network_allowlist == ("pypi.org", "api.example.org")
     assert "pypi.org, api.example.org" in context.system_note
+
+
+@pytest.mark.asyncio
+async def test_a_code_execution_reply_gets_fresh_request_and_commit_spools(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    workspace = store.workspace_dir(session_id)
+    (workspace / "requests" / "outbox").mkdir(parents=True)
+    (workspace / "requests" / "outbox" / "old.json").write_text("{}")
+    (workspace / "commits" / "results").mkdir(parents=True)
+    (workspace / "commits" / "results" / "old.json").write_text("{}")
+
+    await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    for spool in ("requests/outbox", "commits/outbox", "commits/results"):
+        assert (workspace / spool).is_dir() and not any((workspace / spool).iterdir())
+    note = contexts[0].system_note
+    assert f"{workspace / 'requests' / 'outbox'}/" in note
+    assert str(store.root / "requests.json") in note
+    assert ar_module().RequestStore(store).load().requests == []
+
+
+def ar_module():
+    from app import access_requests
+
+    return access_requests
+
+
+@pytest.mark.asyncio
+async def test_a_request_written_mid_turn_is_saved_before_the_turn_ends(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch, mode="access-request")
+
+    completed = await manager.wait(await manager.start(project_id, session_id, "Crawl it"))
+
+    assert store.load_round_artifact(session_id, completed.n, "output", 10_000) == b"taken live"
+    [request] = ar_module().RequestStore(store).load().requests
+    assert (request.id, request.agent, request.round, request.auto_run, request.blocking) == (
+        "R1", session_id, completed.n, None, True)
+    assert [(item.target, item.status) for item in request.items] == [
+        ("corpus", "pending"), ("api.example.org", "pending")]
+
+
+@pytest.mark.asyncio
+async def test_an_invalid_request_file_warns_and_is_removed(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch, mode="access-request-bad")
+
+    completed = await manager.wait(await manager.start(project_id, session_id, "Crawl it"))
+
+    assert any(warning.startswith("access request bad.json: access must list 1 to 32 items")
+               for warning in completed.warnings)
+    assert not (store.workspace_dir(session_id) / "requests" / "outbox" / "bad.json").exists()
+    assert ar_module().RequestStore(store).load().requests == []
+
+
+@pytest.mark.asyncio
+async def test_a_reply_without_code_execution_gets_no_request_spool(tmp_path) -> None:
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
+
+    await manager.wait(await manager.start(project_id, session_id, "Hello"))
+
+    assert not (store.workspace_dir(session_id) / "requests").exists()
+    assert "requests/outbox" not in contexts[0].system_note
 
 
 @pytest.mark.asyncio

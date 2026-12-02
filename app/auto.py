@@ -40,7 +40,8 @@ from app.download_manager import DownloadManager, DownloadTurn, turn_spool_notes
 from app.docker_backend import DockerController, DockerStopFailed, DockerUnavailable
 from app.health import probe_build_version
 from app.security import CODE_EXECUTION_HERE
-from app.live_questions import LiveQuestions, watch_spool
+from app.access_requests import RequestStore, turn_spool_paths
+from app.live_questions import LIVE_UNAVAILABLE, LiveQuestions, watch_spool
 from app.agents.base import DockerAccess
 from app.agents.errors import is_retryable
 from app.models import (
@@ -2135,6 +2136,9 @@ class AutoManager:
                             prompts, project=store.project_path,
                             env=store.project_path / policy.env.dir, scope=code_paths,
                             hosts=effective_hosts(policy, turn_config),
+                            # RunManager prepares these spools for every code-execution turn.
+                            request_spool=turn_spool_paths(outbox_root).requests,
+                            requests_view=RequestStore(store).view_path,
                         ) + (
                             docker_note(current.docker.backend, prompts=prompts)
                             if current.docker is not None
@@ -2800,7 +2804,9 @@ class AutoManager:
             if added:
                 self.publish_questions(record.project_id, record.id)
 
-        return stop, asyncio.create_task(watch_spool(live, harvest, stop))
+        return stop, asyncio.create_task(
+            watch_spool(live.spool_dir, harvest, stop, on_failure=lambda: live.warn(LIVE_UNAVAILABLE))
+        )
 
     @staticmethod
     async def _stop_question_watch(
