@@ -1068,7 +1068,8 @@ class RunManager:
                 [f"Default root for code execution skipped: {item}" for item in code_paths.skipped]
                 if code_paths is not None
                 else []
-            ) + (list(coding_context.warnings) if coding_context is not None else []),
+            ) + (list(coding_context.warnings) if coding_context is not None else [])
+            + (list(private_watch.start_warnings) if private_watch is not None else []),
             agent=config.agent,
             model=config.model,
             effort=config.effort,

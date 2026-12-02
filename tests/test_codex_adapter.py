@@ -724,3 +724,13 @@ def test_codex_code_execution_keeps_var_tmp_read_only(tmp_path: Path) -> None:
     joined = " ".join(CodexAdapter("codex").build_command(config(), _code_context(tmp_path)).argv)
     # R3-S2-4: /var/tmp was a second staging place for a nested .git or .delibra.
     assert '"/private/var/tmp"="read"' in joined and '"/var/tmp"="read"' in joined
+
+
+def test_codex_code_execution_denies_everything_beneath_a_file_root(tmp_path: Path) -> None:
+    joined = " ".join(CodexAdapter("codex").build_command(config(), _code_context(tmp_path)).argv)
+    pyproject = (tmp_path / "project" / "pyproject.toml").as_posix()
+    # A file grant never needs children: replaced by a folder, it must not hold a
+    # nested repository whose hooks or config git would honour (proven under
+    # `codex sandbox`, Codex 0.172.0: `<file>/**` deny refuses every child).
+    assert f'"{pyproject}"="write"' in joined
+    assert f'"{pyproject}/**"="deny"' in joined
