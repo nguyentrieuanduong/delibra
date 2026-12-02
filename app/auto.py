@@ -342,6 +342,13 @@ def compaction_boundary_due(
 class ContextEntry:
     label: str
     content: bytes
+    # The content's recorded digest. Kept out of the heading agents read (design
+    # 2026-11-30: a visible digest invites re-hashing) but kept in the compaction audit.
+    digest: str = ""
+
+    @property
+    def audit_label(self) -> str:
+        return f"{self.label} sha256={self.digest}" if self.digest else self.label
 
 
 def parse_auto_verdict(text: str) -> Literal["agree", "continue"]:
@@ -2447,16 +2454,14 @@ class AutoManager:
         )
         preparations = [
             ContextEntry(
-                (
-                    f"participant {turn.position + 1} {turn.session_id} "
-                    f"sha256={turn.output_sha256}"
-                ),
+                f"participant {turn.position + 1} {turn.session_id}",
                 store.load_auto_preparation(
                     record.id,
                     turn.session_id,
                     turn.output_sha256,
                     self.settings.captured_output_limit,
                 ),
+                digest=turn.output_sha256,
             )
             for turn in record.preparations
         ]
@@ -2485,11 +2490,9 @@ class AutoManager:
             previous_end = end
             baseline_entries.append(
                 ContextEntry(
-                    (
-                        f"{entry.started_at} {entry.session_id} round {entry.round_n} "
-                        f"sha256={entry.sha256}"
-                    ),
+                    f"{entry.started_at} {entry.session_id} round {entry.round_n}",
                     contents,
+                    digest=entry.sha256,
                 )
             )
         discussion_entries: list[ContextEntry] = []
@@ -2504,11 +2507,9 @@ class AutoManager:
                 raise OwnershipError("Auto discussion output digest does not match")
             discussion_entries.append(
                 ContextEntry(
-                    (
-                        f"cycle {turn.cycle} participant {turn.position + 1} "
-                        f"{turn.session_id} sha256={turn.output_sha256}"
-                    ),
+                    f"cycle {turn.cycle} participant {turn.position + 1} {turn.session_id}",
                     contents,
+                    digest=turn.output_sha256,
                 )
             )
         return AutoMaterial(
@@ -2629,7 +2630,7 @@ class AutoManager:
                 # The one place content is deliberately discarded. These are the
                 # same oldest entries the discussion renderer already drops
                 # silently; here the drop is explicit, audited and surfaced.
-                dropped.append(entry.label)
+                dropped.append(entry.audit_label)
         dropped.reverse()
         return CompactionPlan(
             outcome="ready",

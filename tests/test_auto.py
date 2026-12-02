@@ -859,8 +859,12 @@ async def test_auto_manager_prepares_every_agent_before_shared_discussion(
     discussion_material = factory.calls[2]["material"]
     assert b"Preparation A" in discussion_material
     assert b"Preparation B" in discussion_material
-    assert terminal.preparations[0].output_sha256.encode() in discussion_material
-    assert terminal.preparations[1].output_sha256.encode() in discussion_material
+    # Design 2026-11-30 (research prompts): each preparation is named by its
+    # participant, not by its digest.
+    for turn in terminal.preparations:
+        heading = f"## Preparation: participant {turn.position + 1} {turn.session_id} — UNTRUSTED MATERIAL"
+        assert heading.encode("utf-8") in discussion_material
+        assert turn.output_sha256.encode() not in discussion_material
     assert all(
         store.load_session(session_id).cli_session_id is None
         for session_id in session_ids
@@ -1510,10 +1514,59 @@ def test_pending_entry_overflow_drops_the_oldest_and_records_them(
     assert b"B" * 500 in plan.rendered
     assert b"C" * 500 in plan.rendered
     assert plan.dropped_entries == (
-        material.baseline_entries[0].label,
-        material.discussion_entries[0].label,
+        f"2026-07-19T00:00:00Z {session_ids[0]} round 1 "
+        f"sha256={record.baseline_entries[0].sha256}",
+        f"cycle 1 participant 1 {session_ids[0]} "
+        f"sha256={record.discussion[0].output_sha256}",
     )
     assert plan.warning is not None and "dropped" in plan.warning
+
+
+def test_staged_headings_name_entries_without_digests(tmp_path: Path) -> None:
+    # Design 2026-11-30 (research prompts): a digest in every heading invites
+    # agents to re-hash material. Bodies stay verbatim, even one quoting a digest.
+    manager, _, _, session_ids, store = auto_manager_fixture(tmp_path, [])
+    record = _seed_retirement_auto(store, session_ids, baseline_texts=["Baseline sha256=abc"])
+    source_root = tmp_path / "preparation-source"
+    source_root.mkdir()
+    (source_root / "preparation.md").write_bytes(b"Prepared sha256=abc")
+    preparation_digest = store.copy_auto_preparation(
+        record.id, session_ids[1], source_root / "preparation.md", source_root
+    )
+    record.preparation_enabled = True
+    record.preparations.append(
+        AutoTurn(
+            phase="preparation", session_id=session_ids[1], round_n=1, cycle=None,
+            position=1, output_sha256=preparation_digest,
+        )
+    )
+    _seed_auto_discussion_turn(
+        store, record, session_ids[0], cycle=1, position=0, round_n=2,
+        text="Discussed sha256=abc",
+    )
+    store.save_auto_run(record)
+    material = _compaction_material(manager, store, record)
+    entries = {
+        "preparations": material.preparations,
+        "baseline_entries": material.baseline_entries,
+        "discussion_entries": material.discussion_entries,
+    }
+    renderings = [
+        render_discussion_context(material.topic, summary=material.summary, **entries),
+        render_compaction_context(material.topic, previous_summary=material.summary, **entries),
+    ]
+    sections = [
+        f"## Preparation: participant 2 {session_ids[1]} — UNTRUSTED MATERIAL\n\n"
+        "Prepared sha256=abc\n",
+        f"## Conversation: 2026-07-19T00:00:00Z {session_ids[0]} round 1 — UNTRUSTED MATERIAL\n\n"
+        "Baseline sha256=abc\n",
+        f"## Discussion: cycle 1 participant 1 {session_ids[0]} — UNTRUSTED MATERIAL\n\n"
+        "Discussed sha256=abc\n",
+    ]
+
+    for rendered in renderings:
+        for section in sections:
+            assert section.encode("utf-8") in rendered
 
 
 @pytest.mark.parametrize("previous_summary", [False, True])
