@@ -82,6 +82,7 @@
                                       "session-writable-roots-" ~ session.id, project_url(project.name, "/browse")) }}
               {{ code_execution_field(e.get('code_execution') == 'true' if 'code_execution' in e else session.code_execution,
                                       coding_local, code_reason) }}
+              {% with grants=agent_grants_view(project, session, coding_local) %}{% include "_code_grants.html" %}{% endwith %}
               <button type="submit" data-disable-during-auto{% if session.status == 'running' or auto_active %} disabled{% endif %}{% if auto_active %} data-auto-disabled="true"{% endif %}>Save</button>
             </form>
           </details>
