@@ -5796,6 +5796,9 @@ def request_file(url: str) -> tuple[str, str]:
 def init_git_project(root: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(root.parent / "no-global-gitconfig"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    # Delibra's own git calls drop GIT_* variables: isolate them by HOME too.
+    monkeypatch.setenv("HOME", str(root.parent))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(root.parent / "no-xdg-config"))
     for args in (("init", "-q", "-b", "main"), ("config", "user.name", "T"),
                  ("config", "user.email", "t@example.invalid")):
         subprocess.run(["git", "-C", str(root), *args], check=True)

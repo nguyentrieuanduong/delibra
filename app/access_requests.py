@@ -23,6 +23,7 @@ from app.code_execution import (
 from app.coding import CodingPolicyError, normalize_network_allowlist, private_resolution_warnings, system_resolve
 from app.continuation import render_continuation
 from app.models import SessionConfig
+from app.project_git import hooks_folder
 from app.prompts import Prompts
 from app.questions import (
     SPOOL_FILE_MAX_BYTES,
@@ -47,6 +48,7 @@ from app.storage import (
     load_owned_json_recover,
     normalize_code_grants,
     open_project_directory,
+    path_overlaps,
     resolve_project_entry,
     utc_now,
     writable_root_parts,
@@ -161,6 +163,10 @@ def classify(
         return _auto_denied(item, NEVER_WRITABLE)
     relative = "/".join(parts)
     item = replace(item, target=relative)
+    hooks = hooks_folder(store.project_path)
+    if hooks is not None and path_overlaps(relative, hooks):
+        return Classified(item, "auto_denied", f"The repository's hooks folder ({hooks}, core.hooksPath) "
+                          "can never be writable, nor a folder holding it.", sensitive=True)
     try:
         found = resolve_project_entry(store.project_path, relative)
     except StorageError as exc:
@@ -484,7 +490,8 @@ def _grant(store: ProjectStore, agent_id: str, item: AccessItem, *, for_project:
             store.update_session_grants(agent_id, lambda config: config.code_hosts.extend(
                 [item.target] if item.target not in config.code_hosts else []))
         return
-    normalize_code_grants([item.target])
+    hooks = hooks_folder(store.project_path)
+    normalize_code_grants([item.target], reserved=[hooks] if hooks is not None else [])
     agent = store.load_session(agent_id).agent
     _materialize(store.project_path, item)
     found = resolve_project_entry(store.project_path, item.target)

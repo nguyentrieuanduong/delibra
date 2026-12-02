@@ -2867,6 +2867,9 @@ async def test_commit_requests_are_executed_live_and_recorded_on_the_round(tmp_p
         return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True).stdout
 
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    # Delibra's own git calls drop GIT_* variables: isolate them by HOME too.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "no-xdg-config"))
     git("init", "-q", "-b", "main")
     git("config", "user.name", "Tester")
     git("config", "user.email", "tester@example.com")

@@ -20,8 +20,13 @@ def git(repo: Path, *args: str) -> str:
 @pytest.fixture
 def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     # Only this repository's own config: the machine's global identity and hooks never leak in.
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    # By HOME, not GIT_CONFIG_*: Delibra drops inherited GIT_* variables when it runs git.
+    home = tmp_path / "git-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        monkeypatch.delenv(name)
     root = tmp_path / "repo"
     root.mkdir()
     git(root, "init", "-q", "-b", "main")
@@ -259,3 +264,53 @@ def test_a_result_is_written_exclusively_and_never_through_a_symlink(tmp_path: P
     assert json.loads((results / "c1.json").read_text()) == {"status": "refused", "reason": "nope"}
     assert cr.write_result(results, "planted.json", result) is False and not outside.exists()
     assert cr.write_result(results, "c1.json", result) is False  # never replaced
+
+
+@pytest.mark.asyncio
+async def test_inherited_git_variables_never_redirect_a_commit(repo: Path, tmp_path: Path,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    git(elsewhere, "init", "-q", "-b", "main")
+    # A server started from inside another repository's hook or shell.
+    monkeypatch.setenv("GIT_DIR", str(elsewhere / ".git"))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(elsewhere / ".git" / "index"))
+    (repo / "scripts/a.py").write_text("a")
+    result = await run(repo, b'{"message":"Add a","paths":["scripts/a.py"]}')
+    monkeypatch.delenv("GIT_DIR")
+    monkeypatch.delenv("GIT_INDEX_FILE")
+    assert result.status == "committed", result.reason
+    assert git(repo, "show", "--name-only", "--format=", "HEAD").split() == ["scripts/a.py"]
+    assert subprocess.run(["git", "-C", str(elsewhere), "rev-parse", "HEAD"], capture_output=True).returncode != 0
+
+
+@pytest.mark.asyncio
+async def test_both_trailers_share_the_last_paragraph(repo: Path) -> None:
+    (repo / "scripts/a.py").write_text("a")
+    result = await cr.execute(repo, cr.parse(b'{"message":"Add a\\n\\nBody","paths":["scripts/a.py"]}'),
+                              scope=scripts_scope(repo), agent="Alpha", auto_id="f" * 32)
+    assert result.status == "committed", result.reason
+    trailers = git(repo, "log", "-1", "--format=%(trailers:only,unfold)").strip().splitlines()
+    assert trailers == ["Delibra-Agent: Alpha", f"Delibra-Auto-Run: {'f' * 32}"]
+    assert git(repo, "log", "-1", "--format=%B").startswith("Add a\n\nBody\n\n")
+
+
+@pytest.mark.asyncio
+async def test_a_commit_file_with_an_invalid_name_warns_and_is_removed(repo: Path, tmp_path: Path) -> None:
+    import asyncio
+
+    from app.questions import prepare_spool
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    spool = prepare_spool(workspace, "commits", "outbox")
+    results = prepare_spool(workspace, "commits", "results")
+    (spool / "my commit.json").write_text('{"message":"x","paths":["scripts/a.py"]}')
+    turn = cr.CommitTurn(repo, spool, results, scope=scripts_scope(repo), agent="Alpha", auto_id=None,
+                         lock=asyncio.Lock())
+    await turn.harvest(final=False)
+    assert (spool / "my commit.json").exists() and turn.warnings == []
+    await turn.harvest(final=True)
+    assert not (spool / "my commit.json").exists() and turn.commits == []
+    assert turn.warnings == ["commit request my commit.json: ignored; name a commit file with letters, digits, "
+                             "_ or - (at most 64) and .json"]
