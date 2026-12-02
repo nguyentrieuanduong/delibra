@@ -13,6 +13,7 @@ from app.questions import ANSWER_MAX_CHARS, QUESTION_ID, Question, QuestionStore
 from app.security import is_loopback_client, validate_field
 from app.routes.auto import ended_run_cursor
 from app.routes.guards import code_execution_allowed_here, require_local_for_run
+from app.routes.requests import access_section
 from app.storage import TERMINAL_AUTO_STATUSES, NotFoundError, ProjectStore
 
 
@@ -31,6 +32,7 @@ def questions_panel_context(request: Request, project: Project) -> dict:
     book = questions.load()
     return {
         "project": project,
+        "access": access_section(request, project),
         "questions": sorted(book.questions, key=lambda item: item.number, reverse=True),
         "omitted": render_view(book, questions.view_limit).omitted,
         "open_count": sum(1 for item in book.questions if item.status == "open"),

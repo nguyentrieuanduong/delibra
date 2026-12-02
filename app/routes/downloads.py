@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from sse_starlette.sse import EventSourceResponse
 
+from app.access_requests import RequestStore
 from app.download_store import DownloadBook, DownloadStore
 from app.models import Project
 from app.project_routing import request_project
@@ -99,6 +100,8 @@ async def downloads_stream(request: Request, project_id: str) -> EventSourceResp
                 yield {"event": "downloads", "data": json.dumps({"revision": book.revision, "epoch": book.epoch})}
             revision, epoch = conversions_revision(request, project_store)
             yield {"event": "conversions", "data": json.dumps({"revision": revision, "epoch": epoch})}
+            # Access requests ride this stream too (P2): no extra connection per tab.
+            yield {"event": "access", "data": json.dumps({"revision": RequestStore(project_store).revision()})}
 
     return EventSourceResponse(events(), ping=15)
 

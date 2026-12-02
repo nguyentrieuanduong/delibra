@@ -1,0 +1,8 @@
+<div class="access-requests-host">
+  {# queue last: a change during a refresh still gets a refresh after it. settle:0ms: htmx
+     attaches the new buttons' handlers in its settle step, so a click right after a
+     refresh is never lost in the default 20 ms gap. #}
+  <span hidden hx-get="{{ access.refresh_url }}" hx-trigger="access-requests-changed from:body"
+        hx-sync="this:queue last" hx-target="#{{ access.container }}" hx-swap="outerHTML settle:0ms"></span>
+  {% include "_access_requests_list.html" %}
+</div>

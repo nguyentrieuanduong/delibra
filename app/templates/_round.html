@@ -26,6 +26,7 @@
       <summary>Message contents</summary>
       {% include "_round_contents.html" %}
     </details>
+    {% if round.access|default(none) %}{% with access=round.access %}{% include "_access_requests.html" %}{% endwith %}{% endif %}
   {% else %}
     {% include "_round_contents.html" %}
   {% endif %}

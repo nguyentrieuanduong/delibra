@@ -113,6 +113,7 @@
   {{ turn_usage(auto_usage, "Run total, every round included") }}
   {% if run_open_questions|default(0) %}<p class="auto-open-questions">{{ run_open_questions }} open question{% if run_open_questions != 1 %}s{% endif %} for you from this run.</p>{% endif %}
   {% if auto.terminal_reason %}<p class="auto-terminal-reason">{{ auto.terminal_reason }}</p>{% endif %}
+  {% if auto_access|default(none) %}{% with access=auto_access %}{% include "_access_requests.html" %}{% endwith %}{% endif %}
   {% if auto_active %}
     {#- The spans below take their in-flight htmx-request class here, not on
         themselves: the stream is hx-preserve'd, so htmx processes them again

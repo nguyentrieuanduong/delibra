@@ -880,6 +880,9 @@ class AutoManager:
 
             record = store.load_auto_run(auto_id)
             cursor = reconstruct_resume_cursor(record)
+            if self._access_waiting(store, record):
+                # Same rule as the access panel's Continue (user decision 2026-12-02).
+                raise ConflictError("Decide every access item first.")
             if cursor.current_cycle > AUTO_MAX_LIFETIME_CYCLES:
                 raise StorageError(
                     "Auto run reached the lifetime cycle limit of "
@@ -2910,6 +2913,19 @@ class AutoManager:
         ]
         self._transition_terminal_locked(
             store, record, "stopped", f"paused: {participant.name} needs {' and '.join(needs)}"
+        )
+
+    @staticmethod
+    def _access_waiting(store: ProjectStore, record: AutoRunRecord) -> bool:
+        """Whether the run is paused for an access request that still has a waiting item."""
+
+        if record.continuation_of is None or not 0 <= record.next_participant < len(record.participants):
+            return False
+        speaker = record.participants[record.next_participant].session_id
+        return any(
+            request.pending for request in RequestStore(store).load().requests
+            if request.blocking and request.agent == speaker
+            and request.auto_run == record.number and request.round == record.continuation_of
         )
 
     async def _continuation_text(

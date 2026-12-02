@@ -17,6 +17,7 @@ from app.prompts import pass_template
 from app.routes.auto import project_auto_record
 from app.routes.chat import sidebar_response
 from app.routes.projects import _writable_roots_field, render_refusal, settings_tab_url
+from app.routes.requests import round_access_sections
 from app.security import (
     CODE_EXECUTION_HERE,
     is_loopback_client,
@@ -576,6 +577,8 @@ async def round_fragment(
     if view is None:
         raise NotFoundError(f"round not found: {round_n}")
     chat_view = display == "chat"
+    if chat_view:
+        round_access_sections(request, project, [view], session_id)
     # Only the chat view has a sidebar to refresh; the session page does not.
     # Project only the affected card: agent_views reads each supplied session's
     # latest output artifact, so passing every session adds unrelated I/O.
