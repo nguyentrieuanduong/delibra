@@ -778,7 +778,7 @@ def test_project_settings_saves_escapes_and_resets_default_pass_prompt(
             follow_redirects=False,
         )
 
-    assert "Review the following document and give your critique." in initial.text
+    assert "Assess the main claim against the evidence." in initial.text
     assert "{source_path}" in initial.text
     assert saved.status_code == 303
     assert saved.headers["location"] == f"/projects/{quote(project.name, safe='')}/settings/prompts#prompt-pass"
@@ -790,7 +790,7 @@ def test_project_settings_saves_escapes_and_resets_default_pass_prompt(
 
     with TestClient(app, base_url="http://localhost") as client:
         after_reset = client.get(f"/projects/{quote(project.name, safe='')}/settings/prompts")
-    assert "Review the following document" in after_reset.text
+    assert "Assess the main claim against the evidence." in after_reset.text
 
 
 @pytest.mark.parametrize(
