@@ -878,6 +878,10 @@ def load_owned_json_recover(
                 return validate(value) if validate else value
             except (OSError, UnicodeError, ValueError, StorageError):
                 continue
+        if any(source is _UNREADABLE_METADATA for source in files):
+            # Not "corrupt": a caller that rebuilds corrupt metadata would drop
+            # what the unreadable copy still holds (index reservations).
+            raise ProjectFileDisplayError(f"metadata cannot be read: {path}")
     raise StorageError(f"no valid JSON for {path}")
 
 
