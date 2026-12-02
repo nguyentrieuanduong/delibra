@@ -810,6 +810,8 @@ class CodingPolicy:
     downloads: DownloadPolicy = field(default_factory=DownloadPolicy)
     # Default roots for code execution; None follows the global list (Settings).
     code_roots: list[str] | None = None
+    # Directories and files approved for every agent from access requests (P2).
+    code_grants: list[str] = field(default_factory=list)
 
     @classmethod
     def from_manifest(cls, manifest: dict[str, Any]) -> "CodingPolicy":
@@ -852,6 +854,7 @@ class CodingPolicy:
             docker=DockerPolicy.from_dict(data.get("docker", {})),
             downloads=DownloadPolicy.from_dict(data.get("downloads", {})),
             code_roots=_code_roots(data.get("code_roots")),
+            code_grants=_code_grants(data.get("code_grants", [])),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -866,6 +869,7 @@ class CodingPolicy:
             "docker": self.docker.to_dict(),
             "downloads": self.downloads.to_dict(),
             "code_roots": None if self.code_roots is None else list(self.code_roots),
+            "code_grants": list(self.code_grants),
         }
 
 
@@ -879,6 +883,15 @@ def _code_roots(value: object) -> list[str] | None:
         return normalize_writable_roots(value)
     except StorageError as exc:
         raise CodingPolicyError(f"code execution roots are invalid: {exc}") from exc
+
+
+def _code_grants(value: object) -> list[str]:
+    from app.storage import StorageError, normalize_code_grants
+
+    try:
+        return normalize_code_grants(value)
+    except StorageError as exc:
+        raise CodingPolicyError(f"approved code execution access is invalid: {exc}") from exc
 
 
 def download_excludes(policy: CodingPolicy, used_folders: Iterable[str] = ()) -> tuple[str, ...]:

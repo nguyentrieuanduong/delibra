@@ -72,6 +72,7 @@ from app.code_execution import (
     CodeScope,
     code_execution_in_effect,
     code_scope,
+    effective_hosts,
     files_supported,
     global_code_roots,
     guidance_entries,
@@ -760,7 +761,7 @@ class RunManager:
                     render_code_execution_note(
                         prompts, project=store.project_path,
                         env=store.project_path / policy.env.dir, scope=code_paths,
-                        hosts=policy.network_allowlist,
+                        hosts=effective_hosts(policy, config),
                     ),
                 ) if part)
             notes = chat_note_store(store, session_id)
@@ -961,7 +962,7 @@ class RunManager:
             coding_context = await self._build_coding_context(
                 store, session_id,
                 auto_request.docker if auto_request is not None else None,
-                scope_paths=code_paths, agent=config.agent,
+                scope_paths=code_paths, config=config,
             )
         private_watch = (
             await asyncio.to_thread(PrivateWatch.start, coding_context, workspace)
@@ -1440,7 +1441,7 @@ class RunManager:
         docker: DockerAccess | None = None,
         *,
         scope_paths: CodeScope,
-        agent: str,
+        config: SessionConfig,
     ) -> CodingContext:
         """Recreate the turn's private temp dir and describe its capabilities.
 
@@ -1482,7 +1483,7 @@ class RunManager:
                 if (env_dir / "conda-meta").is_dir()
                 else policy.env.tool or "existing"
             ),
-            network_allowlist=tuple(policy.network_allowlist),
+            network_allowlist=tuple(effective_hosts(policy, config)),
             # Amendment A2: /usr/bin/git shims into the developer tools. The
             # base interpreter and uv are read-only (Task 2b).
             read_roots=(
@@ -1498,7 +1499,7 @@ class RunManager:
             # A CLI whose spike failed the file-root gate gets directories only.
             write_files=(
                 scope_paths.files
-                if files_supported(agent)
+                if files_supported(config.agent)
                 else ()
             ),
         )
