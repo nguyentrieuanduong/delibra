@@ -345,6 +345,17 @@ _SPECS = (
         ),
     ),
     PromptSpec(
+        "access_continue", "Access continuation", "Code execution",
+        "The turn that continues after an access request is decided",
+        "Your access request {request_id} was decided: {decisions}. Your previous turn stopped to wait "
+        "for it; continue that work now. Its output and the files it changed are below.",
+        (
+            _p("request_id", "the request ids, like R3", sample="R3"),
+            _p("decisions", "each item and its decision",
+               sample="data/raw (write): approved for this agent; api.example.org (host): denied"),
+        ),
+    ),
+    PromptSpec(
         "docker_lima", "Docker note (Lima VM)", "Code execution", "Turns with a Lima Docker VM",
         "Docker is available: docker and docker compose reach this project's Docker VM through "
         "the preset DOCKER_HOST; do not change Docker contexts. Containers see the project "

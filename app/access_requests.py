@@ -14,7 +14,9 @@ from typing import Any, Literal
 
 from app.code_execution import FILE_ROOTS_SUPPORTED, code_scope, files_supported, request_only
 from app.coding import CodingPolicyError, normalize_network_allowlist
+from app.continuation import render_continuation
 from app.models import SessionConfig
+from app.prompts import Prompts
 from app.questions import (
     SPOOL_FILE_MAX_BYTES,
     OutboxError,
@@ -436,6 +438,26 @@ def _int(data: dict[str, Any], key: str) -> int:
 
 def _optional_int(data: dict[str, Any], key: str) -> int | None:
     return None if data.get(key) is None else _int(data, key)
+
+
+DECISION_LABELS = {
+    "pending": "not decided yet", "approved_agent": "approved for this agent",
+    "approved_project": "approved for the project", "denied": "denied",
+    "auto_approved": "approved", "auto_denied": "denied",
+}
+
+
+def continuation_prompt(prompts: Prompts, requests: Sequence[AccessRequest], output: bytes, files: list[str]) -> str:
+    """What a continuation turn is told: the decisions (editable `access_continue`),
+    then the continued turn's output tail and changed files."""
+
+    decisions = "; ".join(
+        f"{item.target} ({item.kind}): "
+        + (item.note if item.status.startswith("auto_") and item.note else DECISION_LABELS[item.status])
+        for request in requests for item in request.items
+    )
+    ids = ", ".join(request.id for request in requests)
+    return prompts.render("access_continue", request_id=ids, decisions=decisions) + render_continuation(output, files)
 
 
 @dataclass(frozen=True)
