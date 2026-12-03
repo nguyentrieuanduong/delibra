@@ -979,7 +979,9 @@ root. Nothing is named `.git` or `.delibra`, so the deny rules and the nested-en
 miss it; `git status` later in `src/` or a subfolder, outside the sandbox, runs the
 fsmonitor command as the user (git 2.39.5, `safe.bareRepository` unset). Git's
 `is_git_directory` accepts any folder with `HEAD` plus `objects` and `refs` (or `HEAD`
-plus `commondir`), checked in the current folder and each parent.
+plus `commondir`), checked in the current folder and each parent. (Correction, final
+review: `objects` and `refs` need only pass `access(X_OK)`, so executable regular files
+count as well as folders and links; see the next entry.)
 
 Re-checked here: the layout planted through `codex sandbox -P delibra_build` with Delibra's
 overrides (model-free, `tmp/r2fix/probe_bare.py`) is allowed (rc 0), and `git status` in
@@ -996,4 +998,27 @@ longer has the shape. A folder of that shape before the turn is left alone. Resi
 command left running after its turn (the accepted S2-3 class) can make one after the end
 scan; the user may set `safe.bareRepository=explicit` (README); Delibra does not change
 the user's git configuration.
+
+## Folder check fails closed; every shape and place (final review, 2026-12-03)
+
+Findings (final review, Codex 0.172.0, git 2.39.5 Apple Git-154), each reproduced here
+before the fix:
+
+| Finding | Reproduction | Fix |
+|---|---|---|
+| `objects`/`refs` as executable files | `: > objects && : > refs && chmod 755 objects refs` + `HEAD` + `config` (fsmonitor): `git status` ran the command, nothing renamed (old check wanted folders/links) | `objects`/`refs` of any kind and any non-folder `HEAD` count; a kind change (file made executable) counts as new |
+| one record per casefolded name | `head/` beside `HEAD` on a case-sensitive volume hid `HEAD` (reviewer, APFS case-sensitive image; simulated scandir results in tests) | every spelling kept; shape judged on any; each new spelling renamed |
+| scan stops (64 levels / 200,000 entries) then only warns | a 90-level tree or a big root: planted entries counted as pre-existing next turn | no depth limit (one descriptor held, `..` checked by identity), 1,000,000 entries and 64 MB of held paths as cost caps; incomplete scan, failed rename or ambiguous links block the agent until a loopback acknowledgement; the scan from before the unchecked turn is kept in `~/.delibra/folder-check/` and compared at the next start |
+| `chflags uchg` | rename EPERM, fsmonitor still ran | user immutable/append-only flags cleared on the entry and its folder (`os.chflags(..., follow_symlinks=False)`, identities re-checked), one retry; else blocked |
+| turn temp folder unwatched | `figures/tools -> <code-tmp>/<session>/tools` holding the shape: `cd tools && git status` ran fsmonitor | the temp folder is a watched root of code turns |
+| chat turns (no code execution) | Codex `--sandbox workspace-write --add-dir`: `mkdir -p w/z/.git && echo x > w/z/.git/config` rc 0 (reviewer); here `codex sandbox -P :workspace`: `mkdir -p w/.git && echo x > w/.git/config` in the workspace rc 0 | Codex chat turns run a `delibra_chat` profile (`extends=":workspace"`, `:slash_tmp`/`/var/tmp` read, roots `write`, nested `.git`/`.delibra` `deny` for roots and workspace, `network={enabled=false}`); Claude chat turns get `--disallowedTools Edit(/<place>/**/.git/**)` etc.; PrivateWatch runs for every turn |
+
+Model-free probe of the chat profile (`codex sandbox -P delibra_chat`, Delibra's overrides;
+also Tier 1 "chat sandbox" rows): writes to a root and the workspace allowed; reads outside
+allowed; `<root>/a/.git`, `<root>/.git`, `<root>/b/.git` (file), `<workspace>/w/.git`,
+`<workspace>/q/.DELIBRA`, beside the roots, `/tmp`, `/var/tmp` refused; shell network
+refused; a repository shape (`objects/`, `refs/`) in a root still allowed (the check
+handles it). Not covered by a model turn: a real Codex chat turn under the profile (Tier 2,
+user's call); native resume of a chat session started under `workspace-write` with the
+profile is the same switch the code-execution resume spike proved (2026-12-02).
 
