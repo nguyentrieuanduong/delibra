@@ -1320,6 +1320,31 @@ def _round_commits(value: Any) -> list[dict[str, Any]] | None:
     return [dict(entry) for entry in value]
 
 
+@dataclass(frozen=True)
+class CheckBlock:
+    """Why an agent's turns are refused: Delibra could not finish checking a place
+    the agent writes for new `.git`/`.delibra` entries or folders git would open
+    as a repository (fail closed). Cleared only from this machine."""
+
+    root: str
+    reason: str
+    at: str
+    # More places than `root` that could not be cleared.
+    others: int = 0
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "CheckBlock":
+        if not isinstance(data, dict):
+            raise ValueError("check block is invalid")
+        others = data.get("others", 0)
+        if type(others) is not int or others < 0:
+            raise ValueError("check block is invalid")
+        return cls(_strict_str(data, "root"), _strict_str(data, "reason"), _strict_str(data, "at"), others)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
 @dataclass
 class SessionConfig:
     id: str
@@ -1350,6 +1375,9 @@ class SessionConfig:
     # discards the provider-side context this describes. Absent on legacy
     # records.
     context_observation: ContextObservation | None = None
+    # Set when a turn's folder check could not complete; every turn of this agent
+    # is refused until a loopback client clears it. Absent on older records.
+    check_block: CheckBlock | None = None
     # Rounds at or below this number have been retired by Clear or Compact and
     # are never staged again. The upper bound is enforced where the operations
     # run, which is the only place that knows the latest allocated round.
@@ -1388,6 +1416,11 @@ class SessionConfig:
             context_observation=(
                 ContextObservation.from_dict(data["context_observation"])
                 if data.get("context_observation") is not None
+                else None
+            ),
+            check_block=(
+                CheckBlock.from_dict(data["check_block"])
+                if data.get("check_block") is not None
                 else None
             ),
             round_floor=_strict_int(data, "round_floor", default=0),
