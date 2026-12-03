@@ -6779,7 +6779,10 @@ async def test_a_participant_whose_folder_check_failed_pauses_the_run(tmp_path: 
     terminal = await wait_for_auto_terminal(manager, project_id, created.id)
 
     assert terminal.status == "stopped"
-    assert terminal.terminal_reason.startswith("paused: Agent 1's turns blocked: Delibra could not finish checking")
+    assert terminal.terminal_reason == (
+        "paused: Turns blocked for Agent 1: Delibra could not finish checking .delibra/sessions/Agent 1/workspace: "
+        "permission denied. Look there for new .git or .delibra entries and folders git would open as a "
+        "repository, then allow its turns again.")
     assert len(terminal.discussion) == 2 and factory.created == 2
     assert store.load_session(session_ids[0]).check_block is not None
 
@@ -6799,5 +6802,7 @@ async def test_a_turn_start_whose_folder_check_fails_pauses_the_run(tmp_path: Pa
     terminal = await wait_for_auto_terminal(manager, project_id, created.id)
 
     assert terminal.status == "stopped"
-    assert terminal.terminal_reason.startswith("paused: Agent 1's turns blocked: Delibra could not finish checking")
+    assert terminal.terminal_reason.startswith(
+        "paused: Turns blocked for Agent 1: Delibra could not finish checking .delibra/sessions/Agent 1/workspace: "
+        "permission denied. ")
     assert factory.created == 0 or not terminal.discussion

@@ -9,7 +9,10 @@ from app.models import CheckBlock
 from tests.test_code_execution_lan import ALPHA, LAN, lan_app
 
 LOCAL = ("127.0.0.1", 5000)
-BLOCK = CheckBlock("figures", "not checked (stopped after 1000000 entries)", "2026-12-03T00:00:00Z", others=1)
+BLOCK = CheckBlock("figures", "stopped after 1000000 entries", "2026-12-03T00:00:00Z", others=1)
+WORDING = ("Code execution blocked for Alpha: Delibra could not finish checking figures and 1 more: stopped after "
+           "1000000 entries. Look there for new .git or .delibra entries and folders git would open as a "
+           "repository, then allow its turns again.")
 
 
 def _block(store) -> None:
@@ -64,7 +67,7 @@ def test_a_blocked_chat_turn_is_refused_with_the_reason(tmp_path) -> None:
         response = local.post(f"{prefix}/sessions/{ALPHA}/run", data={"prompt": "Hello"})
     assert response.status_code == 409
     detail = response.json()["detail"]
-    assert detail.startswith("Turns blocked for Alpha: Delibra could not finish checking figures and 1 more")
+    assert detail == WORDING.replace("Code execution blocked", "Turns blocked")
     assert store.load_session(ALPHA).rounds == []
 
 

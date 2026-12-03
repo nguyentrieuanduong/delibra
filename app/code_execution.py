@@ -197,19 +197,20 @@ class AgentBlocked(ConflictError):
 
 
 def check_block_message(name: str, block: CheckBlock, *, code_execution: bool) -> str:
+    """The one wording of a block: the agent card, the composer, the refusal pop-up
+    and the Auto status all show this."""
+
     what = "Code execution" if code_execution else "Turns"
     others = f" and {block.others} more" if block.others else ""
-    return (f"{what} blocked for {name}: Delibra could not finish checking {block.root}{others} "
-            f"({block.reason}). Look there for new .git or .delibra entries and folders git would "
-            "open as a repository, then allow turns again in the agent's settings on this machine.")
+    return (f"{what} blocked for {name}: Delibra could not finish checking {block.root}{others}: "
+            f"{block.reason}. Look there for new .git or .delibra entries and folders git would "
+            "open as a repository, then allow its turns again.")
 
 
 def check_block_pause(name: str, block: CheckBlock, *, code_execution: bool) -> str:
-    """An Auto run's pause reason; the run's status names the details and the control."""
+    """An Auto run's pause reason: the same wording."""
 
-    what = "code execution" if code_execution else "turns"
-    others = f" and {block.others} more" if block.others else ""
-    return f"paused: {name}'s {what} blocked: Delibra could not finish checking {block.root}{others}"
+    return f"paused: {check_block_message(name, block, code_execution=code_execution)}"
 
 
 def block_from_failures(failures: Sequence[CheckFailure]) -> CheckBlock:

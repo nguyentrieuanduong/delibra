@@ -1029,7 +1029,7 @@ class RunManager:
             private_watch = await asyncio.to_thread(watch_start)
         except Exception as exc:
             LOGGER.exception("Folder check could not start for %s", key)
-            failure = CheckFailure("the places this turn writes", f"the check failed ({exc})")
+            failure = CheckFailure("the places this turn writes", f"the check failed: {exc}")
             self._cleanup_input_root(input_root)
             raise await self._refuse_blocked(store, session_id, [failure])
         if private_watch.start_result.failures:
@@ -2465,7 +2465,7 @@ class RunManager:
             except Exception as exc:
                 LOGGER.exception("Folder check failed for %s", active.key)
                 check = CheckResult()
-                check.fail("the places this turn writes", f"the check failed ({exc})",
+                check.fail("the places this turn writes", f"the check failed: {exc}",
                            "Folder check failed; look for new .git or .delibra entries and folders "
                            "git would open as a repository where this agent writes")
             active.warnings.extend(check.warnings)

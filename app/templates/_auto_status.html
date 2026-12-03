@@ -1,3 +1,4 @@
+{% from "_check_block.html" import check_block_notice %}
 {% from "_turn_usage.html" import turn_usage %}
 {% if clear_auto_setup %}<div id="auto-setup-host" hx-swap-oob="innerHTML"></div>{% endif %}
 {% if auto_history_oob_runs|default(none) is not none %}
@@ -112,7 +113,8 @@
   {% include "_auto_context_policy.html" %}
   {{ turn_usage(auto_usage, "Run total, every round included") }}
   {% if run_open_questions|default(0) %}<p class="auto-open-questions">{{ run_open_questions }} open question{% if run_open_questions != 1 %}s{% endif %} for you from this run.</p>{% endif %}
-  {% if auto.terminal_reason %}<p class="auto-terminal-reason">{{ auto.terminal_reason }}</p>{% endif %}
+  {% if auto.terminal_reason %}<p class="auto-terminal-reason{% if blocked_participants|default([]) %} error{% endif %}">{{ auto.terminal_reason }}</p>{% endif %}
+  {% for blocked in blocked_participants|default([]) %}{{ check_block_notice(project, blocked, coding_local|default(false), 'auto', shown=auto.terminal_reason or '') }}{% endfor %}
   {% if auto_access|default(none) %}{% with access=auto_access %}{% include "_access_requests.html" %}{% endwith %}{% endif %}
   {% if auto_active %}
     {#- The spans below take their in-flight htmx-request class here, not on
