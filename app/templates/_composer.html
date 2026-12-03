@@ -9,8 +9,6 @@
   data-session-id="{{ selected_session.id if selected_session else '' }}"
   {% if composer_local_only %}data-code-local-only="true"{% endif %}
   {% if composer_oob %}hx-swap-oob="outerHTML:#chat-composer"{% endif %}
-  {#- A refused turn of a blocked agent pops up and keeps the message (UI error pop-up standard). #}
-  {% if selected_session and selected_session.check_block %}data-refusal-popup{% endif %}
 >
   {% if selected_session %}
     <input type="hidden" name="session_id" value="{{ selected_session.id }}">
@@ -27,7 +25,6 @@
     </div>
     <textarea name="prompt" id="chat-composer-prompt" maxlength="100000" required data-composer-send{% if selected_session %} aria-describedby="composer-agent"{% endif %}{% if not selected_session or auto_active or selected_session.status == 'running' or composer_local_only %} disabled{% endif %}></textarea>
     {% if composer_local_only %}<p class="hint">Only this machine can run agents with code execution.</p>{% endif %}
-    {% if selected_session and selected_session.check_block %}<p class="error check-block-line" id="composer-check-block">{{ check_block_text(selected_session) }}</p>{% endif %}
   </div>
   <div class="composer-actions">
     <button

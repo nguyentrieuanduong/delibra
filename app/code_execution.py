@@ -8,13 +8,11 @@ from pathlib import Path
 
 from app.coding import CodingPolicy, CodingPolicyError, normalize_network_allowlist
 from app.config import read_config_file, write_config_file
-from app.models import CheckBlock, SessionConfig
-from app.nested_private import CheckFailure
+from app.models import SessionConfig
 from app.project_git import GitReserved, ReservedPath, git_reserved
 from app.prompts import CODE_REQUESTS, Prompts
 from app.storage import (
     RESERVED_SHARED_ROOTS,
-    ConflictError,
     ProjectStore,
     StorageError,
     merge_writable_roots,
@@ -22,7 +20,6 @@ from app.storage import (
     normalize_writable_roots,
     path_overlaps,
     resolve_project_entry,
-    utc_now,
     writable_root_parts,
 )
 
@@ -185,37 +182,6 @@ def global_code_roots_view(home: Path) -> tuple[str, bool]:
 
     custom = read_config_file(home).get(CONFIG_KEY) is not None
     return "\n".join(global_code_roots(home)), custom
-
-
-class AgentBlocked(ConflictError):
-    """The agent's turns are refused until the user clears its folder check (fail closed)."""
-
-    def __init__(self, name: str, block: CheckBlock, *, code_execution: bool) -> None:
-        super().__init__(check_block_message(name, block, code_execution=code_execution))
-        self.block = block
-        self.pause_reason = check_block_pause(name, block, code_execution=code_execution)
-
-
-def check_block_message(name: str, block: CheckBlock, *, code_execution: bool) -> str:
-    """The one wording of a block: the agent card, the composer, the refusal pop-up
-    and the Auto status all show this."""
-
-    what = "Code execution" if code_execution else "Turns"
-    others = f" and {block.others} more" if block.others else ""
-    return (f"{what} blocked for {name}: Delibra could not finish checking {block.root}{others}: "
-            f"{block.reason}. Look there for new .git or .delibra entries and folders git would "
-            "open as a repository, then allow its turns again.")
-
-
-def check_block_pause(name: str, block: CheckBlock, *, code_execution: bool) -> str:
-    """An Auto run's pause reason: the same wording."""
-
-    return f"paused: {check_block_message(name, block, code_execution=code_execution)}"
-
-
-def block_from_failures(failures: Sequence[CheckFailure]) -> CheckBlock:
-    first = failures[0]
-    return CheckBlock(first.root, first.reason, utc_now(), others=len(failures) - 1)
 
 
 class CodeExecutionLocalOnly(StorageError):

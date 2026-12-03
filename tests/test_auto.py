@@ -6756,53 +6756,20 @@ async def test_an_access_pause_wakes_the_pages_request_lists(tmp_path, monkeypat
     assert published and published[-1] == project_id
 
 
-@pytest.fixture
-def unlock_workspaces():
-    locked: list[Path] = []
-    yield locked
-    for path in locked:
-        if path.exists():
-            path.chmod(0o755)
-
-
 @pytest.mark.asyncio
-async def test_a_participant_whose_folder_check_failed_pauses_the_run(tmp_path: Path, unlock_workspaces) -> None:
+async def test_a_participant_blocked_by_the_removed_folder_check_takes_its_turns(tmp_path: Path) -> None:
+    # The fail-closed block was removed (user decision 2026-12-03).
     manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path,
-        [PlannedOutput("Alpha", shell="mkdir locked && chmod 000 locked"), PlannedOutput("Beta"),
-         PlannedOutput("must not run")],
+        tmp_path, [PlannedOutput("Alpha"), PlannedOutput("Beta")],
     )
-    unlock_workspaces.append(store.workspace_dir(session_ids[0]) / "locked")
-
-    created = await manager.create(project_id, topic="Discussion", participant_ids=session_ids,
-                                   agreement_policy="all_agree", max_cycles=2, preparation_enabled=False)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-
-    assert terminal.status == "stopped"
-    assert terminal.terminal_reason == (
-        "paused: Turns blocked for Agent 1: Delibra could not finish checking .delibra/sessions/Agent 1/workspace: "
-        "permission denied. Look there for new .git or .delibra entries and folders git would open as a "
-        "repository, then allow its turns again.")
-    assert len(terminal.discussion) == 2 and factory.created == 2
-    assert store.load_session(session_ids[0]).check_block is not None
-
-
-@pytest.mark.asyncio
-async def test_a_turn_start_whose_folder_check_fails_pauses_the_run(tmp_path: Path, unlock_workspaces) -> None:
-    manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("must not run")],
-    )
-    locked = store.workspace_dir(session_ids[0]) / "locked"
-    locked.mkdir(parents=True)
-    locked.chmod(0o000)
-    unlock_workspaces.append(locked)
+    path = store.session_dir(session_ids[0]) / "config.json"
+    data = json.loads(path.read_text())
+    data["check_block"] = {"root": "figures", "reason": "permission denied", "at": "2026-12-03T00:00:00Z"}
+    path.write_text(json.dumps(data))
 
     created = await manager.create(project_id, topic="Discussion", participant_ids=session_ids,
                                    agreement_policy="all_agree", max_cycles=1, preparation_enabled=False)
     terminal = await wait_for_auto_terminal(manager, project_id, created.id)
 
-    assert terminal.status == "stopped"
-    assert terminal.terminal_reason.startswith(
-        "paused: Turns blocked for Agent 1: Delibra could not finish checking .delibra/sessions/Agent 1/workspace: "
-        "permission denied. ")
-    assert factory.created == 0 or not terminal.discussion
+    assert not terminal.terminal_reason or "blocked" not in terminal.terminal_reason
+    assert len(terminal.discussion) == 2 and factory.created == 2

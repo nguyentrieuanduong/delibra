@@ -27,9 +27,7 @@ from app.coding import (
 )
 from app.project_git import git_reserved
 from app.code_execution import (
-    AgentBlocked,
     CodeExecutionLocalOnly,
-    check_block_pause,
     CodeScope,
     guidance_entries,
     code_execution_in_effect,
@@ -1236,10 +1234,6 @@ class AutoManager:
                     )
                     else None
                 )
-                blocked = self._participant_blocked(record, participant) if participant is not None else None
-                if blocked is not None:
-                    await self._transition_terminal(project_id, auto_id, "stopped", blocked)
-                    return
                 quota_pause = (
                     await self.runner.quota_pause_observation(
                         participant.agent,
@@ -1293,10 +1287,6 @@ class AutoManager:
             )
         except asyncio.CancelledError:
             raise
-        except AgentBlocked as exc:
-            # A turn start whose folder check could not complete (fail closed):
-            # the run waits for the user like any other blocking condition.
-            await self._transition_terminal(project_id, auto_id, "stopped", exc.pause_reason)
         except Exception as exc:
             LOGGER.exception("Auto run %s failed", auto_id)
             try:
@@ -1322,14 +1312,6 @@ class AutoManager:
             key = (project_id, auto_id)
             if self._tasks.get(key) is asyncio.current_task():
                 self._tasks.pop(key, None)
-
-    def _participant_blocked(self, record: AutoRunRecord, participant: AutoParticipant) -> str | None:
-        """Why the participant's next turn may not start (its folder check failed)."""
-
-        config = ProjectStore(self.registry.get(record.project_id)).load_session(participant.session_id)
-        if config.check_block is None:
-            return None
-        return check_block_pause(config.name, config.check_block, code_execution=config.code_execution)
 
     async def _record_docker_stop_failure(self, project_id: str, auto_id: str) -> None:
         """The run has ended, but its VM may still run: say so on the run."""
