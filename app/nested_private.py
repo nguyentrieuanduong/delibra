@@ -4,7 +4,8 @@ The sandboxes deny writing such entries below every place a turn writes, but
 that depends on listing every writable place (`/var/tmp` was missed once). This
 is the defence that does not: before a turn, Delibra notes every entry named
 `.git` or `.delibra` (any letter case; folders, files and symlinks) below the
-turn's writable roots and the agent's workspace. After the turn, it renames each
+turn's writable roots and the agent's workspace, except the project's environment
+folder (user decision 2026-12-03, performance). After the turn, it renames each
 entry it can identify as new to `<name>.quarantined-<UTC time>` and names it in
 a warning. Nothing is deleted.
 
@@ -319,8 +320,15 @@ class PrivateWatch:
     @classmethod
     def start(cls, coding: "CodingContext", workspace: Path) -> "PrivateWatch":
         project = coding.project_root
-        roots = (*coding.write_dirs, workspace)
-        excluded = (project / ".git", project / ".delibra")
+        # The environment folder is skipped, as a root and wherever a walk reaches
+        # it (user decision 2026-12-03, performance: an environment can hold
+        # hundreds of thousands of entries); only the sandbox rules cover it.
+        env = Path(os.path.abspath(coding.env_dir))
+        roots = tuple(
+            root for root in (*coding.write_dirs, workspace)
+            if not Path(os.path.abspath(root)).is_relative_to(env)
+        )
+        excluded = (project / ".git", project / ".delibra", env)
         return cls(roots, excluded, project, scan_private_entries(roots, excluded))
 
     def finish(self) -> list[str]:
