@@ -962,6 +962,134 @@ def test_round_focus_fragment_is_static_and_keeps_complete_dom_ids_unique(
     assert missing_round.status_code == 404
 
 
+def focus_download_href(focus_html: str) -> str | None:
+    """The href of the Focus view's download link, or None when it shows none."""
+
+    links = re.findall(r"<a\b[^>]*\bdownload\b[^>]*>", focus_html)
+    assert len(links) <= 1, links
+    if not links:
+        return None
+    href = re.search(r'\bhref="([^"]+)"', links[0])
+    assert href is not None, links[0]
+    return href.group(1).replace("&amp;", "&")
+
+
+def test_focus_download_serves_exactly_the_stored_output_and_never_the_prompt(
+    tmp_path: Path,
+) -> None:
+    alpha = session("a" * 32, "Alpha", rounds=[record(1, "2026-07-17T00:00:01Z")])
+    app, project, store = setup_project(tmp_path, [alpha])
+    rounds = store.rounds_dir(alpha.id)
+    output = (
+        "# Findings\r\n\r\nCà phê <script>alert(1)</script> & `code`  \n"
+        "| a | b |\n|---|---|\n\n"
+    ).encode("utf-8")
+    (rounds / "round-01.md").write_bytes(output)
+    (rounds / "round-01.prompt.md").write_text("SECRET PROMPT TEXT", encoding="utf-8")
+    prefix = f"/projects/{quote(project.name, safe='')}"
+
+    with TestClient(app, base_url="http://localhost") as client:
+        focus = client.get(f"{prefix}/sessions/{alpha.id}/rounds/1/focus")
+        href = focus_download_href(focus.text)
+        assert href is not None
+        downloaded = client.get(href)
+
+    assert focus.status_code == 200
+    assert downloaded.status_code == 200
+    assert downloaded.content == output
+    assert b"SECRET PROMPT TEXT" not in downloaded.content
+    assert downloaded.headers["content-type"] == "text/markdown; charset=utf-8"
+    assert (
+        downloaded.headers["content-disposition"]
+        == 'attachment; filename="Alpha-round-01.md"'
+    )
+    assert downloaded.headers["x-content-type-options"] == "nosniff"
+    assert downloaded.headers["cache-control"] == "no-store"
+
+
+def test_focus_download_is_refused_while_running_and_for_unknown_rounds(
+    tmp_path: Path,
+) -> None:
+    alpha = session(
+        "a" * 32,
+        "Alpha",
+        rounds=[record(1, "2026-07-17T00:00:01Z"), record(2, "2026-07-17T00:00:02Z")],
+    )
+    beta = session("b" * 32, "Beta", mode="sleep")
+    app, project, store = setup_project(tmp_path, [alpha, beta])
+    (store.rounds_dir(alpha.id) / "round-02.md").unlink()
+    (store.rounds_dir(alpha.id) / "round-07.md").write_text("Orphan", encoding="utf-8")
+    prefix = f"/projects/{quote(project.name, safe='')}"
+    beta_base = f"{prefix}/sessions/{beta.id}"
+
+    with TestClient(app, base_url="http://localhost") as client:
+        assert client.post(f"{beta_base}/run", data={"prompt": "B"}).status_code == 202
+        assert store.load_session(beta.id).rounds[0].status == "running"
+        running_focus = client.get(f"{beta_base}/rounds/1/focus")
+        running = client.get(f"{beta_base}/rounds/1/output.md")
+        missing_output = client.get(f"{prefix}/sessions/{alpha.id}/rounds/2/output.md")
+        orphan = client.get(f"{prefix}/sessions/{alpha.id}/rounds/7/output.md")
+        unknown_round = client.get(f"{prefix}/sessions/{alpha.id}/rounds/9/output.md")
+        unknown_session = client.get(f"{prefix}/sessions/{'c' * 32}/rounds/1/output.md")
+        assert client.post(f"{beta_base}/cancel").status_code == 200
+
+    assert running_focus.status_code == 200
+    assert focus_download_href(running_focus.text) is None
+    assert running.status_code == 409
+    assert running.json()["detail"] == "The round is still running."
+    for refused in (missing_output, orphan, unknown_round, unknown_session):
+        assert refused.status_code == 404
+        assert "attachment" not in refused.headers.get("content-disposition", "")
+
+
+def test_focus_hides_the_download_when_a_finished_round_has_no_output(
+    tmp_path: Path,
+) -> None:
+    alpha = session("a" * 32, "Alpha", rounds=[record(1, "2026-07-17T00:00:01Z")])
+    app, project, store = setup_project(tmp_path, [alpha])
+    (store.rounds_dir(alpha.id) / "round-01.md").write_bytes(b"")
+    round_base = f"/projects/{quote(project.name, safe='')}/sessions/{alpha.id}/rounds/1"
+
+    with TestClient(app, base_url="http://localhost") as client:
+        focus = client.get(f"{round_base}/focus")
+        downloaded = client.get(f"{round_base}/output.md")
+
+    assert focus.status_code == 200
+    assert focus_download_href(focus.text) is None
+    assert downloaded.status_code == 200
+    assert downloaded.content == b""
+
+
+@pytest.mark.parametrize(
+    ("name", "ascii_name", "utf8_name"),
+    [
+        ('Bình "Q"; x', "Binh_Q_x", "B%C3%ACnh%20%22Q%22%3B%20x"),
+        ("研究", "agent", "%E7%A0%94%E7%A9%B6"),
+    ],
+)
+def test_focus_download_filename_is_safe_for_any_agent_name(
+    tmp_path: Path,
+    name: str,
+    ascii_name: str,
+    utf8_name: str,
+) -> None:
+    agent = session("a" * 32, name, rounds=[record(3, "2026-07-17T00:00:03Z")])
+    app, project, store = setup_project(tmp_path, [agent])
+    prefix = f"/projects/{quote(project.name, safe='')}"
+
+    with TestClient(app, base_url="http://localhost") as client:
+        downloaded = client.get(f"{prefix}/sessions/{agent.id}/rounds/3/output.md")
+
+    assert downloaded.status_code == 200
+    assert downloaded.content == f"Answer {name}".encode("utf-8")
+    disposition = downloaded.headers["content-disposition"]
+    assert disposition == (
+        f'attachment; filename="{ascii_name}-round-03.md"; '
+        f"filename*=UTF-8''{utf8_name}-round-03.md"
+    )
+    assert disposition.isascii()
+
+
 def test_chat_retry_targets_timeline_only_for_error_records(tmp_path: Path) -> None:
     error_record = record(1, "2026-07-17T00:00:01Z")
     error_record.status = "error"

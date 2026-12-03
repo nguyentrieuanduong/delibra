@@ -35,7 +35,12 @@
     <div class="round-prompt-box markdown">{{ round.prompt|md(project, 'focus') }}</div>
   </section>
   <section aria-label="Output">
-    <h3>Output</h3>
+    <div class="round-focus-output-heading">
+      <h3>Output</h3>
+      {% if round.record.status != 'running' and round.output %}
+        <a class="download-link" href="{{ project_url(project.name, '/sessions/' ~ session_id ~ '/rounds/' ~ round.n ~ '/output.md') }}" download>Download output</a>
+      {% endif %}
+    </div>
     <div class="markdown output">{{ round.output|md(project, 'focus') }}</div>
   </section>
 </article>
