@@ -2048,3 +2048,49 @@ def test_a_network_client_cannot_start_a_turn_of_a_code_execution_agent(tmp_path
         assert response.json()["detail"] == CODE_EXECUTION_HERE
     assert allowed.status_code == 202
     assert store.load_session(alpha.id).rounds == []
+
+
+def test_a_round_footer_lists_its_changes_with_reader_links(tmp_path: Path) -> None:
+    changed = record(1, "2026-07-17T00:00:02Z")
+    changed.changes = {
+        "created": ["data/raw/a.csv", "scripts/crawl.py"], "modified": ["pyproject.toml"], "deleted": ["old.txt"],
+        "new_dirs": ["data"], "total_created": 205, "total_modified": 1, "total_deleted": 1, "truncated": False,
+    }
+    alpha = session("a" * 32, "Alpha", rounds=[changed, record(2, "2026-07-17T00:00:03Z")])
+    app, project, _ = setup_project(tmp_path, [alpha])
+    with TestClient(app, base_url="http://localhost") as client:
+        html = client.get(f"/projects/{quote(project.name, safe='')}/sessions/{alpha.id}/rounds/1?view=chat").text
+        quiet = client.get(f"/projects/{quote(project.name, safe='')}/sessions/{alpha.id}/rounds/2?view=chat").text
+    assert "Changes · 205 created · 1 modified · 1 deleted" in html
+    assert "… and 203 more" in html
+    assert 'hx-get="/projects/' in html and "files/view?path=scripts%2Fcrawl.py" in html
+    assert 'hx-target="#file-reader"' in html
+    # Never colour alone: a word says why, the tooltip says it in full (user decision 2026-12-02).
+    assert re.search(r'<li class="change-highlight" title="[^"]+">.*?pyproject\.toml.*?'
+                     r'<span class="change-why">config</span>', html, flags=re.DOTALL)
+    assert re.search(r'<li class="change-highlight" title="[^"]+">.*?data/.*?<span class="change-why">new folder</span>',
+                     html, flags=re.DOTALL)
+    assert "old.txt" in html and "files/view?path=old.txt" not in html  # a deleted file has nothing to open
+    assert "Changes ·" not in quiet
+
+
+def test_a_round_shows_its_commits_and_refusals_under_the_message(tmp_path: Path) -> None:
+    committed = record(1, "2026-07-17T00:00:02Z")
+    committed.commits = [
+        {"name": "c1.json", "sha": "abc1234def5678" + "0" * 26, "subject": "Add the crawler", "files": 3},
+        {"name": "c2.json", "sha": "0123456789" + "f" * 30, "subject": "Fix one", "files": 1},
+        {"name": "c3.json", "refused": "a path is outside your write scope: README.md"},
+    ]
+    alpha = session("a" * 32, "Alpha", rounds=[committed, record(2, "2026-07-17T00:00:03Z")])
+    app, project, _ = setup_project(tmp_path, [alpha])
+    with TestClient(app, base_url="http://localhost") as client:
+        html = client.get(f"/projects/{quote(project.name, safe='')}/sessions/{alpha.id}/rounds/1?view=chat").text
+        quiet = client.get(f"/projects/{quote(project.name, safe='')}/sessions/{alpha.id}/rounds/2?view=chat").text
+    # Design "Commit requests" step 4: under the message, refusals in red.
+    assert re.search(r'<li class="round-commit" title="abc1234def5678[0-9]+">\s*Committed abc1234 · Add the crawler'
+                     r' · 3 files\s*</li>', html)
+    assert "Committed 0123456 · Fix one · 1 file<" in html.replace("\n", "").replace("  ", "")
+    assert re.search(r'<li class="round-commit round-commit-refused">\s*Commit c3\.json refused: a path is outside '
+                     r'your write scope: README\.md\s*</li>', html)
+    assert html.index('class="markdown output"') < html.index("round-commits")
+    assert "round-commits" not in quiet

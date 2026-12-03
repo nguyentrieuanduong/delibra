@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import subprocess
 import sys
 import time
 from typing import Callable
@@ -2734,11 +2735,14 @@ async def test_an_invalid_stored_prompt_refuses_the_chat_turn_before_a_round(tmp
 # --- Code execution in chat replies (P1a Task 6) ----------------------------
 
 
-def code_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, version: str = "1"):
+def code_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, version: str = "1", mode: str = "success"):
     from app.coding import CODE_EXECUTION_VERIFIED_VERSIONS
 
     contexts: list[RunContext] = []
-    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
+    manager, project_id, session_id, store = setup_manager(
+        tmp_path, contexts=contexts, mode=mode,
+        settings_transform=lambda settings: replace(settings, run_timeout=15),
+    )
     store.set_coding_enabled(True)
     store.set_network_allowlist(["pypi.org"])
     store.set_coding_env(CodingEnvState(status="ready", tool="venv", dir=".venv"))
@@ -2781,6 +2785,188 @@ async def test_chat_reply_of_a_code_execution_agent_gets_the_code_context(tmp_pa
     config = store.load_session(session_id)
     argv = ClaudeAdapter("claude").build_command(replace(config, agent="claude", effort="low"), context).argv
     assert "Bash" in argv[argv.index("--tools") + 1]
+
+
+@pytest.mark.asyncio
+async def test_approved_grants_and_hosts_reach_the_code_execution_turn(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    (store.project_path / "corpus" / "raw").mkdir(parents=True)
+    (store.project_path / "shared").mkdir()
+    store.update_session_grants(session_id, lambda config: (
+        config.code_grants.append("corpus/raw"), config.code_hosts.extend(["api.example.org", "pypi.org"])))
+    policy = store.coding_policy()
+    policy.code_grants = ["shared"]
+    store.replace_coding_policy(policy)
+
+    await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    [context] = contexts
+    root = store.project_path
+    assert context.coding.write_dirs == (root / ".venv", root / "corpus" / "raw", root / "figures", root / "shared")
+    assert context.coding.network_allowlist == ("pypi.org", "api.example.org")
+    assert "pypi.org, api.example.org" in context.system_note
+
+
+@pytest.mark.asyncio
+async def test_a_code_execution_reply_gets_fresh_request_and_commit_spools(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    workspace = store.workspace_dir(session_id)
+    (workspace / "requests" / "outbox").mkdir(parents=True)
+    (workspace / "requests" / "outbox" / "old.json").write_text("{}")
+    (workspace / "commits" / "results").mkdir(parents=True)
+    (workspace / "commits" / "results" / "old.json").write_text("{}")
+
+    await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    for spool in ("requests/outbox", "commits/outbox", "commits/results"):
+        assert (workspace / spool).is_dir() and not any((workspace / spool).iterdir())
+    note = contexts[0].system_note
+    assert f"{workspace / 'requests' / 'outbox'}/" in note
+    assert str(store.root / "requests.json") in note
+    assert ar_module().RequestStore(store).load().requests == []
+
+
+def ar_module():
+    from app import access_requests
+
+    return access_requests
+
+
+@pytest.mark.asyncio
+async def test_a_request_written_mid_turn_is_saved_before_the_turn_ends(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch, mode="access-request")
+
+    completed = await manager.wait(await manager.start(project_id, session_id, "Crawl it"))
+
+    assert store.load_round_artifact(session_id, completed.n, "output", 10_000) == b"taken live"
+    [request] = ar_module().RequestStore(store).load().requests
+    assert (request.id, request.agent, request.round, request.auto_run, request.blocking) == (
+        "R1", session_id, completed.n, None, True)
+    assert [(item.target, item.status) for item in request.items] == [
+        ("corpus", "pending"), ("api.example.org", "pending")]
+
+
+@pytest.mark.asyncio
+async def test_harvests_read_git_off_the_event_loop_and_pass_it_on(tmp_path, monkeypatch) -> None:
+    import threading
+
+    from app import code_execution, project_git, runner
+
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch, mode="access-request")
+    threads: list[str] = []
+
+    def off_loop(root):
+        threads.append(threading.current_thread().name)
+        return project_git.GitReserved()
+
+    def on_loop(root):
+        raise AssertionError("git read on the classify path")
+
+    monkeypatch.setattr(runner, "git_reserved", off_loop)
+    monkeypatch.setattr(ar_module(), "git_reserved", on_loop)
+    monkeypatch.setattr(code_execution, "git_reserved", on_loop)
+
+    completed = await manager.wait(await manager.start(project_id, session_id, "Crawl it"))
+
+    [request] = ar_module().RequestStore(store).load().requests
+    assert request.round == completed.n
+    assert threads and threading.main_thread().name not in threads, threads
+
+
+@pytest.mark.asyncio
+async def test_an_invalid_request_file_warns_and_is_removed(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch, mode="access-request-bad")
+
+    completed = await manager.wait(await manager.start(project_id, session_id, "Crawl it"))
+
+    assert any(warning.startswith("access request bad.json: access must list 1 to 32 items")
+               for warning in completed.warnings)
+    assert not (store.workspace_dir(session_id) / "requests" / "outbox" / "bad.json").exists()
+    assert ar_module().RequestStore(store).load().requests == []
+
+
+@pytest.mark.asyncio
+async def test_commit_requests_are_executed_live_and_recorded_on_the_round(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch, mode="commit-request")
+    root = store.project_path
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True).stdout
+
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    # Delibra's own git calls drop GIT_* variables: isolate them by HOME too.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "no-xdg-config"))
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Tester")
+    git("config", "user.email", "tester@example.com")
+    (root / "README.md").write_text("readme\n")
+    git("add", "README.md")
+    git("commit", "-qm", "init")
+
+    completed = await manager.wait(await manager.start(project_id, session_id, "Chart it"))
+
+    results = json.loads(store.load_round_artifact(session_id, completed.n, "output", 10_000))
+    sha = git("rev-parse", "HEAD").strip()
+    assert results["c1.json"] == {"status": "committed", "commit": sha, "files": 1}
+    assert results["c2.json"] == {"status": "refused", "reason": "README.md: outside your write scope"}
+    assert git("show", "--name-only", "--format=", "HEAD").split() == ["figures/out.txt"]
+    assert f"Delibra-Agent: {store.load_session(session_id).name}" in git("log", "-1", "--format=%B")
+    record = next(item for item in store.load_session(session_id).rounds if item.n == completed.n)
+    assert record.commits == [
+        {"name": "c1.json", "sha": sha, "subject": "Add c1.json", "files": 1},
+        {"name": "c2.json", "refused": "README.md: outside your write scope"},
+    ]
+    note = contexts[0].system_note
+    assert f"{store.workspace_dir(session_id) / 'commits' / 'outbox'}/" in note
+    assert f"{store.workspace_dir(session_id) / 'commits' / 'results'}/" in note
+
+
+@pytest.mark.asyncio
+async def test_a_code_execution_turn_records_what_it_changed(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch, mode="write-files")
+    (store.project_path / "figures" / "old.txt").write_text("old\n")
+    (store.project_path / "figures" / "gone.txt").write_text("bye\n")
+
+    completed = await manager.wait(await manager.start(project_id, session_id, "Chart it"))
+
+    record = next(item for item in store.load_session(session_id).rounds if item.n == completed.n)
+    assert record.changes is not None
+    assert (record.changes["created"], record.changes["modified"], record.changes["deleted"]) == (
+        ["figures/new/chart.png"], ["figures/old.txt"], ["figures/gone.txt"])
+    assert record.changes["new_dirs"] == ["figures/new"]
+
+
+@pytest.mark.asyncio
+async def test_a_reply_without_code_execution_records_no_change_report(tmp_path) -> None:
+    manager, project_id, session_id, store = setup_manager(tmp_path)
+
+    completed = await manager.wait(await manager.start(project_id, session_id, "Hello"))
+
+    assert next(item for item in store.load_session(session_id).rounds if item.n == completed.n).changes is None
+
+
+@pytest.mark.asyncio
+async def test_a_forced_stateless_reply_does_not_resume_the_native_session(tmp_path) -> None:
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
+    await manager.wait(await manager.start(project_id, session_id, "First"))
+    assert store.load_session(session_id).cli_session_id
+
+    await manager.wait(await manager.start(project_id, session_id, "Again", force_stateless=True))
+
+    assert contexts[1].resume_strategy == "stateless" and contexts[1].resume_id is None
+
+
+@pytest.mark.asyncio
+async def test_a_reply_without_code_execution_gets_no_request_spool(tmp_path) -> None:
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
+
+    await manager.wait(await manager.start(project_id, session_id, "Hello"))
+
+    assert not (store.workspace_dir(session_id) / "requests").exists()
+    assert "requests/outbox" not in contexts[0].system_note
 
 
 @pytest.mark.asyncio
@@ -2955,8 +3141,7 @@ async def test_nested_git_and_delibra_left_by_a_code_turn_are_quarantined(tmp_pa
     await manager.wait(await manager.start(project_id, session_id, "Plot it"))
 
     [record] = store.load_session(session_id).rounds
-    for folder, name in ((root / "figures" / "repo", ".git"), (root / ".venv" / "x", ".Delibra"),
-                         (workspace / "w", ".git")):
+    for folder, name in ((root / "figures" / "repo", ".git"), (workspace / "w", ".git")):
         assert not (folder / name).exists(), folder
         [moved] = [item.name for item in folder.iterdir()]
         assert moved.startswith(f"{name}.quarantined-"), moved
@@ -2964,6 +3149,55 @@ async def test_nested_git_and_delibra_left_by_a_code_turn_are_quarantined(tmp_pa
                    for item in record.warnings), record.warnings
     assert (root / "figures" / "lib" / ".git").read_text() == "gitdir: ../../.git/modules/lib\n"
     assert (root / ".delibra").is_dir()
+    # The environment folder is not scanned (user decision 2026-12-03, performance).
+    assert (root / ".venv" / "x" / ".Delibra").is_dir()
+    assert not any(".venv" in item for item in record.warnings), record.warnings
+
+
+@pytest.mark.asyncio
+async def test_the_unscanned_environment_folder_keeps_its_sandbox_denies(tmp_path, monkeypatch) -> None:
+    from app.agents.claude import ClaudeAdapter
+    from app.agents.codex import CodexAdapter
+
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+
+    await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    [context] = contexts
+    env = (store.project_path / ".venv").as_posix()
+    assert context.coding.env_dir.as_posix() == env and context.coding.env_dir in context.coding.write_dirs
+    config = store.load_session(session_id)
+    claude = ClaudeAdapter("claude").build_command(replace(config, agent="claude", effort="high"), context).argv
+    deny = json.loads(claude[claude.index("--settings") + 1])["sandbox"]["filesystem"]["denyWrite"]
+    tools = claude[claude.index("--disallowedTools") + 1].split(",")
+    codex = " ".join(CodexAdapter("codex").build_command(replace(config, agent="codex", effort="high"), context).argv)
+    for name in (".git", ".delibra"):
+        assert f"{env}/**/{name}" in deny and f"{env}/**/{name}/**" in deny
+        assert f"Edit(/{env}/**/{name}/**)" in tools
+        assert f'"{env}/**/{name}"="deny"' in codex and f'"{env}/**/{name}/**"="deny"' in codex
+
+
+@pytest.mark.asyncio
+async def test_a_code_turn_leaves_repository_shaped_folders_and_its_temp_folder_alone(tmp_path, monkeypatch) -> None:
+    # Accepted risk, approved by the user on 2026-12-03 (performance): only nested
+    # .git/.delibra in the roots and the workspace are moved aside; a folder git
+    # would open as a repository is not looked for, and the temp folder is not walked.
+    manager, project_id, session_id, store, _contexts = code_project(tmp_path, monkeypatch)
+    shaped = store.project_path / "figures" / "shaped"
+    temp = manager.settings.code_tmp_root / session_id
+    plant = " && ".join((
+        f"mkdir -p {shlex.quote(str(shaped / 'objects'))} {shlex.quote(str(shaped / 'refs'))}",
+        f"printf 'ref: refs/heads/main\\n' > {shlex.quote(str(shaped / 'HEAD'))}",
+        f"mkdir -p {shlex.quote(str(temp / 't' / '.git'))}",
+    ))
+    manager.adapter_factory = lambda config: PlantsNestedFoldersAdapter(plant)
+
+    record = await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    assert record.status == "complete"
+    assert sorted(item.name for item in shaped.iterdir()) == ["HEAD", "objects", "refs"]
+    assert not any("quarantined" in item for item in record.warnings), record.warnings
+    assert not (manager.settings.home / "folder-check").exists()
 
 
 @pytest.mark.asyncio
@@ -3082,3 +3316,67 @@ async def test_a_network_retry_is_refused_under_the_lock_for_a_code_execution_ag
     manager.adapter_factory = lambda config: FakeAdapter("success")
     retried = await manager.wait(await manager.retry(project_id, session_id, failed.n, local=False))
     assert retried.status == "complete"
+
+
+@pytest.mark.asyncio
+async def test_a_requested_host_that_resolves_privately_is_flagged_on_its_item(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch, mode="access-request")
+    monkeypatch.setattr(ar_module(), "system_resolve", lambda host: ["10.0.0.5"])
+
+    await manager.wait(await manager.start(project_id, session_id, "Crawl it"))
+
+    [request] = ar_module().RequestStore(store).load().requests
+    assert [(item.target, item.warning) for item in request.items] == [
+        ("corpus", None), ("api.example.org", "api.example.org resolves to a private address (10.0.0.5)")]
+
+
+# --- Removed scans (user decision 2026-12-03: accepted risk) ----------------------------
+
+
+class NoCodePlantAdapter(FakeAdapter):
+    """A turn without code execution that writes into its writable root (as Codex's
+    shell or Claude's Write tool can)."""
+
+    def __init__(self, plant: str) -> None:
+        super().__init__("success")
+        self.plant = plant
+        self.contexts: list[RunContext] = []
+
+    def build_command(self, config: SessionConfig, context: RunContext) -> Command:
+        assert context.coding is None
+        script = f"{self.plant} && exec {shlex.quote(sys.executable)} {shlex.quote(str(FAKE_CLI))} --mode success"
+        return Command(["/bin/sh", "-c", script], context.user_prompt)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_without_code_execution_leaves_what_it_wrote(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store = setup_manager(tmp_path)
+    notes = store.project_path / "notes"
+    notes.mkdir()
+    config = store.load_session(session_id)
+    config.writable_roots = ["notes"]
+    store.save_session(config)
+    plant = f"mkdir -p {shlex.quote(str(notes / 'z' / '.git'))}"
+    manager.adapter_factory = lambda config: NoCodePlantAdapter(plant)
+
+    record = await manager.wait(await manager.start(project_id, session_id, "Write notes"))
+
+    assert record.status == "complete"
+    assert (notes / "z" / ".git").is_dir()
+    assert [item.name for item in (notes / "z").iterdir()] == [".git"]
+    assert not any(".git" in item for item in record.warnings), record.warnings
+
+
+@pytest.mark.asyncio
+async def test_an_agent_blocked_by_the_removed_folder_check_runs_again(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store = setup_manager(tmp_path)
+    path = store.session_dir(session_id) / "config.json"
+    data = json.loads(path.read_text())
+    data["check_block"] = {"root": "notes", "reason": "not checked (Permission denied)",
+                           "at": "2026-12-03T00:00:00Z", "others": 0}
+    path.write_text(json.dumps(data))
+
+    record = await manager.wait(await manager.start(project_id, session_id, "Write notes"))
+
+    assert record.status == "complete"
+    assert "check_block" not in json.loads(path.read_text())

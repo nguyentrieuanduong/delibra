@@ -1825,7 +1825,7 @@ def test_git_ignore_list_is_configurable_per_project(tmp_path, monkeypatch) -> N
 
 
 def test_submitting_the_default_ignore_list_keeps_following_it(tmp_path, monkeypatch) -> None:
-    from app.build_git import default_git_exclude
+    from app.project_git import default_git_exclude
 
     app, project, _dir, prefix = coding_project(tmp_path, monkeypatch)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:

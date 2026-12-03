@@ -1,0 +1,8 @@
+{# Commit requests run during this turn (P2, design "Commit requests" step 4); refusals in red. #}
+<ul class="round-commits">
+  {% for commit in round.commits %}
+    <li class="round-commit{% if commit.refused %} round-commit-refused{% endif %}"{% if commit.sha %} title="{{ commit.sha }}"{% endif %}>
+      {{ commit.text }}
+    </li>
+  {% endfor %}
+</ul>

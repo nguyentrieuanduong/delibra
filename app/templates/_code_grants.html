@@ -1,0 +1,21 @@
+{# Approved access (P2): a list with Remove buttons. Inside an agent form, so the buttons
+   send only their own values (hx-params), never the form's. Network clients see them disabled. #}
+<div id="{{ grants.dom_id }}" class="code-grants" data-refusal-popup>
+  <p class="code-grants-heading">{{ grants.heading }}</p>
+  {% if not grants.paths and not grants.hosts %}
+    <p class="hint">None yet. Approving an agent's access request adds to this list.</p>
+  {% else %}
+    <ul class="code-grant-list">
+      {% for kind, values in (("write", grants.paths), ("host", grants.hosts)) %}
+        {% for value in values %}
+          <li class="code-grant">
+            <span class="access-kind">{{ kind }}</span> <code>{{ value }}</code>
+            <button type="button" hx-post="{{ grants.url }}" hx-vals='{{ {"kind": kind, "value": value}|tojson }}'
+                    hx-params="kind,value" hx-target="#{{ grants.dom_id }}" hx-swap="outerHTML"{% if not grants.local %} disabled{% endif %}>Remove</button>
+          </li>
+        {% endfor %}
+      {% endfor %}
+    </ul>
+  {% endif %}
+  {% if not grants.local %}<p class="hint">Only this machine can change approved access.</p>{% endif %}
+</div>

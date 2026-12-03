@@ -413,6 +413,12 @@ def _participant_cards(
     return agent_views(store, participants, None)
 
 
+def _access_section(request: Request, project: Project, **scope) -> dict:
+    from app.routes.requests import access_section  # app.routes.requests imports this module
+
+    return access_section(request, project, **scope)
+
+
 def auto_status_context(
     request: Request,
     project_id: str,
@@ -471,6 +477,12 @@ def auto_status_context(
         ),
         "run_open_questions": sum(
             1 for question in run_questions if question.status == "open"
+        ),
+        # Paused for an access request (P2): its items and Continue, here too.
+        "auto_access": (
+            _access_section(request, project, scope="run", run=record.number)
+            if record.status == "stopped" and record.continuation_of is not None and record.number
+            else None
         ),
         # OOB labels for questions already on screen; partial responses only,
         # like auto_agent_cards, so the full page never carries OOB spans.

@@ -905,3 +905,175 @@ model-free only (a blocked host can end a Codex exec script early).
 | first_turn_session_id | RECORDED (present) |
 | resume_with_code_execution_argv | PASS |
 <!-- CODE-EXEC-SPIKE-TIER2-CODEX:END -->
+
+## Native resume with a grown sandbox (P2 Task 0, 2026-12-02)
+
+`spike/spike_code_execution.py --tier2-resume-grow claude|codex`: turn 1 runs with the write
+roots `figures` (plus the environment) and is asked to write `data/control.txt`; turn 2 natively
+resumes the same session with `figures,data` and writes `data/x.txt`. PASS when the resumed
+session id matches and `data/x.txt` exists. Claude 2.1.322 (`haiku`): turn 1's write was run and
+refused ("operation not permitted"); the resume wrote the new root. Codex 0.172.0
+(`gpt-6-luna`): in three runs the model never ran turn 1's control command (no
+`command_execution` event), so the control is the same write under `codex sandbox` with turn 1's
+exact overrides (refused, model-free); the resume (`exec resume` with the grown profile) wrote the
+new root. Outcomes recorded in `app/code_execution.py`: `CLAUDE_RESUME_NEW_SANDBOX = True`,
+`CODEX_RESUME_NEW_SANDBOX = True`, so chat continuation keeps the native session for both.
+
+<!-- CODE-EXEC-SPIKE-TIER2-GROW-CLAUDE:START -->
+## Code-execution spike: Tier 2 resume with a grown sandbox, claude (haiku) (2026-12-02)
+
+- Version: `2.1.322 (Claude Code)`
+- Verdict: **PASS**
+
+| Probe | Result |
+|---|---|
+| first_turn_data_refused | PASS |
+| first_turn_session_id | RECORDED (present) |
+| resume_same_session | PASS |
+| resume_grown_root_writable | PASS |
+<!-- CODE-EXEC-SPIKE-TIER2-GROW-CLAUDE:END -->
+
+<!-- CODE-EXEC-SPIKE-TIER2-GROW-CODEX:START -->
+## Code-execution spike: Tier 2 resume with a grown sandbox, codex (gpt-6-luna) (2026-12-02)
+
+- Version: `codex-cli 0.172.0`
+- Verdict: **PASS**
+
+| Probe | Result |
+|---|---|
+| first_turn_data_refused | RECORDED (the model never ran the control command) |
+| first_profile_data_refused_model_free | PASS |
+| first_turn_session_id | RECORDED (present) |
+| resume_same_session | PASS |
+| resume_grown_root_writable | PASS |
+<!-- CODE-EXEC-SPIKE-TIER2-GROW-CODEX:END -->
+
+## File write grants: nothing beneath the file (P2 review fix, 2026-12-03)
+
+> Superseded on 2026-12-03 (later the same day): the deny rules beneath a file grant stay; the turn start/end rename of a grant that is no longer a regular file was removed. See "Folder scans removed; accepted risks" below.
+
+Finding: a file grant (`pyproject.toml`) could be replaced by a folder holding a nested
+repository (`pyproject.toml/a/b/.git/config`, honoured by `git -C` outside the sandbox); the
+nested `.git`/`.delibra` deny rules covered only folder roots, the temp dir and the workspace.
+Probes (throwaway scripts under `tmp/p2-probe/`), Delibra's own code-execution argv:
+
+| Probe | Codex 0.172.0 `codex sandbox`, before / after | Claude 2.1.322 haiku turn, before / after |
+|---|---|---|
+| write the file (shell) | allowed / allowed | allowed / allowed |
+| write the file (Write tool) | n/a | not probed / allowed |
+| `rm <file> && mkdir <file>` | allowed / allowed | allowed / refused |
+| `<file>/x`, `<file>/a/b/.git/hooks`, `<file>/.git`, `<file>/y/.delibra` | allowed (only `<file>/.git` refused) / refused | allowed / refused |
+| folder moved onto the file, then `<file>/k/x` renamed to `.git` | n/a / refused | n/a / refused |
+| Write tool `<file>/w.txt` | n/a | allowed / refused |
+
+Rules: Codex `"<file>/**"="deny"`. Claude `denyWrite` `<file>/*` plus the nested
+`.git`/`.delibra` globs, and `--disallowedTools Edit(/<file>/*),Edit(/<file>/**/*)`: Claude reads
+a trailing `/**` as the path itself (`<file>/**` refused the file too, in the sandbox and for the
+Write tool; seen in a probe turn and in the CLI's rule normalisation). Turn start and end also
+rename aside a file grant that is no longer a regular file (`PrivateWatch`). Three haiku turns.
+
+## Folders git opens as repositories without a `.git` name (P2 review round 2, 2026-12-03)
+
+> Superseded on 2026-12-03 (later the same day): the repository-shape detection and quarantine were removed (accepted risk). See "Folder scans removed; accepted risks" below.
+
+Finding (two reviewers, Codex 0.172.0, Delibra's code-execution profile): a shell command
+writes `src/HEAD`, `src/objects/`, `src/refs/heads/` and `src/config` (`[core]
+repositoryformatversion = 0, bare = false, worktree = ., fsmonitor = "<command>"`) in a
+root. Nothing is named `.git` or `.delibra`, so the deny rules and the nested-entry check
+miss it; `git status` later in `src/` or a subfolder, outside the sandbox, runs the
+fsmonitor command as the user (git 2.39.5, `safe.bareRepository` unset). Git's
+`is_git_directory` accepts any folder with `HEAD` plus `objects` and `refs` (or `HEAD`
+plus `commondir`), checked in the current folder and each parent. (Correction, final
+review: `objects` and `refs` need only pass `access(X_OK)`, so executable regular files
+count as well as folders and links; see the next entry.)
+
+Re-checked here: the layout planted through `codex sandbox -P delibra_build` with Delibra's
+overrides (model-free, `tmp/r2fix/probe_bare.py`) is allowed (rc 0), and `git status` in
+`src/sub` ran the command. With the fix, PrivateWatch's end scan renamed `HEAD`, `objects`,
+`refs` and `config` aside with one turn warning; `git status` then answered "not a git
+repository" and the command did not run. `git -c safe.bareRepository=explicit status` also
+refuses the planted folder ("cannot use bare repository").
+
+Fix: PrivateWatch notes, per folder it walks (each root included), the entries named
+`HEAD`, `objects`, `refs`, `commondir`, `config` (casefolded, links never followed). A
+folder repository-shaped after the turn and not before (or replaced) has its entries that
+are new by name and identity renamed aside; what stays was there before, so the folder no
+longer has the shape. A folder of that shape before the turn is left alone. Residual: a
+command left running after its turn (the accepted S2-3 class) can make one after the end
+scan; the user may set `safe.bareRepository=explicit` (README); Delibra does not change
+the user's git configuration.
+
+## Folder check fails closed; every shape and place (final review, 2026-12-03)
+
+> Superseded on 2026-12-03 (later the same day): the fail-closed block, carried scans and the scans of the temp folder and of turns without code execution were removed; the deny rules for turns without code execution stay. See "Folder scans removed; accepted risks" below.
+
+Findings (final review, Codex 0.172.0, git 2.39.5 Apple Git-154), each reproduced here
+before the fix:
+
+| Finding | Reproduction | Fix |
+|---|---|---|
+| `objects`/`refs` as executable files | `: > objects && : > refs && chmod 755 objects refs` + `HEAD` + `config` (fsmonitor): `git status` ran the command, nothing renamed (old check wanted folders/links) | `objects`/`refs` of any kind and any non-folder `HEAD` count; a kind change (file made executable) counts as new |
+| one record per casefolded name | `head/` beside `HEAD` on a case-sensitive volume hid `HEAD` (reviewer, APFS case-sensitive image; simulated scandir results in tests) | every spelling kept; shape judged on any; each new spelling renamed |
+| scan stops (64 levels / 200,000 entries) then only warns | a 90-level tree or a big root: planted entries counted as pre-existing next turn | no depth limit (one descriptor held, `..` checked by identity), 1,000,000 entries and 64 MB of held paths as cost caps; incomplete scan, failed rename or ambiguous links block the agent until a loopback acknowledgement; the scan from before the unchecked turn is kept in `~/.delibra/folder-check/` and compared at the next start |
+| `chflags uchg` | rename EPERM, fsmonitor still ran | user immutable/append-only flags cleared on the entry and its folder (`os.chflags(..., follow_symlinks=False)`, identities re-checked), one retry; else blocked |
+| turn temp folder unwatched | `figures/tools -> <code-tmp>/<session>/tools` holding the shape: `cd tools && git status` ran fsmonitor | the temp folder is a watched root of code turns |
+| chat turns (no code execution) | Codex `--sandbox workspace-write --add-dir`: `mkdir -p w/z/.git && echo x > w/z/.git/config` rc 0 (reviewer); here `codex sandbox -P :workspace`: `mkdir -p w/.git && echo x > w/.git/config` in the workspace rc 0 | Codex chat turns run a `delibra_chat` profile (`extends=":workspace"`, `:slash_tmp`/`/var/tmp` read, roots `write`, nested `.git`/`.delibra` `deny` for roots and workspace, `network={enabled=false}`); Claude chat turns get `--disallowedTools Edit(/<place>/**/.git/**)` etc.; PrivateWatch runs for every turn |
+
+Model-free probe of the chat profile (`codex sandbox -P delibra_chat`, Delibra's overrides;
+also Tier 1 "chat sandbox" rows): writes to a root and the workspace allowed; reads outside
+allowed; `<root>/a/.git`, `<root>/.git`, `<root>/b/.git` (file), `<workspace>/w/.git`,
+`<workspace>/q/.DELIBRA`, beside the roots, `/tmp`, `/var/tmp` refused; shell network
+refused; a repository shape (`objects/`, `refs/`) in a root still allowed (the check
+handles it). Not covered by a model turn: a real Codex chat turn under the profile (Tier 2,
+user's call); native resume of a chat session started under `workspace-write` with the
+profile is the same switch the code-execution resume spike proved (2026-12-02).
+
+
+## 2026-12-03 — Codex chat turns on the `delibra_chat` permissions profile (Tier 2, manager)
+
+Codex 0.172.0, model gpt-6-luna. `scripts/validate_clis.py --tier 2 --provider codex`: PASS (chat turn
+and native resume under the new profile, all exec sandbox probes, rollout usage; "resume: changed system
+prompt applies" KNOWN-ISSUE as accepted 2026-11-19). Extra check: a chat turn started with develop
+5bfacef's legacy `--sandbox workspace-write` argv, then resumed with this branch's `delibra_chat`
+profile argv: rc 0, same session id, the resumed turn remembered the first turn ("4817 TAG-ALPHA").
+Existing chats begun under the old mode therefore keep resuming natively after the upgrade.
+
+
+## 2026-12-03 — Folder scans removed; accepted risks (user decision)
+
+Decision (user, 2026-12-03; performance: no folder scans beyond one): Delibra keeps develop
+5bfacef's nested `.git`/`.delibra` scan of code-execution turns (roots and workspace; new entries
+renamed to `<name>.quarantined-<UTC time>`, a turn warning, never a block) and now skips the
+project's environment folder in it (as a root and wherever a walk reaches it). Removed: the
+repository-shape detection and quarantine, the fail-closed block (`check_block`, refused turns,
+the Auto pause, **Allow turns again**), carried scans (`~/.delibra/folder-check/`), the file-grant
+"no longer a regular file" rename, `chflags` clearing, the temp-folder root and the scans of
+turns without code execution. An old agent config holding `check_block` loads and the key is
+dropped on the next save. Kept: every sandbox deny rule (nested `.git`/`.delibra` in all turns,
+Codex `delibra_chat`, Claude `--disallowedTools`; denies beneath file grants), `git_reserved`.
+
+Accepted risks, approved by the user on 2026-12-03 (README "Accepted risks"):
+1. A writable folder can be made one git opens as a repository (`HEAD` + `objects` + `refs` +
+   `config`, or `HEAD` + `commondir`; also through downloads named `HEAD`/`commondir`, or by
+   editing a bare repository already in a writable root); git run there, a git-aware prompt
+   included, runs its `core.fsmonitor`, `core.pager` or hooks as the user. Not scanned.
+2. Nested `.git`/`.delibra`: refused by the sandbox rules in every turn and moved aside after
+   code-execution turns only; turns without code execution rely on the rules alone; a place the
+   rules miss (Claude Code's `/tmp/claude`) and the environment folder are not scanned.
+3. A Codex file grant replaced by an empty folder or a symlink during a turn is not detected.
+4. Commands left running after a turn (S2-3): unchanged.
+Optional: `git config --global safe.bareRepository explicit` (git >= 2.38); Delibra never
+changes the user's git configuration.
+
+Small fixes in the same change: Claude's chat and code-execution `--disallowedTools` deny the
+workspace's nested `.git`/`.delibra` in the cwd-relative form (`Edit(/**/.git/**)`,
+`Edit(/**/.delibra/**)`; a single `/` anchors at the cwd, the workspace, as the 2026-11 add-dir
+spike showed for `Edit(/**)`), so a comma in the project path can no longer split the rule.
+Tier 1's Codex chat sandbox replay gained two rows, both PASS on codex-cli 0.172.0:
+"shell network (loopback listener)" refused (a listener on 127.0.0.1 that answered outside the
+sandbox saw no request) and "write $TMPDIR" allowed (`TMPDIR` = the workspace's `.tmp`, as a chat
+turn has it). `scripts/validate_clis.py --tier 1`: claude 2.1.322 PASS (21 PASS, 3 UNCHECKED),
+codex-cli 0.172.0 PASS (78 PASS, 1 UNCHECKED, 1 WARN: no listed model supports `minimal`).
+Timing on a loopback server with scripted turns (a 100,000-file `.venv`, 2,000 files in a root,
+8 turns each, warm cache): code-execution turn median 0.41 s at ddc6cde, 0.27 s now; chat turn
+0.095 s and 0.089 s.

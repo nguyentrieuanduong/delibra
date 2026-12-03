@@ -241,7 +241,9 @@ async def _watching(harvest: LiveQuestions):
             found.append(time.monotonic())
 
     stop = asyncio.Event()
-    task = asyncio.create_task(watch_spool(harvest, run, stop))
+    task = asyncio.create_task(
+        watch_spool(harvest.spool_dir, run, stop, on_failure=lambda: harvest.warn(LIVE_UNAVAILABLE))
+    )
     return found, stop, task
 
 

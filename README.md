@@ -994,11 +994,14 @@ convergence works as in any discussion. Agents without it keep the capabilities 
   roots for code execution** box shows the list in effect: it follows the global list
   until you **Save** its own, and **Reset to global** follows the global list again
   (later global changes included); saving the global list unchanged keeps following
-  it. Never accepted in these lists (they need a request, planned): `.env` and
+  it. Never accepted in these lists (an agent must ask for them with an access request,
+below): `.env` and
   `.env.*`, `.envrc`, `.github`, `.vscode`, `.idea`, `.devcontainer`,
   `.pre-commit-config.yaml`, `pip.conf`, `.npmrc`, `.pypirc`, `.claude`, `.codex`,
-  `.mcp.json`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor`; `.delibra`, `.git`,
-  `.hg`, `.svn` stay never grantable.
+  `.mcp.json`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor`, and the git hook
+  managers' `.husky`, `.githooks`, `lefthook.*`, `.lefthook*`, `lefthook-local.*`,
+  `simple-git-hooks.*`, `.simple-git-hooks.*`; `.delibra`, `.git`, `.hg`, `.svn` stay
+  never grantable, and so does what git runs as you (below).
 - **Guidance and skills for code execution.** Two lists of Markdown files, one
   absolute path per line (guidance at most 32 files and 256 KB; skills at most 512
   files and 4 MB); nothing in them runs. Skills are copied read-only into
@@ -1022,9 +1025,11 @@ convergence works as in any discussion. Agents without it keep the capabilities 
 
 A code-execution turn may write its workspace (`.delibra/sessions/<name>/workspace/`,
 its working directory, as for every agent), the agent's and the project's writable
-roots, the environment folder, and the default roots for code execution **that exist
-at turn start** (missing ones are neither created nor granted), plus a private temp
-folder outside the project. Every root is checked again each turn (no symlinks,
+roots, the environment folder, the default roots for code execution **that exist
+at turn start** (missing ones are neither created nor granted), the access approved
+for the project and for the agent (below; an approved path that no longer exists is
+skipped, never recreated), plus a private temp folder outside the project. Its shell
+network is the project's list plus the hosts approved for the agent. Every root is checked again each turn (no symlinks,
 inside the project, expressible in a permission rule): a default root that has become a
 symlink is skipped with a turn warning, while an explicit project or agent root that is
 one refuses the turn. Folders and single files both
@@ -1032,6 +1037,138 @@ work: the sandbox spike of 2026-11-24 showed both CLIs enforce a single-file gra
 and refuse its siblings. The project is readable; `.git`, other agents' workspaces
 and everything else in the project stay read-only. The turn is told every path
 absolutely in its **Code execution note** (an editable prompt).
+
+**What git runs as you is never writable.** Before each code-execution turn and each
+time it reads access requests, Delibra asks git (off the server's event loop) for the
+repository's `core.hooksPath` (includes followed) and every configuration file the
+repository's configuration includes (`include.path`, `includeIf.*.path`, applied now
+or not, existing or not). Those inside the project, and with Husky's `.husky/_` its
+parent `.husky` too (Husky's hooks there run the scripts beside it), are reserved: no
+request for them or a folder holding them is granted ("... can never be writable, nor
+a folder holding it."), a default root or approved access over one is skipped with a
+turn warning, and an explicit project or agent writable root over one is left out of
+code-execution turns with a warning naming the root and the reserved path (the turn
+still runs). If git cannot answer inside a repository (it times out, fails or the
+configuration is broken), the turn gets a warning and no write request is approved
+automatically; each waits for you. Without git on the server's `PATH`, or outside a
+repository, nothing is reserved (no git runs those hooks).
+
+### Access requests
+
+When a code-execution agent needs to write somewhere else in the project, or its shell
+needs another host, it asks: it writes one JSON file in its turn's `requests/outbox/`
+(in its workspace; letters, digits, `-` and `_`, `.json`, at most 512 KB), for example
+`{"access": [{"write": "data/raw", "reason": "store the crawled pages"}, {"write":
+"pyproject.toml", "create": "file", "reason": "add a dependency"}, {"host":
+"api.example.org", "reason": "the dataset API"}], "blocking": true}`. An item has exactly
+one of `write` (a project-relative folder or file; `"create": "folder"` (default) or
+`"file"` says what to make if it does not exist) or `host` (one exact host, the network
+list's rules), and a reason (1-500 characters); at most 32 items per file, 64 items and
+8 files per turn. Delibra reads each file within seconds while the turn runs, and again
+when it ends; an invalid file becomes a turn warning `access request <name>: <reason>`.
+The Code execution note tells the agent the format, to ask for everything at once, and
+where decisions appear: `.delibra/requests.json` (the history, with a recovery copy, is
+`.delibra/requests-history.json`).
+
+Each item is classified at once:
+
+- **Denied automatically**: `.delibra`, `.git`, `.hg`, `.svn` (at any depth), the project
+  root, anything outside the project, a symlink, or a path no permission rule can express
+  ("This path can never be writable."); what git runs as you (above) or a folder holding
+  it; a single file for a CLI that cannot enforce file grants.
+- **Approved automatically**: a path already writable ("Already writable."), a host
+  already allowed ("Already allowed."), and a missing default root for code execution,
+  which Delibra creates ("A default root for code execution; created."). When git's
+  configuration could not be read (above), write items wait for you instead.
+- **Waiting for you**: everything else. Request-only names (`.env`, `.github`, `.claude`,
+  `CLAUDE.md`, ...) are marked **Sensitive** in red with the reason (may hold secrets,
+  runs outside the sandbox, or instructs future agent sessions). An item you denied
+  earlier that the agent asks for again (same agent, same Auto run; in chat, since the
+  agent's last approval) waits for you again, marked "Denied earlier in this run" (or
+  "... in this chat"), so you can talk it over with the agents and approve it later.
+  A waiting host is looked up as the network list's form does, and a private address
+  shows as a warning in its row (approving it for the project keeps the warning on the
+  list). Lookups run in a few threads of their own, at most 16 hosts each time Delibra
+  reads requests and 5 seconds for all of them; the others say "Not checked where
+  <host> resolves (...)", and a lookup that ran out of time says "DNS timed out".
+
+You decide **each item** in the **Access requests** part of the Questions panel:
+**Approve for this agent**, **Approve for the project** or **Deny**; there is no bulk
+approval. An approved missing folder is created one level at a time, an approved missing
+file is created empty (its folder must exist). The Auto status repeats the request while
+a run is paused for it; under a chat reply there is only a one-line status, `Access
+request R3 · 1 waiting` (or `· decided`), that opens the panel at the request. Approved
+paths and hosts are listed on the agent form (**Approved for this agent**) and on the
+Code execution tab (**Approved for the project**; approved project hosts join the
+network list), each with **Remove**. They apply only while the agent's code execution is
+in effect, from its next turn.
+
+**Pausing and continuing.** A `blocking` request with an item waiting for you ends an
+Auto run's turn as `stopped` with `paused: <agent> needs access (R3)` (with a blocking
+question too: `needs input (Q4) and access (R3)`). This happens even when "pause on
+blocking questions" is off. Convergence and the cycle limit still win: such a turn ends
+the run and the request stays. **Continue** (on the request) is enabled only when every
+item is decided and changes no access itself; it starts a **continuation turn** for the
+same agent at the same place in the cycle. The continuation is told the decisions, its
+previous turn's output (last 64 KB) and that turn's change report; the stopped turn's
+verdict no longer counts, the continuation's does. **Continue Auto** on a run paused for
+access is refused while an item waits: "Decide every access item first." A blocking
+request decided entirely automatically continues at once only if it changed the agent's
+access (a default root was created, or you approved an item while the turn ran);
+otherwise the run simply moves on. An agent gets at most 2 continuations per cycle; a
+third blocking request pauses the run with `paused: <agent> asked for access 3 times in
+cycle <c>`, and Continue Auto then moves on to the next speaker. In chat the reply ends
+normally; **Continue** sends the agent the decisions and "Continue the work from your
+reply in round <n>." as its next message (natively resumed, since both CLIs apply a widened
+sandbox on resume; see `spike/FINDINGS.md` 2026-12-02). It is refused for a request filed
+before the agent's **Clear context**: "This request belongs to a cleared context. Start a
+new message to continue the work." A non-blocking request never pauses anything; its
+approvals apply from the next turn. The continuation texts are the editable **Access
+continuation** (Auto) and **Access continuation in chat** prompts.
+
+### Commit requests
+
+Agents never write `.git`. To commit, an agent writes `commits/outbox/<name>.json` in its
+workspace: `{"message": "...", "paths": ["scripts/crawl.py", "data/raw/index.json"]}`
+(message 1-5,000 characters, first line 1-200; 1-1,000 files; at most 20 requests per
+turn). Within seconds, one commit at a time per project, Delibra:
+
+1. refuses when the project is not the Git worktree root, HEAD is detached, a merge,
+   rebase, cherry-pick, revert or bisect is in progress, a clean or process filter (for
+   example LFS) is configured, `user.name` or `user.email` is unset, a listed path is a
+   folder ("list files, not directories"), is outside the agent's write scope this turn,
+   or is under `.delibra`, `.git`, the environment folder or a download folder (deleting
+   files in scope is allowed), or there is nothing to commit;
+2. runs `git add -A` and then `git commit --no-verify --only` with exactly those paths
+   (literal pathspecs, NUL-separated), `-c core.hooksPath=/dev/null -c
+   core.fsmonitor=false -c commit.gpgSign=false`, the message plus `Delibra-Agent:
+   <name>` (and `Delibra-Auto-Run: <id>` in Auto); no hook runs, and what you staged
+   yourself stays staged and uncommitted. Git is the absolute path found on the
+   server's `PATH`, never one inside the project. The whole commit has 60 seconds;
+3. writes `commits/results/<name>.json`: `{"status": "committed", "commit": "<sha>",
+   "files": 3}` or `{"status": "refused", "reason": "..."}`, and records the commit (or
+   the refusal) on the round: under the agent's message, a line "Committed abc1234 ·
+   <subject> · 3 files" (the subject shortened after 72 characters) or "Commit <name>
+   refused: <reason>", in the order they ran.
+
+Delibra never amends, resets, rebases, pushes or creates branches. If the commit itself
+fails after `git add`, the listed files stay staged; check `git status`.
+
+### Change report
+
+For every code-execution turn Delibra records which files it changed in its write
+scope: it notes each file's size and modification time at turn start and end (folders
+walked without following symlinks, at most 50,000 entries) and stores the difference on
+the round. Under the message, **Changes · 3 created · 2 modified · 1 deleted** opens the
+lists (at most 200 paths each, then "... and N more") and the new folders; each created
+or modified path opens in the file reader (a deleted one is plain text). Paths that
+steer tools or agents are marked with a word saying why (`config`, `secrets`, `outside
+sandbox`, `agent instructions`, `new folder`) and a tooltip: a request-only name at any
+depth (`.github/workflows/ci.yml`, `pkg/.env`, `.husky/pre-commit`), the plain config
+files (`pyproject.toml`, `requirements*`, `.gitignore`, `Makefile`) only at the project
+root, and new folders directly in the project. The environment
+folder and nested `.git` and `.delibra` folders are left out (an install would flood the
+report). The report is shown only when something changed or the scan stopped early.
 
 ### Turns
 
@@ -1071,23 +1208,31 @@ absolutely in its **Code execution note** (an editable prompt).
   `TMPDIR`); Claude's sandbox denies writes to `/var/tmp` as well, and its file tools
   are denied the same `.git` and `.delibra` folders (`--disallowedTools`). A side
   effect under Codex: a whole folder cannot be moved from the temp folder into a root
-  (copy it instead). As a second line that does not depend on listing every writable
-  place, Delibra notes every `.git` and `.delibra` entry (any letter case; folders,
-  files and symlinks, never followed) below the roots and the workspace before each
-  code-execution turn, and after it renames
-  each entry it can identify as new to `<name>.quarantined-<UTC time>` and names it
-  in a turn warning. Nothing is deleted. Existing nested repositories, including git
-  submodules, stay in place. If a private file moves and new hard links make it
-  impossible to tell which name belongs to the moved file, Delibra preserves all
-  the candidate names and lists them in a warning for manual review. The project's
-  own top-level `.git` and `.delibra` are not checked. The walk stops after
-  200,000 entries or 64 folder levels per root (roughly 0.4 s on an SSD). If the
-  walk stops early, Delibra leaves that root alone and issues a warning.
-  A command left running after its turn (above) is not watched: what it creates later
-  counts as already there at the next turn.
+  (copy it instead). Turns without code execution get the same deny rules in their
+  writable roots and workspace (Codex runs their shell commands under the
+  `delibra_chat` profile; Claude's Write and Edit are denied the same folders). As a
+  second line that does not depend on listing every writable place, Delibra notes
+  every `.git` and `.delibra` entry (any letter case; folders, files and symlinks,
+  never followed) below the roots and the workspace before each code-execution turn,
+  and after it renames each entry it can identify as new to
+  `<name>.quarantined-<UTC time>` and names it in a turn warning. Nothing is deleted
+  and nothing is blocked. Existing nested repositories, including git submodules,
+  stay in place. If a private file moves and new hard links make it impossible to
+  tell which name belongs to the moved file, Delibra preserves all the candidate
+  names and lists them in a warning for manual review. The project's own top-level
+  `.git` and `.delibra` are not checked, nor is the project's environment folder
+  (the folder set under Environment folder, by default `.venv`, `venv` or `envs`: it
+  can hold hundreds of thousands of entries; inside it only the deny rules apply). The walk stops after 200,000 entries or 64 folder
+  levels per root (roughly 0.4 s on an SSD). If the walk stops early, Delibra leaves
+  that root alone and issues a warning. Turns without code execution are not
+  scanned, and neither is the temp folder. A command left running after its turn
+  (above) is not watched: what it creates later counts as already there at the next
+  turn. What this does not cover is listed under "Accepted risks" below.
 - **Chat replies** resume natively with this argv (the spike verified `--resume` and
-  `codex exec resume` with the sandbox); the reply's system part gains the Code
-  execution note and the code-execution skills note instead of the chat one.
+  `codex exec resume` with the sandbox, and on 2026-12-02 with a widened one); the
+  reply's system part gains the Code execution note and the code-execution skills note
+  instead of the chat one. Each code-execution turn gets fresh `requests/outbox/`,
+  `commits/outbox/` and `commits/results/` folders in its workspace.
 - **Auto discussion runs** give these capabilities only to participants whose code
   execution is in effect, each turn; the others are plain discussion turns.
   Preparation and compaction turns never get code execution. The Auto dialog marks
@@ -1104,6 +1249,37 @@ absolutely in its **Code execution note** (an editable prompt).
   both pass, and re-run the full spikes (`spike/spike_code_execution.py`,
   `spike/spike_build_sandbox.py`, the Docker spikes) on a major version change.
 
+### Accepted risks
+
+Approved by the user on 2026-12-03 (performance: no folder scans beyond the nested
+`.git`/`.delibra` one above). The Code execution tab shows the first one as a
+"Known risk" note, and each agent's Code execution checkbox points to it. Delibra does
+not look for these after a turn:
+
+1. **Folders git opens as a repository.** Any agent that can write a folder can make
+   it one without any `.git`: with code execution; and, without it, Codex through its
+   shell or Claude through its Write and Edit tools, in its writable roots and
+   workspace. It needs `HEAD` with `objects`, `refs` and `config`, or `HEAD` with
+   `commondir`. Delibra downloads named `HEAD` or `commondir`
+   can do the same, and so can editing the `config` or hooks of a bare repository
+   already in a writable root. Running git there, including a git-aware shell prompt
+   that runs it for you when you `cd` in, runs what that `config` names
+   (`core.fsmonitor`, `core.pager`, hooks) as you.
+2. **Nested `.git`/`.delibra` rely on the sandbox rules.** They are refused by the
+   rules above in every turn and, for code-execution turns, also moved aside at the
+   turn's end (a warning only). Turns without code execution rely on the rules alone,
+   and a writable place the rules miss (for example Claude Code's own `/tmp/claude`)
+   is not scanned. The environment folder is not scanned (performance); inside it
+   only the sandbox rules apply.
+3. **A Codex file grant can be replaced** by an empty folder or a symlink during a
+   turn (nothing can be created beneath it); Delibra does not detect it afterwards.
+4. **Commands left running after a turn** ("When a turn ends", above): unchanged.
+
+Optional protection, yours to choose: `git config --global safe.bareRepository
+explicit` (git 2.38 or later) makes git refuse a repository it finds without a `.git`
+unless you name it. Normal repositories and submodules are unaffected; a bare mirror
+then needs `git --git-dir=.`. Delibra never changes your git configuration.
+
 ### Who may start what
 
 Code-execution agents run commands as you. Only this machine (loopback) may, when code
@@ -1114,7 +1290,9 @@ of such a turn; answer, clear, dismiss, restore or mark as duplicate a question 
 such a run that can still continue; and, while any agent of the project has the flag,
 edit the LAN-editable project prompts or change the project's default turn time
 limit. Refusals say "Only this machine can run agents with code
-execution." A project without code-execution agents keeps its LAN behaviour (user
+execution." Deciding an access request, its Continue and removing approved access are
+this machine's only, always (even with the opt-in below): network clients see those
+controls disabled. A project without code-execution agents keeps its LAN behaviour (user
 decision 2026-11-25).
 
 Global **Settings → Access → Code execution from the network** (off by default, this
@@ -1133,8 +1311,9 @@ written by someone else (an agent, for one). Delibra then turns its code executi
 off before listing it: the project switch, every agent's flag (with its native
 session cleared) and the environment (back to not prepared, with no granted reads);
 if that fails, the project is not registered or rebound. This machine turns them on
-again. The command network list, guidance and skills lists, writable roots and
-Prompts survive the reset: review them all before turning code execution back on.
+again. The reset also clears the access approved for the project and for every agent.
+The command network list, guidance and skills lists, writable roots and Prompts
+survive it: review them all before turning code execution back on.
 Independently, every turn checks the environment's stored base-interpreter reads and
 `uv` folder again with the same rules as when they were granted (never Delibra's
 home, another project or a credentials folder); one that fails is not granted and the
@@ -1446,8 +1625,13 @@ Delibra provides write isolation, not read confidentiality:
   risks listed under "Docker for code execution": on Lima 2.2.x and on local
   Docker, a container can reach Delibra's port.
 - Claude receives only Read/Write/Edit/Glob/Grep and native web tools under the
-  verified safe command. Codex runs in `workspace-write`, with shell network disabled
-  and native web search enabled.
+  verified safe command; Write and Edit may not create a nested `.git` or `.delibra`
+  in the workspace or a writable root. Codex runs under a `delibra_chat` permissions
+  profile equivalent to `workspace-write` (it reads everywhere and writes only the
+  workspace and the writable roots; `/tmp` and `/var/tmp` read-only), with shell
+  network disabled, native web search enabled, and no nested `.git` or `.delibra`
+  writable in those places. Neither is scanned after the turn (see "Accepted risks"
+  under "Code execution (experimental)").
 - Codex provider state uses an app-owned `~/.delibra/codex-home`; subprocesses receive
   an allowlisted environment, not arbitrary server secrets.
 - Claude may read and search the whole registered project directory, including

@@ -172,14 +172,17 @@ class LiveQuestions:
 
 
 async def watch_spool(
-    live: LiveQuestions,
+    spool_dir: Path,
     harvest: Callable[[], Awaitable[None]],
     stop: asyncio.Event,
+    *,
+    on_failure: Callable[[], None],
 ) -> None:
     """Harvest now, once more after registration, and on every spool change.
 
     Events only say "look now": each harvest rescans the whole directory,
     so a coalesced or missed event loses nothing the turn end won't find.
+    Used for every per-turn spool (questions, access requests, commits).
     """
 
     async def rescan() -> None:
@@ -190,7 +193,7 @@ async def watch_spool(
     late = asyncio.create_task(rescan())
     try:
         async for _changes in awatch(
-            live.spool_dir,
+            spool_dir,
             stop_event=stop,
             step=WATCH_STEP_MS,
             recursive=False,
@@ -198,8 +201,8 @@ async def watch_spool(
         ):
             await harvest()
     except Exception:
-        LOGGER.warning("live questions watch failed for %s", live.spool_dir, exc_info=True)
-        live.warn(LIVE_UNAVAILABLE)
+        LOGGER.warning("spool watch failed for %s", spool_dir, exc_info=True)
+        on_failure()
     finally:
         late.cancel()
         await asyncio.gather(late, return_exceptions=True)

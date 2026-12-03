@@ -386,7 +386,8 @@ def test_a_code_turn_watches_the_workspace_and_granted_roots(tree) -> None:
 
     from app.nested_private import PrivateWatch
 
-    coding = SimpleNamespace(project_root=tree["project"], write_dirs=(tree["figures"],))
+    coding = SimpleNamespace(project_root=tree["project"], write_dirs=(tree["figures"],),
+                             env_dir=tree["project"] / ".venv")
     watch = PrivateWatch.start(coding, tree["workspace"])
     outside = tree["project"] / "docs" / ".git"
     inside = tree["figures"] / ".git"
@@ -398,3 +399,42 @@ def test_a_code_turn_watches_the_workspace_and_granted_roots(tree) -> None:
     assert outside.is_dir()
     assert not inside.exists()
     assert list(tree["figures"].glob(".git.quarantined-*"))
+
+
+@pytest.mark.parametrize("env_root", [True, False])
+def test_the_environment_folder_is_not_scanned(tree, env_root) -> None:
+    """User decision 2026-12-03 (performance): the recorded environment folder is
+    skipped, as a root and wherever a walk reaches it; the sandbox rules alone
+    refuse a nested .git or .delibra there."""
+
+    from types import SimpleNamespace
+
+    from app.nested_private import PrivateWatch
+
+    env = tree["figures"] / "envs"
+    (env / "lib").mkdir(parents=True)
+    write_dirs = (tree["figures"], env, env / "lib") if env_root else (tree["figures"],)
+    coding = SimpleNamespace(project_root=tree["project"], write_dirs=write_dirs, env_dir=env)
+    watch = PrivateWatch.start(coding, tree["workspace"])
+    skipped = env / "lib" / "x" / ".git"
+    elsewhere = tree["figures"] / "y" / ".git"
+    # Exact path, not the name: a folder named like the environment elsewhere is
+    # scanned, and a link named like it is not followed.
+    same_name = tree["figures"] / "y" / "envs" / ".git"
+    linked = tree["figures"] / "linked"
+    (linked / "inner" / ".git").mkdir(parents=True)
+    (tree["figures"] / "z").mkdir()
+    (tree["figures"] / "z" / ".venv").symlink_to(linked)
+    skipped.mkdir(parents=True)
+    elsewhere.mkdir(parents=True)
+    same_name.mkdir(parents=True)
+
+    warnings = watch.finish()
+
+    assert watch.roots == (tree["figures"], tree["workspace"])
+    assert skipped.is_dir() and not any("figures/envs/" in warning for warning in warnings), warnings
+    assert not elsewhere.exists() and list((tree["figures"] / "y").glob(".git.quarantined-*"))
+    assert not same_name.exists() and list(same_name.parent.glob(".git.quarantined-*"))
+    # Reached by its real path once, not through the `.venv` link.
+    assert len(list((linked / "inner").glob(".git.quarantined-*"))) == 1
+

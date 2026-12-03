@@ -6,6 +6,7 @@
     hx-post="{{ project_url(project.name, '/auto-runs/' ~ auto.number ~ '/resume') }}"
     hx-target="#auto-status"
     hx-swap="outerHTML"
+    data-refusal-popup
   >
     {% if quota_resume|default(none) is not none %}
       <div class="auto-quota-disclosure notice" role="status">

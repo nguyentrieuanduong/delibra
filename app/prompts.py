@@ -137,6 +137,26 @@ MARKING = (
     " After you read a note, record it in {marks} as JSON "
     '{{"read": ["N1"]}}, listing every note id you read this turn.'
 )
+# The Code execution note's {requests} part for turns with the request spools (P2). Python
+# format: {request_spool}, {requests_view}, {commit_spool}, {commit_results}.
+CODE_REQUESTS = (
+    " To get write access to another place in the project, or shell network access to another "
+    "host, write one new JSON file in {request_spool}/ named like r1.json (letters, digits, - and "
+    '_ only): {{"access": [{{"write": "data/raw", "reason": "store the crawled pages"}}, '
+    '{{"write": "pyproject.toml", "create": "file", "reason": "add requests as a dependency"}}, '
+    '{{"host": "api.example.org", "reason": "the dataset API"}}], "blocking": true}}. Each item has '
+    "exactly one of write (a path relative to the project; for one that does not exist yet, add "
+    '"create": "folder" or "file", folder by default) or host (one exact host name), and a reason. '
+    "Plan first and ask for everything you expect to need in one file, as early as you can; at "
+    "most 32 items. Never edit, rename or reuse a file. If you cannot continue without the access, "
+    "set blocking true and end your turn with a one-line status; otherwise set blocking false and "
+    "go on. Decisions appear in {requests_view}; approved access applies from your next turn. "
+    "To commit, write a new JSON file in {commit_spool}/ named like c1.json: "
+    '{{"message": "Add the crawler\\n\\nWhy and what.", "paths": ["scripts/crawl.py"]}}, listing the '
+    "files (not folders) to commit, deletions too, only where you may write. Delibra commits "
+    "exactly those files and writes the result to {commit_results}/ under the same name within "
+    "seconds; read it. Commit when a coherent piece of work is done and verified."
+)
 DOWNLOAD_REQUEST_FILE = (
     "write a new JSON file in {spool}/ named like d1.json (letters, digits, - and _ only): "
     '{{"url": "...", "purpose": "...", "filename": "optional"}}'
@@ -324,10 +344,34 @@ _SPECS = (
             _p("roots", "the absolute places this agent may write",
                sample="/Users/me/research/project/figures, /Users/me/research/project/pyproject.toml"),
             _p("hosts", "the hosts shell commands may reach", sample="pypi.org, files.pythonhosted.org"),
-            # Empty until access and commit requests exist (P2); a locked
-            # placeholder needs a sample for the editor's preview.
-            _p("requests", "how to request access and commits (empty for now)", locked=True,
-               sample=" (Access and commit requests are not available yet.)"),
+            _p("requests", "how to request access and commits", locked=True,
+               sample=CODE_REQUESTS.format(request_spool="/path/to/workspace/requests/outbox",
+                                           requests_view="/path/to/project/.delibra/requests.json",
+                                           commit_spool="/path/to/workspace/commits/outbox",
+                                           commit_results="/path/to/workspace/commits/results")),
+        ),
+    ),
+    PromptSpec(
+        "access_continue", "Access continuation", "Code execution",
+        "The turn that continues after an access request is decided",
+        "Your access request {request_id} was decided: {decisions}. Your previous turn stopped to wait "
+        "for it; continue that work now. Its output and the files it changed are below.",
+        (
+            _p("request_id", "the request ids, like R3", sample="R3"),
+            _p("decisions", "each item and its decision",
+               sample="data/raw (write): approved for this agent; api.example.org (host): denied"),
+        ),
+    ),
+    PromptSpec(
+        "access_continue_chat", "Access continuation in chat", "Code execution",
+        "The chat reply Continue sends after an access request is decided",
+        "Your access request {request_id} was decided: {decisions}. Continue the work from your reply "
+        "in round {round}.",
+        (
+            _p("request_id", "the request ids, like R3", sample="R3"),
+            _p("decisions", "each item and its decision",
+               sample="data/raw (write): approved for this agent; api.example.org (host): denied"),
+            _p("round", "the round of the reply that filed the request", sample="4"),
         ),
     ),
     PromptSpec(

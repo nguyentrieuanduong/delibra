@@ -25,12 +25,14 @@ from app.coding import (
     read_guidance,
     read_guidance_files,
 )
+from app.project_git import git_reserved
 from app.code_execution import (
     CodeExecutionLocalOnly,
     CodeScope,
     guidance_entries,
     code_execution_in_effect,
     code_scope,
+    effective_hosts,
     global_code_roots,
     render_code_execution_note,
 )
@@ -39,7 +41,10 @@ from app.download_manager import DownloadManager, DownloadTurn, turn_spool_notes
 from app.docker_backend import DockerController, DockerStopFailed, DockerUnavailable
 from app.health import probe_build_version
 from app.security import CODE_EXECUTION_HERE
-from app.live_questions import LiveQuestions, watch_spool
+from app.access_requests import APPROVED, RequestStore, continuation_prompt, turn_spool_paths
+from app.change_report import ChangeReport
+from app.continuation import modified_files_since
+from app.live_questions import LIVE_UNAVAILABLE, LiveQuestions, watch_spool
 from app.agents.base import DockerAccess
 from app.agents.errors import is_retryable
 from app.models import (
@@ -123,6 +128,10 @@ AUTO_STOP_RETRY_SECONDS = 0.01
 # Provenance lives on ``AutoSummary``, which the render is digest-checked
 # against, not in the heading.
 AUTO_SUMMARY_LABEL = "Auto summary of retired material"
+
+
+# Continuation turns after access requests, per agent and cycle (Codex review B3).
+MAX_CONTINUATIONS_PER_CYCLE = 2
 
 
 AUTO_CONVERGENCE = re.compile(r"\bconverged\b|\bhội tụ\b", re.IGNORECASE)
@@ -873,6 +882,9 @@ class AutoManager:
 
             record = store.load_auto_run(auto_id)
             cursor = reconstruct_resume_cursor(record)
+            if self._access_waiting(store, record):
+                # Same rule as the access panel's Continue (user decision 2026-12-02).
+                raise ConflictError("Decide every access item first.")
             if cursor.current_cycle > AUTO_MAX_LIFETIME_CYCLES:
                 raise StorageError(
                     "Auto run reached the lifetime cycle limit of "
@@ -2076,6 +2088,8 @@ class AutoManager:
                 await self._transition_terminal(record.project_id, record.id, "error", refusal)
                 return "done"
             await self.runner.developer_tools()
+        # What git runs as the user, read off the event loop before the locks.
+        git_paths = await asyncio.to_thread(git_reserved, store.project_path) if coding_turn else None
         prompts = await self._turn_prompts(store, record)
         if prompts is None:
             return "done"
@@ -2090,6 +2104,7 @@ class AutoManager:
             )
         context_source, context_digest = store.write_auto_context(record.id, context)
         participant = record.participants[record.next_participant]
+        continuation = await self._continuation_text(store, record, participant.session_id, prompts)
         outbox_root = store.workspace_dir(participant.session_id)
         download_policy = self._download_policy(store)
         spool_notes = ""
@@ -2128,14 +2143,18 @@ class AutoManager:
                     code_note = ""
                     if coding_turn:
                         policy = store.coding_policy()
-                        code_paths = code_scope(
-                            store, store.load_session(participant.session_id),
-                            global_code_roots(self.settings.home),
-                        )
+                        turn_config = store.load_session(participant.session_id)
+                        code_paths = code_scope(store, turn_config, global_code_roots(self.settings.home),
+                                                reserved=git_paths)
                         code_note = " " + render_code_execution_note(
                             prompts, project=store.project_path,
                             env=store.project_path / policy.env.dir, scope=code_paths,
-                            hosts=policy.network_allowlist,
+                            hosts=effective_hosts(policy, turn_config),
+                            # RunManager prepares these spools for every code-execution turn.
+                            request_spool=turn_spool_paths(outbox_root).requests,
+                            requests_view=RequestStore(store).view_path,
+                            commit_spool=turn_spool_paths(outbox_root).commits,
+                            commit_results=turn_spool_paths(outbox_root).commit_results,
                         ) + (
                             docker_note(current.docker.backend, prompts=prompts)
                             if current.docker is not None
@@ -2161,7 +2180,8 @@ class AutoManager:
                         context_root=store.auto_run_dir(record.id),
                         context_sha256=context_digest,
                         execution_prompt=(
-                            discussion_prompt(staged.as_posix(), prompts=prompts)
+                            (continuation if current.continuation_of == record.continuation_of else "")
+                            + discussion_prompt(staged.as_posix(), prompts=prompts)
                             + code_note
                             + skills_note
                             + (
@@ -2313,12 +2333,14 @@ class AutoManager:
                         notes_sha256=notes_view.sha256,
                         notes_seen=list(notes_view.seen) or None,
                         notes_marked=list(credit.marked) or None,
+                        continues=current.continuation_of,
                     )
                 )
                 current.active_key = None
                 current.active_timeout = None
-                self._advance_discussion_locked(store, current)
-                self._pause_for_blocking_questions_locked(store, current, participant, asked)
+                current.continuation_of = None
+                current.resume_same_speaker = False
+                self._end_discussion_turn_locked(store, current, participant, result.n, asked)
                 if download_turn is not None:
                     self._pause_for_download_approval_locked(
                         store, current, participant, self.downloads.turn_awaiting(download_turn)
@@ -2704,8 +2726,13 @@ class AutoManager:
             record.next_participant += 1
             store.save_auto_run(record)
             return
+        # A continued turn's verdict gives way to its continuation's (P2).
+        continued = {
+            (turn.session_id, turn.continues) for turn in record.discussion if turn.continues is not None
+        }
         cycle_turns = [
-            turn for turn in record.discussion if turn.cycle == record.current_cycle
+            turn for turn in record.discussion
+            if turn.cycle == record.current_cycle and (turn.session_id, turn.round_n) not in continued
         ]
         unanimous = len(cycle_turns) == len(record.participants) and all(
             turn.verdict == "agree" for turn in cycle_turns
@@ -2801,7 +2828,9 @@ class AutoManager:
             if added:
                 self.publish_questions(record.project_id, record.id)
 
-        return stop, asyncio.create_task(watch_spool(live, harvest, stop))
+        return stop, asyncio.create_task(
+            watch_spool(live.spool_dir, harvest, stop, on_failure=lambda: live.warn(LIVE_UNAVAILABLE))
+        )
 
     @staticmethod
     async def _stop_question_watch(
@@ -2837,6 +2866,110 @@ class AutoManager:
         if credit.unknown:
             return credit, f"note read marks named unknown notes: {', '.join(credit.unknown)}"
         return credit, None
+
+    def _end_discussion_turn_locked(
+        self,
+        store: ProjectStore,
+        record: AutoRunRecord,
+        participant: AutoParticipant,
+        round_n: int,
+        asked: list[Question],
+    ) -> None:
+        """Advance after a completed turn, then pause or continue for its blocking
+        access requests (P2). Convergence and the cycle limit win, as for questions."""
+
+        cycle, position = record.current_cycle, record.next_participant
+        blocking = [
+            request for request in RequestStore(store).load().requests
+            if request.blocking and request.agent == participant.session_id
+            and request.auto_run == record.number and request.round == round_n
+        ]
+        self._advance_discussion_locked(store, record)
+        if record.status not in ACTIVE_AUTO_STATUSES:
+            return
+        pending = [request.id for request in blocking if request.pending]
+        changed = any(
+            item.default_root or item.status in APPROVED for request in blocking for item in request.items
+        )
+        if not pending and not changed:
+            # Nothing to wait for and no new access: a normal turn (Codex review B3).
+            self._pause_for_blocking_questions_locked(store, record, participant, asked)
+            return
+        key = f"{participant.session_id}:{cycle}"
+        count = record.continuations.get(key, 0) + 1
+        if count > MAX_CONTINUATIONS_PER_CYCLE:
+            self._transition_terminal_locked(
+                store, record, "stopped", f"paused: {participant.name} asked for access {count} times in cycle {cycle}"
+            )
+            return
+        record.continuations[key] = count
+        record.current_cycle, record.next_participant = cycle, position
+        record.continuation_of = round_n
+        questions = (
+            [question.id for question in asked if question.blocking] if record.pause_on_blocking_questions else []
+        )
+        if not pending and not questions:
+            store.save_auto_run(record)  # the continuation starts at once
+            return
+        record.resume_same_speaker = True
+        needs = [
+            *([f"input ({', '.join(questions)})"] if questions else []),
+            *([f"access ({', '.join(pending)})"] if pending else []),
+        ]
+        self._transition_terminal_locked(
+            store, record, "stopped", f"paused: {participant.name} needs {' and '.join(needs)}"
+        )
+        if self.downloads is not None:
+            # Continue on the request now depends on this pause, which changed no
+            # request (paused for questions only, every item decided): wake the page.
+            self.downloads.publish(store.project.id)
+
+    @staticmethod
+    def _access_waiting(store: ProjectStore, record: AutoRunRecord) -> bool:
+        """Whether the run is paused for an access request that still has a waiting item."""
+
+        if record.continuation_of is None or not 0 <= record.next_participant < len(record.participants):
+            return False
+        speaker = record.participants[record.next_participant].session_id
+        return any(
+            request.pending for request in RequestStore(store).load().requests
+            if request.blocking and request.agent == speaker
+            and request.auto_run == record.number and request.round == record.continuation_of
+        )
+
+    async def _continuation_text(
+        self, store: ProjectStore, record: AutoRunRecord, session_id: str, prompts: Prompts
+    ) -> str:
+        """The decisions, output tail and changed files a continuation turn starts with."""
+
+        if record.continuation_of is None:
+            return ""
+        requests = [
+            request for request in RequestStore(store).load().requests
+            if request.blocking and request.agent == session_id
+            and request.auto_run == record.number and request.round == record.continuation_of
+        ]
+        continued = next(
+            (item for item in store.load_session(session_id).rounds if item.n == record.continuation_of), None
+        )
+        if not requests or continued is None:
+            return ""
+        output = store.load_round_artifact(
+            session_id, continued.n, "output", self.settings.captured_output_limit
+        )
+        try:
+            report = ChangeReport.from_dict(continued.changes) if continued.changes is not None else None
+        except ValueError:
+            report = None
+        if report is not None:
+            files = [f"{path} ({kind})" for kind, paths in (("created", report.created), ("modified", report.modified),
+                                                             ("deleted", report.deleted)) for path in paths]
+        else:  # a round from before the change report
+            since = datetime.fromisoformat(continued.started_at.replace("Z", "+00:00")).timestamp()
+            files = await asyncio.to_thread(
+                modified_files_since, store.project_path, since, env_dir=store.coding_policy().env.dir
+            )
+        return continuation_prompt(prompts, requests, output, files) + "\n\n"
 
     def _pause_for_blocking_questions_locked(
         self,

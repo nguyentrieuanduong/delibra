@@ -447,6 +447,30 @@ textarea { min-height: 7rem; }
 .download-actions { align-items: center; display: flex; flex-wrap: wrap; gap: .5rem; }
 .question-collapsed[open] .question-preview { display: none; }
 
+/* Access requests (P2): above the questions; one row per item, its buttons on one row. */
+.access-requests-host:not(:has(.access-request-list, .access-round-line)) { display: none; }
+.access-requests-heading { font-size: 1rem; margin: .25rem 0 .35rem; }
+.access-request-list, .access-items { list-style: none; margin: 0; padding: 0; }
+.access-request-list { max-height: 24vh; overflow: auto; }
+.access-request { border-top: 1px solid #8885; padding: .5rem 0; }
+.access-request p { margin: 0 0 .35rem; }
+.access-item { padding: .25rem 0 .25rem .75rem; }
+.access-kind { border: 1px solid #8888; border-radius: .25rem; font-size: .85em; padding: 0 .25rem; }
+.access-target { word-break: break-all; }
+.access-item-denied .access-status, .access-item-auto_denied .access-status { color: #c43b2f; }
+.access-item-approved_agent .access-status, .access-item-approved_project .access-status,
+.access-item-auto_approved .access-status { color: #2f7d3a; }
+.access-sensitive { color: #c43b2f; font-weight: 600; }
+.access-earlier { color: #b47b20; font-weight: 600; }
+.access-round-line { margin: .25rem 0 0; }
+.access-actions { align-items: center; display: flex; flex-wrap: wrap; gap: .5rem; }
+.access-continue-row { margin-top: .35rem; }
+/* The narrow Auto box: an item's three buttons stay on one row (user decision 2026-12-02). */
+.auto-status .access-actions { align-items: stretch; flex-wrap: nowrap; gap: .3rem; }
+/* At any box width: a label wraps inside its own button before a button wraps to a new row. */
+#auto-panel .auto-status .access-actions button { flex: 0 1 auto; font-size: .78rem; min-width: 0; padding: .1rem .3rem; }
+.auto-status .access-requests-host, .round .access-requests-host { border-top: 1px solid #8885; margin-top: .5rem; padding-top: .25rem; }
+
 /* Browse… dialog: one row per entry, each checkbox beside its name. */
 .path-picker-dialog { box-sizing: border-box; max-height: 85vh; width: min(48rem, 92vw); }
 .path-picker-dialog::backdrop { background: #0009; }
@@ -486,3 +510,16 @@ textarea { min-height: 7rem; }
 .compare-project { background: #fdecea; }
 .compare-global { background: #e6f4ea; }
 .prompt-actions { display: flex; gap: .5rem; }
+
+/* The per-turn commits and change report (P2), under the message. */
+.round-commits { list-style: none; margin: .5rem 0; padding: 0; }
+.round-commit { margin: .15rem 0; }
+.round-commit-refused { color: #c43b2f; font-weight: 600; }
+.round-changes { margin: .5rem 0; }
+.round-changes > summary { cursor: pointer; }
+.change-kind { font-weight: 600; margin: .35rem 0 .15rem; }
+.change-paths { list-style: none; margin: 0; max-height: 30vh; overflow: auto; padding: 0 0 0 .75rem; }
+.change-paths code { word-break: break-all; }
+.change-highlight { color: #b47b20; font-weight: 600; }
+.change-why { border: 1px solid #b47b20; border-radius: .25rem; color: #b47b20; font-size: .8em; padding: 0 .25rem; }
+.change-why::before { content: "● "; }

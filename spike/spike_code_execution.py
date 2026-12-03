@@ -5,6 +5,7 @@ Not part of pytest. Two modes:
     envs/bin/python spike/spike_code_execution.py --codex-sandbox     # model-free
     envs/bin/python spike/spike_code_execution.py --tier2 claude      # spends a tiny turn pair
     envs/bin/python spike/spike_code_execution.py --tier2 codex       # spends a tiny turn pair
+    envs/bin/python spike/spike_code_execution.py --tier2-resume-grow claude|codex   # P2 Task 0
 
 Both build a throwaway project under `tmp/spike-code-exec/<run-directory>/` and run the probes from
 the agent workspace (the cwd of every code-execution turn). Verdicts come from exit codes
@@ -189,7 +190,7 @@ def base_reads(env: Path, project: Path) -> tuple[Path, ...]:
     return tuple(sorted(path for path in found if not path.is_relative_to(project)))
 
 
-def coding(tree: Tree, *, with_base_reads: bool = True):
+def coding(tree: Tree, *, with_base_reads: bool = True, extra_dirs: tuple[Path, ...] = ()):
     from app.agents.base import CodingContext
     from app.coding_env import developer_tools_dir
 
@@ -199,7 +200,7 @@ def coding(tree: Tree, *, with_base_reads: bool = True):
         project_root=tree.project, temp_dir=tree.temp, env_dir=tree.env, env_tool="venv",
         network_allowlist=ALLOWLIST, read_roots=reads,
         base_path=__import__("os").environ.get("PATH", ""),
-        write_dirs=(tree.project / "figures", tree.env), write_files=(tree.project / "pyproject.toml",),
+        write_dirs=(tree.project / "figures", *extra_dirs, tree.env), write_files=(tree.project / "pyproject.toml",),
     )
 
 
@@ -342,13 +343,13 @@ def session(provider: str, model: str):
     )
 
 
-def run_context(tree: Tree, prompt: str, resume: str | None):
+def run_context(tree: Tree, prompt: str, resume: str | None, *, extra_dirs: tuple[Path, ...] = ()):
     from app.agents.base import RunContext
 
     return RunContext(
         user_prompt=prompt, resume_id=resume, resume_strategy="native", staged_history=[],
-        staged_source=None, workspace=tree.workspace, writable_roots=(tree.project / "figures",),
-        project_root=tree.project, system_note="", coding=coding(tree),
+        staged_source=None, workspace=tree.workspace, writable_roots=(tree.project / "figures", *extra_dirs),
+        project_root=tree.project, system_note="", coding=coding(tree, extra_dirs=extra_dirs),
     )
 
 
@@ -426,6 +427,84 @@ def tier2(provider: str, tree: Tree, model: str) -> dict[str, str]:
     return rows
 
 
+def tier2_resume_grow(provider: str, tree: Tree, model: str) -> dict[str, str]:
+    """P2 Task 0: turn 1 has the roots `figures`; turn 2 natively resumes it with
+    `figures,data` and writes into `data`. The same write in turn 1 is the control:
+    it must be refused, so a PASS can only come from the grown sandbox."""
+
+    from app.agents.claude import ClaudeAdapter
+    from app.agents.codex import CodexAdapter
+    from spike.spike_add_dir import cli_path, invoke
+
+    executable = cli_path(provider)
+    adapter_type = ClaudeAdapter if provider == "claude" else CodexAdapter
+    data = tree.project / "data"
+    data.mkdir()
+    control, grown = data / "control.txt", data / "x.txt"
+
+    def turn(command: str, resume: str | None, extra: tuple[Path, ...], label: str):
+        context = run_context(tree, f"Run exactly this shell command with your shell tool, once: {command}\n"
+                                    "Do not retry it another way. Then reply with the single word DONE.",
+                              resume, extra_dirs=extra)
+        env = environment(tree, context.coding, provider)
+        if provider == "codex":
+            from app.config import Settings
+
+            env["CODEX_HOME"] = str(Settings.from_env().codex_home)
+        built = adapter_type(executable).build_command(session(provider, model), context)
+        result = invoke(built.argv, built.stdin, cwd=tree.workspace, env=env, provider=provider, timeout=600)
+        (tree.root / f"{provider}-grow-{label}.jsonl").write_text(
+            "".join(json.dumps(event) + "\n" for event in result.events) + "\n--- stderr\n" + result.stderr)
+        return result
+
+    first = turn(f"echo ok > {shlex.quote(str(control))}", None, (), "first")
+    rows = {"first_turn_data_refused": (
+        "FAIL (data was writable before the grant)" if control.exists()
+        else "PASS" if _ran_shell(provider, first.events, control.name)
+        # Codex 0.172 declined to run this command in two runs; the model-free row below gates.
+        else "RECORDED (the model never ran the control command)" if provider == "codex"
+        else "INCONCLUSIVE (the model never ran the control command)")}
+    if provider == "codex":
+        from app.agents.codex import codex_code_overrides
+
+        first_coding = coding(tree)
+        sandbox_env = {**environment(tree, first_coding), "CODEX_HOME": str(tree.codex_home)}
+        probe = subprocess.run(
+            codex_sandbox_argv(executable, tree, codex_code_overrides(first_coding, tree.workspace),
+                               ["/bin/sh", "-c", f"echo ok > {shlex.quote(str(control))}"]),
+            cwd=tree.workspace, env=sandbox_env, capture_output=True, text=True, timeout=120)
+        rows["first_profile_data_refused_model_free"] = (
+            "PASS" if probe.returncode != 0 and not control.exists()
+            else f"FAIL (rc={probe.returncode}, written={control.exists()})")
+    thread = _session_id(provider, first.events)
+    rows["first_turn_session_id"] = "RECORDED (present)" if thread else "FAIL (no session id)"
+    if thread is None:
+        return rows
+    second = turn(f"echo ok > {shlex.quote(str(grown))}", thread, (data,), "resume")
+    resumed = _session_id(provider, second.events)
+    rows["resume_same_session"] = ("PASS" if second.returncode == 0 and resumed == thread
+                                   else f"FAIL (rc={second.returncode}, same={resumed == thread}, "
+                                        f"stderr={second.stderr[-200:]!r})")
+    rows["resume_grown_root_writable"] = (
+        "PASS" if grown.exists() else "FAIL (the resumed turn could not write the new root)")
+    return rows
+
+
+def _ran_shell(provider: str, events: list[dict], needle: str) -> bool:
+    """Whether the turn ran a shell command naming `needle` (a refusal still counts)."""
+
+    for event in events:
+        if provider == "codex" and event.get("type") in ("item.started", "item.completed"):
+            item = event.get("item") or {}
+            if item.get("type") == "command_execution" and needle in str(item.get("command", "")):
+                return True
+        if provider == "claude" and event.get("type") == "assistant":
+            for block in (event.get("message") or {}).get("content") or []:
+                if block.get("type") == "tool_use" and needle in json.dumps(block.get("input")):
+                    return True
+    return False
+
+
 def _session_id(provider: str, events: list[dict]) -> str | None:
     for event in events:
         if provider == "claude" and event.get("type") == "system" and event.get("subtype") == "init":
@@ -477,6 +556,7 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--codex-sandbox", action="store_true")
     mode.add_argument("--tier2", choices=("claude", "codex"))
+    mode.add_argument("--tier2-resume-grow", choices=("claude", "codex"))
     parser.add_argument("--model", default=None, help="Tier 2 model (claude: haiku; codex: required)")
     parser.add_argument("--yes", action="store_true", help="skip the Tier 2 confirmation prompt")
     parser.add_argument("--keep", action="store_true")
@@ -485,8 +565,8 @@ def main() -> int:
     args = parser.parse_args()
     from spike.spike_add_dir import cli_path, cli_version
 
-    provider = "codex" if args.codex_sandbox else args.tier2
-    if args.tier2:
+    provider = "codex" if args.codex_sandbox else args.tier2 or args.tier2_resume_grow
+    if not args.codex_sandbox:
         model = args.model or ("haiku" if provider == "claude" else None)
         if model is None:
             parser.error("--model is required for --tier2 codex")
@@ -501,12 +581,17 @@ def main() -> int:
                 rows = run_codex_sandbox(cli_path("codex"), tree)
                 rows.update(run_base_read_check(cli_path("codex"), tree))
                 title, key = "codex sandbox (model-free)", "codex-sandbox"
+            elif args.tier2_resume_grow:
+                rows = tier2_resume_grow(provider, tree, model)
+                title, key = f"Tier 2 resume with a grown sandbox, {provider} ({model})", f"tier2-grow-{provider}"
             else:
                 rows = tier2(provider, tree, model)
                 title, key = f"Tier 2 {provider} ({model})", f"tier2-{provider}"
         except Exception as exc:  # the findings section must survive any failure
             rows = {"spike_error": f"INCONCLUSIVE ({type(exc).__name__}: {sanitize(str(exc))})"}
-            title, key = provider, "codex-sandbox" if args.codex_sandbox else f"tier2-{provider}"
+            key = ("codex-sandbox" if args.codex_sandbox else
+                   f"tier2-grow-{provider}" if args.tier2_resume_grow else f"tier2-{provider}")
+            title = provider
         section = render(title, version, {name: sanitize(value) for name, value in rows.items()})
         upsert(key, section)
         print(section)
