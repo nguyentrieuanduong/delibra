@@ -1022,3 +1022,12 @@ handles it). Not covered by a model turn: a real Codex chat turn under the profi
 user's call); native resume of a chat session started under `workspace-write` with the
 profile is the same switch the code-execution resume spike proved (2026-12-02).
 
+
+## 2026-12-03 — Codex chat turns on the `delibra_chat` permissions profile (Tier 2, manager)
+
+Codex 0.172.0, model gpt-6-luna. `scripts/validate_clis.py --tier 2 --provider codex`: PASS (chat turn
+and native resume under the new profile, all exec sandbox probes, rollout usage; "resume: changed system
+prompt applies" KNOWN-ISSUE as accepted 2026-11-19). Extra check: a chat turn started with develop
+5bfacef's legacy `--sandbox workspace-write` argv, then resumed with this branch's `delibra_chat`
+profile argv: rc 0, same session id, the resumed turn remembered the first turn ("4817 TAG-ALPHA").
+Existing chats begun under the old mode therefore keep resuming natively after the upgrade.
