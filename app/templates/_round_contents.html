@@ -77,6 +77,7 @@
   <div class="round-prompt-box markdown">{{ round.prompt|md(project, markdown_link_target) }}</div>
 </details>
 <div class="markdown output">{{ round.output|md(project, markdown_link_target) }}</div>
+{% if round.commits|default(none) %}{% include "_round_commits.html" %}{% endif %}
 {% if round.changes|default(none) %}{% include "_round_changes.html" %}{% endif %}
 {% if round.record and round.record.status == 'complete' and sessions and (not chat_view or sessions|length > 1) %}
   <div class="round-transfer-actions" data-round-transfer-actions>
