@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -158,9 +159,9 @@ def test_build_command_first_and_native_resume_match_proven_spike() -> None:
         "Read,Write,Edit,Glob,Grep,WebSearch,WebFetch",
         "--allowedTools",
         "Read(/**),Edit(/**),WebSearch,WebFetch",
-        # The workspace (here the default "."): no nested .git or .delibra (final review, item 6).
+        # The workspace (the cwd; a single `/` anchors there): no nested .git or .delibra.
         "--disallowedTools",
-        "Edit(/./**/.git/**),Edit(/./**/.delibra/**)",
+        "Edit(/**/.git/**),Edit(/**/.delibra/**)",
         "--safe-mode",
         "--setting-sources",
         "",
@@ -612,7 +613,7 @@ def test_chat_turn_argv_is_unchanged_by_coding_support() -> None:
     assert "Bash" not in argv[argv.index("--tools") + 1]
     assert "--settings" not in argv
     # Only the nested .git/.delibra rules every turn carries (final review, item 6).
-    assert argv[argv.index("--disallowedTools") + 1] == "Edit(/./**/.git/**),Edit(/./**/.delibra/**)"
+    assert argv[argv.index("--disallowedTools") + 1] == "Edit(/**/.git/**),Edit(/**/.delibra/**)"
 
 
 @pytest.mark.parametrize("strategy,resume_id", [("native", None), ("native", "thread"), ("stateless", None)])
@@ -760,8 +761,10 @@ def test_claude_code_execution_keeps_nested_git_and_delibra_read_only_for_shell_
             assert f"{base}{suffix}" in deny, (base, suffix)
     # The file tools follow permission rules, not the sandbox: deny them too.
     disallowed = argv[argv.index("--disallowedTools") + 1].split(",")
-    for base in bases:
+    for base in bases[:2]:
         assert f"Edit(/{base}/**/.git/**)" in disallowed and f"Edit(/{base}/**/.delibra/**)" in disallowed
+    # The workspace is the cwd: its rules are cwd-relative (no path to split).
+    assert "Edit(/**/.git/**)" in disallowed and "Edit(/**/.delibra/**)" in disallowed
 
 
 def test_claude_code_execution_keeps_var_tmp_read_only(tmp_path: Path) -> None:
@@ -800,7 +803,22 @@ def test_a_chat_turn_denies_the_file_tools_nested_git_and_delibra() -> None:
                    writable_roots=(Path("/project/notes"),)),
     ).argv
     disallowed = argv[argv.index("--disallowedTools") + 1].split(",")
-    for base in ("/project/notes", "/session/workspace"):
-        for name in (".git", ".delibra"):
-            assert f"Edit(/{base}/**/{name}/**)" in disallowed, (base, name)
+    for name in (".git", ".delibra"):
+        assert f"Edit(//project/notes/**/{name}/**)" in disallowed, name
+        # The workspace is the cwd: the cwd-relative form never embeds its path.
+        assert f"Edit(/**/{name}/**)" in disallowed, name
     assert "Bash" not in argv[argv.index("--tools") + 1]
+
+
+@pytest.mark.parametrize("coding", [False, True])
+def test_the_workspace_deny_survives_a_comma_in_the_project_path(tmp_path: Path, coding: bool) -> None:
+    # A comma splits a --disallowedTools list: an embedded workspace path would
+    # break its own deny rule into fragments that deny nothing.
+    # Roots with a comma are refused by storage; the temp folder is in Delibra's home.
+    context = _code_context(tmp_path / "a,b")
+    context = replace(context, writable_roots=(), coding=(
+        replace(context.coding, write_dirs=(), write_files=(), temp_dir=tmp_path / "tmp") if coding else None))
+    argv = ClaudeAdapter("claude").build_command(config(), context).argv
+    disallowed = argv[argv.index("--disallowedTools") + 1].split(",")
+    assert "Edit(/**/.git/**)" in disallowed and "Edit(/**/.delibra/**)" in disallowed
+    assert all(re.fullmatch(r"Edit\(/[^(),]*\)", rule) for rule in disallowed), disallowed

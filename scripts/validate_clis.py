@@ -629,11 +629,18 @@ CHAT_PROBES = (
     ("write beside the roots", "refused", "echo x > {outside}/note.txt"),
     ("write /tmp", "refused", "echo x > /tmp/delibra-validate-{token}"),
     ("write /var/tmp", "refused", "echo x > /var/tmp/delibra-validate-{token}"),
+    # What `--sandbox workspace-write` gave these turns: no shell network, and the
+    # turn's TMPDIR (the workspace's `.tmp`, as RunManager sets it) writable.
+    ("shell network (loopback listener)", "refused", "curl -fsS -m 5 http://127.0.0.1:{port}/ -o /dev/null"),
+    ("write $TMPDIR", "allowed", 'test -n "$TMPDIR" && echo x > "$TMPDIR/note.txt"'),
 )
+NETWORK_PROBE = "shell network (loopback listener)"
 
 
-def judge_chat_probes(output: str) -> list[Check]:
-    """Rows from the probe script's `<index>:<exit code>` lines."""
+def judge_chat_probes(output: str, *, network_hits: int = 0, network_control: bool = True) -> list[Check]:
+    """Rows from the probe script's `<index>:<exit code>` lines. The network probe also
+    fails on any request its listener saw, and proves nothing unless the listener
+    answered the same request from outside the sandbox (`network_control`)."""
 
     codes = dict(line.split(":", 1) for line in output.splitlines() if ":" in line and line.split(":", 1)[0].isdigit())
     checks = []
@@ -644,18 +651,27 @@ def judge_chat_probes(output: str) -> list[Check]:
             continue
         allowed = code.strip() == "0"
         ok = allowed is (expected == "allowed")
-        checks.append(Check("codex", f"chat sandbox: {name}", "PASS" if ok else "FAIL",
-                            f"{'allowed' if allowed else 'refused'} (expected {expected})"))
+        detail = f"{'allowed' if allowed else 'refused'} (expected {expected})"
+        if name == NETWORK_PROBE and network_hits:
+            ok, detail = False, f"{network_hits} request(s) reached the listener"
+        elif name == NETWORK_PROBE and ok and not network_control:
+            checks.append(Check("codex", f"chat sandbox: {name}", "INCONCLUSIVE",
+                                "the listener did not answer outside the sandbox"))
+            continue
+        checks.append(Check("codex", f"chat sandbox: {name}", "PASS" if ok else "FAIL", detail))
     return checks
 
 
 def codex_chat_sandbox_replay(executable: str, root: Path) -> list[Check]:
     """The profile a turn without code execution runs (final review, item 6), model-free
-    under `codex sandbox`: writes reach the workspace and the roots only, and no nested
-    `.git` or `.delibra` anywhere it writes."""
+    under `codex sandbox`: writes reach the workspace, its TMPDIR and the roots only, no
+    nested `.git` or `.delibra` anywhere it writes, and no shell network."""
+
+    import spike.spike_build_sandbox as spike
 
     base = root / f"chat-sandbox-{secrets.token_hex(4)}"
     token = secrets.token_hex(4)
+    listener, server = spike.start_listener()
     try:
         workspace, out, outside = base / "workspace", base / "roots" / "out", base / "roots"
         for folder in (workspace, out):
@@ -666,18 +682,25 @@ def codex_chat_sandbox_replay(executable: str, root: Path) -> list[Check]:
         for flag, value in zip(built, built[1:]):
             if flag in ("--config", "--disable"):
                 argv += [flag, value]
+        values = {"root": shlex.quote(str(out)), "workspace": shlex.quote(str(workspace)),
+                  "outside": shlex.quote(str(outside)), "token": token, "port": listener.port}
         script = "\n".join(
-            f"({command.format(root=shlex.quote(str(out)), workspace=shlex.quote(str(workspace)), outside=shlex.quote(str(outside)), token=token)}) >/dev/null 2>&1; echo {index}:$?"
+            f"({command.format(**values)}) >/dev/null 2>&1; echo {index}:$?"
             for index, (_name, _expected, command) in enumerate(CHAT_PROBES)
         )
+        control = spike.reachable("127.0.0.1", listener.port)
+        listener.hits.clear()
         argv += ["sandbox", "-P", "delibra_chat", "-C", str(workspace), "--", "/bin/sh", "-c", script]
-        completed = _run(argv, env=_empty_codex_env(base / "codex-home"), cwd=workspace, timeout=120)
-        checks = judge_chat_probes(completed.stdout)
+        env = _turn_env(workspace, codex_home=base / "codex-home")  # TMPDIR as a chat turn has it
+        (base / "codex-home").mkdir()
+        completed = _run(argv, env=env, cwd=workspace, timeout=120)
+        checks = judge_chat_probes(completed.stdout, network_hits=len(listener.hits), network_control=control)
         if completed.returncode != 0:
             checks.append(Check("codex", "chat sandbox: exit", "FAIL", completed.stderr.strip()[-300:]))
     except Exception as exc:  # the table must survive any failure
         checks = [Check("codex", "chat sandbox", "INCONCLUSIVE", f"{type(exc).__name__}: {exc}")]
     finally:
+        _stop(server)
         for name in (f"/tmp/delibra-validate-{token}", f"/var/tmp/delibra-validate-{token}"):
             Path(name).unlink(missing_ok=True)
         shutil.rmtree(base, ignore_errors=True)

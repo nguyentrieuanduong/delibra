@@ -164,6 +164,12 @@ def _classify_result(event: dict[str, Any], message: str) -> ProviderErrorInfo:
     )
 
 
+# The workspace is the CLI's cwd, where a single leading `/` anchors a rule
+# (spike 2026-11: `Edit(/**)` reaches the workspace, not the project). Never the
+# workspace's absolute path: a comma in it would split the --disallowedTools list.
+WORKSPACE_NESTED_DENY = ("Edit(/**/.git/**)", "Edit(/**/.delibra/**)")
+
+
 class ClaudeAdapter:
     EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"]
     RESUME_AFTER_CONFIG_CHANGE = True
@@ -233,9 +239,8 @@ class ClaudeAdapter:
             # `/**` also covers the name itself (Claude's rule normalisation).
             "--disallowedTools",
             ",".join(
-                f"Edit(/{base}/**/{name}/**)"
-                for base in (*(root.as_posix() for root in writable_roots), context.workspace.as_posix())
-                for name in (".git", ".delibra")
+                [f"Edit(/{root.as_posix()}/**/{name}/**)" for root in writable_roots for name in (".git", ".delibra")]
+                + list(WORKSPACE_NESTED_DENY)
             ),
             "--safe-mode",
             "--setting-sources",
@@ -315,7 +320,8 @@ class ClaudeAdapter:
             "--allowedTools", rules,
             # The file tools follow permission rules, not the sandbox (R2-S2-4).
             "--disallowedTools", ",".join(
-                [f"Edit(/{base}/**/{name}/**)" for base in private_bases for name in (".git", ".delibra")]
+                [f"Edit(/{base}/**/{name}/**)" for base in (*dirs, temp) for name in (".git", ".delibra")]
+                + list(WORKSPACE_NESTED_DENY)
                 # Not `<file>/**`: Claude reads a trailing `/**` as the path itself.
                 + [rule for path in files for rule in (f"Edit(/{path}/*)", f"Edit(/{path}/**/*)")]
             ),

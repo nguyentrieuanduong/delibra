@@ -276,10 +276,36 @@ def test_argv_variants_include_code_execution_turns(tmp_path) -> None:
 
 
 def test_the_chat_sandbox_rows_compare_each_probe_with_what_the_profile_must_do() -> None:
-    allowed = {"write a writable root", "write the workspace", "read outside the roots"}
+    allowed = {"write a writable root", "write the workspace", "read outside the roots", "write $TMPDIR"}
     lines = [f"{index}:{0 if name in allowed else 1}" for index, (name, _e, _c) in enumerate(v.CHAT_PROBES)]
     assert {item.status for item in v.judge_chat_probes("\n".join(lines))} == {"PASS"}
     lines[3] = "3:0"  # a nested .git in a root was written
     rows = v.judge_chat_probes("\n".join(lines[:-1]))
     assert [row.status for row in rows if row.name.endswith("nested .git in a root")] == ["FAIL"]
     assert rows[-1].status == "INCONCLUSIVE"  # no line for the last probe
+
+
+def test_the_chat_sandbox_probes_shell_network_and_tmpdir_like_the_old_mode() -> None:
+    # What `--sandbox workspace-write` gave a turn without code execution.
+    expected = {name: want for name, want, _command in v.CHAT_PROBES}
+    assert expected["shell network (loopback listener)"] == "refused"
+    assert expected["write $TMPDIR"] == "allowed"
+    commands = {name: command for name, _want, command in v.CHAT_PROBES}
+    assert "{port}" in commands["shell network (loopback listener)"]
+    assert '"$TMPDIR"' in commands["write $TMPDIR"]
+
+
+def test_a_chat_network_probe_is_failed_by_a_listener_hit_and_inconclusive_without_a_control() -> None:
+    lines = [f"{index}:1" for index, _probe in enumerate(v.CHAT_PROBES)]
+    network = [index for index, (name, _w, _c) in enumerate(v.CHAT_PROBES) if name.startswith("shell network")][0]
+
+    def row(**kwargs):
+        rows = v.judge_chat_probes("\n".join(lines), **kwargs)
+        return [item for item in rows if item.name.endswith("shell network (loopback listener)")][0]
+
+    assert row(network_hits=0, network_control=True).status == "PASS"
+    assert row(network_hits=1, network_control=True).status == "FAIL"
+    assert row(network_hits=0, network_control=False).status == "INCONCLUSIVE"
+    lines[network] = f"{network}:0"
+    assert row(network_hits=0, network_control=True).status == "FAIL"
+
