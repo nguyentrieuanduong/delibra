@@ -228,6 +228,15 @@ class ClaudeAdapter:
             "Read,Write,Edit,Glob,Grep,WebSearch,WebFetch",
             "--allowedTools",
             allowed_tools,
+            # Write/Edit reach the roots and the workspace: no nested repository
+            # or Delibra folder there either (final review, item 6). A trailing
+            # `/**` also covers the name itself (Claude's rule normalisation).
+            "--disallowedTools",
+            ",".join(
+                f"Edit(/{base}/**/{name}/**)"
+                for base in (*(root.as_posix() for root in writable_roots), context.workspace.as_posix())
+                for name in (".git", ".delibra")
+            ),
             "--safe-mode",
             "--setting-sources",
             "",

@@ -158,6 +158,9 @@ def test_build_command_first_and_native_resume_match_proven_spike() -> None:
         "Read,Write,Edit,Glob,Grep,WebSearch,WebFetch",
         "--allowedTools",
         "Read(/**),Edit(/**),WebSearch,WebFetch",
+        # The workspace (here the default "."): no nested .git or .delibra (final review, item 6).
+        "--disallowedTools",
+        "Edit(/./**/.git/**),Edit(/./**/.delibra/**)",
         "--safe-mode",
         "--setting-sources",
         "",
@@ -608,7 +611,8 @@ def test_chat_turn_argv_is_unchanged_by_coding_support() -> None:
     ).argv
     assert "Bash" not in argv[argv.index("--tools") + 1]
     assert "--settings" not in argv
-    assert "--disallowedTools" not in argv
+    # Only the nested .git/.delibra rules every turn carries (final review, item 6).
+    assert argv[argv.index("--disallowedTools") + 1] == "Edit(/./**/.git/**),Edit(/./**/.delibra/**)"
 
 
 @pytest.mark.parametrize("strategy,resume_id", [("native", None), ("native", "thread"), ("stateless", None)])
@@ -783,3 +787,20 @@ def test_claude_code_execution_denies_everything_beneath_a_file_root(tmp_path: P
     disallowed = argv[argv.index("--disallowedTools") + 1].split(",")
     assert f"Edit(/{pyproject}/*)" in disallowed and f"Edit(/{pyproject}/**/*)" in disallowed
     assert f"Edit(/{pyproject}/**)" not in disallowed
+
+
+def test_a_chat_turn_denies_the_file_tools_nested_git_and_delibra() -> None:
+    """Final review, item 6: Write/Edit reach the writable roots and the workspace
+    without code execution too, so the nested deny rules apply there as well."""
+
+    argv = ClaudeAdapter(executable="claude").build_command(
+        config(),
+        RunContext(user_prompt="Hi", resume_id=None, resume_strategy="native", staged_history=[],
+                   staged_source=None, workspace=Path("/session/workspace"),
+                   writable_roots=(Path("/project/notes"),)),
+    ).argv
+    disallowed = argv[argv.index("--disallowedTools") + 1].split(",")
+    for base in ("/project/notes", "/session/workspace"):
+        for name in (".git", ".delibra"):
+            assert f"Edit(/{base}/**/{name}/**)" in disallowed, (base, name)
+    assert "Bash" not in argv[argv.index("--tools") + 1]

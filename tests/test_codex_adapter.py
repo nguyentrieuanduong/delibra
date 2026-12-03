@@ -151,8 +151,6 @@ def test_build_command_first_turn_matches_proven_spike_and_prepends_role() -> No
         "codex",
         "--model",
         "gpt-5.4",
-        "--sandbox",
-        "workspace-write",
         "--ask-for-approval",
         "never",
         "--search",
@@ -164,12 +162,16 @@ def test_build_command_first_turn_matches_proven_spike_and_prepends_role() -> No
         "project_root_markers=[]",
         "--config",
         "project_doc_max_bytes=0",
+        # The spike's `--sandbox workspace-write` as a profile that can deny
+        # nested `.git`/`.delibra` (final review, item 6).
         "--config",
-        "sandbox_workspace_write.exclude_slash_tmp=true",
+        'default_permissions="delibra_chat"',
         "--config",
-        "sandbox_workspace_write.exclude_tmpdir_env_var=false",
-        "--config",
-        "sandbox_workspace_write.network_access=false",
+        'permissions={delibra_chat={extends=":workspace", filesystem={":slash_tmp"="read", '
+        '"/private/var/tmp"="read", "/var/tmp"="read", '
+        '"/session/workspace/**/.git"="deny", "/session/workspace/**/.git/**"="deny", '
+        '"/session/workspace/**/.delibra"="deny", "/session/workspace/**/.delibra/**"="deny", '
+        '":workspace_roots"={"."="write"}}, network={enabled=false}}}',
         "--config",
         'shell_environment_policy.inherit="all"',
         "--config",
@@ -214,12 +216,12 @@ def test_build_command_native_resume_retains_policy() -> None:
         "-",
     ]
     assert command.stdin == "Continue."
-    assert "--sandbox" in command.argv[:exec_index]
+    assert 'default_permissions="delibra_chat"' in command.argv[:exec_index]
     assert "--search" in command.argv[:exec_index]
 
 
 @pytest.mark.parametrize("resume_id", [None, "thread-id"])
-def test_codex_writable_roots_use_repeated_global_flags(
+def test_codex_writable_roots_are_writes_in_the_chat_profile(
     resume_id: str | None,
 ) -> None:
     command = CodexAdapter(executable="codex").build_command(
@@ -232,12 +234,10 @@ def test_codex_writable_roots_use_repeated_global_flags(
     )
     exec_index = command.argv.index("exec")
 
-    assert [
-        command.argv[index + 1]
-        for index, value in enumerate(command.argv[:exec_index])
-        if value == "--add-dir"
-    ] == ["/project/alpha", "/project/zeta"]
-    assert "--add-dir" not in command.argv[exec_index:]
+    assert "--add-dir" not in command.argv
+    filesystem = _chat_profile(command.argv[:exec_index])["filesystem"]
+    assert [path for path, access in filesystem.items() if access == "write"] == [
+        "/project/alpha", "/project/zeta"]
 
 
 @pytest.mark.parametrize(
@@ -734,3 +734,38 @@ def test_codex_code_execution_denies_everything_beneath_a_file_root(tmp_path: Pa
     # `codex sandbox`, Codex 0.172.0: `<file>/**` deny refuses every child).
     assert f'"{pyproject}"="write"' in joined
     assert f'"{pyproject}/**"="deny"' in joined
+
+
+# --- Final review, item 6: agents without code execution get the nested deny rules ---------
+
+
+def _chat_profile(argv: list[str]) -> dict:
+    [profile] = [argv[index + 1] for index, item in enumerate(argv[:-1])
+                 if item == "--config" and argv[index + 1].startswith("permissions=")]
+    return tomllib.loads(profile)["permissions"]["delibra_chat"]
+
+
+@pytest.mark.parametrize("resume_id", [None, "thread-id"])
+def test_a_chat_turn_runs_a_profile_that_denies_nested_git_and_delibra(resume_id) -> None:
+    argv = CodexAdapter(executable="codex").build_command(
+        config(),
+        context("Investigate.", resume_id=resume_id,
+                writable_roots=(Path("/project/zeta"), Path("/project/alpha"))),
+    ).argv
+    exec_index = argv.index("exec")
+    assert "--sandbox" not in argv and "--add-dir" not in argv
+    assert not any("sandbox_workspace_write" in item for item in argv)
+    assert 'default_permissions="delibra_chat"' in argv[:exec_index]
+    profile = _chat_profile(argv)
+    assert profile["extends"] == ":workspace"
+    assert profile["network"] == {"enabled": False}
+    filesystem = profile["filesystem"]
+    assert filesystem[":workspace_roots"] == {".": "write"}
+    assert filesystem[":slash_tmp"] == filesystem["/var/tmp"] == filesystem["/private/var/tmp"] == "read"
+    assert filesystem["/project/alpha"] == filesystem["/project/zeta"] == "write"
+    for base in ("/project/alpha", "/project/zeta", "/session/workspace"):
+        for suffix in ("/**/.git", "/**/.git/**", "/**/.delibra", "/**/.delibra/**"):
+            assert filesystem[base + suffix] == "deny", base + suffix
+    assert argv[argv.index("--cd") + 1] == "/session/workspace"
+    assert "--search" in argv[:exec_index]
+    assert 'shell_environment_policy.inherit="all"' in argv[:exec_index]

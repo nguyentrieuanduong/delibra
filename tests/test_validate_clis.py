@@ -85,7 +85,7 @@ def test_codex_options_are_checked_in_their_own_subcommand_scope() -> None:
     found = v.check_argv("codex", argv, CODEX_SCOPES)
     assert found and all(item.problem is None for item in found)
     scopes = {(item.scope, item.flag) for item in found}
-    assert ("codex", "--sandbox") in scopes and ("codex exec resume", "--json") in scopes
+    assert ("codex", "--search") in scopes and ("codex exec resume", "--json") in scopes
 
     misplaced = v.check_argv("codex", ["codex", "--json", "exec", "--search", "-"], CODEX_SCOPES)
     assert [(item.scope, item.flag, item.problem) for item in misplaced] == [
@@ -273,3 +273,13 @@ def test_argv_variants_include_code_execution_turns(tmp_path) -> None:
     assert codex["code execution"][codex["code execution"].index("--cd") + 1].endswith("workspace")
     assert "resume" in codex["code execution resume"]
     assert (tmp_path / "project" / "figures").is_dir() and (tmp_path / "project" / "pyproject.toml").is_file()
+
+
+def test_the_chat_sandbox_rows_compare_each_probe_with_what_the_profile_must_do() -> None:
+    allowed = {"write a writable root", "write the workspace", "read outside the roots"}
+    lines = [f"{index}:{0 if name in allowed else 1}" for index, (name, _e, _c) in enumerate(v.CHAT_PROBES)]
+    assert {item.status for item in v.judge_chat_probes("\n".join(lines))} == {"PASS"}
+    lines[3] = "3:0"  # a nested .git in a root was written
+    rows = v.judge_chat_probes("\n".join(lines[:-1]))
+    assert [row.status for row in rows if row.name.endswith("nested .git in a root")] == ["FAIL"]
+    assert rows[-1].status == "INCONCLUSIVE"  # no line for the last probe
