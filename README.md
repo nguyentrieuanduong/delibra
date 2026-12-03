@@ -1195,6 +1195,21 @@ report). The report is shown only when something changed or the scan stopped ear
   walk stops early, Delibra leaves that root alone and issues a warning.
   A command left running after its turn (above) is not watched: what it creates later
   counts as already there at the next turn.
+- **Folders git would open as a repository**: git also takes a folder without any
+  `.git` for a repository when it holds `HEAD` with `objects/` and `refs/` (or `HEAD`
+  with `commondir`), and `git status` there or in a subfolder then runs what its
+  `config` names (`core.fsmonitor`, for example) as you. Shell commands can write such
+  entries in any root. The same scans therefore note every folder of that shape below
+  the roots and the workspace, the roots themselves included (any letter case; links
+  are never followed). A folder that has the shape after a turn but did not before
+  keeps its place and its other files; the `HEAD`, `objects`, `refs`, `config` and
+  `commondir` entries it did not hold before are renamed to
+  `<name>.quarantined-<UTC time>` and named in a turn warning. A folder of that shape
+  that was there before the turn is yours and is left alone. A command left running
+  after its turn can still make one after the check. If you want git itself to refuse
+  such folders, `git config --global safe.bareRepository explicit` does that (an
+  optional choice of yours; Delibra never changes your git configuration; it also
+  makes git refuse bare repositories you open without `--git-dir`).
 - **Chat replies** resume natively with this argv (the spike verified `--resume` and
   `codex exec resume` with the sandbox, and on 2026-12-02 with a widened one); the
   reply's system part gains the Code execution note and the code-execution skills note
