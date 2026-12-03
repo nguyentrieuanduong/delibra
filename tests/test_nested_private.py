@@ -807,7 +807,7 @@ def test_a_scan_that_cannot_finish_fails_closed(tree) -> None:
 
     result = _check(tree, plant, max_entries=5)
 
-    assert [(item.root, item.reason) for item in result.failures] == [("figures", "not checked (stopped after 5 entries)")]
+    assert [(item.root, item.reason) for item in result.failures] == [("figures", "stopped after 5 entries")]
     assert any("not checked" in item and "figures" in item for item in result.warnings)
 
 

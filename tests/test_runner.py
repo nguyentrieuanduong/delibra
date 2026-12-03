@@ -3365,7 +3365,7 @@ async def test_a_turn_whose_folder_check_cannot_finish_blocks_the_agent(tmp_path
 
     assert any("figures not checked" in item for item in record.warnings), record.warnings
     block = store.load_session(session_id).check_block
-    assert block is not None and block.root == "figures" and "not checked" in block.reason
+    assert block is not None and block.root == "figures" and block.reason == "permission denied"
     assert (figures / "src" / "config").is_file()  # not compared, so not renamed yet
     with pytest.raises(AgentBlocked, match="Code execution blocked for .*figures"):
         await manager.start(project_id, session_id, "Again")

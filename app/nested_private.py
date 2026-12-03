@@ -154,6 +154,14 @@ class CheckResult:
         self.warnings.append(warning)
 
 
+def _plain(problem: object) -> str:
+    """A failure reason for the block line: the OS message (or text) with a
+    lower-case start, as it follows a colon."""
+
+    text = (problem.strerror or str(problem)) if isinstance(problem, OSError) else str(problem)
+    return text[:1].lower() + text[1:]
+
+
 def _folded(name: str) -> str:
     return unicodedata.normalize("NFC", name).casefold()
 
@@ -488,7 +496,7 @@ def _quarantine_repositories(
                 try:
                     moved.append(f"{item.name} renamed to {_quarantine(folder / item.name, item.entry, stamp)}")
                 except OSError as exc:
-                    reason = f"{item.name} could not be renamed aside ({exc.strerror or exc})"
+                    reason = f"{item.name} could not be renamed aside: {_plain(exc)}"
                     result.fail(label, reason,
                                 f"Repository-shaped folder quarantine warning: {label}/{item.name} "
                                 f"({exc.strerror or exc}); git could open {label} as a repository")
@@ -528,7 +536,7 @@ def quarantine_new_entries(
         if earlier is not None and not earlier.missing and earlier.identity != scan.identity:
             incomplete = incomplete or "root changed since scan"
         if incomplete:
-            result.fail(label, f"not checked ({incomplete})",
+            result.fail(label, _plain(incomplete),
                         f"Folder check: {label} not checked ({incomplete}); new .git or .delibra entries "
                         "and folders git would open as a repository may be left there")
         else:
@@ -548,7 +556,7 @@ def quarantine_new_entries(
         try:
             moved = _quarantine(path, eligible[path], stamp)
         except OSError as exc:
-            result.fail(label, f"could not be renamed aside ({exc.strerror or exc})",
+            result.fail(label, f"it could not be renamed aside: {_plain(exc)}",
                         f"Nested {path.name} quarantine warning: {label} ({exc.strerror or exc})")
             continue
         result.warnings.append(f"Nested {path.name} appeared {during} and was quarantined: "
@@ -577,7 +585,7 @@ def quarantine_replaced_files(files: Sequence[Path], project_root: Path, *, stam
                 entry = ScannedEntry(_identity(info), Folder(chain[-1][2]))
             moved = _quarantine(path, entry, stamp)
         except OSError as exc:
-            result.fail(label, f"no longer a regular file and could not be renamed aside ({exc.strerror or exc})",
+            result.fail(label, f"it is no longer a regular file and could not be renamed aside: {_plain(exc)}",
                         f"Write grant {label} is no longer a regular file and could not be "
                         f"quarantined ({exc.strerror or exc}); remove it by hand")
             continue
@@ -693,7 +701,7 @@ class PrivateWatch:
         for root, scan in before.roots.items():
             if scan.incomplete:
                 label = _label(root, project_root)
-                result.fail(label, f"not checked ({scan.incomplete})",
+                result.fail(label, _plain(scan.incomplete),
                             f"Folder check: {label} not checked before the turn ({scan.incomplete})")
         return cls(tuple(roots), excluded, project_root, before, files, result)
 
