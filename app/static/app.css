@@ -511,7 +511,10 @@ textarea { min-height: 7rem; }
 .compare-global { background: #e6f4ea; }
 .prompt-actions { display: flex; gap: .5rem; }
 
-/* The per-turn change report (P2), under the message. */
+/* The per-turn commits and change report (P2), under the message. */
+.round-commits { list-style: none; margin: .5rem 0; padding: 0; }
+.round-commit { margin: .15rem 0; }
+.round-commit-refused { color: #c43b2f; font-weight: 600; }
 .round-changes { margin: .5rem 0; }
 .round-changes > summary { cursor: pointer; }
 .change-kind { font-weight: 600; margin: .35rem 0 .15rem; }

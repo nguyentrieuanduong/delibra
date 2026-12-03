@@ -118,6 +118,7 @@ def round_views(
                 ),
                 "orphan": False,
                 "changes": change_view(record.changes),
+                "commits": commits_view(record.commits),
                 "dom_id": round_dom_id(session_id, record.n),
                 "auto_number": auto_number,
                 "auto_url": (
@@ -180,6 +181,31 @@ def change_view(data: dict[str, Any] | None) -> dict[str, Any] | None:
         "new_dirs": [{"path": path, "highlight": dir_highlight(path)} for path in report.new_dirs],
         "truncated": report.truncated,
     }
+
+
+COMMIT_SUBJECT_SHOWN = 72
+
+
+def commits_view(entries: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """A round's commit requests for its footer (design "Commit requests" step 4):
+    "Committed abc1234 · <subject> · N files", or the refusal, in the order run."""
+
+    views = []
+    for entry in entries or []:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        if not isinstance(name, str):
+            continue
+        refused, sha = entry.get("refused"), entry.get("sha")
+        if isinstance(refused, str):
+            views.append({"refused": True, "text": f"Commit {name} refused: {refused}", "sha": None})
+        elif isinstance(sha, str) and sha:
+            subject = str(entry.get("subject") or "")
+            if len(subject) > COMMIT_SUBJECT_SHOWN:
+                subject = subject[:COMMIT_SUBJECT_SHOWN] + "…"
+            files = entry.get("files")
+            count = f" · {files} file{'' if files == 1 else 's'}" if isinstance(files, int) else ""
+            views.append({"refused": False, "text": f"Committed {sha[:7]} · {subject}{count}", "sha": sha})
+    return views
 
 
 def conversation_round_views(
