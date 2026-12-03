@@ -191,7 +191,10 @@ rounds and opened files use the shared
 keyboard-accessible focus dialog. Its toolbar holds **Fit width**, which widens
 the dialog to the browser tab, **Fit window**, which fills the tab's width and
 height, and **Close**; press an active fit button again for the default size.
-Each time the dialog opens, it starts at the default size. **Manage** opens
+Each time the dialog opens, it starts at the default size. A finished round's
+Focus shows **Download output** beside Output: it saves exactly the agent's reply
+as `<agent>-round-NN.md`, never the prompt; it is hidden while the round runs or
+when the output is empty. **Manage** opens
 the project's settings (see "Project settings"). The footer starts in a checking state, then reports missing CLIs and version drift
 without delaying or preventing the rest of the UI from loading.
 
@@ -1661,7 +1664,7 @@ Delibra provides write isolation, not read confidentiality:
   byte limit (`DELIBRA_FILE_VIEW_LIMIT`) plus one byte used to detect truncation; an
   image is served whole up to `DELIBRA_IMAGE_MAX_BYTES` (10 MB for SVG), and formats a
   browser cannot show are converted by macOS `sips` inside the document converter's
-  sandbox. The file reader, Focus and image routes answer only Delibra's own pages and
+  sandbox. The file reader, file Focus and image routes answer only Delibra's own pages and
   typed or bookmarked addresses: a request another site's page makes (`Sec-Fetch-Site`
   other than `same-origin` or `none`) is refused, and every image response carries
   `Cross-Origin-Resource-Policy: same-origin`. This is a display boundary, not an
