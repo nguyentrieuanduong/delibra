@@ -400,6 +400,16 @@ textarea { min-height: 7rem; }
 }
 .focus-dialog.fit-window .focus-dialog-shell { height: 100%; max-height: none; }
 .round-focus { min-width: 0; }
+.round-focus-output-heading { align-items: baseline; display: flex; gap: .75rem; }
+.round-focus-output-heading .download-link {
+  border: 1px solid #8888;
+  border-radius: .25rem;
+  color: inherit;
+  font-size: .8rem;
+  padding: .1rem .5rem;
+  text-decoration: none;
+}
+.round-focus-output-heading .download-link:hover { border-color: #3b82c4; }
 .agent-context h4 { margin: .5rem 0 .25rem; }
 .agent-context-state { font-size: .9rem; opacity: .8; }
 .agent-context-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
