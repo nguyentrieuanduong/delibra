@@ -3141,8 +3141,7 @@ async def test_nested_git_and_delibra_left_by_a_code_turn_are_quarantined(tmp_pa
     await manager.wait(await manager.start(project_id, session_id, "Plot it"))
 
     [record] = store.load_session(session_id).rounds
-    for folder, name in ((root / "figures" / "repo", ".git"), (root / ".venv" / "x", ".Delibra"),
-                         (workspace / "w", ".git")):
+    for folder, name in ((root / "figures" / "repo", ".git"), (workspace / "w", ".git")):
         assert not (folder / name).exists(), folder
         [moved] = [item.name for item in folder.iterdir()]
         assert moved.startswith(f"{name}.quarantined-"), moved
@@ -3150,6 +3149,32 @@ async def test_nested_git_and_delibra_left_by_a_code_turn_are_quarantined(tmp_pa
                    for item in record.warnings), record.warnings
     assert (root / "figures" / "lib" / ".git").read_text() == "gitdir: ../../.git/modules/lib\n"
     assert (root / ".delibra").is_dir()
+    # The environment folder is not scanned (user decision 2026-12-03, performance).
+    assert (root / ".venv" / "x" / ".Delibra").is_dir()
+    assert not any(".venv" in item for item in record.warnings), record.warnings
+
+
+@pytest.mark.asyncio
+async def test_the_unscanned_environment_folder_keeps_its_sandbox_denies(tmp_path, monkeypatch) -> None:
+    from app.agents.claude import ClaudeAdapter
+    from app.agents.codex import CodexAdapter
+
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+
+    await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    [context] = contexts
+    env = (store.project_path / ".venv").as_posix()
+    assert context.coding.env_dir.as_posix() == env and context.coding.env_dir in context.coding.write_dirs
+    config = store.load_session(session_id)
+    claude = ClaudeAdapter("claude").build_command(replace(config, agent="claude", effort="high"), context).argv
+    deny = json.loads(claude[claude.index("--settings") + 1])["sandbox"]["filesystem"]["denyWrite"]
+    tools = claude[claude.index("--disallowedTools") + 1].split(",")
+    codex = " ".join(CodexAdapter("codex").build_command(replace(config, agent="codex", effort="high"), context).argv)
+    for name in (".git", ".delibra"):
+        assert f"{env}/**/{name}" in deny and f"{env}/**/{name}/**" in deny
+        assert f"Edit(/{env}/**/{name}/**)" in tools
+        assert f'"{env}/**/{name}"="deny"' in codex and f'"{env}/**/{name}/**"="deny"' in codex
 
 
 @pytest.mark.asyncio
