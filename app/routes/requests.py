@@ -128,6 +128,8 @@ def access_section(
 
     store = ProjectStore(project)
     requests = RequestStore(store)
+    # Before the load: a save in between leaves an older revision, so the page refreshes.
+    revision = requests.revision()
     book = requests.load()
     base = project_url(project.name, "/requests")
     if scope == "run":
@@ -143,7 +145,6 @@ def access_section(
         chosen = book.requests
         container, refresh = "access-requests", base
     views = []
-    revision = requests.revision()
     refusals = {access.id: continue_refusal(store, access) for access in listed(chosen)}
     for access in listed(chosen):
         refusal = refusals[access.id]

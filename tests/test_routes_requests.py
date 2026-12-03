@@ -438,3 +438,33 @@ async def test_a_continuation_turn_refuses_when_the_context_was_cleared_meanwhil
             await manager.start(store.project.id, ALPHA, "continue", continues_round=1)
     assert len(store.load_session(ALPHA).rounds) == 1
     assert CLEARED_CONTEXT
+
+
+def test_a_save_during_a_page_render_never_leaves_a_stale_page_with_the_current_revision(
+    tmp_path, monkeypatch,
+) -> None:
+    import re
+
+    from app.routes.requests import access_state
+
+    app, store, prefix = make_app(tmp_path)
+    add_request(store, Item("host", "intranet.example.org", "api"))
+    original = RequestStore.load
+    saved: list[int] = []
+
+    def load_then_save_concurrently(self):
+        book = original(self)
+        if not saved:
+            saved.append(1)
+            time.sleep(0.01)  # a new mtime for the concurrent save
+            RequestStore(store).note_host_warnings({"intranet.example.org": "resolves to 10.0.0.5"})
+        return book
+
+    monkeypatch.setattr(RequestStore, "load", load_then_save_concurrently)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
+        page = local.get(f"{prefix}/requests")
+    monkeypatch.setattr(RequestStore, "load", original)
+
+    assert page.status_code == 200 and "10.0.0.5" not in page.text  # rendered from the earlier history
+    shown = re.search(r'data-revision="([^"]+)"', page.text).group(1)
+    assert shown != access_state(store)  # so the next state the stream sends refreshes it

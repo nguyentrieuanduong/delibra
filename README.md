@@ -1147,7 +1147,9 @@ turn). Within seconds, one commit at a time per project, Delibra:
    server's `PATH`, never one inside the project. The whole commit has 60 seconds;
 3. writes `commits/results/<name>.json`: `{"status": "committed", "commit": "<sha>",
    "files": 3}` or `{"status": "refused", "reason": "..."}`, and records the commit (or
-   the refusal) on the round.
+   the refusal) on the round: under the agent's message, a line "Committed abc1234 ·
+   <subject> · 3 files" (the subject shortened after 72 characters) or "Commit <name>
+   refused: <reason>", in the order they ran.
 
 Delibra never amends, resets, rebases, pushes or creates branches. If the commit itself
 fails after `git add`, the listed files stay staged; check `git status`.
@@ -1158,11 +1160,13 @@ For every code-execution turn Delibra records which files it changed in its writ
 scope: it notes each file's size and modification time at turn start and end (folders
 walked without following symlinks, at most 50,000 entries) and stores the difference on
 the round. Under the message, **Changes · 3 created · 2 modified · 1 deleted** opens the
-lists (at most 200 paths each, then "... and N more") and the new folders; each path
-opens in the file reader. Changed root files that steer tools or agents
-(`pyproject.toml`, `requirements*`, `.gitignore`, `Makefile`, request-only names) and new
-folders directly in the project are marked with a word saying why (`config`, `secrets`,
-`outside sandbox`, `agent instructions`, `new folder`) and a tooltip. The environment
+lists (at most 200 paths each, then "... and N more") and the new folders; each created
+or modified path opens in the file reader (a deleted one is plain text). Paths that
+steer tools or agents are marked with a word saying why (`config`, `secrets`, `outside
+sandbox`, `agent instructions`, `new folder`) and a tooltip: a request-only name at any
+depth (`.github/workflows/ci.yml`, `pkg/.env`, `.husky/pre-commit`), the plain config
+files (`pyproject.toml`, `requirements*`, `.gitignore`, `Makefile`) only at the project
+root, and new folders directly in the project. The environment
 folder and nested `.git` and `.delibra` folders are left out (an install would flood the
 report). The report is shown only when something changed or the scan stopped early.
 
