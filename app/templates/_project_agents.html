@@ -1,5 +1,4 @@
 {% from "_path_picker_macros.html" import code_execution_field, writable_roots_field %}
-{% from "_check_block.html" import check_block_notice %}
 {% from "_form_macros.html" import effort_options, takes_effect %}
 <section aria-labelledby="agents-heading">
   <h2 id="agents-heading">Sessions</h2>
@@ -48,7 +47,6 @@
         <article class="session-card">
           <h3><a href="{{ project_url(project.name, '/sessions/' ~ session.id) }}">{{ session.name }}</a></h3>
           <p>{{ session.agent }} · {{ session.model|model_label }} · {{ session.effort }}{% if session.code_execution %} · code execution{% endif %} · {{ session.status }}</p>
-          {{ check_block_notice(project, session, coding_local, 'settings') }}
           <details{% if e %} open{% endif %}>
             <summary>Edit</summary>
             <form method="post" action="{{ project_url(project.name, '/sessions/' ~ session.id ~ '/edit') }}" data-session-config-form data-agent="{{ e_agent }}">

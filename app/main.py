@@ -65,7 +65,6 @@ from app.storage import (
     utc_now,
 )
 from app.timefmt import clock_duration, utc_stamp, utc_stamp_range
-from app.code_execution import check_block_message
 from app.urls import project_url, static_url
 from app.usage import UsageMonitor
 from app.views import project_card
@@ -190,8 +189,6 @@ def create_app(
     templates.env.filters["utc_stamp_range"] = utc_stamp_range
     templates.env.filters["clock"] = clock_duration
     templates.env.globals["project_url"] = project_url
-    templates.env.globals["check_block_text"] = lambda agent: check_block_message(
-        agent.name, agent.check_block, code_execution=agent.code_execution)
     # New agents start from their type's default (Settings → Agents); empty = CLI default.
     templates.env.globals["agent_defaults"] = lambda: read_agent_defaults(app_settings.home)
     templates.env.globals["agent_defaults_json"] = lambda: defaults_json(read_agent_defaults(app_settings.home))

@@ -523,7 +523,3 @@ textarea { min-height: 7rem; }
 .change-highlight { color: #b47b20; font-weight: 600; }
 .change-why { border: 1px solid #b47b20; border-radius: .25rem; color: #b47b20; font-size: .8em; padding: 0 .25rem; }
 .change-why::before { content: "● "; }
-/* An agent whose folder check could not complete: the reason, then its control on one row. */
-.check-block { margin: .4rem 0; }
-.check-block-line { margin: 0 0 .3rem; }
-.check-block-form { align-items: center; display: flex; flex-wrap: wrap; gap: .5rem; }

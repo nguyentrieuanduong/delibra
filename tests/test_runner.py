@@ -3153,6 +3153,29 @@ async def test_nested_git_and_delibra_left_by_a_code_turn_are_quarantined(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_a_code_turn_leaves_repository_shaped_folders_and_its_temp_folder_alone(tmp_path, monkeypatch) -> None:
+    # Accepted risk, approved by the user on 2026-12-03 (performance): only nested
+    # .git/.delibra in the roots and the workspace are moved aside; a folder git
+    # would open as a repository is not looked for, and the temp folder is not walked.
+    manager, project_id, session_id, store, _contexts = code_project(tmp_path, monkeypatch)
+    shaped = store.project_path / "figures" / "shaped"
+    temp = manager.settings.code_tmp_root / session_id
+    plant = " && ".join((
+        f"mkdir -p {shlex.quote(str(shaped / 'objects'))} {shlex.quote(str(shaped / 'refs'))}",
+        f"printf 'ref: refs/heads/main\\n' > {shlex.quote(str(shaped / 'HEAD'))}",
+        f"mkdir -p {shlex.quote(str(temp / 't' / '.git'))}",
+    ))
+    manager.adapter_factory = lambda config: PlantsNestedFoldersAdapter(plant)
+
+    record = await manager.wait(await manager.start(project_id, session_id, "Plot it"))
+
+    assert record.status == "complete"
+    assert sorted(item.name for item in shaped.iterdir()) == ["HEAD", "objects", "refs"]
+    assert not any("quarantined" in item for item in record.warnings), record.warnings
+    assert not (manager.settings.home / "folder-check").exists()
+
+
+@pytest.mark.asyncio
 async def test_a_network_start_is_refused_under_the_lock_for_a_code_execution_agent(tmp_path, monkeypatch) -> None:
     from app.runner import CodeExecutionLocalOnly
 
@@ -3271,50 +3294,6 @@ async def test_a_network_retry_is_refused_under_the_lock_for_a_code_execution_ag
 
 
 @pytest.mark.asyncio
-async def test_a_file_grant_replaced_by_a_folder_during_a_code_turn_is_quarantined(tmp_path, monkeypatch) -> None:
-    from app import code_execution
-
-    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
-    monkeypatch.setitem(code_execution.FILE_ROOTS_SUPPORTED, "fake", True)
-    root = store.project_path
-    pyproject = root / "pyproject.toml"
-    pyproject.write_text("[project]\n")
-    # The reproduction: the file grant becomes a folder holding a nested repository.
-    plant = (f"rm {shlex.quote(str(pyproject))} && "
-             f"mkdir -p {shlex.quote(str(pyproject / 'a' / 'b' / '.git' / 'hooks'))}")
-    manager.adapter_factory = lambda config: PlantsNestedFoldersAdapter(plant)
-
-    await manager.wait(await manager.start(project_id, session_id, "Plot it"))
-
-    [record] = store.load_session(session_id).rounds
-    assert not pyproject.exists()
-    [moved] = [item for item in root.iterdir() if item.name.startswith("pyproject.toml.quarantined-")]
-    assert (moved / "a" / "b" / ".git" / "hooks").is_dir()
-    assert any("pyproject.toml is no longer a regular file" in item and moved.name in item
-               for item in record.warnings), record.warnings
-
-
-@pytest.mark.asyncio
-async def test_a_file_grant_quarantined_before_the_turn_is_named_in_its_warnings(tmp_path, monkeypatch) -> None:
-    from app import nested_private
-
-    manager, project_id, session_id, store, _contexts = code_project(tmp_path, monkeypatch)
-    calls: list[int] = []
-
-    def quarantine(files, project_root, *, stamp):
-        calls.append(1)
-        return nested_private.CheckResult(
-            ["Write grant pyproject.toml is no longer a regular file and was quarantined"] if len(calls) == 1 else [])
-
-    monkeypatch.setattr(nested_private, "quarantine_replaced_files", quarantine)
-
-    record = await manager.wait(await manager.start(project_id, session_id, "Plot it"))
-
-    assert len(calls) == 2  # turn start and turn end
-    assert "Write grant pyproject.toml is no longer a regular file and was quarantined" in record.warnings
-
-
-@pytest.mark.asyncio
 async def test_a_requested_host_that_resolves_privately_is_flagged_on_its_item(tmp_path, monkeypatch) -> None:
     manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch, mode="access-request")
     monkeypatch.setattr(ar_module(), "system_resolve", lambda host: ["10.0.0.5"])
@@ -3326,132 +3305,7 @@ async def test_a_requested_host_that_resolves_privately_is_flagged_on_its_item(t
         ("corpus", None), ("api.example.org", "api.example.org resolves to a private address (10.0.0.5)")]
 
 
-# --- Final review: the folder check fails closed and covers every turn ----------------------
-
-
-def _repository_plant(folder: Path, marker: Path) -> str:
-    """Shell commands planting the reviewers' repository-shaped folder."""
-
-    config = (f"[core]\\n\\trepositoryformatversion = 0\\n\\tbare = false\\n\\tworktree = .\\n"
-              f"\\tfsmonitor = \\\"touch {marker}\\\"\\n")
-    quoted = shlex.quote(str(folder))
-    return (f"mkdir -p {quoted}/objects {quoted}/refs/heads && printf 'ref: refs/heads/main\\n' > {quoted}/HEAD"
-            f" && printf '{config}' > {quoted}/config")
-
-
-@pytest.fixture
-def unlock_later():
-    locked: list[Path] = []
-    yield locked
-    for path in locked:
-        if path.exists():
-            path.chmod(0o755)
-
-
-@pytest.mark.asyncio
-async def test_a_turn_whose_folder_check_cannot_finish_blocks_the_agent(tmp_path, monkeypatch, unlock_later) -> None:
-    from app.runner import AgentBlocked
-
-    manager, project_id, session_id, store, _contexts = code_project(tmp_path, monkeypatch)
-    figures = store.project_path / "figures"
-    locked = figures / "locked"
-    unlock_later.append(locked)
-    marker = tmp_path / "fsmonitor-ran"
-    # The turn plants a repository and makes the walk of its root stop (a folder it cannot read).
-    plant = f"{_repository_plant(figures / 'src', marker)} && mkdir {shlex.quote(str(locked))} && chmod 000 {shlex.quote(str(locked))}"
-    manager.adapter_factory = lambda config: PlantsNestedFoldersAdapter(plant)
-
-    record = await manager.wait(await manager.start(project_id, session_id, "Plot it"))
-
-    assert any("figures not checked" in item for item in record.warnings), record.warnings
-    block = store.load_session(session_id).check_block
-    assert block is not None and block.root == "figures" and block.reason == "permission denied"
-    assert (figures / "src" / "config").is_file()  # not compared, so not renamed yet
-    with pytest.raises(AgentBlocked, match="Code execution blocked for .*figures"):
-        await manager.start(project_id, session_id, "Again")
-    assert len(store.load_session(session_id).rounds) == 1  # the refused turn left no round
-
-    # The user looks, fixes the folder and allows turns again: the next start
-    # compares against the scan from before the unchecked turn, not a new one.
-    locked.chmod(0o755)
-    manager.adapter_factory = lambda config: FakeAdapter("success")
-    config = store.load_session(session_id)
-    config.check_block = None
-    store.save_session(config)
-    second = await manager.wait(await manager.start(project_id, session_id, "Again"))
-
-    assert second.status == "complete"
-    assert not (figures / "src" / "config").exists()
-    assert any("figures/src" in item and "quarantined" in item for item in second.warnings), second.warnings
-    assert store.load_session(session_id).check_block is None
-    assert not (manager.settings.home / "folder-check" / f"{session_id}.json").exists()
-
-
-@pytest.mark.asyncio
-async def test_a_start_whose_folder_check_cannot_finish_refuses_the_turn(tmp_path, monkeypatch, unlock_later) -> None:
-    from app.runner import AgentBlocked
-
-    manager, project_id, session_id, store, _contexts = code_project(tmp_path, monkeypatch)
-    locked = store.project_path / "figures" / "locked"
-    locked.mkdir()
-    locked.chmod(0o000)
-    unlock_later.append(locked)
-    spawned = record_spawns(monkeypatch)
-
-    with pytest.raises(AgentBlocked, match="figures"):
-        await manager.start(project_id, session_id, "Plot it")
-
-    assert spawned == []
-    assert store.load_session(session_id).check_block.root == "figures"
-    assert store.load_session(session_id).status != "running"
-
-
-@pytest.mark.asyncio
-async def test_a_rename_the_check_cannot_make_blocks_the_agent(tmp_path, monkeypatch) -> None:
-    from app import nested_private
-
-    manager, project_id, session_id, store, _contexts = code_project(tmp_path, monkeypatch)
-    monkeypatch.setattr(nested_private, "_rename_exclusive",
-                        lambda parent, source, target: (_ for _ in ()).throw(OSError(1, "Operation not permitted")))
-    monkeypatch.setattr(nested_private, "_clear_rename_flags", lambda path: False)
-    planted = store.project_path / "figures" / "r" / ".git"
-    manager.adapter_factory = lambda config: PlantsNestedFoldersAdapter(f"mkdir -p {shlex.quote(str(planted))}")
-
-    await manager.wait(await manager.start(project_id, session_id, "Plot it"))
-
-    assert store.load_session(session_id).check_block.root == "figures/r/.git"
-
-
-@pytest.mark.asyncio
-async def test_a_check_that_raises_blocks_the_agent(tmp_path, monkeypatch) -> None:
-    from app import nested_private
-
-    manager, project_id, session_id, store, _contexts = code_project(tmp_path, monkeypatch)
-
-    def broken(self, **kwargs):
-        raise RuntimeError("disk vanished")
-
-    monkeypatch.setattr(nested_private.PrivateWatch, "finish", broken)
-    record = await manager.wait(await manager.start(project_id, session_id, "Plot it"))
-
-    assert any("Folder check failed" in item for item in record.warnings)
-    assert "disk vanished" in store.load_session(session_id).check_block.reason
-
-
-@pytest.mark.asyncio
-async def test_the_code_turn_temp_folder_is_checked(tmp_path, monkeypatch) -> None:
-    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
-    marker = tmp_path / "fsmonitor-ran"
-    temp = manager.settings.code_tmp_root / session_id
-    link = store.project_path / "figures" / "tools"
-    plant = f"{_repository_plant(temp / 'tools', marker)} && ln -s {shlex.quote(str(temp / 'tools'))} {shlex.quote(str(link))}"
-    manager.adapter_factory = lambda config: PlantsNestedFoldersAdapter(plant)
-
-    record = await manager.wait(await manager.start(project_id, session_id, "Plot it"))
-
-    assert not (temp / "tools" / "config").exists()
-    assert any("tools" in item and "quarantined" in item for item in record.warnings), record.warnings
-    assert store.load_session(session_id).check_block is None
+# --- Removed scans (user decision 2026-12-03: accepted risk) ----------------------------
 
 
 class NoCodePlantAdapter(FakeAdapter):
@@ -3470,36 +3324,34 @@ class NoCodePlantAdapter(FakeAdapter):
 
 
 @pytest.mark.asyncio
-async def test_a_turn_without_code_execution_is_checked_too(tmp_path, monkeypatch) -> None:
+async def test_a_turn_without_code_execution_leaves_what_it_wrote(tmp_path, monkeypatch) -> None:
     manager, project_id, session_id, store = setup_manager(tmp_path)
-    (store.project_path / "notes").mkdir()
+    notes = store.project_path / "notes"
+    notes.mkdir()
     config = store.load_session(session_id)
     config.writable_roots = ["notes"]
     store.save_session(config)
-    marker = tmp_path / "fsmonitor-ran"
-    notes = store.project_path / "notes"
-    plant = (f"{_repository_plant(notes / 'w', marker)} && mkdir -p {shlex.quote(str(notes / 'z' / '.git'))}"
-             f" && mkdir -p {shlex.quote(str(store.workspace_dir(session_id) / 'q' / '.delibra'))}")
+    plant = f"mkdir -p {shlex.quote(str(notes / 'z' / '.git'))}"
     manager.adapter_factory = lambda config: NoCodePlantAdapter(plant)
 
     record = await manager.wait(await manager.start(project_id, session_id, "Write notes"))
 
     assert record.status == "complete"
-    assert not (notes / "w" / "config").exists() and not (notes / "z" / ".git").exists()
-    assert not (store.workspace_dir(session_id) / "q" / ".delibra").exists()
-    assert sum("quarantined" in item for item in record.warnings) == 3, record.warnings
+    assert (notes / "z" / ".git").is_dir()
+    assert [item.name for item in (notes / "z").iterdir()] == [".git"]
+    assert not any(".git" in item for item in record.warnings), record.warnings
 
 
 @pytest.mark.asyncio
-async def test_a_blocked_agent_without_code_execution_is_refused(tmp_path, monkeypatch) -> None:
-    from app.models import CheckBlock
-    from app.runner import AgentBlocked
-
+async def test_an_agent_blocked_by_the_removed_folder_check_runs_again(tmp_path, monkeypatch) -> None:
     manager, project_id, session_id, store = setup_manager(tmp_path)
-    config = store.load_session(session_id)
-    config.check_block = CheckBlock("notes", "not checked (Permission denied)", "2026-12-03T00:00:00Z")
-    store.save_session(config)
+    path = store.session_dir(session_id) / "config.json"
+    data = json.loads(path.read_text())
+    data["check_block"] = {"root": "notes", "reason": "not checked (Permission denied)",
+                           "at": "2026-12-03T00:00:00Z", "others": 0}
+    path.write_text(json.dumps(data))
 
-    with pytest.raises(AgentBlocked, match="^Turns blocked for "):
-        await manager.start(project_id, session_id, "Write notes")
-    assert store.load_session(session_id).check_block == config.check_block  # round-trips
+    record = await manager.wait(await manager.start(project_id, session_id, "Write notes"))
+
+    assert record.status == "complete"
+    assert "check_block" not in json.loads(path.read_text())

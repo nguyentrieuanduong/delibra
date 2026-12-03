@@ -19,7 +19,7 @@ import shlex
 import shutil
 import signal
 import time
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Protocol
 from uuid import uuid4
 
 from app.agents.base import (
@@ -36,7 +36,7 @@ from app.security import CODE_EXECUTION_HERE
 from app.agents.errors import CODEX_AUTH_MARKERS, classify_text, fold_categories
 from app.auto import parse_auto_verdict
 from app.coding_env import checked_grants, developer_tools_dir
-from app.nested_private import CheckFailure, CheckResult, PrivateScan, PrivateWatch, scan_from_json, scan_to_json
+from app.nested_private import PrivateWatch
 from app.docker_backend import write_cli_config
 from app.global_instruction import read_global_instruction
 from app.config import Settings
@@ -81,10 +81,8 @@ from app.skill_folders import chat_skills_note, refresh_skill_folder, skill_fold
 from app.project_git import git_reserved
 from app.code_execution import (
     CODEX_RESUME_WITH_PROFILE,
-    AgentBlocked,
     CodeExecutionLocalOnly,
     GUIDANCE_DIR,
-    block_from_failures,
     CodeScope,
     code_execution_in_effect,
     code_scope,
@@ -747,10 +745,6 @@ class RunManager:
             raise SessionBusy("session already has a running agent")
         if request.continues_round is not None and request.continues_round <= config.context_baseline_round:
             raise ConflictError(CLEARED_CONTEXT)
-        if config.check_block is not None:
-            # Fail closed: a turn whose folder check did not complete may have
-            # left what git would run as the user (final review, item 3).
-            raise AgentBlocked(config.name, config.check_block, code_execution=config.code_execution)
 
         # Re-creates flagged missing roots first (design 2026-11-09).
         writable_roots = store.prepare_session_writable_roots(session_id)
@@ -1015,28 +1009,11 @@ class RunManager:
                 auto_request.docker if auto_request is not None else None,
                 scope_paths=code_paths, config=config,
             )
-        # Every turn writes somewhere: code execution its roots, workspace and temp
-        # folder; any other turn its writable roots and workspace (Codex through
-        # its shell, Claude through Write/Edit).
-        carried: PrivateScan | None = None
-        try:
-            carried = await asyncio.to_thread(self._carried_scan, session_id)
-            watch_start = (
-                partial(PrivateWatch.for_code, coding_context, workspace, carried=carried)
-                if coding_context is not None
-                else partial(PrivateWatch.start, store.project_path, (*writable_roots, workspace), carried=carried)
-            )
-            private_watch = await asyncio.to_thread(watch_start)
-        except Exception as exc:
-            LOGGER.exception("Folder check could not start for %s", key)
-            failure = CheckFailure("the places this turn writes", f"the check failed: {exc}")
-            self._cleanup_input_root(input_root)
-            raise await self._refuse_blocked(store, session_id, [failure])
-        if private_watch.start_result.failures:
-            self._cleanup_input_root(input_root)
-            raise await self._refuse_blocked(store, session_id, private_watch.start_result.failures)
-        if carried is not None:
-            await asyncio.to_thread(self._drop_carried_scan, session_id)
+        private_watch = (
+            await asyncio.to_thread(PrivateWatch.start, coding_context, workspace)
+            if coding_context is not None
+            else None
+        )
         # The change report's "before" (P2); the environment folder is left out:
         # an install there is not the turn's work and would flood the report.
         change_scope = (
@@ -1111,8 +1088,7 @@ class RunManager:
                 + list(code_paths.warnings)
                 if code_paths is not None
                 else []
-            ) + (list(coding_context.warnings) if coding_context is not None else [])
-            + (list(private_watch.start_warnings) if private_watch is not None else []),
+            ) + (list(coding_context.warnings) if coding_context is not None else []),
             agent=config.agent,
             model=config.model,
             effort=config.effort,
@@ -1630,44 +1606,6 @@ class RunManager:
         )
         self._developer_tools_cache = (tools, now)
         return tools
-
-    def _carried_scan_path(self, session_id: str) -> Path:
-        validate_id(session_id, "session id")
-        return self.settings.home / "folder-check" / f"{session_id}.json"
-
-    def _carried_scan(self, session_id: str) -> PrivateScan | None:
-        """The scan taken before a turn whose folder check failed, kept in Delibra's
-        home (no sandbox writes it) until a later start has compared against it."""
-
-        path = self._carried_scan_path(session_id)
-        try:
-            data = path.read_bytes()
-        except FileNotFoundError:
-            return None
-        return scan_from_json(json.loads(data))
-
-    def _keep_carried_scan(self, session_id: str, scan: PrivateScan) -> None:
-        """Kept once: a later failure must not replace the scan from before the
-        first unchecked turn with one that already holds what it left."""
-
-        path = self._carried_scan_path(session_id)
-        ensure_owned_directory(path.parent, self.settings.home)
-        if path.exists():
-            return
-        atomic_write_bytes(path, json.dumps(scan_to_json(scan), ensure_ascii=True).encode("ascii"))
-
-    def _drop_carried_scan(self, session_id: str) -> None:
-        self._carried_scan_path(session_id).unlink(missing_ok=True)
-
-    async def _refuse_blocked(
-        self, store: ProjectStore, session_id: str, failures: Sequence[CheckFailure],
-    ) -> AgentBlocked:
-        """Record the block on the agent (under the session lock the start holds)."""
-
-        config = store.load_session(session_id)
-        config.check_block = block_from_failures(failures)
-        store.save_session(config)
-        return AgentBlocked(config.name, config.check_block, code_execution=config.code_execution)
 
     def _subprocess_environment(
         self,
@@ -2461,22 +2399,10 @@ class RunManager:
             active.warnings.extend(turn.warnings)
         if active.private_watch is not None:
             try:
-                check = await asyncio.to_thread(active.private_watch.finish)
-            except Exception as exc:
-                LOGGER.exception("Folder check failed for %s", active.key)
-                check = CheckResult()
-                check.fail("the places this turn writes", f"the check failed: {exc}",
-                           "Folder check failed; look for new .git or .delibra entries and folders "
-                           "git would open as a repository where this agent writes")
-            active.warnings.extend(check.warnings)
-            if check.failures:
-                # Fail closed: saved with the round below; the next start refuses.
-                active.config.check_block = block_from_failures(check.failures)
-                try:
-                    await asyncio.to_thread(self._keep_carried_scan, active.key.session_id,
-                                            active.private_watch.carried())
-                except Exception:
-                    LOGGER.exception("Could not keep the folder check scan for %s", active.key)
+                active.warnings.extend(await asyncio.to_thread(active.private_watch.finish))
+            except Exception:
+                LOGGER.exception("Nested .git/.delibra check failed for %s", active.key)
+                active.warnings.append("Nested .git/.delibra check failed; look for new ones in the roots")
         record.warnings = list(dict.fromkeys(active.warnings))
         if active.commit_turn is not None and active.commit_turn.commits:
             record.commits = list(active.commit_turn.commits)

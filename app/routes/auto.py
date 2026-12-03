@@ -36,9 +36,9 @@ from app.routes.guards import (
     require_local_for_run,
 )
 from app.security import (
-    is_loopback_client, require_loopback_client, validate_field,
+    require_loopback_client, validate_field,
 )
-from app.storage import ConflictError, NotFoundError, ProjectStore, StorageError, parse_auto_reference
+from app.storage import ConflictError, ProjectStore, StorageError, parse_auto_reference
 from app.urls import project_url
 from app.views import agent_views, auto_notes_context, auto_run_usage, undelivered_notes
 
@@ -419,20 +419,6 @@ def _access_section(request: Request, project: Project, **scope) -> dict:
     return access_section(request, project, **scope)
 
 
-def _blocked_participants(store: ProjectStore, record: AutoRunRecord) -> list:
-    """Participants whose folder check failed (a deleted agent blocks nothing)."""
-
-    blocked = []
-    for item in record.participants:
-        try:
-            session = store.load_session(item.session_id)
-        except NotFoundError:
-            continue
-        if session.check_block is not None:
-            blocked.append(session)
-    return blocked
-
-
 def auto_status_context(
     request: Request,
     project_id: str,
@@ -469,11 +455,6 @@ def auto_status_context(
             record.active_key if record.status == "preparing" else None
         ),
         "current_participant": current_participant,
-        # Participants whose folder check failed (fail closed): the run waits for them.
-        "blocked_participants": (
-            [] if record.status in ACTIVE_AUTO_STATUSES else _blocked_participants(store, record)
-        ),
-        "coding_local": is_loopback_client(request),
         "auto_usage": auto_run_usage(store, record.id),
         "clear_auto_setup": clear_setup,
         "auto_history_oob_runs": (
