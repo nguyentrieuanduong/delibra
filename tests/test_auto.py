@@ -6754,3 +6754,50 @@ async def test_an_access_pause_wakes_the_pages_request_lists(tmp_path, monkeypat
     assert record.terminal_reason == "paused: Agent 1 needs access (R1)"
     # Continue depends on the pause, which changes no request: the stream must wake.
     assert published and published[-1] == project_id
+
+
+@pytest.fixture
+def unlock_workspaces():
+    locked: list[Path] = []
+    yield locked
+    for path in locked:
+        if path.exists():
+            path.chmod(0o755)
+
+
+@pytest.mark.asyncio
+async def test_a_participant_whose_folder_check_failed_pauses_the_run(tmp_path: Path, unlock_workspaces) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path,
+        [PlannedOutput("Alpha", shell="mkdir locked && chmod 000 locked"), PlannedOutput("Beta"),
+         PlannedOutput("must not run")],
+    )
+    unlock_workspaces.append(store.workspace_dir(session_ids[0]) / "locked")
+
+    created = await manager.create(project_id, topic="Discussion", participant_ids=session_ids,
+                                   agreement_policy="all_agree", max_cycles=2, preparation_enabled=False)
+    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert terminal.status == "stopped"
+    assert terminal.terminal_reason.startswith("paused: Agent 1's turns blocked: Delibra could not finish checking")
+    assert len(terminal.discussion) == 2 and factory.created == 2
+    assert store.load_session(session_ids[0]).check_block is not None
+
+
+@pytest.mark.asyncio
+async def test_a_turn_start_whose_folder_check_fails_pauses_the_run(tmp_path: Path, unlock_workspaces) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("must not run")],
+    )
+    locked = store.workspace_dir(session_ids[0]) / "locked"
+    locked.mkdir(parents=True)
+    locked.chmod(0o000)
+    unlock_workspaces.append(locked)
+
+    created = await manager.create(project_id, topic="Discussion", participant_ids=session_ids,
+                                   agreement_policy="all_agree", max_cycles=1, preparation_enabled=False)
+    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert terminal.status == "stopped"
+    assert terminal.terminal_reason.startswith("paused: Agent 1's turns blocked: Delibra could not finish checking")
+    assert factory.created == 0 or not terminal.discussion

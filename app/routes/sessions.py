@@ -500,6 +500,44 @@ async def clear_session_context(
     )
 
 
+CHECK_BLOCK_HERE = "Only this machine can allow an agent's turns again after its folder check failed"
+
+
+@router.post("/projects/{project_id}/sessions/{session_id}/check-block/clear")
+async def clear_check_block(
+    request: Request,
+    project_id: str,
+    session_id: str,
+    return_to: str = Form(""),
+    agent: str | None = Query(None),
+):
+    """The user looked where the folder check could not finish and allows the
+    agent's turns again (this machine only). The next start still compares what
+    appeared since the scan taken before the unchecked turn."""
+
+    validate_id(session_id, "session id")
+    if not is_loopback_client(request):
+        raise HTTPException(status_code=403, detail=CHECK_BLOCK_HERE)
+    project = request_project(request, project_id)
+    async with request.app.state.locks.project_sessions(project.id, [session_id]):
+        store = ProjectStore(request.app.state.registry.get(project.id))
+        config = store.load_session(session_id)
+        if config.status == "running":
+            raise ConflictError("cannot change a running agent")
+        if config.check_block is not None:
+            config.check_block = None
+            store.save_session(config)
+    project = request.app.state.registry.get(project.id)
+    if request.headers.get("HX-Request") == "true":
+        if return_to == "chat":
+            return sidebar_response(request, project, selected_id=agent or session_id, composer_oob=True)
+        # The Settings tab and the Auto status: the whole page shows the change.
+        return Response(status_code=204, headers={"HX-Refresh": "true"})
+    if return_to == "settings":
+        return _back_to_agents_tab(project)
+    return RedirectResponse(project_url(project.name, f"/sessions/{session_id}"), status_code=303)
+
+
 @router.post("/projects/{project_id}/sessions/{session_id}/delete")
 async def delete_session(
     request: Request,
