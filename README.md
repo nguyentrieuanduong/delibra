@@ -1252,7 +1252,9 @@ report). The report is shown only when something changed or the scan stopped ear
 ### Accepted risks
 
 Approved by the user on 2026-12-03 (performance: no folder scans beyond the nested
-`.git`/`.delibra` one above). Delibra does not look for these after a turn:
+`.git`/`.delibra` one above). The Code execution tab shows the first one as a
+"Known risk" note, and each agent's Code execution checkbox points to it. Delibra does
+not look for these after a turn:
 
 1. **Folders git opens as a repository.** An agent that can write a folder (code
    execution, or the shell of a Codex agent without code execution in its writable

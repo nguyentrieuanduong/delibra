@@ -29,6 +29,7 @@
     </label>
     {% if coding.env.status == 'absent' %}{{ env_fields(typed.get('env_folder', ''), typed.get('env_tool', 'auto')) }}{% endif %}
     <p class="hint">Agents run code only when their own Code execution box is ticked too.</p>
+    <p class="hint" id="code-execution-known-risk">Known risk: agents can create folders that git treats as repositories; running git inside them can run commands as you. Delibra does not scan for this. Optional protection: <code>git config --global safe.bareRepository explicit</code>.</p>
     <button type="submit" data-disable-during-auto{% if coding_disabled %} disabled{% endif %}{% if auto_active %} data-auto-disabled="true"{% endif %}>Save project switch</button>
   </form>
   <p class="coding-env-status">Environment: {{ coding.env.status }}{% if coding.env.status in ('ready', 'error') %} · {{ coding.env.dir }}{% endif %}{% if coding.env.tool %} · {{ coding.env.tool }}{% endif %}{% if coding.env.python %} · Python {{ coding.env.python }}{% endif %}</p>

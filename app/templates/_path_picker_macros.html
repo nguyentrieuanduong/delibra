@@ -19,6 +19,7 @@
 {# Under the writable roots box: only a form with that box decides the flag. #}
 {% macro code_execution_field(checked, local, reason) -%}
 <label class="auto-choice"><input type="checkbox" name="code_execution" value="true"{% if checked %} checked{% endif %}{% if not local %} disabled{% endif %}> Code execution (experimental): shell, the project's Python environment and its command network</label>
+<p class="hint">Known risk: see Code execution settings.</p>
 {% if checked and reason %}
   <p class="hint warning">Code execution is not in effect: {{ reason }}.</p>
 {% endif %}
