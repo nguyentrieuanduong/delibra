@@ -488,6 +488,57 @@ async def test_host_warnings_resolve_off_the_loop_with_a_bounded_wait(code_store
                      "slow.example.org": "Could not check where slow.example.org resolves (DNS timed out)"}
 
 
+def _host_request(hosts: list[str]) -> ar.AccessRequest:
+    return ar.AccessRequest("R1", "a" * 32, "Alpha", None, None, 1, "2026-12-03T00:00:00Z", True,
+                            [ar.AccessItem("host", host, "r", None, "pending") for host in hosts])
+
+
+@pytest.mark.asyncio
+async def test_hung_host_lookups_never_delay_the_rest_of_the_app() -> None:
+    import asyncio
+    import threading
+    import time
+
+    release = threading.Event()
+
+    def resolve(host: str) -> list[str]:
+        release.wait(10)
+        return ["93.184.216.34"]
+
+    hosts = [f"h{number}.example.org" for number in range(64)]
+    try:
+        started = time.monotonic()
+        lookups = asyncio.create_task(ar.private_host_warnings([_host_request(hosts)], resolve=resolve, timeout=1))
+        await asyncio.sleep(0.1)
+        unrelated = time.monotonic()
+        await asyncio.to_thread(lambda: None)
+        assert time.monotonic() - unrelated < 0.5  # the shared thread pool still has room
+        found = await lookups
+        assert time.monotonic() - started < 2  # one bound for the whole harvest
+    finally:
+        release.set()
+    timed_out = [host for host, text in found.items() if "timed out" in text]
+    not_checked = [host for host, text in found.items() if text.startswith("Not checked")]
+    assert 0 < len(timed_out) <= ar.HOST_LOOKUP_WORKERS, found
+    assert len(not_checked) == 64 - len(timed_out), found
+
+
+@pytest.mark.asyncio
+async def test_at_most_a_few_hosts_are_looked_up_per_harvest() -> None:
+    looked_up: list[str] = []
+
+    def resolve(host: str) -> list[str]:
+        looked_up.append(host)
+        return ["10.0.0.5"]
+
+    hosts = [f"h{number:02d}.example.org" for number in range(20)]
+    found = await ar.private_host_warnings([_host_request(hosts)], resolve=resolve, timeout=5)
+    assert sorted(looked_up) == hosts[:ar.HOSTS_CHECKED_PER_HARVEST]
+    assert all("private address" in found[host] for host in hosts[:ar.HOSTS_CHECKED_PER_HARVEST])
+    assert all(found[host] == f"Not checked where {host} resolves (too many hosts at once)"
+               for host in hosts[ar.HOSTS_CHECKED_PER_HARVEST:])
+
+
 # --- Review round 1: a repository hooks folder inside the project is never writable ---------
 
 import subprocess  # noqa: E402

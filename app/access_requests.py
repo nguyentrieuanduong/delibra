@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -61,7 +62,12 @@ REASON_MAX = 500
 # A target no grant could need; an auto-denied one is stored shortened (it is only shown).
 TARGET_MAX = 1024
 SHOWN_TARGET_MAX = 200
-HOST_CHECK_SECONDS = 5
+HOST_CHECK_SECONDS = 5  # for all of one harvest's lookups together
+HOSTS_CHECKED_PER_HARVEST = 16
+HOST_LOOKUP_WORKERS = 4
+# Host lookups get threads of their own: a getaddrinfo that hangs past the bound
+# keeps its thread, which must never be one of the loop's shared pool.
+_HOST_LOOKUPS = ThreadPoolExecutor(max_workers=HOST_LOOKUP_WORKERS, thread_name_prefix="delibra-host-check")
 RESET_NOTE = "Code execution was reset when this project was adopted."
 CLEARED_CONTEXT = "This request belongs to a cleared context. Start a new message to continue the work."
 Status = Literal["pending", "approved_agent", "approved_project", "denied", "auto_approved", "auto_denied"]
@@ -471,21 +477,32 @@ async def private_host_warnings(
     timeout: float = HOST_CHECK_SECONDS,
 ) -> dict[str, str]:
     """Where each waiting host resolves, as the project network form checks it: off the
-    event loop, each lookup bounded (a timeout replaces the warning). Call outside locks."""
+    event loop in a pool of its own (a hung lookup keeps its thread, never one the rest
+    of the app needs), at most `HOSTS_CHECKED_PER_HARVEST` hosts, all within one
+    `timeout`; a host not looked up says so. Call outside locks."""
 
     def check(host: str) -> list[str]:
+        started.add(host)
         return private_resolution_warnings([host], resolve=resolve or system_resolve)
 
-    async def one(host: str) -> str | None:
-        try:
-            found = await asyncio.wait_for(asyncio.to_thread(check, host), timeout=timeout)
-        except TimeoutError:
-            return f"Could not check where {host} resolves (DNS timed out)"
-        return found[0] if found else None
-
     hosts = _waiting_hosts(requests)
-    results = await asyncio.gather(*(one(host) for host in hosts))
-    return {host: warning for host, warning in zip(hosts, results) if warning is not None}
+    checked = hosts[:HOSTS_CHECKED_PER_HARVEST]
+    warnings = {host: f"Not checked where {host} resolves (too many hosts at once)"
+                for host in hosts[HOSTS_CHECKED_PER_HARVEST:]}
+    if not checked:
+        return warnings
+    started: set[str] = set()
+    loop = asyncio.get_running_loop()
+    lookups = {host: loop.run_in_executor(_HOST_LOOKUPS, check, host) for host in checked}
+    await asyncio.wait(lookups.values(), timeout=timeout)
+    for host, lookup in lookups.items():
+        if not lookup.done():
+            lookup.cancel()  # a queued lookup never starts; a running one ends on its own
+            warnings[host] = (f"Could not check where {host} resolves (DNS timed out)" if host in started
+                              else f"Not checked where {host} resolves (earlier lookups are still running)")
+        elif lookup.exception() is None and (found := lookup.result()):
+            warnings[host] = found[0]
+    return warnings
 
 
 def _grant(store: ProjectStore, agent_id: str, item: AccessItem, *, for_project: bool) -> None:
