@@ -1086,6 +1086,11 @@ Each item is classified at once:
   earlier that the agent asks for again (same agent, same Auto run; in chat, since the
   agent's last approval) waits for you again, marked "Denied earlier in this run" (or
   "... in this chat"), so you can talk it over with the agents and approve it later.
+  A waiting host is looked up as the network list's form does, and a private address
+  shows as a warning in its row (approving it for the project keeps the warning on the
+  list). Lookups run in a few threads of their own, at most 16 hosts each time Delibra
+  reads requests and 5 seconds for all of them; the others say "Not checked where
+  <host> resolves (...)", and a lookup that ran out of time says "DNS timed out".
 
 You decide **each item** in the **Access requests** part of the Questions panel:
 **Approve for this agent**, **Approve for the project** or **Deny**; there is no bulk
