@@ -25,6 +25,7 @@ from app.coding import (
     read_guidance,
     read_guidance_files,
 )
+from app.project_git import git_reserved
 from app.code_execution import (
     CodeExecutionLocalOnly,
     CodeScope,
@@ -2087,6 +2088,8 @@ class AutoManager:
                 await self._transition_terminal(record.project_id, record.id, "error", refusal)
                 return "done"
             await self.runner.developer_tools()
+        # What git runs as the user, read off the event loop before the locks.
+        git_paths = await asyncio.to_thread(git_reserved, store.project_path) if coding_turn else None
         prompts = await self._turn_prompts(store, record)
         if prompts is None:
             return "done"
@@ -2141,7 +2144,8 @@ class AutoManager:
                     if coding_turn:
                         policy = store.coding_policy()
                         turn_config = store.load_session(participant.session_id)
-                        code_paths = code_scope(store, turn_config, global_code_roots(self.settings.home))
+                        code_paths = code_scope(store, turn_config, global_code_roots(self.settings.home),
+                                                reserved=git_paths)
                         code_note = " " + render_code_execution_note(
                             prompts, project=store.project_path,
                             env=store.project_path / policy.env.dir, scope=code_paths,

@@ -2847,6 +2847,33 @@ async def test_a_request_written_mid_turn_is_saved_before_the_turn_ends(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_harvests_read_git_off_the_event_loop_and_pass_it_on(tmp_path, monkeypatch) -> None:
+    import threading
+
+    from app import code_execution, project_git, runner
+
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch, mode="access-request")
+    threads: list[str] = []
+
+    def off_loop(root):
+        threads.append(threading.current_thread().name)
+        return project_git.GitReserved()
+
+    def on_loop(root):
+        raise AssertionError("git read on the classify path")
+
+    monkeypatch.setattr(runner, "git_reserved", off_loop)
+    monkeypatch.setattr(ar_module(), "git_reserved", on_loop)
+    monkeypatch.setattr(code_execution, "git_reserved", on_loop)
+
+    completed = await manager.wait(await manager.start(project_id, session_id, "Crawl it"))
+
+    [request] = ar_module().RequestStore(store).load().requests
+    assert request.round == completed.n
+    assert threads and threading.main_thread().name not in threads, threads
+
+
+@pytest.mark.asyncio
 async def test_an_invalid_request_file_warns_and_is_removed(tmp_path, monkeypatch) -> None:
     manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch, mode="access-request-bad")
 

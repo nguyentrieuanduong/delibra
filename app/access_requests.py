@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from app.code_execution import (
     FILE_ROOTS_SUPPORTED,
+    GIT_UNREADABLE,
     code_scope,
     effective_hosts,
     files_supported,
@@ -23,7 +24,7 @@ from app.code_execution import (
 from app.coding import CodingPolicyError, normalize_network_allowlist, private_resolution_warnings, system_resolve
 from app.continuation import render_continuation
 from app.models import SessionConfig
-from app.project_git import hooks_folder
+from app.project_git import GitReserved, git_reserved
 from app.prompts import Prompts
 from app.questions import (
     SPOOL_FILE_MAX_BYTES,
@@ -48,7 +49,6 @@ from app.storage import (
     load_owned_json_recover,
     normalize_code_grants,
     open_project_directory,
-    path_overlaps,
     resolve_project_entry,
     utc_now,
     writable_root_parts,
@@ -144,11 +144,16 @@ def _parse_item(entry: object) -> Item:
     return Item(kind, target, reason.strip(), create if kind == "write" else None)
 
 
+HELD_NOTE = "Git's configuration could not be read; check this is no hooks folder or git config file."
+
+
 def classify(
     store: ProjectStore, config: SessionConfig, item: Item, *, global_roots: list[str], auto_run: int | None = None,
-    book: "RequestBook | None" = None,
+    book: "RequestBook | None" = None, reserved: GitReserved | None = None,
 ) -> Classified:
-    """`book`: the history, read once per harvest by the caller (read here when None)."""
+    """`book`: the history, read once per harvest by the caller (read here when None).
+    `reserved`: what git runs as the user, likewise (read here when None, blocking).
+    When git's configuration could not be read, no write is approved automatically."""
 
     if item.kind == "host":
         # The project list and the hosts already approved for this agent (as the turn sees them).
@@ -164,15 +169,19 @@ def classify(
         return _auto_denied(item, NEVER_WRITABLE)
     relative = "/".join(parts)
     item = replace(item, target=relative)
-    hooks = hooks_folder(store.project_path)
-    if hooks is not None and path_overlaps(relative, hooks):
-        return Classified(item, "auto_denied", f"The repository's hooks folder ({hooks}, core.hooksPath) "
-                          "can never be writable, nor a folder holding it.", sensitive=True)
+    if reserved is None:
+        reserved = git_reserved(store.project_path)
+    if (held := reserved.overlapping(relative)) is not None:
+        what = held.reason[0].upper() + held.reason[1:]
+        return Classified(item, "auto_denied", f"{what} ({held.path}) can never be writable, "
+                          "nor a folder holding it.", sensitive=True)
     try:
         found = resolve_project_entry(store.project_path, relative)
     except StorageError as exc:
         return _auto_denied(item, str(exc))
-    scope = code_scope(store, config, global_roots)
+    if reserved.unreadable is not None:
+        return Classified(item, "pending", HELD_NOTE, sensitive=sensitive_name(relative) is not None)
+    scope = code_scope(store, config, global_roots, reserved=reserved)
     path = store.project_path.joinpath(*parts)
     if any(path == root or root in path.parents for root in (*scope.dirs, *scope.files)):
         return Classified(item, "auto_approved", "Already writable.")
@@ -491,8 +500,7 @@ def _grant(store: ProjectStore, agent_id: str, item: AccessItem, *, for_project:
             store.update_session_grants(agent_id, lambda config: config.code_hosts.extend(
                 [item.target] if item.target not in config.code_hosts else []))
         return
-    hooks = hooks_folder(store.project_path)
-    normalize_code_grants([item.target], reserved=[hooks] if hooks is not None else [])
+    normalize_code_grants([item.target], reserved=git_reserved(store.project_path).folders)
     agent = store.load_session(agent_id).agent
     _materialize(store.project_path, item)
     found = resolve_project_entry(store.project_path, item.target)
@@ -560,7 +568,10 @@ def _optional_int(data: dict[str, Any], key: str) -> int | None:
 
 # Why each request-only name is marked sensitive (design decision 6).
 _SECRETS = frozenset({".env", ".envrc", ".npmrc", ".pypirc", "pip.conf"})
-_OUTSIDE_SANDBOX = frozenset({".github", ".vscode", ".idea", ".devcontainer", ".pre-commit-config.yaml"})
+_OUTSIDE_SANDBOX = frozenset({".github", ".vscode", ".idea", ".devcontainer", ".pre-commit-config.yaml",
+                              ".husky", ".githooks"})
+# Hook managers' config and script names (lefthook, simple-git-hooks), by prefix.
+_OUTSIDE_SANDBOX_PREFIXES = ("lefthook.", "lefthook-local.", ".lefthook", "simple-git-hooks.", ".simple-git-hooks.")
 OUTSIDE_SANDBOX_REASON = "runs outside the sandbox (CI, editors, hooks)"
 
 
@@ -572,7 +583,7 @@ def sensitive_reason(target: str) -> str | None:
         return None
     if name in _SECRETS or name.startswith(".env."):
         return "may hold secrets"
-    if name in _OUTSIDE_SANDBOX:
+    if name in _OUTSIDE_SANDBOX or name.startswith(_OUTSIDE_SANDBOX_PREFIXES):
         return OUTSIDE_SANDBOX_REASON
     return "instructs future agent sessions"
 
@@ -656,6 +667,7 @@ class AccessTurn:
     _consumed: set[tuple[str, str]] = field(default_factory=set)
     _unparsed: dict[str, tuple[int, int]] = field(default_factory=dict)
     _book: RequestBook | None = None
+    _reserved: GitReserved | None = None
 
     @property
     def warnings(self) -> list[str]:
@@ -664,9 +676,11 @@ class AccessTurn:
     def warn(self, text: str) -> None:
         self._warnings.setdefault(text, None)
 
-    def harvest(self, *, final: bool) -> list[AccessRequest]:
+    def harvest(self, *, final: bool, reserved: GitReserved | None = None) -> list[AccessRequest]:
         """Store every complete request file; never raises. Mid-turn, an unparsable
-        file may still be being written, so it waits until it changes."""
+        file may still be being written, so it waits until it changes. `reserved`:
+        what git runs as the user, read by the caller off the event loop (read here,
+        blocking, at most once per harvest, when None)."""
 
         try:
             entries = scan_spool(self.spool_dir)
@@ -675,6 +689,7 @@ class AccessTurn:
             return []
         added: list[AccessRequest] = []
         self._book = None  # the history, read once per harvest for the "denied earlier" checks
+        self._reserved = reserved
         for entry in entries:
             if not entry.valid:
                 if final:
@@ -724,8 +739,12 @@ class AccessTurn:
             config = self.store.load_session(self.session_id)
             if self._book is None:
                 self._book = RequestStore(self.store).load()
+            if self._reserved is None:
+                self._reserved = git_reserved(self.store.project_path)
+            if self._reserved.unreadable is not None and any(item.kind == "write" for item in batch.items):
+                self.warn(f"{GIT_UNREADABLE} ({self._reserved.unreadable})")
             classified = [classify(self.store, config, item, global_roots=self.global_roots, auto_run=self.auto_run,
-                                   book=self._book) for item in batch.items]
+                                   book=self._book, reserved=self._reserved) for item in batch.items]
             request = RequestStore(self.store).add(config, auto_run=self.auto_run, cycle=self.cycle,
                                                    round_n=self.round_n, blocking=batch.blocking,
                                                    classified=classified)

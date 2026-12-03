@@ -78,6 +78,7 @@ from app.models import (
 )
 from app.notes import chat_note_store, notes_prompt
 from app.skill_folders import chat_skills_note, refresh_skill_folder, skill_folder, skill_index_path
+from app.project_git import git_reserved
 from app.code_execution import (
     CODEX_RESUME_WITH_PROFILE,
     CodeExecutionLocalOnly,
@@ -686,7 +687,8 @@ class RunManager:
                 f"({config.agent} CLI {found} is not verified for code execution)."
             )
         roots = await asyncio.to_thread(global_code_roots, self.settings.home)
-        return code_scope(store, config, roots)
+        reserved = await asyncio.to_thread(git_reserved, store.project_path)
+        return code_scope(store, config, roots, reserved=reserved)
 
     async def _code_skills_note(
         self, store: ProjectStore, project_id: str, session_id: str, prompts: Prompts
@@ -782,7 +784,10 @@ class RunManager:
             code_paths = (
                 auto_request.code_scope
                 if auto_request.code_scope is not None
-                else code_scope(store, config, global_code_roots(self.settings.home))
+                else code_scope(
+                    store, config, global_code_roots(self.settings.home),
+                    reserved=await asyncio.to_thread(git_reserved, store.project_path),
+                )
             )
         spools = turn_spool_paths(store.workspace_dir(session_id)) if code_paths is not None else None
         if chat_turn:
@@ -1080,6 +1085,7 @@ class RunManager:
                 else []
             ) + (
                 [f"Default root for code execution skipped: {item}" for item in code_paths.skipped]
+                + list(code_paths.warnings)
                 if code_paths is not None
                 else []
             ) + (list(coding_context.warnings) if coding_context is not None else [])
@@ -2140,8 +2146,10 @@ class RunManager:
         stop = asyncio.Event()
 
         async def harvest() -> None:
+            # Git is read off the event loop and outside the lock, once per harvest.
+            reserved = await asyncio.to_thread(git_reserved, turn.store.project_path)
             async with self.locks.project_lock(project_id):
-                added = turn.harvest(final=False)
+                added = turn.harvest(final=False, reserved=reserved)
             if added:
                 await self._note_host_warnings(project_id, turn.store, added)
             if added and self.downloads is not None:
@@ -2197,8 +2205,9 @@ class RunManager:
             stop.set()
             await asyncio.gather(task, return_exceptions=True)
             active.access_watch = None
+        reserved = await asyncio.to_thread(git_reserved, turn.store.project_path)
         async with self.locks.project_lock(active.key.project_id):
-            added = turn.harvest(final=True)
+            added = turn.harvest(final=True, reserved=reserved)
         if added:
             await self._note_host_warnings(active.key.project_id, turn.store, added)
         if added and self.downloads is not None:

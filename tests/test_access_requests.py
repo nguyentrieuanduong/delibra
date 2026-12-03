@@ -560,3 +560,179 @@ def test_normalize_code_grants_refuses_a_reserved_folder() -> None:
     with pytest.raises(StorageError, match="hooks"):
         normalize_code_grants(["tools"], reserved=["tools/githooks"])
     assert normalize_code_grants(["tools2"], reserved=["tools/githooks"]) == ["tools2"]
+
+
+# --- Review round 2: git-reserved paths (Husky, explicit roots, included config files) ------
+
+
+@pytest.mark.parametrize("target", [".husky", ".husky/pre-commit", ".HUSKY/commit-msg", ".husky/_/h"])
+def test_a_husky_hooks_folder_reserves_the_scripts_beside_it(code_store: CodeStore, monkeypatch, target) -> None:
+    (code_store.store.project_path / ".husky" / "_").mkdir(parents=True)
+    _hooks_repo(code_store, monkeypatch, ".husky/_")
+    result = ar.classify(code_store.store, code_store.agent, ar.Item("write", target, "r"), global_roots=ROOTS)
+    assert result.status == "auto_denied" and result.sensitive, result
+    assert ".husky" in result.note and "hooks" in result.note
+
+
+def test_an_approved_grant_beside_a_husky_hooks_folder_is_skipped(code_store: CodeStore, monkeypatch) -> None:
+    root = code_store.store.project_path
+    (root / ".husky" / "_").mkdir(parents=True)
+    (root / ".husky" / "pre-commit").write_text("npm test\n")
+    _hooks_repo(code_store, monkeypatch, ".husky/_")
+    code_store.store.update_session_grants(code_store.agent.id,
+                                           lambda config: config.code_grants.append(".husky/pre-commit"))
+    scope = code_scope(code_store.store, code_store.store.load_session(code_store.agent.id), ROOTS)
+    assert root / ".husky" / "pre-commit" not in scope.files
+    assert any(item.startswith(".husky/pre-commit:") for item in scope.skipped), scope.skipped
+
+
+@pytest.mark.parametrize("name", [
+    ".husky", ".githooks", "lefthook.yml", "lefthook.yaml", "lefthook.toml", "lefthook.json", "lefthook.jsonc",
+    ".lefthook.yml", "lefthook-local.yml", ".lefthook-local.yaml", ".lefthook", ".lefthook-local",
+    ".simple-git-hooks.json", ".simple-git-hooks.cjs", "simple-git-hooks.js", "simple-git-hooks.mjs", "LeftHook.YML",
+])
+def test_hook_manager_files_are_request_only_and_run_outside_the_sandbox(name: str) -> None:
+    from app.code_execution import normalize_code_roots, request_only
+
+    assert request_only(name) and request_only(f"{name}/x")
+    assert ar.sensitive_reason(name) == ar.OUTSIDE_SANDBOX_REASON
+    assert ar.sensitive_reason(f".config/{name}") == ar.OUTSIDE_SANDBOX_REASON
+    with pytest.raises(StorageError):
+        normalize_code_roots([name])
+
+
+def test_hook_manager_names_are_flagged_in_the_change_report() -> None:
+    from app.change_report import OUTSIDE, highlight
+
+    for path in (".husky/pre-commit", "lefthook.yml", ".githooks/pre-push", "pkg/.simple-git-hooks.json"):
+        assert highlight(path) == OUTSIDE, path
+
+
+def test_an_explicit_root_holding_the_hooks_folder_is_skipped_with_a_warning(code_store: CodeStore, monkeypatch) -> None:
+    root = code_store.store.project_path
+    (root / "scripts" / "hooks").mkdir(parents=True)
+    (root / "notes").mkdir()
+    _hooks_repo(code_store, monkeypatch, "scripts/hooks")
+    code_store.store.set_writable_roots(["scripts", "notes"])
+    scope = code_scope(code_store.store, code_store.agent, ROOTS)
+    assert root / "scripts" not in scope.dirs and root / "notes" in scope.dirs
+    assert scope.warnings and "scripts" in scope.warnings[0] and "scripts/hooks" in scope.warnings[0], scope.warnings
+
+
+def _include_repo(code_store: CodeStore, monkeypatch) -> Path:
+    _hooks_repo(code_store, monkeypatch, "unused")
+    root = code_store.store.project_path
+    subprocess.run(["git", "-C", str(root), "config", "--unset", "core.hooksPath"], check=True)
+    (root / "tools").mkdir()
+    (root / "tools" / "shared.gitconfig").write_text("[include]\n\tpath = deeper.gitconfig\n")
+    (root / "tools" / "deeper.gitconfig").write_text("[x]\n\ty = 1\n")
+    subprocess.run(["git", "-C", str(root), "config", "include.path", "../tools/shared.gitconfig"], check=True)
+    # A conditional include that does not apply now, and whose file does not exist yet.
+    subprocess.run(["git", "-C", str(root), "config", "includeIf.onbranch:later.path", "../conf/later.gitconfig"],
+                   check=True)
+    return root
+
+
+def test_config_files_the_repository_includes_are_reserved(code_store: CodeStore, monkeypatch) -> None:
+    from app.project_git import git_reserved
+
+    _include_repo(code_store, monkeypatch)
+    reserved = git_reserved(code_store.store.project_path)
+    assert reserved.unreadable is None
+    assert {item.path for item in reserved.paths} == {
+        "tools/shared.gitconfig", "tools/deeper.gitconfig", "conf/later.gitconfig"}
+    for target in ("tools", "tools/shared.gitconfig", "conf", "conf/later.gitconfig"):
+        result = ar.classify(code_store.store, code_store.agent, ar.Item("write", target, "r"), global_roots=ROOTS)
+        assert result.status == "auto_denied" and "config" in result.note, (target, result)
+
+
+def test_included_config_files_are_kept_out_of_every_root(code_store: CodeStore, monkeypatch) -> None:
+    root = _include_repo(code_store, monkeypatch)
+    (root / "conf").mkdir()
+    code_store.store.set_writable_roots(["conf"])
+    code_store.store.update_session_grants(code_store.agent.id,
+                                           lambda config: config.code_grants.append("tools/shared.gitconfig"))
+    scope = code_scope(code_store.store, code_store.store.load_session(code_store.agent.id), ["tools", "figures"])
+    assert root / "tools" not in scope.dirs and root / "conf" not in scope.dirs
+    assert root / "tools" / "shared.gitconfig" not in scope.files
+    assert any(item.startswith("tools:") for item in scope.skipped), scope.skipped
+    assert any(item.startswith("tools/shared.gitconfig:") for item in scope.skipped), scope.skipped
+    assert any("conf" in item and "conf/later.gitconfig" in item for item in scope.warnings), scope.warnings
+
+
+def test_a_harvest_reads_git_once_and_off_the_classify_path(code_store: CodeStore, monkeypatch) -> None:
+    from app import code_execution, project_git
+
+    reads: list[int] = []
+    original = project_git.git_reserved
+
+    def counted(root):
+        reads.append(1)
+        return original(root)
+
+    monkeypatch.setattr(project_git, "git_reserved", counted)
+    monkeypatch.setattr(ar, "git_reserved", counted)
+    monkeypatch.setattr(code_execution, "git_reserved", counted)
+    turn = _turn(code_store)
+    _request_file(turn, "a.json", 5)
+    _request_file(turn, "b.json", 5)
+    assert len(turn.harvest(final=False)) == 2
+    assert len(reads) == 1, reads
+    reads.clear()
+    _request_file(turn, "c.json", 3)
+    assert len(turn.harvest(final=False, reserved=project_git.GitReserved())) == 1
+    assert reads == []  # the caller read it off the event loop
+
+
+def _broken_git(monkeypatch, *, error: BaseException) -> None:
+    from app import project_git
+
+    real = project_git.subprocess.run
+
+    def run(argv, *args, **kwargs):
+        if "config" in argv:
+            raise error
+        return real(argv, *args, **kwargs)
+
+    monkeypatch.setattr(project_git.subprocess, "run", run)
+
+
+@pytest.mark.parametrize("error", [subprocess.TimeoutExpired(["git"], 5), OSError("no")])
+def test_an_unreadable_git_config_holds_write_auto_approvals_for_the_user(
+    code_store: CodeStore, monkeypatch, error,
+) -> None:
+    from app.project_git import git_reserved
+
+    _hooks_repo(code_store, monkeypatch, "scripts/hooks")
+    _broken_git(monkeypatch, error=error)
+    reserved = git_reserved(code_store.store.project_path)
+    assert reserved.unreadable
+    turn = _turn(code_store)
+    (turn.spool_dir / "a.json").write_text(json.dumps({"access": [
+        {"write": "figures/x", "reason": "r"}, {"write": "data", "reason": "r"},
+        {"host": "pypi.org", "reason": "r"}]}))
+    [request] = turn.harvest(final=False)
+    assert [item.status for item in request.items] == ["pending", "pending", "auto_approved"]
+    assert "git" in request.items[0].note
+    assert not (code_store.store.project_path / "data").exists()  # a held default root is not created
+    assert any("could not be read" in warning for warning in turn.warnings), turn.warnings
+
+
+def test_a_git_exit_code_other_than_success_fails_closed_inside_a_repository(code_store: CodeStore, monkeypatch) -> None:
+    from app.project_git import git_reserved
+
+    _hooks_repo(code_store, monkeypatch, "scripts/hooks")
+    config = code_store.store.project_path / ".git" / "config"
+    config.write_text(config.read_text() + "[[[broken\n")
+    assert git_reserved(code_store.store.project_path).unreadable
+
+
+def test_outside_a_repository_or_without_git_nothing_is_reserved(code_store: CodeStore, monkeypatch) -> None:
+    from app import project_git
+
+    root = code_store.store.project_path
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(root.parent))
+    assert project_git.git_reserved(root) == project_git.GitReserved()
+    _hooks_repo(code_store, monkeypatch, "scripts/hooks")
+    monkeypatch.setattr(project_git, "trusted_git", lambda root: None)
+    assert project_git.git_reserved(root) == project_git.GitReserved()  # no git: nothing runs hooks either
