@@ -58,9 +58,45 @@ def trusted_git(root: Path) -> str | None:
 
 
 HOOKS_TIMEOUT_SECONDS = 5
+HOOKS_REASON = "the repository's hooks folder"
+HUSKY_REASON = "the folder of hook scripts that Husky's hooks folder runs"
+CONFIG_REASON = "a git configuration file the repository includes"
+# Metadata folders: never writable at any depth already (storage.RESERVED_SHARED_ROOTS).
+_METADATA = frozenset({".delibra", ".git", ".hg", ".svn"})
 
 
-def _git_output(git: str, root: Path, *args: str) -> str | None:
+@dataclass(frozen=True)
+class ReservedPath:
+    path: str  # project-relative; "." is the project
+    reason: str
+
+
+@dataclass(frozen=True)
+class GitReserved:
+    """What git runs as the user from inside the project: no agent may write these,
+    nor a folder holding them. `unreadable` says why the repository's configuration
+    could not be read (fail closed: nothing is approved automatically)."""
+
+    paths: tuple[ReservedPath, ...] = ()
+    unreadable: str | None = None
+
+    @property
+    def hooks(self) -> str | None:
+        return next((item.path for item in self.paths if item.reason == HOOKS_REASON), None)
+
+    @property
+    def folders(self) -> list[str]:
+        return [item.path for item in self.paths]
+
+    def overlapping(self, relative: str) -> ReservedPath | None:
+        from app.storage import path_overlaps
+
+        return next((item for item in self.paths if path_overlaps(relative, item.path)), None)
+
+
+def _git_run(git: str, root: Path, *args: str) -> tuple[int, str] | None:
+    """(exit code, stdout); None when git could not run or timed out."""
+
     try:
         completed = subprocess.run(
             [git, "-C", str(root), *args], env=git_environment(), stdin=subprocess.DEVNULL,
@@ -68,34 +104,91 @@ def _git_output(git: str, root: Path, *args: str) -> str | None:
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    value = completed.stdout.strip()
-    return value if completed.returncode == 0 and value else None
+    return completed.returncode, completed.stdout
 
 
-def hooks_folder(root: Path) -> str | None:
-    """The repository's `core.hooksPath` (includes followed) as a project-relative
-    path when it lies inside the project, else None. Hooks there run as the user on
-    their own commits, so no agent may write that folder. Blocking (two git calls)."""
+def _inside_repository(root: Path) -> bool:
+    """Whether the project or a folder above it has a `.git` (git's own answer failed)."""
 
-    git = trusted_git(root)
-    if git is None:
-        return None
-    value = _git_output(git, root, "config", "--includes", "--get", "core.hooksPath")
-    if value is None:
-        return None
-    path = Path(os.path.expanduser(value))
-    if not path.is_absolute():
-        # Relative to where hooks run: the top of the working tree.
-        top = _git_output(git, root, "rev-parse", "--show-toplevel")
-        if top is None:
-            return None
-        path = Path(top) / path
-    project = Path(os.path.realpath(root))
+    return any(os.path.lexists(folder / ".git") for folder in (root, *root.parents))
+
+
+def _config_entries(listing: str) -> list[tuple[str, str, str | None]]:
+    """(origin, key, value) from `git config -z --show-origin --list`."""
+
+    fields = listing.split("\0")
+    entries = []
+    for origin, entry in zip(fields[0::2], fields[1::2]):
+        key, newline, value = entry.partition("\n")
+        entries.append((origin, key, value if newline else None))
+    return entries
+
+
+def _project_relative(path: Path, project: Path) -> str | None:
     resolved = Path(os.path.realpath(os.path.normpath(path)))
     if resolved != project and not resolved.is_relative_to(project):
         return None
-    relative = resolved.relative_to(project).as_posix()
-    return relative or "."
+    return resolved.relative_to(project).as_posix() or "."
+
+
+def git_reserved(root: Path) -> GitReserved:
+    """Every path inside the project that git runs as the user: the `core.hooksPath`
+    folder (includes followed; with Husky's `_`, its parent too) and every config
+    file the repository's configuration includes, applied now or not, existing or
+    not. Blocking (two git calls): run it off the event loop, once per use.
+
+    No trusted git, or a project outside any repository: nothing (no git runs
+    hooks). A git call that fails inside a repository: `unreadable` is set."""
+
+    git = trusted_git(root)
+    if git is None:
+        return GitReserved()
+    top = _git_run(git, root, "rev-parse", "--show-toplevel")
+    if top is None or top[0] != 0 or not top[1].strip():
+        if top is not None and not _inside_repository(Path(os.path.abspath(root))):
+            return GitReserved()
+        return GitReserved(unreadable="git rev-parse failed" if top is not None else "git did not answer")
+    listing = _git_run(git, root, "config", "-z", "--includes", "--show-origin", "--list")
+    if listing is None or listing[0] != 0:
+        return GitReserved(unreadable="git config failed" if listing is not None else "git did not answer")
+    project = Path(os.path.realpath(root))
+    found: dict[str, str] = {}
+    hooks_value: str | None = None
+    for origin, key, value in _config_entries(listing[1]):
+        source = Path(root) / os.path.expanduser(origin[5:]) if origin.startswith("file:") else None
+        if source is not None and (relative := _project_relative(source, project)) is not None:
+            found.setdefault(relative, CONFIG_REASON)
+        lowered = key.casefold()
+        if value is None:
+            continue
+        if lowered == "core.hookspath":
+            hooks_value = value
+        elif lowered == "include.path" or (lowered.startswith("includeif.") and lowered.endswith(".path")):
+            target = Path(os.path.expanduser(value))
+            if not target.is_absolute():
+                # Relative to the including file's folder (git-config(1), Includes).
+                target = (source.parent if source is not None else Path(root)) / target
+            if (relative := _project_relative(target, project)) is not None:
+                found.setdefault(relative, CONFIG_REASON)
+    paths = [ReservedPath(path, reason) for path, reason in found.items()
+             if not any(part.casefold() in _METADATA for part in path.split("/"))]
+    if hooks_value:
+        hooks = Path(os.path.expanduser(hooks_value))
+        # Relative to where hooks run: the top of the working tree.
+        relative = _project_relative(hooks if hooks.is_absolute() else Path(top[1].strip()) / hooks, project)
+        if relative is not None:
+            paths.insert(0, ReservedPath(relative, HOOKS_REASON))
+            parent = str(Path(relative).parent.as_posix()) if relative != "." else None
+            if Path(relative).name == "_" and parent is not None:
+                paths.insert(1, ReservedPath(parent, HUSKY_REASON))
+    return GitReserved(tuple(paths))
+
+
+def hooks_folder(root: Path) -> str | None:
+    """The repository's `core.hooksPath` as a project-relative path when it lies
+    inside the project, else None. Blocking."""
+
+    return git_reserved(root).hooks
 
 
 async def _git(root: Path, *args: str, executable: str = "git", stdin: bytes | None = None) -> tuple[int, str]:

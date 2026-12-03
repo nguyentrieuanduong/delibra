@@ -492,15 +492,18 @@ def normalize_writable_roots(values: object) -> list[str]:
 def normalize_code_grants(values: object, *, reserved: Iterable[str] = ()) -> list[str]:
     """Access approved from requests (P2): writable-root rules, request-only
     names allowed, but never a metadata folder at any depth, nor a `reserved`
-    folder (the repository's hooks folder), anything in it or holding it."""
+    path (the repository's hooks folder, an included config file), anything in it
+    or holding it."""
 
     grants = normalize_writable_roots(values)
     reserved = list(reserved)
     for grant in grants:
         if any(part.casefold() in RESERVED_SHARED_ROOTS for part in grant.split("/")):
             raise StorageError(f"{grant!r} can never be writable")
-        if any(path_overlaps(grant, folder) for folder in reserved):
-            raise StorageError(f"{grant!r} holds the repository's hooks folder; it can never be writable")
+        for folder in reserved:
+            if path_overlaps(grant, folder):
+                raise StorageError(f"{grant!r} overlaps {folder!r}, which git runs as you (a hooks folder or "
+                                   "an included config file); it can never be writable")
     return grants
 
 

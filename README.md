@@ -998,8 +998,10 @@ convergence works as in any discussion. Agents without it keep the capabilities 
 below): `.env` and
   `.env.*`, `.envrc`, `.github`, `.vscode`, `.idea`, `.devcontainer`,
   `.pre-commit-config.yaml`, `pip.conf`, `.npmrc`, `.pypirc`, `.claude`, `.codex`,
-  `.mcp.json`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor`; `.delibra`, `.git`,
-  `.hg`, `.svn` stay never grantable.
+  `.mcp.json`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor`, and the git hook
+  managers' `.husky`, `.githooks`, `lefthook.*`, `.lefthook*`, `lefthook-local.*`,
+  `simple-git-hooks.*`, `.simple-git-hooks.*`; `.delibra`, `.git`, `.hg`, `.svn` stay
+  never grantable, and so does what git runs as you (below).
 - **Guidance and skills for code execution.** Two lists of Markdown files, one
   absolute path per line (guidance at most 32 files and 256 KB; skills at most 512
   files and 4 MB); nothing in them runs. Skills are copied read-only into
@@ -1036,6 +1038,21 @@ and refuse its siblings. The project is readable; `.git`, other agents' workspac
 and everything else in the project stay read-only. The turn is told every path
 absolutely in its **Code execution note** (an editable prompt).
 
+**What git runs as you is never writable.** Before each code-execution turn and each
+time it reads access requests, Delibra asks git (off the server's event loop) for the
+repository's `core.hooksPath` (includes followed) and every configuration file the
+repository's configuration includes (`include.path`, `includeIf.*.path`, applied now
+or not, existing or not). Those inside the project, and with Husky's `.husky/_` its
+parent `.husky` too (Husky's hooks there run the scripts beside it), are reserved: no
+request for them or a folder holding them is granted ("... can never be writable, nor
+a folder holding it."), a default root or approved access over one is skipped with a
+turn warning, and an explicit project or agent writable root over one is left out of
+code-execution turns with a warning naming the root and the reserved path (the turn
+still runs). If git cannot answer inside a repository (it times out, fails or the
+configuration is broken), the turn gets a warning and no write request is approved
+automatically; each waits for you. Without git on the server's `PATH`, or outside a
+repository, nothing is reserved (no git runs those hooks).
+
 ### Access requests
 
 When a code-execution agent needs to write somewhere else in the project, or its shell
@@ -1057,11 +1074,12 @@ Each item is classified at once:
 
 - **Denied automatically**: `.delibra`, `.git`, `.hg`, `.svn` (at any depth), the project
   root, anything outside the project, a symlink, or a path no permission rule can express
-  ("This path can never be writable."); a single file for a CLI that cannot enforce file
-  grants.
+  ("This path can never be writable."); what git runs as you (above) or a folder holding
+  it; a single file for a CLI that cannot enforce file grants.
 - **Approved automatically**: a path already writable ("Already writable."), a host
   already allowed ("Already allowed."), and a missing default root for code execution,
-  which Delibra creates ("A default root for code execution; created.").
+  which Delibra creates ("A default root for code execution; created."). When git's
+  configuration could not be read (above), write items wait for you instead.
 - **Waiting for you**: everything else. Request-only names (`.env`, `.github`, `.claude`,
   `CLAUDE.md`, ...) are marked **Sensitive** in red with the reason (may hold secrets,
   runs outside the sandbox, or instructs future agent sessions). An item you denied
