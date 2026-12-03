@@ -969,3 +969,31 @@ Rules: Codex `"<file>/**"="deny"`. Claude `denyWrite` `<file>/*` plus the nested
 a trailing `/**` as the path itself (`<file>/**` refused the file too, in the sandbox and for the
 Write tool; seen in a probe turn and in the CLI's rule normalisation). Turn start and end also
 rename aside a file grant that is no longer a regular file (`PrivateWatch`). Three haiku turns.
+
+## Folders git opens as repositories without a `.git` name (P2 review round 2, 2026-12-03)
+
+Finding (two reviewers, Codex 0.172.0, Delibra's code-execution profile): a shell command
+writes `src/HEAD`, `src/objects/`, `src/refs/heads/` and `src/config` (`[core]
+repositoryformatversion = 0, bare = false, worktree = ., fsmonitor = "<command>"`) in a
+root. Nothing is named `.git` or `.delibra`, so the deny rules and the nested-entry check
+miss it; `git status` later in `src/` or a subfolder, outside the sandbox, runs the
+fsmonitor command as the user (git 2.39.5, `safe.bareRepository` unset). Git's
+`is_git_directory` accepts any folder with `HEAD` plus `objects` and `refs` (or `HEAD`
+plus `commondir`), checked in the current folder and each parent.
+
+Re-checked here: the layout planted through `codex sandbox -P delibra_build` with Delibra's
+overrides (model-free, `tmp/r2fix/probe_bare.py`) is allowed (rc 0), and `git status` in
+`src/sub` ran the command. With the fix, PrivateWatch's end scan renamed `HEAD`, `objects`,
+`refs` and `config` aside with one turn warning; `git status` then answered "not a git
+repository" and the command did not run. `git -c safe.bareRepository=explicit status` also
+refuses the planted folder ("cannot use bare repository").
+
+Fix: PrivateWatch notes, per folder it walks (each root included), the entries named
+`HEAD`, `objects`, `refs`, `commondir`, `config` (casefolded, links never followed). A
+folder repository-shaped after the turn and not before (or replaced) has its entries that
+are new by name and identity renamed aside; what stays was there before, so the folder no
+longer has the shape. A folder of that shape before the turn is left alone. Residual: a
+command left running after its turn (the accepted S2-3 class) can make one after the end
+scan; the user may set `safe.bareRepository=explicit` (README); Delibra does not change
+the user's git configuration.
+

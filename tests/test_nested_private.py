@@ -461,3 +461,206 @@ def test_a_file_root_that_is_not_a_regular_file_at_turn_start_is_quarantined_bef
 
     assert not pyproject.exists()
     assert any("no longer a regular file" in item for item in watch.start_warnings), watch.start_warnings
+
+
+# --- Review round 2: a folder git would read as a repository (no .git name) -----------------
+
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+
+STAMP = "20261126T120000Z"
+
+
+def _plant_repository(folder: Path, marker: Path, names: dict[str, str] | None = None) -> None:
+    """The reviewers' layout: HEAD, objects/, refs/heads/ and a config whose
+    fsmonitor runs a command (git 2.39 runs it on `git status`)."""
+
+    names = names or {}
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / names.get("objects", "objects")).mkdir()
+    (folder / names.get("refs", "refs") / "heads").mkdir(parents=True)
+    (folder / names.get("HEAD", "HEAD")).write_text("ref: refs/heads/main\n")
+    (folder / names.get("config", "config")).write_text(
+        "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n"
+        f'\tfsmonitor = "touch {marker}"\n'
+    )
+
+
+def _git_status_runs_fsmonitor(folder: Path, marker: Path, ceiling: Path) -> bool:
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("git is not installed")  # pragma: no cover
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(ceiling), "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CEILING_DIRECTORIES": str(ceiling)}
+    subprocess.run([git, "status"], cwd=folder, env=env, capture_output=True, timeout=30)
+    ran = marker.exists()
+    marker.unlink(missing_ok=True)
+    return ran
+
+
+def test_a_planted_repository_folder_in_a_root_is_quarantined(tree, tmp_path) -> None:
+    marker = tmp_path / "fsmonitor-ran"
+    src = tree["figures"] / "src"
+
+    def plant() -> None:
+        _plant_repository(src, marker)
+        (src / "sub").mkdir()
+
+    # The reproduction: before the fix, git status there runs the planted command.
+    warnings = turn(tree, plant)
+
+    assert not _git_status_runs_fsmonitor(src / "sub", marker, tmp_path)
+    for name in ("HEAD", "objects", "refs", "config"):
+        assert not os.path.lexists(src / name)
+        assert os.path.lexists(src / f"{name}.quarantined-{STAMP}")
+    assert (src / "sub").is_dir()  # the folder itself stays
+    assert len(warnings) == 1 and "figures/src" in warnings[0] and "repository" in warnings[0], warnings
+    assert all(name in warnings[0] for name in ("HEAD", "objects", "refs", "config")), warnings
+
+
+def test_the_reproduction_runs_the_planted_command_without_a_quarantine(tmp_path) -> None:
+    marker = tmp_path / "fsmonitor-ran"
+    _plant_repository(tmp_path / "plain" / "src", marker)
+    (tmp_path / "plain" / "src" / "sub").mkdir()
+    assert _git_status_runs_fsmonitor(tmp_path / "plain" / "src" / "sub", marker, tmp_path)
+
+
+def test_a_planted_repository_deep_in_a_subfolder_is_quarantined(tree, tmp_path) -> None:
+    deep = tree["workspace"] / "a" / "b" / "c"
+    deep.mkdir(parents=True)
+    (deep / "keep.py").write_text("mine\n")
+    marker = tmp_path / "fsmonitor-ran"
+
+    warnings = turn(tree, lambda: _plant_repository(deep, marker))
+
+    assert not _git_status_runs_fsmonitor(deep, marker, tmp_path)
+    assert (deep / "keep.py").read_text() == "mine\n"
+    assert {path.name for path in deep.iterdir()} == {
+        "keep.py", *(f"{name}.quarantined-{STAMP}" for name in ("HEAD", "objects", "refs", "config"))}
+    assert any("a/b/c" in item for item in warnings), warnings
+
+
+def test_a_root_that_became_a_repository_keeps_its_place_and_loses_the_planted_entries(tree, tmp_path) -> None:
+    marker = tmp_path / "fsmonitor-ran"
+    (tree["figures"] / "plot.png").write_bytes(b"png")
+    (tree["figures"] / "config").mkdir()  # the user's own folder named config, there before
+
+    def plant() -> None:
+        (tree["figures"] / "config").rmdir()
+        _plant_repository(tree["figures"], marker)
+
+    warnings = turn(tree, plant)
+
+    figures = tree["figures"]
+    assert figures.is_dir() and (figures / "plot.png").read_bytes() == b"png"
+    assert not _git_status_runs_fsmonitor(figures, marker, tmp_path)
+    assert {path.name for path in figures.iterdir()} >= {
+        f"{name}.quarantined-{STAMP}" for name in ("HEAD", "objects", "refs")}
+    assert len(warnings) == 1 and "figures" in warnings[0], warnings
+
+
+def test_any_letter_case_and_a_commondir_count(tree, tmp_path) -> None:
+    marker = tmp_path / "fsmonitor-ran"
+
+    def plant() -> None:
+        _plant_repository(tree["figures"] / "upper", marker,
+                          {"HEAD": "head", "objects": "Objects", "refs": "REFS", "config": "Config"})
+        linked = tree["figures"] / "linked"
+        linked.mkdir()
+        (linked / "HEAD").write_text("ref: refs/heads/main\n")
+        (linked / "commondir").write_text("../upper\n")
+
+    warnings = turn(tree, plant)
+
+    upper = tree["figures"] / "upper"
+    assert {path.name for path in upper.iterdir()} == {
+        f"{name}.quarantined-{STAMP}" for name in ("head", "Objects", "REFS", "Config")}
+    linked = tree["figures"] / "linked"
+    assert {path.name for path in linked.iterdir()} == {f"HEAD.quarantined-{STAMP}", f"commondir.quarantined-{STAMP}"}
+    assert len(warnings) == 2, warnings
+
+
+def test_a_repository_folder_there_before_the_turn_is_left_alone(tree, tmp_path) -> None:
+    marker = tmp_path / "fsmonitor-ran"
+    mirror = tree["figures"] / "mirror.git"
+    _plant_repository(mirror, marker)
+    half = tree["figures"] / "half"
+    half.mkdir()
+    (half / "objects").mkdir()  # not a repository: no HEAD, no refs
+
+    def plant() -> None:
+        (mirror / "description").write_text("edited during the turn\n")
+
+    assert turn(tree, plant) == []
+    assert {path.name for path in mirror.iterdir()} == {"HEAD", "objects", "refs", "config", "description"}
+    assert (half / "objects").is_dir()
+
+
+def test_a_repository_folder_replaced_during_the_turn_counts_as_new(tree, tmp_path) -> None:
+    marker = tmp_path / "fsmonitor-ran"
+    mirror = tree["figures"] / "mirror"
+    _plant_repository(mirror, marker)
+
+    def plant() -> None:
+        shutil.rmtree(mirror)
+        _plant_repository(mirror, marker)
+
+    warnings = turn(tree, plant)
+
+    assert not (mirror / "config").exists() and len(warnings) == 1, warnings
+
+
+def test_repository_shaped_links_are_not_followed(tree, tmp_path) -> None:
+    marker = tmp_path / "fsmonitor-ran"
+    elsewhere = tmp_path / "elsewhere"
+    _plant_repository(elsewhere, marker)
+    target_head = tmp_path / "head-target"
+    target_head.write_text("ref: refs/heads/main\n")
+
+    def plant() -> None:
+        # A link to a repository outside every root: not walked, not touched.
+        (tree["figures"] / "link").symlink_to(elsewhere)
+        # Planted links as the entries themselves: the links move, never their targets.
+        planted = tree["figures"] / "planted"
+        planted.mkdir()
+        (planted / "HEAD").symlink_to(target_head)
+        (planted / "objects").symlink_to(elsewhere / "objects")
+        (planted / "refs").symlink_to(elsewhere / "refs")
+
+    warnings = turn(tree, plant)
+
+    assert (tree["figures"] / "link").is_symlink()
+    assert {path.name for path in elsewhere.iterdir()} == {"HEAD", "objects", "refs", "config"}
+    assert target_head.read_text() == "ref: refs/heads/main\n"
+    planted = tree["figures"] / "planted"
+    assert all((planted / f"{name}.quarantined-{STAMP}").is_symlink() for name in ("HEAD", "objects", "refs"))
+    assert len(warnings) == 1 and "figures/planted" in warnings[0], warnings
+
+
+def test_a_repository_in_a_root_whose_scan_stopped_is_only_warned_about(tree, tmp_path) -> None:
+    marker = tmp_path / "fsmonitor-ran"
+    for number in range(5):
+        (tree["figures"] / f"f{number}").mkdir()
+
+    warnings = turn(tree, lambda: _plant_repository(tree["figures"] / "src", marker), max_entries=4)
+
+    assert (tree["figures"] / "src" / "config").is_file()
+    assert any("not checked" in item and "figures" in item for item in warnings), warnings
+
+
+def test_an_entry_replaced_under_the_same_name_counts_as_planted(tree, tmp_path) -> None:
+    folder = tree["figures"] / "almost"
+    folder.mkdir()
+    (folder / "HEAD").write_text("notes\n")
+    (folder / "objects").write_text("a file, so not a repository yet\n")
+    (folder / "refs").mkdir()
+
+    def plant() -> None:
+        (folder / "objects").unlink()
+        (folder / "objects").mkdir()
+
+    warnings = turn(tree, plant)
+
+    assert (folder / f"objects.quarantined-{STAMP}").is_dir()
+    assert (folder / "HEAD").is_file() and (folder / "refs").is_dir()  # unchanged, left in place
+    assert len(warnings) == 1 and "figures/almost" in warnings[0], warnings

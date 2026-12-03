@@ -8,6 +8,20 @@ turn's writable roots and the agent's workspace. After the turn, it renames each
 entry it can identify as new to `<name>.quarantined-<UTC time>` and names it in
 a warning. Nothing is deleted.
 
+The same scans find a folder git would read as a repository without any such
+name (git's `is_git_directory`: `HEAD` with `objects/` and `refs/`, or `HEAD`
+with `commondir`), which `git status` in it or a subfolder would open, running
+whatever its `config` names (`core.fsmonitor`, for example) as the user. Each
+watched root counts, itself included, at any depth the walk reaches. When a
+folder has that shape after the turn but did not before (or is not the same
+folder), the entries among `HEAD`, `objects`, `refs`, `config` and `commondir`
+that were not there before (by name and identity) are renamed aside like a
+nested `.git`; the folder stays where it is, with the rest of its files. A
+folder with that shape before the turn is the user's and is left alone. A
+command still running after the turn's end can make one after this check (the
+accepted S2-3 class); `safe.bareRepository=explicit` in the user's own git
+configuration closes that too.
+
 Entries are compared across all watched roots by directory name and identity
 (device and inode). If a moved entry and additional hard links are
 indistinguishable, Delibra leaves those names in place and lists them in a
@@ -38,6 +52,9 @@ if TYPE_CHECKING:
     from app.agents.base import CodingContext
 
 PRIVATE_NAMES = frozenset({".git", ".delibra"})
+# The entries that make a folder a repository for git (casefolded: APFS and most
+# macOS disks compare names case-insensitively, so git finds `head` as `HEAD`).
+REPOSITORY_ENTRIES = frozenset({"head", "objects", "refs", "commondir", "config"})
 SCAN_MAX_ENTRIES = 200_000
 SCAN_MAX_DEPTH = 64
 if sys.platform == "darwin":
@@ -57,12 +74,21 @@ class ScannedEntry:
     parents: tuple[Identity, ...]
 
 
+@dataclass(frozen=True)
+class RepositoryEntry:
+    name: str
+    entry: ScannedEntry
+    kind: str  # "dir", "link" or "other" (never followed)
+
+
 @dataclass
 class RootScan:
     identity: Identity | None = None
     found: dict[Path, ScannedEntry] = field(default_factory=dict)
     # Why the walk did not cover the whole root; None when it did.
     incomplete: str | None = None
+    # Per folder (the root included): its entries named like a repository's, by casefolded name.
+    repository_entries: dict[Path, dict[str, RepositoryEntry]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -70,8 +96,25 @@ class PrivateScan:
     roots: dict[Path, RootScan]
 
 
+def _folded(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
+
+
 def _private(name: str) -> bool:
-    return unicodedata.normalize("NFC", name).casefold() in PRIVATE_NAMES
+    return _folded(name) in PRIVATE_NAMES
+
+
+def _repository_shaped(entries: dict[str, RepositoryEntry]) -> bool:
+    """Whether git would take the folder holding `entries` for a repository: `HEAD`
+    (a file or link) with `commondir`, or with `objects` and `refs` (folders or
+    links; a link is never followed, so it counts)."""
+
+    head = entries.get("head")
+    if head is None or head.kind == "dir":
+        return False
+    if "commondir" in entries:
+        return True
+    return all(name in entries and entries[name].kind != "other" for name in ("objects", "refs"))
 
 
 def _distinct_roots(roots: Iterable[Path]) -> list[Path]:
@@ -121,8 +164,15 @@ def _scan_root(root: Path, excluded: frozenset[Path], max_entries: int, max_dept
                 seen += 1
                 if seen > max_entries:
                     raise OSError(f"stopped after {max_entries} entries")
-                private = _private(entry.name)
-                if not private and not entry.is_dir(follow_symlinks=False):
+                folded = _folded(entry.name)
+                private = folded in PRIVATE_NAMES
+                is_dir = entry.is_dir(follow_symlinks=False)
+                if folded in REPOSITORY_ENTRIES:
+                    info = entry.stat(follow_symlinks=False)
+                    kind = "dir" if is_dir else "link" if stat.S_ISLNK(info.st_mode) else "other"
+                    scan.repository_entries.setdefault(directory, {})[folded] = RepositoryEntry(
+                        entry.name, ScannedEntry(_identity(info), parents), kind)
+                if not private and not is_dir:
                     continue
                 path = directory / entry.name
                 if path in excluded:
@@ -257,6 +307,50 @@ def _quarantine(path: Path, entry: ScannedEntry, stamp: str) -> str:
             return target
 
 
+def _planted_repository_entries(
+    before: RootScan, after: RootScan,
+) -> list[tuple[Path, list[RepositoryEntry]]]:
+    """Each folder that took a repository's shape during the turn, with the entries
+    to rename: those it did not hold before, by name and identity (all of them in a
+    new or replaced folder). What is left was there before, so it is no repository."""
+
+    planted: list[tuple[Path, list[RepositoryEntry]]] = []
+    for folder, entries in sorted(after.repository_entries.items()):
+        if not _repository_shaped(entries):
+            continue
+        identity = next(iter(entries.values())).entry.parents[-1]
+        earlier = before.repository_entries.get(folder, {})
+        if earlier and next(iter(earlier.values())).entry.parents[-1] != identity:
+            earlier = {}  # another folder now has this name
+        if _repository_shaped(earlier):
+            continue
+        planted.append((folder, [
+            item for name, item in sorted(entries.items())
+            if name not in earlier or earlier[name].entry.identity != item.entry.identity
+        ]))
+    return planted
+
+
+def _quarantine_repositories(
+    before: PrivateScan, after: PrivateScan, eligible_roots: Sequence[Path], project_root: Path, stamp: str,
+) -> list[str]:
+    warnings: list[str] = []
+    for root in eligible_roots:
+        for folder, entries in _planted_repository_entries(before.roots[root], after.roots[root]):
+            label = _label(folder, project_root)
+            moved: list[str] = []
+            for item in entries:
+                try:
+                    moved.append(f"{item.name} renamed to {_quarantine(folder / item.name, item.entry, stamp)}")
+                except OSError as exc:
+                    warnings.append(f"Repository-shaped folder quarantine warning: {label}/{item.name} "
+                                    f"({exc.strerror or exc}); git could open {label} as a repository")
+            if moved:
+                warnings.append("A folder git would open as a repository appeared during this turn and was "
+                                f"quarantined: {label} ({'; '.join(moved)})")
+    return warnings
+
+
 def quarantine_new_entries(
     before: PrivateScan,
     roots: Sequence[Path],
@@ -272,6 +366,7 @@ def quarantine_new_entries(
     after = scan_private_entries(roots, excluded, max_entries=max_entries, max_depth=max_depth)
     warnings: list[str] = []
     eligible: dict[Path, ScannedEntry] = {}
+    eligible_roots: list[Path] = []
     for root, scan in after.roots.items():
         earlier = before.roots.get(root)
         incomplete = scan.incomplete or (earlier.incomplete if earlier is not None else "was not scanned before")
@@ -283,6 +378,7 @@ def quarantine_new_entries(
             )
         else:
             eligible.update(scan.found)
+            eligible_roots.append(root)
 
     # Even a partial scan can identify an original that moved to another root.
     # Its observed names inform the comparison, but cannot authorize a rename.
@@ -302,6 +398,7 @@ def quarantine_new_entries(
             continue
         warnings.append(f"Nested {path.name} appeared during this turn and was quarantined: "
                         f"{label} renamed to {moved}")
+    warnings.extend(_quarantine_repositories(before, after, eligible_roots, project_root, stamp))
     return warnings
 
 
