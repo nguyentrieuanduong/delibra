@@ -787,3 +787,38 @@ def test_outside_a_repository_or_without_git_nothing_is_reserved(code_store: Cod
     _hooks_repo(code_store, monkeypatch, "scripts/hooks")
     monkeypatch.setattr(project_git, "trusted_git", lambda root: None)
     assert project_git.git_reserved(root) == project_git.GitReserved()  # no git: nothing runs hooks either
+
+
+def test_a_non_utf8_byte_in_the_git_config_never_escapes_git_reserved(code_store: CodeStore, monkeypatch) -> None:
+    from app.project_git import git_reserved
+
+    root = _include_repo(code_store, monkeypatch)
+    config = root / ".git" / "config"
+    config.write_bytes(config.read_bytes() + b"[user]\n\tname = caf\xe9\n")
+    reserved = git_reserved(root)  # used to raise UnicodeDecodeError
+    assert reserved.unreadable is None
+    assert {item.path for item in reserved.paths} == {
+        "tools/shared.gitconfig", "tools/deeper.gitconfig", "conf/later.gitconfig"}
+
+
+def test_an_include_path_that_is_not_utf8_fails_closed(code_store: CodeStore, monkeypatch) -> None:
+    from app.project_git import git_reserved
+
+    root = _include_repo(code_store, monkeypatch)
+    config = root / ".git" / "config"
+    config.write_bytes(config.read_bytes() + b"[include]\n\tpath = ../tools/caf\xe9.gitconfig\n")
+    reserved = git_reserved(root)
+    assert reserved.unreadable and "UTF-8" in reserved.unreadable
+
+
+def test_a_link_on_an_include_path_is_reserved_as_well_as_its_target(code_store: CodeStore, monkeypatch) -> None:
+    from app.project_git import git_reserved
+
+    root = _include_repo(code_store, monkeypatch)
+    (root / "real").mkdir()
+    (root / "real" / "hooks").mkdir()
+    (root / "alias").symlink_to(root / "real")
+    subprocess.run(["git", "-C", str(root), "config", "include.path", "../alias/linked.gitconfig"], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "core.hooksPath", "alias/hooks"], check=True)
+    reserved = {item.path for item in git_reserved(root).paths}
+    assert {"alias/linked.gitconfig", "real/linked.gitconfig", "alias/hooks", "real/hooks"} <= reserved, reserved

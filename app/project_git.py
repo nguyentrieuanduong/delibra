@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 import os
 from pathlib import Path
 import shutil
@@ -95,16 +95,17 @@ class GitReserved:
 
 
 def _git_run(git: str, root: Path, *args: str) -> tuple[int, str] | None:
-    """(exit code, stdout); None when git could not run or timed out."""
+    """(exit code, stdout); None when git could not run or timed out. Bytes that
+    are not UTF-8 (git config may hold any) decode as surrogate escapes."""
 
     try:
         completed = subprocess.run(
             [git, "-C", str(root), *args], env=git_environment(), stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, timeout=HOOKS_TIMEOUT_SECONDS,
+            capture_output=True, timeout=HOOKS_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return completed.returncode, completed.stdout
+    return completed.returncode, completed.stdout.decode("utf-8", "surrogateescape")
 
 
 def _inside_repository(root: Path) -> bool:
@@ -124,11 +125,29 @@ def _config_entries(listing: str) -> list[tuple[str, str, str | None]]:
     return entries
 
 
-def _project_relative(path: Path, project: Path) -> str | None:
-    resolved = Path(os.path.realpath(os.path.normpath(path)))
-    if resolved != project and not resolved.is_relative_to(project):
-        return None
-    return resolved.relative_to(project).as_posix() or "."
+def _inside(path: Path, project: Path, lexical_project: Path) -> list[str]:
+    """The path inside the project as written (normalised) and as resolved: a link
+    on the way is reserved itself, as well as where it leads. Empty when neither
+    lies inside the project."""
+
+    lexical = Path(os.path.normpath(os.path.abspath(path)))
+    found: list[str] = []
+    for candidate, base in ((lexical, lexical_project), (lexical, project),
+                            (Path(os.path.realpath(lexical)), project)):
+        if candidate == base or candidate.is_relative_to(base):
+            relative = candidate.relative_to(base).as_posix() or "."
+            if relative not in found:
+                found.append(relative)
+    return found
+
+
+def _not_utf8(paths: Iterable[str]) -> str | None:
+    for path in paths:
+        try:
+            path.encode("utf-8")
+        except UnicodeEncodeError:
+            return f"the git configuration names a path that is not UTF-8 ({path.encode('utf-8', 'surrogateescape')!r})"
+    return None
 
 
 def git_reserved(root: Path) -> GitReserved:
@@ -152,12 +171,14 @@ def git_reserved(root: Path) -> GitReserved:
     if listing is None or listing[0] != 0:
         return GitReserved(unreadable="git config failed" if listing is not None else "git did not answer")
     project = Path(os.path.realpath(root))
+    lexical_project = Path(os.path.normpath(os.path.abspath(root)))
     found: dict[str, str] = {}
     hooks_value: str | None = None
     for origin, key, value in _config_entries(listing[1]):
         source = Path(root) / os.path.expanduser(origin[5:]) if origin.startswith("file:") else None
-        if source is not None and (relative := _project_relative(source, project)) is not None:
-            found.setdefault(relative, CONFIG_REASON)
+        if source is not None:
+            for relative in _inside(source, project, lexical_project):
+                found.setdefault(relative, CONFIG_REASON)
         lowered = key.casefold()
         if value is None:
             continue
@@ -168,19 +189,23 @@ def git_reserved(root: Path) -> GitReserved:
             if not target.is_absolute():
                 # Relative to the including file's folder (git-config(1), Includes).
                 target = (source.parent if source is not None else Path(root)) / target
-            if (relative := _project_relative(target, project)) is not None:
+            for relative in _inside(target, project, lexical_project):
                 found.setdefault(relative, CONFIG_REASON)
     paths = [ReservedPath(path, reason) for path, reason in found.items()
              if not any(part.casefold() in _METADATA for part in path.split("/"))]
     if hooks_value:
         hooks = Path(os.path.expanduser(hooks_value))
         # Relative to where hooks run: the top of the working tree.
-        relative = _project_relative(hooks if hooks.is_absolute() else Path(top[1].strip()) / hooks, project)
-        if relative is not None:
-            paths.insert(0, ReservedPath(relative, HOOKS_REASON))
+        hooks_paths: list[ReservedPath] = []
+        for relative in _inside(hooks if hooks.is_absolute() else Path(top[1].strip()) / hooks,
+                                project, lexical_project):
+            hooks_paths.append(ReservedPath(relative, HOOKS_REASON))
             parent = str(Path(relative).parent.as_posix()) if relative != "." else None
             if Path(relative).name == "_" and parent is not None:
-                paths.insert(1, ReservedPath(parent, HUSKY_REASON))
+                hooks_paths.append(ReservedPath(parent, HUSKY_REASON))
+        paths[:0] = hooks_paths
+    if (problem := _not_utf8(item.path for item in paths)) is not None:
+        return GitReserved(unreadable=problem)
     return GitReserved(tuple(paths))
 
 
