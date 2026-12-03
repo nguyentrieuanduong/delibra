@@ -1208,55 +1208,26 @@ report). The report is shown only when something changed or the scan stopped ear
   `TMPDIR`); Claude's sandbox denies writes to `/var/tmp` as well, and its file tools
   are denied the same `.git` and `.delibra` folders (`--disallowedTools`). A side
   effect under Codex: a whole folder cannot be moved from the temp folder into a root
-  (copy it instead). As a second line that does not depend on listing every writable
-  place, Delibra notes every `.git` and `.delibra` entry (any letter case; folders,
-  files and symlinks, never followed) below the roots, the workspace and the turn's
-  temp folder before each turn, and after it renames
-  each entry it can identify as new to `<name>.quarantined-<UTC time>` and names it
-  in a turn warning. Nothing is deleted. Existing nested repositories, including git
-  submodules, stay in place. The project's own top-level `.git` and `.delibra` are
-  not checked. Agents without code execution are checked the same way (their
-  writable roots and workspace): Codex runs their shell commands, and Claude's Write
-  and Edit tools reach those places too; both get the same deny rules there.
-  A command left running after its turn (above) is not watched: what it creates later
-  counts as already there at the next turn.
-- **Folders git would open as a repository**: git also takes a folder without any
-  `.git` for a repository when it holds `HEAD` with `objects` and `refs` (or `HEAD`
-  with `commondir`), and `git status` there or in a subfolder then runs what its
-  `config` names (`core.fsmonitor`, for example) as you. Git only asks that `objects`
-  and `refs` can be entered or executed: folders, symlinks and executable files all
-  work. Shell commands can write such entries in any root. The same scans therefore
-  note every folder of that shape below the roots, the workspace and the temp folder,
-  the roots themselves included (any letter case; every spelling apart, since a
-  case-sensitive disk can hold `head/` beside `HEAD`; `objects` and `refs` of any
-  kind; links are never followed). A folder that has the shape after a turn but did
-  not before keeps its place and its other files; each `HEAD`, `objects`, `refs`,
-  `config` and `commondir` entry it did not hold before (or that changed kind, such as
-  a file made executable) is renamed to `<name>.quarantined-<UTC time>` and named in a
-  turn warning. A folder git already opened as a repository before the turn is yours
-  and is left alone. A user immutable or append-only flag (`chflags uchg`, `uappnd`)
-  on such an entry or its folder is cleared before the rename. A command left running
-  after its turn can still make one after the check. If you want git itself to refuse
-  such folders, `git config --global safe.bareRepository explicit` does that (an
-  optional extra of yours; Delibra never changes your git configuration; it also
-  makes git refuse bare repositories you open without `--git-dir`).
-- **When the check cannot finish, the agent is blocked** (fail closed). The walk has
-  no depth limit, but it stops after 1,000,000 entries per root (about 2 s on an SSD;
-  large conda environments pass 200,000) or when the folders it is inside and the
-  paths it noted exceed 64 MB of text, and it cannot enter a folder it may not read.
-  If a root's walk did not finish, an entry could not be renamed, or a moved `.git`
-  could not be told apart from new hard links to it, the turn's warnings say so and
-  the agent's card shows a red **Code execution blocked** line (**Turns blocked** for
-  an agent without code execution) naming the place and the reason. Its chat replies
-  are refused with that reason, and an Auto run pauses before its next turn. Look in
-  the named place (for new `.git`/`.delibra` entries, folders holding `HEAD`, and
-  anything with `quarantined` in its name), fix what stopped the check (for example
-  a folder you cannot read, or a root too large to walk: grant a narrower one), then
-  press **Allow turns again** on the card or in the agent's settings. Only this
-  machine can do that; network clients see the control disabled. The next turn still
-  compares against the scan taken before the unchecked turn, so what appeared during
-  it is renamed aside before that turn starts, and a check that still cannot finish
-  blocks the agent again.
+  (copy it instead). Turns without code execution get the same deny rules in their
+  writable roots and workspace (Codex runs their shell commands under the
+  `delibra_chat` profile; Claude's Write and Edit are denied the same folders). As a
+  second line that does not depend on listing every writable place, Delibra notes
+  every `.git` and `.delibra` entry (any letter case; folders, files and symlinks,
+  never followed) below the roots and the workspace before each code-execution turn,
+  and after it renames each entry it can identify as new to
+  `<name>.quarantined-<UTC time>` and names it in a turn warning. Nothing is deleted
+  and nothing is blocked. Existing nested repositories, including git submodules,
+  stay in place. If a private file moves and new hard links make it impossible to
+  tell which name belongs to the moved file, Delibra preserves all the candidate
+  names and lists them in a warning for manual review. The project's own top-level
+  `.git` and `.delibra` are not checked, nor is the project's environment folder
+  (`.venv`, `venv` or `envs`: it can hold hundreds of thousands of entries; inside it
+  only the deny rules apply). The walk stops after 200,000 entries or 64 folder
+  levels per root (roughly 0.4 s on an SSD). If the walk stops early, Delibra leaves
+  that root alone and issues a warning. Turns without code execution are not
+  scanned, and neither is the temp folder. A command left running after its turn
+  (above) is not watched: what it creates later counts as already there at the next
+  turn. What this does not cover is listed under "Accepted risks" below.
 - **Chat replies** resume natively with this argv (the spike verified `--resume` and
   `codex exec resume` with the sandbox, and on 2026-12-02 with a widened one); the
   reply's system part gains the Code execution note and the code-execution skills note
@@ -1277,6 +1248,34 @@ report). The report is shown only when something changed or the scan stopped ear
   agreement to spend a few tiny turns, `--tier 2`; record a new version only when
   both pass, and re-run the full spikes (`spike/spike_code_execution.py`,
   `spike/spike_build_sandbox.py`, the Docker spikes) on a major version change.
+
+### Accepted risks
+
+Approved by the user on 2026-12-03 (performance: no folder scans beyond the nested
+`.git`/`.delibra` one above). Delibra does not look for these after a turn:
+
+1. **Folders git opens as a repository.** An agent that can write a folder (code
+   execution, or the shell of a Codex agent without code execution in its writable
+   roots) can make it one without any `.git`: `HEAD` with `objects`, `refs` and
+   `config`, or `HEAD` with `commondir`. Delibra downloads named `HEAD` or `commondir`
+   can do the same, and so can editing the `config` or hooks of a bare repository
+   already in a writable root. Running git there, including a git-aware shell prompt
+   that runs it for you when you `cd` in, runs what that `config` names
+   (`core.fsmonitor`, `core.pager`, hooks) as you.
+2. **Nested `.git`/`.delibra` rely on the sandbox rules.** They are refused by the
+   rules above in every turn and, for code-execution turns, also moved aside at the
+   turn's end (a warning only). Turns without code execution rely on the rules alone,
+   and a writable place the rules miss (for example Claude Code's own `/tmp/claude`)
+   is not scanned. The environment folder is not scanned (performance); inside it
+   only the sandbox rules apply.
+3. **A Codex file grant can be replaced** by an empty folder or a symlink during a
+   turn (nothing can be created beneath it); Delibra does not detect it afterwards.
+4. **Commands left running after a turn** ("When a turn ends", above): unchanged.
+
+Optional protection, yours to choose: `git config --global safe.bareRepository
+explicit` (git 2.38 or later) makes git refuse a repository it finds without a `.git`
+unless you name it. Normal repositories and submodules are unaffected; a bare mirror
+then needs `git --git-dir=.`. Delibra never changes your git configuration.
 
 ### Who may start what
 
@@ -1628,8 +1627,8 @@ Delibra provides write isolation, not read confidentiality:
   profile equivalent to `workspace-write` (it reads everywhere and writes only the
   workspace and the writable roots; `/tmp` and `/var/tmp` read-only), with shell
   network disabled, native web search enabled, and no nested `.git` or `.delibra`
-  writable in those places. Both are checked after each turn (see "Nested
-  repositories and Delibra folders" under "Code execution (experimental)").
+  writable in those places. Neither is scanned after the turn (see "Accepted risks"
+  under "Code execution (experimental)").
 - Codex provider state uses an app-owned `~/.delibra/codex-home`; subprocesses receive
   an allowlisted environment, not arbitrary server secrets.
 - Claude may read and search the whole registered project directory, including
