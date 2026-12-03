@@ -1221,8 +1221,8 @@ report). The report is shown only when something changed or the scan stopped ear
   tell which name belongs to the moved file, Delibra preserves all the candidate
   names and lists them in a warning for manual review. The project's own top-level
   `.git` and `.delibra` are not checked, nor is the project's environment folder
-  (`.venv`, `venv` or `envs`: it can hold hundreds of thousands of entries; inside it
-  only the deny rules apply). The walk stops after 200,000 entries or 64 folder
+  (the folder set under Environment folder, by default `.venv`, `venv` or `envs`: it
+  can hold hundreds of thousands of entries; inside it only the deny rules apply). The walk stops after 200,000 entries or 64 folder
   levels per root (roughly 0.4 s on an SSD). If the walk stops early, Delibra leaves
   that root alone and issues a warning. Turns without code execution are not
   scanned, and neither is the temp folder. A command left running after its turn
@@ -1256,10 +1256,11 @@ Approved by the user on 2026-12-03 (performance: no folder scans beyond the nest
 "Known risk" note, and each agent's Code execution checkbox points to it. Delibra does
 not look for these after a turn:
 
-1. **Folders git opens as a repository.** An agent that can write a folder (code
-   execution, or the shell of a Codex agent without code execution in its writable
-   roots) can make it one without any `.git`: `HEAD` with `objects`, `refs` and
-   `config`, or `HEAD` with `commondir`. Delibra downloads named `HEAD` or `commondir`
+1. **Folders git opens as a repository.** Any agent that can write a folder can make
+   it one without any `.git`: with code execution; and, without it, Codex through its
+   shell or Claude through its Write and Edit tools, in its writable roots and
+   workspace. It needs `HEAD` with `objects`, `refs` and `config`, or `HEAD` with
+   `commondir`. Delibra downloads named `HEAD` or `commondir`
    can do the same, and so can editing the `config` or hooks of a bare repository
    already in a writable root. Running git there, including a git-aware shell prompt
    that runs it for you when you `cd` in, runs what that `config` names

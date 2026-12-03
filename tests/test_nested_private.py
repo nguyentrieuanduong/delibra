@@ -418,12 +418,23 @@ def test_the_environment_folder_is_not_scanned(tree, env_root) -> None:
     watch = PrivateWatch.start(coding, tree["workspace"])
     skipped = env / "lib" / "x" / ".git"
     elsewhere = tree["figures"] / "y" / ".git"
+    # Exact path, not the name: a folder named like the environment elsewhere is
+    # scanned, and a link named like it is not followed.
+    same_name = tree["figures"] / "y" / "envs" / ".git"
+    linked = tree["figures"] / "linked"
+    (linked / "inner" / ".git").mkdir(parents=True)
+    (tree["figures"] / "z").mkdir()
+    (tree["figures"] / "z" / ".venv").symlink_to(linked)
     skipped.mkdir(parents=True)
     elsewhere.mkdir(parents=True)
+    same_name.mkdir(parents=True)
 
     warnings = watch.finish()
 
     assert watch.roots == (tree["figures"], tree["workspace"])
-    assert skipped.is_dir() and not any("envs" in warning for warning in warnings), warnings
+    assert skipped.is_dir() and not any("figures/envs/" in warning for warning in warnings), warnings
     assert not elsewhere.exists() and list((tree["figures"] / "y").glob(".git.quarantined-*"))
+    assert not same_name.exists() and list(same_name.parent.glob(".git.quarantined-*"))
+    # Reached by its real path once, not through the `.venv` link.
+    assert len(list((linked / "inner").glob(".git.quarantined-*"))) == 1
 
