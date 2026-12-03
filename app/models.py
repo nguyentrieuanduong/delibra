@@ -624,6 +624,9 @@ class AutoTurn:
     notes_seen: list[str] | None = None
     # The pending notes this turn's read marks credited.
     notes_marked: list[str] | None = None
+    # A continuation turn (P2): the round of the same agent it continues, whose
+    # verdict no longer counts. Absent on every other turn.
+    continues: int | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AutoTurn":
@@ -649,6 +652,7 @@ class AutoTurn:
             notes_sha256=_optional_strict_str(data, "notes_sha256"),
             notes_seen=_optional_str_list(data, "notes_seen"),
             notes_marked=_optional_str_list(data, "notes_marked"),
+            continues=_strict_int(data, "continues") if data.get("continues") is not None else None,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1221,6 +1225,12 @@ class RoundRecord:
     # What the provider billed for this round; absent on legacy records and
     # whenever the provider reported nothing.
     usage: TurnUsage | None = None
+    # Commit requests this code-execution turn made (P2): {name, sha, subject,
+    # files} or {name, refused}. Absent when it made none.
+    commits: list[dict[str, Any]] | None = None
+    # What a code-execution turn changed in its write scope (P2 change report,
+    # app/change_report.ChangeReport.to_dict). Absent on every other turn.
+    changes: dict[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RoundRecord":
@@ -1260,10 +1270,16 @@ class RoundRecord:
                 if data.get("usage") is not None
                 else None
             ),
+            commits=_round_commits(data.get("commits")),
+            changes=_round_changes(data.get("changes")),
         )
 
     def to_dict(self) -> dict[str, Any]:
         result = asdict(self)
+        if self.commits is None:
+            result.pop("commits", None)
+        if self.changes is None:
+            result.pop("changes", None)
         result["source"] = self.source.to_dict()
         if self.error_category is None:
             result.pop("error_category", None)
@@ -1282,6 +1298,26 @@ class RoundRecord:
         else:
             result["usage"] = self.usage.to_dict()
         return result
+
+
+def _round_changes(value: Any) -> dict[str, Any] | None:
+    # Shape only here; app/change_report validates the fields where it renders them.
+    if value is not None and not isinstance(value, dict):
+        raise ValueError("round changes are invalid")
+    return value
+
+
+def _round_commits(value: Any) -> list[dict[str, Any]] | None:
+    if value is None:
+        return None
+    allowed = {"name": str, "sha": (str, type(None)), "subject": (str, type(None)), "files": int, "refused": str}
+    if not isinstance(value, list) or any(
+        not isinstance(entry, dict) or "name" not in entry
+        or any(key not in allowed or not isinstance(item, allowed[key]) for key, item in entry.items())
+        for entry in value
+    ):
+        raise ValueError("round commits are invalid")
+    return [dict(entry) for entry in value]
 
 
 @dataclass
@@ -1304,6 +1340,12 @@ class SessionConfig:
     # replies and Auto discussion turns (design 2026-11-24). Absent on older
     # records; only a loopback client may change it.
     code_execution: bool = False
+    # Access the user approved for this agent from its requests (P2): project
+    # directories and files it may write, and hosts its shell may reach. Only
+    # applied while code execution is on; written only through
+    # ProjectStore.save_session(..., grants=True).
+    code_grants: list[str] = field(default_factory=list)
+    code_hosts: list[str] = field(default_factory=list)
     # Latest wins, and invalidated to None wherever Delibra deliberately
     # discards the provider-side context this describes. Absent on legacy
     # records.
@@ -1341,6 +1383,8 @@ class SessionConfig:
                 data, "create_missing_writable_roots", default=False
             ),
             code_execution=_strict_bool(data, "code_execution", default=False),
+            code_grants=_strict_str_list(data, "code_grants", default=[]),
+            code_hosts=_strict_str_list(data, "code_hosts", default=[]),
             context_observation=(
                 ContextObservation.from_dict(data["context_observation"])
                 if data.get("context_observation") is not None
@@ -1455,6 +1499,11 @@ class AutoRunRecord:
     docker: AutoBuildDocker | None = None
     # Absent means on: every run that never turned it off keeps its shape.
     pause_on_blocking_questions: bool = True
+    # Access requests (P2): paused for the same speaker, the round its next turn
+    # continues, and continuations per "<session id>:<cycle>". Absent when unused.
+    resume_same_speaker: bool = False
+    continuation_of: int | None = None
+    continuations: dict[str, int] = field(default_factory=dict)
 
     @property
     def effective_context_policy(self) -> AutoContextPolicy:
@@ -1597,6 +1646,11 @@ class AutoRunRecord:
                 if data.get("docker") is not None
                 else None
             ),
+            resume_same_speaker=_strict_bool(data, "resume_same_speaker") if "resume_same_speaker" in data else False,
+            continuation_of=(
+                _strict_int(data, "continuation_of") if data.get("continuation_of") is not None else None
+            ),
+            continuations=_continuation_counts(data.get("continuations", {})),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1664,4 +1718,18 @@ class AutoRunRecord:
             payload["skills_digest"] = self.skills_digest
         if not self.pause_on_blocking_questions:
             payload["pause_on_blocking_questions"] = False
+        if self.resume_same_speaker:
+            payload["resume_same_speaker"] = True
+        if self.continuation_of is not None:
+            payload["continuation_of"] = self.continuation_of
+        if self.continuations:
+            payload["continuations"] = dict(self.continuations)
         return payload
+
+
+def _continuation_counts(value: Any) -> dict[str, int]:
+    if not isinstance(value, dict) or any(
+        type(key) is not str or type(count) is not int or count < 0 for key, count in value.items()
+    ):
+        raise ValueError("continuations must map text to non-negative integers")
+    return dict(value)

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 
 from app.agents.base import (
@@ -182,6 +184,11 @@ def codex_code_overrides(coding: CodingContext, workspace: Path) -> list[str]:
     nested_git = "".join(
         f"{_toml_string(path.as_posix() + suffix)}=\"deny\", "
         for path in (*coding.write_dirs, coding.temp_dir, workspace) for suffix in NESTED_PRIVATE
+    ) + "".join(
+        # A file grant never needs children. Replaced by a folder, it could
+        # otherwise hold a nested repository (`<file>/a/.git`); `<file>/**`
+        # refuses every child (proven under `codex sandbox`, Codex 0.172.0).
+        f"{_toml_string(path.as_posix() + '/**')}=\"deny\", " for path in coding.write_files
     )
     profile = (
         f"permissions={{{BUILD_PROFILE}={{extends=\":workspace\", "
@@ -195,6 +202,31 @@ def codex_code_overrides(coding: CodingContext, workspace: Path) -> list[str]:
     if proxied:
         overrides.append(PROXY_FEATURE)
     return overrides
+
+
+CHAT_PROFILE = "delibra_chat"
+
+
+def codex_chat_overrides(writable_roots: Iterable[Path], workspace: Path) -> list[str]:
+    """Turns without code execution: what `--sandbox workspace-write` with
+    `--add-dir` gave (reads everywhere, writes in the workspace and the writable
+    roots, `/tmp` read-only, no shell network) as a named profile, because only a
+    profile can deny paths: no nested `.git` or `.delibra` anywhere they write
+    (final review, item 6; proven under `codex sandbox`, Codex 0.172.0)."""
+
+    roots = sorted({path.as_posix() for path in writable_roots})
+    writes = "".join(f"{_toml_string(path)}=\"write\", " for path in roots)
+    nested = "".join(
+        f"{_toml_string(path + suffix)}=\"deny\", "
+        for path in (*roots, workspace.as_posix()) for suffix in NESTED_PRIVATE
+    )
+    profile = (
+        f"permissions={{{CHAT_PROFILE}={{extends=\":workspace\", "
+        "filesystem={\":slash_tmp\"=\"read\", \"/private/var/tmp\"=\"read\", \"/var/tmp\"=\"read\", "
+        + writes + nested
+        + "\":workspace_roots\"={\".\"=\"write\"}}, network={enabled=false}}}"
+    )
+    return [f'default_permissions="{CHAT_PROFILE}"', profile]
 
 
 COMMON_EXEC = (
@@ -239,8 +271,6 @@ class CodexAdapter:
         global_options = [
             self.executable,
             *model_option(config.model),
-            "--sandbox",
-            "workspace-write",
             "--ask-for-approval",
             "never",
             "--search",
@@ -252,12 +282,10 @@ class CodexAdapter:
             "project_root_markers=[]",
             "--config",
             "project_doc_max_bytes=0",
-            "--config",
-            "sandbox_workspace_write.exclude_slash_tmp=true",
-            "--config",
-            "sandbox_workspace_write.exclude_tmpdir_env_var=false",
-            "--config",
-            "sandbox_workspace_write.network_access=false",
+            *(
+                token for override in codex_chat_overrides(context.writable_roots, context.workspace)
+                for token in ("--config", override)
+            ),
             "--config",
             'shell_environment_policy.inherit="all"',
             "--config",
@@ -275,8 +303,6 @@ class CodexAdapter:
             "--disable",
             "multi_agent",
         ]
-        for root in sorted(context.writable_roots, key=lambda path: path.as_posix()):
-            global_options.extend(["--add-dir", root.as_posix()])
         common_exec = [
             "--json",
             "--skip-git-repo-check",

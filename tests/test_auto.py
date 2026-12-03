@@ -477,6 +477,10 @@ class PlannedOutput:
     notes_read: str | None = None
     spool: tuple[tuple[str, str], ...] = ()
     downloads: tuple[tuple[str, str], ...] = ()
+    # Access request files (P2), written into the turn's request spool.
+    access: tuple[tuple[str, str], ...] = ()
+    # Shell run by the turn's own process before the fake CLI (cwd: the workspace).
+    shell: str | None = None
 
 
 class RecordingAutoAdapter:
@@ -510,6 +514,8 @@ class RecordingAutoAdapter:
         if self.output.downloads and download_spool.is_dir():
             for name, text in self.output.downloads:
                 (download_spool / name).write_text(text, encoding="utf-8")
+        for name, text in self.output.access:
+            (outbox_root / "requests" / "outbox" / name).write_text(text, encoding="utf-8")
         if self.output.notes_read is not None:
             (outbox_root / "questions" / "notes-read.json").write_text(
                 self.output.notes_read, encoding="utf-8"
@@ -543,17 +549,10 @@ class RecordingAutoAdapter:
                 else "success"
             )
         )
-        return Command(
-            [
-                sys.executable,
-                str(FAKE_CLI),
-                "--mode",
-                mode,
-                "--delay",
-                str(self.output.delay),
-            ],
-            context.user_prompt,
-        )
+        argv = [sys.executable, str(FAKE_CLI), "--mode", mode, "--delay", str(self.output.delay)]
+        if self.output.shell is not None:
+            argv = ["/bin/sh", "-c", f"{self.output.shell}; exec \"$@\"", "sh", *argv]
+        return Command(argv, context.user_prompt)
 
     def parse_line(self, line: str) -> list[AgentEvent]:
         payload = json.loads(line)
@@ -5797,6 +5796,9 @@ def request_file(url: str) -> tuple[str, str]:
 def init_git_project(root: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(root.parent / "no-global-gitconfig"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    # Delibra's own git calls drop GIT_* variables: isolate them by HOME too.
+    monkeypatch.setenv("HOME", str(root.parent))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(root.parent / "no-xdg-config"))
     for args in (("init", "-q", "-b", "main"), ("config", "user.name", "T"),
                  ("config", "user.email", "t@example.invalid")):
         subprocess.run(["git", "-C", str(root), *args], check=True)
@@ -6526,3 +6528,248 @@ async def test_an_os_error_in_the_turn_skills_refresh_becomes_the_turn_warning(
     warnings = [turn.warning or "" for turn in terminal.discussion]
     assert any(w.startswith("Skills were not refreshed: ") for w in warnings), warnings
     assert (store.root / "skills" / "chat").is_dir()
+
+
+# --- Access requests pause and continue Auto (P2 Task 4) -----------------------------------
+
+
+def _access(*items: dict, blocking: bool = True) -> tuple[tuple[str, str], ...]:
+    return (("r1.json", json.dumps({"access": list(items), "blocking": blocking})),)
+
+
+def _write(path: str) -> dict:
+    return {"write": path, "reason": "needed"}
+
+
+def _access_store(store: ProjectStore):
+    from app.access_requests import RequestStore
+
+    return RequestStore(store)
+
+
+async def _resume(manager, project_id, auto_id, *, max_cycles: int = 1):
+    await manager.resume(project_id, auto_id, max_cycles=max_cycles, turn_timeout_seconds=120)
+    return await wait_for_auto_terminal(manager, project_id, auto_id)
+
+
+@pytest.mark.asyncio
+async def test_a_blocking_request_with_a_pending_item_pauses_for_the_same_speaker(tmp_path, monkeypatch) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("Alpha needs a folder", access=_access(_write("corpus"))), PlannedOutput("no")]
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+
+    created = await start_discussion(manager, project_id, session_ids, max_cycles=2)
+    record = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert (record.status, record.terminal_reason) == ("stopped", "paused: Agent 1 needs access (R1)")
+    assert record.resume_same_speaker is True and record.continuation_of == record.discussion[0].round_n
+    assert factory.created == 1
+    assert reconstruct_resume_cursor(record) == ResumeCursor("discussing", 1, 0)
+    [request] = _access_store(store).load().requests
+    assert (request.auto_run, request.cycle, request.round) == (record.number, 1, record.discussion[0].round_n)
+
+
+@pytest.mark.asyncio
+async def test_converging_on_the_requesting_turn_wins(tmp_path, monkeypatch) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("Agree", "agree"), PlannedOutput("Done", "agree", access=_access(_write("corpus")))]
+    )
+    enable_code(store, monkeypatch, session_ids[1])
+
+    created = await start_discussion(manager, project_id, session_ids)
+    record = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert record.status == "converged" and record.resume_same_speaker is False
+    assert _access_store(store).load().requests[0].pending
+
+
+@pytest.mark.asyncio
+async def test_continue_after_decisions_runs_a_continuation_turn_whose_verdict_counts(tmp_path, monkeypatch) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path,
+        [
+            PlannedOutput("Alpha first half", access=_access(_write("corpus"), {"host": "api.example.org",
+                                                                                 "reason": "api"}),
+                          shell="echo 1 > ../../../../figures/chart.txt"),
+            PlannedOutput("Alpha finished", "agree"),
+            PlannedOutput("Beta agrees", "agree"),
+        ],
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    created = await start_discussion(manager, project_id, session_ids)
+    paused = await wait_for_auto_terminal(manager, project_id, created.id)
+    requests = _access_store(store)
+    requests.decide("R1", 0, "approved_agent")
+    requests.decide("R1", 1, "denied")
+
+    record = await _resume(manager, project_id, created.id)
+
+    assert record.status == "converged", record.terminal_reason
+    stopped, continued, beta = record.discussion
+    assert (continued.session_id, continued.cycle, continued.position) == (session_ids[0], 1, 0)
+    assert continued.continues == stopped.round_n and beta.continues is None
+    assert record.continuation_of is None and record.resume_same_speaker is False
+    prompt = factory.calls[1]["prompt"]
+    assert prompt.startswith("Your access request R1 was decided: ")
+    assert "corpus (write): approved for this agent" in prompt and "api.example.org (host): denied" in prompt
+    assert "Alpha first half" in prompt and "- figures/chart.txt (created)" in prompt
+    assert store.project_path / "corpus" in factory.calls[1]["coding"].write_dirs
+    assert [item.status for item in requests.load().find("R1").items] == ["approved_agent", "denied"]
+    assert paused.discussion[0].verdict == "continue"
+
+
+@pytest.mark.asyncio
+async def test_a_batch_that_created_a_default_root_continues_at_once(tmp_path, monkeypatch) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path,
+        [PlannedOutput("Need data", access=_access(_write("data"))), PlannedOutput("Wrote data", "agree"),
+         PlannedOutput("Beta", "agree")],
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+
+    created = await start_discussion(manager, project_id, session_ids)
+    record = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert record.status == "converged", record.terminal_reason
+    assert factory.created == 3 and (store.project_path / "data").is_dir()
+    assert factory.calls[1]["prompt"].startswith("Your access request R1 was decided: data (write): A default root")
+    assert store.project_path / "data" in factory.calls[1]["coding"].write_dirs
+    assert record.discussion[1].continues == record.discussion[0].round_n
+
+
+@pytest.mark.asyncio
+async def test_a_batch_that_changed_no_access_does_not_continue(tmp_path, monkeypatch) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path,
+        [PlannedOutput("Need figures", "agree", access=_access(_write("figures"), _write(".git/x"))),
+         PlannedOutput("Beta", "agree")],
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+
+    created = await start_discussion(manager, project_id, session_ids)
+    record = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert record.status == "converged" and factory.created == 2
+    assert [turn.session_id for turn in record.discussion] == session_ids
+    assert [item.status for item in _access_store(store).load().requests[0].items] == ["auto_approved", "auto_denied"]
+
+
+@pytest.mark.asyncio
+async def test_a_third_blocking_request_in_a_cycle_pauses_with_the_limit_and_resumes_with_the_next_speaker(
+    tmp_path, monkeypatch
+) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path,
+        [
+            PlannedOutput("one", access=_access(_write("data"))),
+            PlannedOutput("two", access=_access(_write("tmp"))),
+            PlannedOutput("three", access=_access(_write("notebooks"))),
+            PlannedOutput("Beta", "agree"),
+        ],
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+
+    created = await start_discussion(manager, project_id, session_ids, max_cycles=2)
+    record = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert (record.status, record.terminal_reason) == ("stopped", "paused: Agent 1 asked for access 3 times in cycle 1")
+    assert factory.created == 3 and record.resume_same_speaker is False and record.continuation_of is None
+    assert reconstruct_resume_cursor(record) == ResumeCursor("discussing", 1, 1)
+    resumed = await _resume(manager, project_id, created.id, max_cycles=1)
+    assert factory.calls[3]["prompt"].startswith("Your access request") is False
+    assert resumed.discussion[-1].session_id == session_ids[1]
+
+
+@pytest.mark.asyncio
+async def test_a_non_blocking_request_never_pauses(tmp_path, monkeypatch) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path,
+        [PlannedOutput("A", "agree", access=_access(_write("corpus"), blocking=False)), PlannedOutput("B", "agree")],
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+
+    created = await start_discussion(manager, project_id, session_ids)
+    record = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert record.status == "converged" and factory.created == 2
+    assert _access_store(store).load().requests[0].pending
+
+
+@pytest.mark.asyncio
+async def test_a_blocking_question_and_access_pause_together_for_the_same_speaker(tmp_path, monkeypatch) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path,
+        [PlannedOutput("A", access=_access(_write("corpus")),
+                       outbox=_outbox({"question": "Which source?", "blocking": True})),
+         PlannedOutput("no")],
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+
+    created = await start_discussion(manager, project_id, session_ids, max_cycles=2)
+    record = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert record.terminal_reason == "paused: Agent 1 needs input (Q1) and access (R1)"
+    assert record.resume_same_speaker is True
+    assert reconstruct_resume_cursor(record) == ResumeCursor("discussing", 1, 0)
+
+
+
+@pytest.mark.asyncio
+async def test_blocking_access_pauses_even_with_blocking_questions_not_pausing(tmp_path, monkeypatch) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path,
+        [PlannedOutput("A", access=_access(_write("corpus")),
+                       outbox=_outbox({"question": "Which source?", "blocking": True})),
+         PlannedOutput("no")],
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+
+    created = await manager.create(
+        project_id, topic="Chart the data", participant_ids=session_ids, agreement_policy="all_agree",
+        max_cycles=2, preparation_enabled=False, pause_on_blocking_questions=False,
+    )
+    record = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    # An undecided access item cannot be assumed (user decision); the question part
+    # of the reason follows the option, so only the access part is named.
+    assert (record.status, record.terminal_reason) == ("stopped", "paused: Agent 1 needs access (R1)")
+    assert record.resume_same_speaker is True
+
+
+@pytest.mark.asyncio
+async def test_an_access_pause_wakes_the_pages_request_lists(tmp_path, monkeypatch) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path,
+        [PlannedOutput("A", access=_access(_write("corpus"))), PlannedOutput("no")],
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    published: list[str] = []
+    manager.downloads = __import__("types").SimpleNamespace(publish=published.append)
+    monkeypatch.setattr(manager, "_download_policy", lambda store: None)  # no download turns here
+
+    created = await start_discussion(manager, project_id, session_ids, max_cycles=2)
+    record = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert record.terminal_reason == "paused: Agent 1 needs access (R1)"
+    # Continue depends on the pause, which changes no request: the stream must wake.
+    assert published and published[-1] == project_id
+
+
+@pytest.mark.asyncio
+async def test_a_participant_blocked_by_the_removed_folder_check_takes_its_turns(tmp_path: Path) -> None:
+    # The fail-closed block was removed (user decision 2026-12-03).
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("Alpha"), PlannedOutput("Beta")],
+    )
+    path = store.session_dir(session_ids[0]) / "config.json"
+    data = json.loads(path.read_text())
+    data["check_block"] = {"root": "figures", "reason": "permission denied", "at": "2026-12-03T00:00:00Z"}
+    path.write_text(json.dumps(data))
+
+    created = await manager.create(project_id, topic="Discussion", participant_ids=session_ids,
+                                   agreement_policy="all_agree", max_cycles=1, preparation_enabled=False)
+    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert not terminal.terminal_reason or "blocked" not in terminal.terminal_reason
+    assert len(terminal.discussion) == 2 and factory.created == 2

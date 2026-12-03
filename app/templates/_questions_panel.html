@@ -1,5 +1,6 @@
-<details id="questions-panel" class="questions-panel"{% if open_count %} open{% endif %}>
+<details id="questions-panel" class="questions-panel"{% if open_count or access.pending %} open{% endif %}>
   {% include "_questions_summary.html" %}
+  {% include "_access_requests.html" %}
   <input type="hidden" id="questions-cursor" name="after" value="{{ cursor }}">
   {% include "_questions_omitted.html" %}
   {% if not questions %}

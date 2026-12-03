@@ -6,16 +6,19 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.coding import CodingPolicy
+from app.coding import CodingPolicy, CodingPolicyError, normalize_network_allowlist
 from app.config import read_config_file, write_config_file
 from app.models import SessionConfig
-from app.prompts import Prompts
+from app.project_git import GitReserved, ReservedPath, git_reserved
+from app.prompts import CODE_REQUESTS, Prompts
 from app.storage import (
     RESERVED_SHARED_ROOTS,
     ProjectStore,
     StorageError,
     merge_writable_roots,
+    normalize_code_grants,
     normalize_writable_roots,
+    path_overlaps,
     resolve_project_entry,
     writable_root_parts,
 )
@@ -33,12 +36,26 @@ REQUEST_ONLY = frozenset({
     ".env", ".envrc", ".github", ".vscode", ".idea", ".devcontainer",
     ".pre-commit-config.yaml", "pip.conf", ".npmrc", ".pypirc", ".claude", ".codex",
     ".mcp.json", "claude.md", "agents.md", "gemini.md", ".cursor",
+    # Git hook managers: what they hold runs as the user on their commits.
+    ".husky", ".githooks",
 })
+# Name prefixes, casefolded: `.env.local`; lefthook's lefthook.yml, .lefthook.toml,
+# lefthook-local.yml, .lefthook/ and .lefthook-local/ (scripts); simple-git-hooks'
+# simple-git-hooks.json and .simple-git-hooks.cjs.
+REQUEST_ONLY_PREFIXES = (".env.", "lefthook.", "lefthook-local.", ".lefthook", "simple-git-hooks.",
+                         ".simple-git-hooks.")
 CONFIG_KEY = "code_execution_roots"
+GIT_UNREADABLE = ("The repository's git configuration could not be read, so its hooks folder and included "
+                  "config files are unknown; write requests wait for you instead of being approved automatically")
 # Spike outcomes (P1a Task 5.5, spike/FINDINGS.md 2026-11-24): both CLIs enforce a
 # single-file write grant, and Codex accepts `exec resume` with the permission profile.
 FILE_ROOTS_SUPPORTED = {"claude": True, "codex": True}
 CODEX_RESUME_WITH_PROFILE = True
+# P2 Task 0 (spike/FINDINGS.md 2026-12-02): a native resume applies a grown sandbox
+# (one more write root) on both CLIs, so a chat continuation keeps the session.
+CLAUDE_RESUME_NEW_SANDBOX = True
+CODEX_RESUME_NEW_SANDBOX = True
+RESUME_NEW_SANDBOX = {"claude": CLAUDE_RESUME_NEW_SANDBOX, "codex": CODEX_RESUME_NEW_SANDBOX}
 # Guidance files sit beside the code-execution skills, read by the agent, never
 # pasted into the system prompt (a changed one may not apply on native resume).
 GUIDANCE_DIR = "guidance"
@@ -61,9 +78,23 @@ def guidance_note(folder: Path) -> str:
     return f"Read the files in {folder} before acting; they are guidance from the user."
 
 
+def _request_only_name(name: str) -> bool:
+    folded = name.casefold()
+    return folded in REQUEST_ONLY or folded.startswith(REQUEST_ONLY_PREFIXES)
+
+
 def request_only(relative_path: str) -> bool:
-    first = writable_root_parts(relative_path)[0].casefold()
-    return first in REQUEST_ONLY or first.startswith(".env.")
+    return _request_only_name(writable_root_parts(relative_path)[0])
+
+
+def sensitive_name(relative_path: str) -> str | None:
+    """The request-only name anywhere in the path (casefolded), or None. Only flags and
+    highlights use it; what is grantable follows `request_only` (first component)."""
+
+    for part in relative_path.split("/"):
+        if _request_only_name(part):
+            return part.casefold()
+    return None
 
 
 def normalize_code_roots(values: object) -> list[str]:
@@ -162,26 +193,52 @@ class CodeScope:
     dirs: tuple[Path, ...]
     files: tuple[Path, ...]
     missing: tuple[str, ...]
-    # Default roots not granted this turn, each with its reason (a symlink, for
-    # example); the turn shows them as warnings.
+    # Default roots and grants not granted this turn, each with its reason (a
+    # symlink, for example); the turn shows them as warnings.
     skipped: tuple[str, ...] = ()
+    # Whole warnings for the turn: an explicit root left out, git unreadable.
+    warnings: tuple[str, ...] = ()
 
 
-def code_scope(store: ProjectStore, config: SessionConfig, global_roots: list[str]) -> CodeScope:
+def _reserved_note(reserved_path: ReservedPath) -> str:
+    return f"holds {reserved_path.reason} ({reserved_path.path}); never writable"
+
+
+def code_scope(
+    store: ProjectStore, config: SessionConfig, global_roots: list[str], *, reserved: GitReserved | None = None,
+) -> CodeScope:
     """Project and agent roots (directories, as for every agent) plus the
-    code-execution defaults that exist now; missing defaults are only listed."""
+    code-execution defaults that exist now; missing defaults are only listed.
+    Nothing that holds what git runs as the user (`reserved`; read here when None,
+    blocking) is writable: an explicit root over it is left out with a warning."""
 
+    if reserved is None:
+        reserved = git_reserved(store.project_path)
     override = store.code_roots_override()
     defaults = global_roots if override is None else override
-    base = store.resolve_session_writable_roots(config.id)
-    dirs: list[Path] = list(base)
+    dirs: list[Path] = []
+    warnings: list[str] = []
+    if reserved.unreadable is not None:
+        warnings.append(f"{GIT_UNREADABLE} ({reserved.unreadable})")
+    for path in store.resolve_session_writable_roots(config.id):
+        relative = path.relative_to(store.project_path).as_posix() if path.is_relative_to(store.project_path) else None
+        found = reserved.overlapping(relative) if relative is not None else None
+        if found is not None:
+            # User decision (review round 2): skipped for code execution, the turn still runs.
+            warnings.append(f"Writable root {relative} is not writable in code-execution turns: "
+                            f"it {_reserved_note(found)}")
+            continue
+        dirs.append(path)
     files: list[Path] = []
     missing: list[str] = []
-    covered = [path.as_posix() for path in base]
+    covered = [path.as_posix() for path in dirs]
     skipped: list[str] = []
     for relative in merge_writable_roots(defaults, []):
         if writable_root_parts(relative)[0].casefold() in RESERVED_SHARED_ROOTS or request_only(relative):
             continue  # defence in depth: a hand-edited list never grants these (R1-R9)
+        if (found := reserved.overlapping(relative)) is not None:
+            skipped.append(f"{relative}: {_reserved_note(found)}")
+            continue
         try:
             found = resolve_project_entry(store.project_path, relative)
         except StorageError as exc:
@@ -198,10 +255,54 @@ def code_scope(store: ProjectStore, config: SessionConfig, global_roots: list[st
             continue
         (dirs if kind == "dir" else files).append(path)
     # Always writable, so `pip install` works (design, Python environment).
-    env = resolve_project_entry(store.project_path, store.coding_policy().env.dir)
+    policy = store.coding_policy()
+    env = resolve_project_entry(store.project_path, policy.env.dir)
     if env is not None and env[1] == "dir" and env[0] not in dirs:
         dirs.append(env[0])
-    return CodeScope(tuple(sorted(dirs)), tuple(sorted(files)), tuple(missing), tuple(skipped))
+    for relative in [*policy.code_grants, *config.code_grants]:
+        _add_grant(store.project_path, relative, config.agent, dirs, files, missing, skipped, reserved)
+    return CodeScope(tuple(sorted(set(dirs))), tuple(sorted(set(files))), tuple(missing), tuple(skipped),
+                     tuple(warnings))
+
+
+def _add_grant(
+    project: Path, relative: str, agent: str,
+    dirs: list[Path], files: list[Path], missing: list[str], skipped: list[str], reserved: GitReserved,
+) -> None:
+    """An approved grant (P2): never created here (approval created it); one that is
+    gone is only listed, and a hand-edited one that could never be granted is skipped."""
+
+    try:
+        normalize_code_grants([relative], reserved=reserved.folders)
+        found = resolve_project_entry(project, relative)
+    except StorageError as exc:
+        skipped.append(f"{relative}: {exc}")
+        return
+    if found is None:
+        missing.append(relative)
+        return
+    path, kind = found
+    if any(path == root or root in path.parents for root in dirs):
+        return
+    if kind == "file" and not files_supported(agent):
+        skipped.append(f"{relative}: single files cannot be granted to {agent} agents")
+        return
+    (dirs if kind == "dir" else files).append(path)
+
+
+def effective_hosts(policy: CodingPolicy, config: SessionConfig) -> list[str]:
+    """The project network list, then the agent's approved hosts (P2), each once.
+    A hand-edited host that the list rules refuse is left out."""
+
+    hosts = list(policy.network_allowlist)
+    for host in config.code_hosts:
+        try:
+            valid = normalize_network_allowlist([host])[0]
+        except CodingPolicyError:
+            continue
+        if valid not in hosts:
+            hosts.append(valid)
+    return hosts
 
 
 def code_execution_reason(store: ProjectStore, config: SessionConfig) -> str | None:
@@ -222,7 +323,8 @@ def project_code_reason(store: ProjectStore) -> str | None:
 
 
 def render_code_execution_note(
-    prompts: Prompts, *, project: Path, env: Path, scope: CodeScope, hosts: Sequence[str]
+    prompts: Prompts, *, project: Path, env: Path, scope: CodeScope, hosts: Sequence[str],
+    request_spool: Path, requests_view: Path, commit_spool: Path, commit_results: Path,
 ) -> str:
     """The Code execution note with every path absolute: the turn's cwd is the
     workspace, so a project-relative name would point inside it (Codex review B1)."""
@@ -234,7 +336,8 @@ def render_code_execution_note(
         env=str(env),
         roots=roots or "nothing else",
         hosts=", ".join(hosts) or "no hosts",
-        requests="",
+        requests=CODE_REQUESTS.format(request_spool=request_spool, requests_view=requests_view,
+                                      commit_spool=commit_spool, commit_results=commit_results),
     )
 
 

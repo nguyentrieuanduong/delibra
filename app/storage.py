@@ -489,6 +489,32 @@ def normalize_writable_roots(values: object) -> list[str]:
     return ["/".join(parts) for parts in kept]
 
 
+def normalize_code_grants(values: object, *, reserved: Iterable[str] = ()) -> list[str]:
+    """Access approved from requests (P2): writable-root rules, request-only
+    names allowed, but never a metadata folder at any depth, nor a `reserved`
+    path (the repository's hooks folder, an included config file), anything in it
+    or holding it."""
+
+    grants = normalize_writable_roots(values)
+    reserved = list(reserved)
+    for grant in grants:
+        if any(part.casefold() in RESERVED_SHARED_ROOTS for part in grant.split("/")):
+            raise StorageError(f"{grant!r} can never be writable")
+        for folder in reserved:
+            if path_overlaps(grant, folder):
+                raise StorageError(f"{grant!r} overlaps {folder!r}, which git runs as you (a hooks folder or "
+                                   "an included config file); it can never be writable")
+    return grants
+
+
+def path_overlaps(relative: str, folder: str) -> bool:
+    """Whether a project-relative path is, contains or lies inside `folder`
+    (case-insensitively, as most macOS disks compare names; "." is the project)."""
+
+    path, folder = relative.casefold().strip("/"), folder.casefold().strip("/")
+    return folder in ("", ".") or path == folder or path.startswith(folder + "/") or folder.startswith(path + "/")
+
+
 def merge_writable_roots(
     defaults: Iterable[str],
     additions: Iterable[str],
@@ -2035,11 +2061,13 @@ class ProjectStore:
         """Code execution off for an adopted project (R2-S2-1): a manifest that
         came with the folder, from a network client, could have been planted by
         an agent. The switch, every agent's flag, the environment's grants and
-        readiness are reset; this machine turns them on again."""
+        readiness are reset, and waiting access requests are closed; this machine
+        turns them on again."""
 
         policy = self.coding_policy()
         policy.enabled = False
         policy.env = CodingEnvState(status="absent", dir=policy.env.dir, updated_at=utc_now())
+        policy.code_grants = []
         self._save_coding(policy)
         for session in self.list_sessions():
             if session.code_execution:
@@ -2048,6 +2076,15 @@ class ProjectStore:
                 config.cli_session_id = None
                 config.context_observation = None
                 self.save_session(config, replace_recovery=True)
+            if session.code_grants or session.code_hosts:
+                config = self.load_session(session.id)
+                config.code_grants, config.code_hosts = [], []
+                self.save_session(config, replace_recovery=True, grants=True)
+        # A request history that came with the folder could hold planted waiting items.
+        # Imported here: access_requests builds on this module.
+        from app.access_requests import RESET_NOTE, RequestStore
+
+        RequestStore(self).close_pending(RESET_NOTE)
 
     def set_coding_env(self, state: CodingEnvState) -> CodingPolicy:
         policy = self.coding_policy()
@@ -3335,10 +3372,25 @@ class ProjectStore:
         config: SessionConfig,
         *,
         replace_recovery: bool = False,
+        grants: bool = False,
     ) -> None:
+        """Without `grants`, the saved access grants are the ones on disk: a run holds
+        its agent's config for the whole turn, and a decision made meanwhile must
+        neither be lost nor brought back after removal (P2)."""
+
         validate_id(config.id, "session id")
         config.writable_roots = normalize_writable_roots(config.writable_roots)
         location = self._session_location(config.id)
+        if grants:
+            config.code_grants = normalize_code_grants(config.code_grants)
+            try:
+                config.code_hosts = normalize_network_allowlist(config.code_hosts)
+            except CodingPolicyError as exc:
+                raise StorageError(str(exc)) from exc
+        else:
+            current = self._saved_grants(location.path / "config.json")
+            if current is not None:
+                config.code_grants, config.code_hosts = current
         if not location.legacy:
             try:
                 normalized = normalize_agent_name(config.name)
@@ -3356,6 +3408,26 @@ class ProjectStore:
         )
         writer = atomic_write_json_recovery_pair if replace_recovery else atomic_write_json
         writer(location.path / "config.json", config.to_dict())
+
+    def _saved_grants(self, path: Path) -> tuple[list[str], list[str]] | None:
+        try:
+            saved = self._session_config_from_dict(load_owned_json_recover(path, self.root))
+        except (StorageError, ValueError, KeyError, TypeError):
+            return None  # a new agent, or nothing readable to keep
+        return list(saved.code_grants), list(saved.code_hosts)
+
+    def update_session_grants(
+        self, session_id: str, change: Callable[[SessionConfig], None]
+    ) -> SessionConfig:
+        """The only writer of an agent's approved access. Callers hold the project lock
+        and the agent's session lock (`locks.project_sessions`): the runner saves the
+        whole config at turn end under the session lock only, so a grant written under
+        the project lock alone could lose the round's end, or the turn's save the grant."""
+
+        config = self.load_session(session_id)
+        change(config)
+        self.save_session(config, grants=True)
+        return config
 
     def list_sessions(self) -> list[SessionConfig]:
         entries = self._scan_session_directories()

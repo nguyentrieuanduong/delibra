@@ -461,6 +461,25 @@ def test_session_config_context_boundary_is_backward_compatible() -> None:
     assert restored.context_summary == legacy.context_summary
 
 
+@pytest.mark.parametrize("block", [
+    {"root": "figures", "reason": "stopped after 1000000 entries", "at": "2026-12-03T00:00:00Z", "others": 1},
+    "not even a dict",
+])
+def test_session_config_ignores_the_removed_check_block(block) -> None:
+    # The fail-closed block was removed (user decision 2026-12-03);
+    # configs written while it existed keep loading and drop the key on save.
+    data = {
+        "id": "b" * 32, "name": "researcher", "agent": "claude", "model": "sonnet",
+        "effort": "high", "role_instructions": "", "cli_session_id": None,
+        "status": "idle", "created_at": "2026-12-03T00:00:00Z", "check_block": block,
+    }
+
+    config = SessionConfig.from_dict(data)
+
+    assert not hasattr(config, "check_block")
+    assert "check_block" not in config.to_dict()
+
+
 @pytest.mark.parametrize(
     "path",
     [

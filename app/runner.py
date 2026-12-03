@@ -19,7 +19,7 @@ import shlex
 import shutil
 import signal
 import time
-from typing import Callable, Protocol
+from typing import Any, Callable, Protocol
 from uuid import uuid4
 
 from app.agents.base import (
@@ -43,7 +43,20 @@ from app.config import Settings
 from app.pass_prompts import PassPromptTemplateError, render_pass_prompt
 from app.prompts import PromptError, Prompts, load_prompts
 from app.coding import CodingPolicyError, DownloadPolicy, build_capable, read_guidance_files
+from app.access_requests import (
+    CLEARED_CONTEXT,
+    AccessTurn,
+    RequestStore,
+    prepare_turn_spools,
+    private_host_warnings,
+    turn_spool_paths,
+)
+from app.change_report import Snapshot, diff, snapshot
+from app.commit_requests import CommitTurn
+from app.commit_requests import Scope as CommitScope
+from app.download_store import project_download_excludes
 from app.download_manager import DownloadManager, DownloadTurn, turn_spool_notes
+from app.live_questions import watch_spool
 from app.download_rules import CONVERT_DIR, CONVERT_SPOOL, DOWNLOAD_SPOOL, DOWNLOADS_DIR
 from app.questions import QUESTIONS_DIR, SPOOL_NAME
 from app.models import (
@@ -65,6 +78,7 @@ from app.models import (
 )
 from app.notes import chat_note_store, notes_prompt
 from app.skill_folders import chat_skills_note, refresh_skill_folder, skill_folder, skill_index_path
+from app.project_git import git_reserved
 from app.code_execution import (
     CODEX_RESUME_WITH_PROFILE,
     CodeExecutionLocalOnly,
@@ -72,6 +86,7 @@ from app.code_execution import (
     CodeScope,
     code_execution_in_effect,
     code_scope,
+    effective_hosts,
     files_supported,
     global_code_roots,
     guidance_entries,
@@ -166,6 +181,16 @@ class ActiveRun:
     start_roots: tuple[str, ...] | None = None
     # A chat reply's Delibra downloads turn; None when downloads are off.
     download_turn: DownloadTurn | None = None
+    # A code-execution turn's access requests (P2), and their spool watch.
+    access_turn: AccessTurn | None = None
+    access_watch: tuple[asyncio.Event, asyncio.Task[None]] | None = None
+    # The change report (P2): the scope snapshotted at turn start, and the result.
+    change_scope: tuple[tuple[Path, ...], tuple[Path, ...], tuple[Path, ...]] | None = None
+    changes_before: Snapshot | None = None
+    changes: dict[str, Any] | None = None
+    # Its commit requests (P2), executed by Delibra as they land.
+    commit_turn: CommitTurn | None = None
+    commit_watch: tuple[asyncio.Event, asyncio.Task[None]] | None = None
     # A turn with a shell (code execution or build): its process group is
     # killed when the turn ends, so nothing it started outlives it (R1-S4).
     shell: bool = False
@@ -214,6 +239,9 @@ class RunRequest:
     source: SourceDescriptor | None = None
     retry_of: int | None = None
     force_stateless: bool = False
+    # A chat access continuation: the round whose work it continues. Refused once
+    # Clear context retired that round (checked under the session lock).
+    continues_round: int | None = None
     expected_source_sha256: str | None = None
     auto: AutoRunRequest | None = None
     compact: bool = False
@@ -277,6 +305,8 @@ class RunManager:
         self._developer_tools_cache: tuple[Path | None, float] | None = None
         # Set by the app; chat replies get Delibra downloads only when present.
         self.downloads: DownloadManager | None = None
+        # One commit at a time per project (P2 commit requests).
+        self._commit_locks: dict[str, asyncio.Lock] = {}
 
     def has_active_project(self, project_id: str) -> bool:
         validate_id(project_id, "project id")
@@ -304,6 +334,8 @@ class RunManager:
         *,
         source: SourceDescriptor | None = None,
         local: bool = True,
+        force_stateless: bool = False,
+        continues_round: int | None = None,
     ) -> RunKey:
         session_ids = [session_id]
         if source is not None:
@@ -319,7 +351,8 @@ class RunManager:
             return await self._start_locked(
                 project_id,
                 session_id,
-                RunRequest(prompt=prompt, source=source, local=local),
+                RunRequest(prompt=prompt, source=source, local=local, force_stateless=force_stateless,
+                           continues_round=continues_round),
             )
 
     async def clear_context(self, project_id: str, session_id: str) -> SessionConfig:
@@ -654,7 +687,8 @@ class RunManager:
                 f"({config.agent} CLI {found} is not verified for code execution)."
             )
         roots = await asyncio.to_thread(global_code_roots, self.settings.home)
-        return code_scope(store, config, roots)
+        reserved = await asyncio.to_thread(git_reserved, store.project_path)
+        return code_scope(store, config, roots, reserved=reserved)
 
     async def _code_skills_note(
         self, store: ProjectStore, project_id: str, session_id: str, prompts: Prompts
@@ -709,6 +743,8 @@ class RunManager:
             for key in self._active
         ):
             raise SessionBusy("session already has a running agent")
+        if request.continues_round is not None and request.continues_round <= config.context_baseline_round:
+            raise ConflictError(CLEARED_CONTEXT)
 
         # Re-creates flagged missing roots first (design 2026-11-09).
         writable_roots = store.prepare_session_writable_roots(session_id)
@@ -748,19 +784,26 @@ class RunManager:
             code_paths = (
                 auto_request.code_scope
                 if auto_request.code_scope is not None
-                else code_scope(store, config, global_code_roots(self.settings.home))
+                else code_scope(
+                    store, config, global_code_roots(self.settings.home),
+                    reserved=await asyncio.to_thread(git_reserved, store.project_path),
+                )
             )
+        spools = turn_spool_paths(store.workspace_dir(session_id)) if code_paths is not None else None
         if chat_turn:
             if code_paths is None:
                 skills_note = await self._chat_skills_note(store, project_id, session_id, prompts)
             else:
+                assert spools is not None
                 policy = store.coding_policy()
                 skills_note = " ".join(part for part in (
                     await self._code_skills_note(store, project_id, session_id, prompts),
                     render_code_execution_note(
                         prompts, project=store.project_path,
                         env=store.project_path / policy.env.dir, scope=code_paths,
-                        hosts=policy.network_allowlist,
+                        hosts=effective_hosts(policy, config),
+                        request_spool=spools.requests, requests_view=RequestStore(store).view_path,
+                        commit_spool=spools.commits, commit_results=spools.commit_results,
                     ),
                 ) if part)
             notes = chat_note_store(store, session_id)
@@ -788,6 +831,9 @@ class RunManager:
                 part.strip() for part in (skills_note, notes_note, *spool_notes) if part.strip()
             )
 
+        if spools is not None:
+            # Before the round exists, so a failure here orphans nothing.
+            prepare_turn_spools(store.workspace_dir(session_id))
         round_n = store.allocate_round(session_id)
         key = RunKey(project_id, session_id, round_n)
         workspace = store.workspace_dir(session_id)
@@ -961,11 +1007,23 @@ class RunManager:
             coding_context = await self._build_coding_context(
                 store, session_id,
                 auto_request.docker if auto_request is not None else None,
-                scope_paths=code_paths, agent=config.agent,
+                scope_paths=code_paths, config=config,
             )
         private_watch = (
             await asyncio.to_thread(PrivateWatch.start, coding_context, workspace)
             if coding_context is not None
+            else None
+        )
+        # The change report's "before" (P2); the environment folder is left out:
+        # an install there is not the turn's work and would flood the report.
+        change_scope = (
+            (coding_context.write_dirs, coding_context.write_files, (coding_context.env_dir,))
+            if coding_context is not None
+            else None
+        )
+        changes_before = (
+            await asyncio.to_thread(snapshot, change_scope[0], change_scope[1], skip=change_scope[2])
+            if change_scope is not None
             else None
         )
         context = RunContext(
@@ -1027,6 +1085,7 @@ class RunManager:
                 else []
             ) + (
                 [f"Default root for code execution skipped: {item}" for item in code_paths.skipped]
+                + list(code_paths.warnings)
                 if code_paths is not None
                 else []
             ) + (list(coding_context.warnings) if coding_context is not None else []),
@@ -1107,6 +1166,8 @@ class RunManager:
             start_roots=start_roots,
             shell=context.coding is not None,
             private_watch=private_watch,
+            change_scope=change_scope,
+            changes_before=changes_before,
         )
         self._active[key] = active
         try:
@@ -1130,6 +1191,27 @@ class RunManager:
             await self._finalize_safely_locked(active, None)
             return key
 
+        if spools is not None:
+            active.access_turn = AccessTurn(
+                store, spools.requests, session_id=session_id,
+                auto_run=auto_record.number if auto_record is not None else None,
+                cycle=auto_request.cycle if auto_request is not None else None,
+                round_n=round_n, global_roots=await asyncio.to_thread(global_code_roots, self.settings.home),
+            )
+            active.access_watch = self._start_access_watch(project_id, active.access_turn)
+            excluded = project_download_excludes(store)
+            active.commit_turn = CommitTurn(
+                store.project_path, spools.commits, spools.commit_results,
+                scope=(
+                    CommitScope(code_paths.dirs, code_paths.files, env_dir=store.coding_policy().env.dir,
+                                excluded=excluded)
+                    if excluded is not None and code_paths is not None
+                    else None
+                ),
+                agent=config.name, auto_id=auto_request.auto_id if auto_request is not None else None,
+                lock=self._commit_locks.setdefault(project_id, asyncio.Lock()),
+            )
+            active.commit_watch = self._start_commit_watch(active.commit_turn)
         if download_policy is not None and self.downloads is not None:
             active.download_turn = DownloadTurn(
                 project_id=project_id, project_root=store.project_path, store_root=store.root,
@@ -1440,7 +1522,7 @@ class RunManager:
         docker: DockerAccess | None = None,
         *,
         scope_paths: CodeScope,
-        agent: str,
+        config: SessionConfig,
     ) -> CodingContext:
         """Recreate the turn's private temp dir and describe its capabilities.
 
@@ -1482,7 +1564,7 @@ class RunManager:
                 if (env_dir / "conda-meta").is_dir()
                 else policy.env.tool or "existing"
             ),
-            network_allowlist=tuple(policy.network_allowlist),
+            network_allowlist=tuple(effective_hosts(policy, config)),
             # Amendment A2: /usr/bin/git shims into the developer tools. The
             # base interpreter and uv are read-only (Task 2b).
             read_roots=(
@@ -1498,7 +1580,7 @@ class RunManager:
             # A CLI whose spike failed the file-root gate gets directories only.
             write_files=(
                 scope_paths.files
-                if files_supported(agent)
+                if files_supported(config.agent)
                 else ()
             ),
         )
@@ -2057,12 +2139,123 @@ class RunManager:
         except ProcessLookupError:
             pass
 
+    def _start_access_watch(
+        self, project_id: str, turn: AccessTurn
+    ) -> tuple[asyncio.Event, asyncio.Task[None]]:
+        stop = asyncio.Event()
+
+        async def harvest() -> None:
+            # Git is read off the event loop and outside the lock, once per harvest.
+            reserved = await asyncio.to_thread(git_reserved, turn.store.project_path)
+            async with self.locks.project_lock(project_id):
+                added = turn.harvest(final=False, reserved=reserved)
+            if added:
+                await self._note_host_warnings(project_id, turn.store, added)
+            if added and self.downloads is not None:
+                self.downloads.publish(project_id)  # the page's transfer stream carries access too
+
+        return stop, asyncio.create_task(watch_spool(
+            turn.spool_dir, harvest, stop,
+            on_failure=lambda: turn.warn("live access requests unavailable; requests arrive at turn end"),
+        ))
+
+    @staticmethod
+    def _start_commit_watch(turn: CommitTurn) -> tuple[asyncio.Event, asyncio.Task[None]]:
+        stop = asyncio.Event()
+
+        async def harvest() -> None:
+            await turn.harvest(final=False)
+
+        return stop, asyncio.create_task(watch_spool(
+            turn.spool_dir, harvest, stop,
+            on_failure=lambda: turn.warn("live commit requests unavailable; commits run at turn end"),
+        ))
+
+    async def _finish_commit_turn(self, active: ActiveRun) -> None:
+        turn = active.commit_turn
+        if turn is None:
+            return
+        if active.commit_watch is not None:
+            stop, task = active.commit_watch
+            stop.set()
+            await asyncio.gather(task, return_exceptions=True)
+            active.commit_watch = None
+        await turn.harvest(final=True)
+        active.warnings.extend(turn.warnings)
+
+    async def _note_host_warnings(self, project_id: str, store: ProjectStore, added: list) -> None:
+        """Where each newly requested host resolves (warn, never reject), looked up
+        outside the locks with a bounded wait, then recorded on its waiting item."""
+
+        warnings = await private_host_warnings(added)
+        if warnings:
+            async with self.locks.project_lock(project_id):
+                RequestStore(store).note_host_warnings(warnings)
+
+    async def _finish_access_turn(self, active: ActiveRun) -> None:
+        """Stop the request watch and take what is left, before the session lock
+        (the project lock is always taken first)."""
+
+        turn = active.access_turn
+        if turn is None:
+            return
+        if active.access_watch is not None:
+            stop, task = active.access_watch
+            stop.set()
+            await asyncio.gather(task, return_exceptions=True)
+            active.access_watch = None
+        reserved = await asyncio.to_thread(git_reserved, turn.store.project_path)
+        async with self.locks.project_lock(active.key.project_id):
+            added = turn.harvest(final=True, reserved=reserved)
+        if added:
+            await self._note_host_warnings(active.key.project_id, turn.store, added)
+        if added and self.downloads is not None:
+            self.downloads.publish(active.key.project_id)
+        active.warnings.extend(turn.warnings)
+
     async def _finalize(self, active: ActiveRun, returncode: int | None) -> None:
+        try:
+            await self._finish_access_turn(active)
+        except Exception:
+            LOGGER.exception("Access request harvest failed for %s", active.key)
+            active.warnings.append("access requests could not be read at turn end")
+        try:
+            await self._finish_commit_turn(active)
+        except Exception:
+            LOGGER.exception("Commit request harvest failed for %s", active.key)
+            active.warnings.append("commit requests could not be read at turn end")
+        if active.change_scope is not None and active.changes_before is not None:
+            dirs, files, skip = active.change_scope
+            try:
+                after = await asyncio.to_thread(snapshot, dirs, files, skip=skip)
+                active.changes = diff(active.changes_before, after, root=active.store.project_path).to_dict()
+            except Exception:
+                LOGGER.exception("Change report failed for %s", active.key)
+                active.warnings.append("the change report could not be made")
         async with self.locks.sessions(
             active.key.project_id,
             [active.key.session_id],
         ):
             await self._finalize_safely_locked(active, returncode)
+        await self._publish_reply_ended(active)
+
+    async def _publish_reply_ended(self, active: ActiveRun) -> None:
+        """A chat request's Continue waits for the agent's reply to end, which changes
+        no request: wake the page's stream so it shows Continue available."""
+
+        if self.downloads is None:
+            return
+        session_id = active.key.session_id
+
+        def has_chat_requests() -> bool:
+            return any(request.agent == session_id and request.auto_run is None
+                       for request in RequestStore(active.store).load().requests)
+
+        try:
+            if await asyncio.to_thread(has_chat_requests):
+                self.downloads.publish(active.key.project_id)
+        except StorageError:
+            LOGGER.warning("access requests unreadable after %s", active.key, exc_info=True)
 
     async def _finalize_safely_locked(self, active: ActiveRun, returncode: int | None) -> None:
         """Finalize, and if that fails unexpectedly, still end the round.
@@ -2211,6 +2404,9 @@ class RunManager:
                 LOGGER.exception("Nested .git/.delibra check failed for %s", active.key)
                 active.warnings.append("Nested .git/.delibra check failed; look for new ones in the roots")
         record.warnings = list(dict.fromkeys(active.warnings))
+        if active.commit_turn is not None and active.commit_turn.commits:
+            record.commits = list(active.commit_turn.commits)
+        record.changes = active.changes
         record.finished_at = utc_now()
         record.usage = active.usage
         if active.context_reading is not None:

@@ -17,6 +17,7 @@ from app.routes.auto import (
 from app.routes.conversions import conversions_panel_context
 from app.routes.downloads import downloads_panel_context
 from app.routes.questions import questions_panel_context
+from app.routes.requests import round_access_sections
 from app.routes.runs import start_run_fragment
 from app.routes.usage import usage_badge_context
 from app.security import is_loopback_client, validate_field
@@ -47,11 +48,9 @@ def _timeline(
     items: list[dict] = []
     for session in store.list_sessions():
         active_key = request.app.state.manager.active_key(project_id, session.id)
-        for round_view in conversation_round_views(
-            store,
-            session.id,
-            auto_numbers=auto_numbers,
-        ):
+        session_rounds = conversation_round_views(store, session.id, auto_numbers=auto_numbers)
+        round_access_sections(request, store.project, session_rounds, session.id)
+        for round_view in session_rounds:
             record = round_view["record"]
             if record is None:
                 continue

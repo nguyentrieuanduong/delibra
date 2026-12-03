@@ -55,6 +55,61 @@ def main() -> int:
         emit({"kind": "init", "session_id": "fake-native-session"})
         emit({"kind": "result", "text": "```mermaid\nflowchart LR\n  Start --> Finish\n```\n"})
         return 0
+    if mode == "access-request-hold":
+        # A chat reply that files a blocking request, then keeps replying until the
+        # test writes `release` in the workspace (at most 60 s).
+        (Path("requests") / "outbox" / "r1.json").write_text(json.dumps({"access": [
+            {"write": "corpus", "reason": "store pages"}, {"host": "api.example.org", "reason": "api"}]}),
+            encoding="utf-8")
+        deadline = time.monotonic() + 60
+        while not Path("release").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        emit({"kind": "init", "session_id": "fake-native-session"})
+        emit({"kind": "result", "text": "released"})
+        return 0
+    if mode in ("access-request", "access-request-bad", "access-request-sensitive"):
+        # A code-execution turn that files an access request, then waits (up to
+        # 5 s) for Delibra to take it while the turn still runs.
+        spool = Path("requests") / "outbox"
+        name = "bad.json" if mode == "access-request-bad" else "r1.json"
+        items = [{"write": "corpus", "reason": "store pages"}, {"host": "api.example.org", "reason": "api"}]
+        if mode == "access-request-sensitive":
+            items.insert(1, {"write": ".env", "create": "file", "reason": "the API key"})
+        body = {"access": [] if mode == "access-request-bad" else items}
+        (spool / name).write_text(json.dumps(body), encoding="utf-8")
+        deadline = time.monotonic() + 5
+        while (spool / name).exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        emit({"kind": "init", "session_id": "fake-native-session"})
+        emit({"kind": "result", "text": "taken live" if not (spool / name).exists() else "never taken"})
+        return 0
+    if mode == "write-files":
+        # A code-execution turn that creates, modifies and deletes files in figures/,
+        # and installs into the environment (which the change report leaves out).
+        project = Path.cwd().parents[3]
+        (project / "figures" / "new").mkdir()
+        (project / "figures" / "new" / "chart.png").write_bytes(b"png")
+        (project / "figures" / "old.txt").write_text("changed, longer\n", encoding="utf-8")
+        (project / "figures" / "gone.txt").unlink()
+        (project / ".venv" / "lib.py").write_text("installed\n", encoding="utf-8")
+        mode = "success"
+    if mode == "commit-request":
+        # A code-execution turn that writes a file into figures/, asks Delibra to
+        # commit it and to commit README.md (outside its scope), then reads both results.
+        project = Path.cwd().parents[3]
+        (project / "figures" / "out.txt").write_text("chart\n", encoding="utf-8")
+        requests = {"c1.json": ["figures/out.txt"], "c2.json": ["README.md"]}
+        for name, paths in requests.items():
+            body = {"message": f"Add {name}\n\nWritten by the fake.", "paths": paths}
+            (Path("commits") / "outbox" / name).write_text(json.dumps(body), encoding="utf-8")
+        results = Path("commits") / "results"
+        deadline = time.monotonic() + 10
+        while len(list(results.glob("*.json"))) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        text = json.dumps({path.name: json.loads(path.read_text()) for path in sorted(results.glob("*.json"))})
+        emit({"kind": "init", "session_id": "fake-native-session"})
+        emit({"kind": "result", "text": text})
+        return 0
     if mode == "codex-auth-event":
         emit({"kind": "error", "text": CODEX_REVOKED})
         return 1
