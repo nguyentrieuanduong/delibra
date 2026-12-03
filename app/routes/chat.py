@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import re
+import unicodedata
+from urllib.parse import quote
+
 from fastapi import APIRouter, Form, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 
 from app.auto import ACTIVE_AUTO_STATUSES
 from app.models import Project, SessionConfig
@@ -21,7 +25,7 @@ from app.routes.requests import round_access_sections
 from app.routes.runs import start_run_fragment
 from app.routes.usage import usage_badge_context
 from app.security import is_loopback_client, validate_field
-from app.storage import ProjectStore, validate_id
+from app.storage import ProjectStore, StorageError, validate_id
 from app.urls import project_url
 from app.views import (
     accepts_notes,
@@ -313,6 +317,54 @@ async def round_focus(
             "session_id": session_id,
             "round": focused,
             "focus_dom_id": f"focus-{session_id}-{round_n}",
+        },
+    )
+
+
+def _output_disposition(agent_name: str, round_n: int) -> str:
+    """An attachment header that no agent name can break out of (RFC 6266)."""
+
+    suffix = f"-round-{round_n:02d}.md"
+    ascii_name = unicodedata.normalize("NFKD", agent_name).encode("ascii", "ignore").decode()
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", ascii_name).strip("._-") or "agent"
+    disposition = f'attachment; filename="{safe_name}{suffix}"'
+    if safe_name == agent_name:
+        return disposition
+    return f"{disposition}; filename*=UTF-8''{quote(agent_name + suffix, safe='')}"
+
+
+@router.get("/projects/{project_id}/sessions/{session_id}/rounds/{round_n}/output.md")
+async def round_output_download(
+    request: Request,
+    project_id: str,
+    session_id: str,
+    round_n: int,
+) -> Response:
+    validate_id(session_id, "session id")
+    project = request_project(request, project_id)
+    store = ProjectStore(project)
+    session = store.load_session(session_id)
+    round_record = next((item for item in session.rounds if item.n == round_n), None)
+    if round_record is None:
+        raise HTTPException(status_code=404, detail="round not found")
+    if round_record.status == "running":
+        raise HTTPException(status_code=409, detail="The round is still running.")
+    try:
+        output = store.load_round_artifact(
+            session_id,
+            round_n,
+            "output",
+            request.app.state.settings.captured_output_limit,
+        )
+    except StorageError as exc:
+        raise HTTPException(status_code=404, detail="round output not found") from exc
+    return Response(
+        output,
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": _output_disposition(session.name, round_n),
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
         },
     )
 
