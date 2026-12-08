@@ -33,6 +33,7 @@ from app.storage import (
     RegistryStore,
     StorageError,
 )
+from tests.platform_marks import LINUX, MAC
 
 
 FAKE_CLI = Path(__file__).with_name("fake_cli.py")
@@ -1364,6 +1365,7 @@ def wait_env(project, status: str, timeout: float = 15.0) -> CodingEnvState:
     raise AssertionError(f"coding env never reached {status}: {ProjectStore(project).coding_policy().env}")
 
 
+@MAC
 def test_enabling_coding_creates_env_and_persists_allowlist(tmp_path, monkeypatch) -> None:
     app, project, _dir, prefix = coding_project(tmp_path, monkeypatch)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
@@ -1383,6 +1385,20 @@ def test_enabling_coding_creates_env_and_persists_allowlist(tmp_path, monkeypatc
     assert (state.tool, state.python, state.created_by_delibra) == ("venv", "3.12.4", True)
     assert 'id="coding-heading"' in page.text
     assert "Environment: ready · .venv · venv · Python 3.12.4" in page.text
+
+
+@LINUX
+def test_enabling_code_execution_without_sandbox_exec_fails_closed(tmp_path, monkeypatch) -> None:
+    # Code execution is macOS-only for now (Ubuntu design, U2): the env never becomes ready.
+    app, project, _dir, prefix = coding_project(tmp_path, monkeypatch)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        saved = client.post(f"{prefix}/coding", data={"enabled": "true"}, follow_redirects=False)
+        state = wait_env(project, "error")
+        page = client.get(f"{prefix}/settings/coding")
+
+    assert saved.status_code == 303
+    assert "does not answer --version" in (state.error or "")
+    assert "Environment: error · .venv" in page.text
 
 
 @pytest.mark.parametrize("allowlist", ["https://pypi.org", "pypi.org\n\nfiles.pythonhosted.org"])
@@ -1458,6 +1474,7 @@ def test_startup_turns_interrupted_creation_into_retryable_error(tmp_path, monke
     assert "Retry environment" in page.text
 
 
+@MAC
 def test_retry_removes_only_a_partial_env_delibra_created(tmp_path, monkeypatch) -> None:
     app, project, project_dir, prefix = coding_project(tmp_path, monkeypatch)
     store = ProjectStore(project)
@@ -1494,6 +1511,7 @@ def test_retry_never_deletes_an_env_delibra_did_not_create(tmp_path, monkeypatch
     assert (project_dir / "envs" / "mine").read_text() == "user data\n"
 
 
+@MAC
 def test_enabling_coding_creates_the_env_with_the_chosen_tool(tmp_path, monkeypatch) -> None:
     app, project, project_dir, prefix = coding_project(tmp_path, monkeypatch)
     uv_stub = tmp_path / "bin" / "uv"
@@ -1513,6 +1531,7 @@ def test_enabling_coding_creates_the_env_with_the_chosen_tool(tmp_path, monkeypa
     assert (project_dir / ".venv" / "bin" / "python").exists()
 
 
+@MAC
 def test_retry_removes_a_partial_dot_venv_delibra_created(tmp_path, monkeypatch) -> None:
     app, project, project_dir, prefix = coding_project(tmp_path, monkeypatch)
     store = ProjectStore(project)
@@ -1773,6 +1792,7 @@ def test_no_guidance_presets_links_to_global_settings(tmp_path, monkeypatch) -> 
     assert "Guidance presets are set on this machine's Settings page." in lan
 
 
+@MAC
 def test_enabling_coding_in_a_git_project_adds_local_excludes(tmp_path, monkeypatch) -> None:
     app, project, project_dir, prefix = coding_project(tmp_path, monkeypatch)
     subprocess.run(["git", "init", "-q", "-b", "main", str(project_dir)], check=True)
@@ -1939,6 +1959,7 @@ def enable_coding(client, prefix, project) -> None:
     wait_env(project, "ready")
 
 
+@MAC
 def test_enabling_docker_prepares_the_lima_vm(tmp_path, monkeypatch) -> None:
     controller = FakeDockerController()
     app, project, project_dir, prefix = docker_project(tmp_path, monkeypatch, controller)
@@ -1970,6 +1991,7 @@ def test_lan_client_cannot_change_docker(tmp_path, monkeypatch, route) -> None:
     assert response.status_code == 403
 
 
+@MAC
 def test_local_docker_needs_lima_unavailable_and_an_acknowledgement(tmp_path, monkeypatch) -> None:
     controller = FakeDockerController()
     app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, controller)
@@ -1989,6 +2011,7 @@ def test_local_docker_needs_lima_unavailable_and_an_acknowledgement(tmp_path, mo
     assert (docker.backend, docker.status, docker.lima_instance) == ("local", "ready", "delibra-0123456789")
 
 
+@MAC
 def test_saving_coding_settings_keeps_docker_state(tmp_path, monkeypatch) -> None:
     app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, FakeDockerController())
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
@@ -2000,6 +2023,7 @@ def test_saving_coding_settings_keeps_docker_state(tmp_path, monkeypatch) -> Non
     assert ProjectStore(project).coding_policy().docker == before
 
 
+@MAC
 def test_deleting_the_vm_turns_docker_off(tmp_path, monkeypatch) -> None:
     controller = FakeDockerController()
     app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, controller)
@@ -2015,6 +2039,7 @@ def test_deleting_the_vm_turns_docker_off(tmp_path, monkeypatch) -> None:
     assert (docker.enabled, docker.status, docker.lima_instance) == (False, "absent", None)
 
 
+@MAC
 def test_local_adoption_refuses_once_lima_becomes_available(tmp_path, monkeypatch) -> None:
     controller = FakeDockerController()
     controller.lima_available = False
@@ -2028,6 +2053,7 @@ def test_local_adoption_refuses_once_lima_becomes_available(tmp_path, monkeypatc
     assert ProjectStore(project).coding_policy().docker.backend is None
 
 
+@MAC
 def test_deleting_a_leftover_vm_keeps_local_docker(tmp_path, monkeypatch) -> None:
     controller = FakeDockerController()
     app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, controller)
@@ -2045,6 +2071,7 @@ def test_deleting_a_leftover_vm_keeps_local_docker(tmp_path, monkeypatch) -> Non
     assert (docker.enabled, docker.backend, docker.status, docker.lima_instance) == (True, "local", "ready", None)
 
 
+@MAC
 def test_a_failed_leftover_vm_deletion_keeps_local_docker_throughout(tmp_path, monkeypatch) -> None:
     # Codex plan review P2: "deleting" must not drop the local backend.
     from app.docker_backend import DockerUnavailable
@@ -2091,6 +2118,7 @@ def test_startup_restores_local_docker_after_an_interrupted_vm_deletion(tmp_path
     )
 
 
+@MAC
 def test_settings_never_call_lima_isolated_and_disclose_every_risk(tmp_path, monkeypatch) -> None:
     controller = FakeDockerController()
     app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, controller)
@@ -2108,6 +2136,7 @@ def test_settings_never_call_lima_isolated_and_disclose_every_risk(tmp_path, mon
     assert ".env" in page and "your LAN" in page
 
 
+@MAC
 def test_vm_deletion_runs_outside_the_project_lock(tmp_path, monkeypatch) -> None:
     controller = FakeDockerController()
     app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, controller)
@@ -2131,6 +2160,7 @@ def test_vm_deletion_runs_outside_the_project_lock(tmp_path, monkeypatch) -> Non
     assert seen == {"status": "deleting", "lock": True}
 
 
+@MAC
 def test_local_adoption_loses_to_a_change_made_while_it_was_checked(tmp_path, monkeypatch) -> None:
     controller = FakeDockerController()
     controller.lima_available = False
@@ -2154,6 +2184,7 @@ def test_local_adoption_loses_to_a_change_made_while_it_was_checked(tmp_path, mo
     assert ProjectStore(project).coding_policy().docker == lima_ready
 
 
+@MAC
 def test_cancelled_preparation_keeps_the_vm_deletable(tmp_path, monkeypatch) -> None:
     controller = FakeDockerController()
     controller.prepare_gate = asyncio.Event()  # never set: preparation hangs
@@ -2170,6 +2201,7 @@ def test_cancelled_preparation_keeps_the_vm_deletable(tmp_path, monkeypatch) -> 
     assert "cancelled" in (docker.error or "")
 
 
+@MAC
 def test_docker_routes_require_inactive_auto(tmp_path, monkeypatch) -> None:
     app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, FakeDockerController())
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
@@ -2183,6 +2215,7 @@ def test_docker_routes_require_inactive_auto(tmp_path, monkeypatch) -> None:
     assert response.status_code == 409
 
 
+@MAC
 def test_settings_offer_local_docker_only_with_its_risks_when_lima_failed(tmp_path, monkeypatch) -> None:
     controller = FakeDockerController()
     controller.lima_available = False
@@ -2710,6 +2743,7 @@ def test_a_deliberate_sonnet_model_check_is_saved_as_chosen(tmp_path: Path, monk
     assert ProjectStore(project).coding_policy().downloads.check_model == "sonnet"
 
 
+@MAC
 def test_the_coding_mode_form_keeps_download_settings(tmp_path: Path, monkeypatch) -> None:
     app, project, _dir, prefix = coding_project(tmp_path, monkeypatch)
     store = ProjectStore(project)
@@ -3596,6 +3630,7 @@ def test_lan_clients_get_no_link_to_the_converter_tab(tmp_path, monkeypatch) -> 
     assert 'href="/settings/converter"' not in general
 
 
+@MAC
 def test_saving_the_conversion_form_keeps_the_exclude_file_in_step(tmp_path, monkeypatch) -> None:
     app, project, project_dir, prefix = coding_project(tmp_path, monkeypatch)
     subprocess.run(["git", "init", "-q", "-b", "main", str(project_dir)], check=True)
@@ -3656,6 +3691,7 @@ def test_a_network_client_cannot_change_project_code_roots(tmp_path, monkeypatch
 # --- Environment folder (UI review 2026-11-24, A13) --------------------------
 
 
+@MAC
 def test_enabling_with_an_environment_folder_creates_it_there(tmp_path, monkeypatch) -> None:
     app, project, project_dir, prefix = coding_project(tmp_path, monkeypatch)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
@@ -3685,6 +3721,7 @@ def test_a_refused_environment_folder_pops_up_and_keeps_the_input(tmp_path, monk
     assert policy.enabled is False and policy.env.status == "absent"
 
 
+@MAC
 def test_editing_the_environment_folder_prepares_it_and_clearing_detects_again(tmp_path, monkeypatch) -> None:
     app, project, project_dir, prefix = coding_project(tmp_path, monkeypatch)
     store = ProjectStore(project)
