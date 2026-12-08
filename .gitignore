@@ -442,6 +442,7 @@ tmp/
 
 # Python environment
 envs/
+/envs
 .venv/
 
 # AI assisted
