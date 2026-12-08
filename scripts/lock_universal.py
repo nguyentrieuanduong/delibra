@@ -110,33 +110,56 @@ def rewrite(raw: str, links_for: Callable[[str], list[str]]) -> str:
     return "\n".join(out) + "\n"
 
 
+def _cpu_wheel_line(package: str) -> re.Pattern[str]:
+    """One Linux direct-URL line exactly as direct_lines() writes it, and nothing looser."""
+
+    machines = "|".join(MACHINES)
+    pythons = "|".join(re.escape(python) for python in PYTHONS)
+    return re.compile(
+        rf"^{package} @ {re.escape(CPU_INDEX)}/{package}-[A-Za-z0-9._%+-]+\.whl#sha256=[0-9a-f]{{64}}"
+        rf" ; sys_platform == 'linux' and platform_machine == '(?:{machines})'"
+        rf"(?: and python_version == '(?:{pythons})')?$"
+    )
+
+
+# A PyPI pin as uv writes it: no direct URL, no local version (+cpu), no comment, no option line.
+_PLAIN_PIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*==[0-9][0-9A-Za-z.!]*(?: ; [^@#+]+)?$")
+
+
 def validate(text: str) -> None:
-    """Before the lock is replaced: no NVIDIA package and no +cpu pin left (design D4); every CPU
-    package has its macOS pin and a hash-pinned Linux wheel from CPU_INDEX for each machine (and
-    each Python, for version-specific wheels)."""
+    """Before the lock is replaced. Every line is a comment, a plain PyPI pin or a torch/torchvision
+    CPU wheel from CPU_INDEX with its sha256; no NVIDIA package (design D4); every CPU package has
+    its macOS pin and a Linux wheel for each machine (and each Python, for version-specific wheels)."""
 
     lines = text.splitlines()
+    wheel = {package: _cpu_wheel_line(package) for package in CPU_PACKAGES}
+    direct: dict[str, list[str]] = {package: [] for package in CPU_PACKAGES}
     for line in lines:
-        stripped = line.strip()
-        name = _NAME.match(stripped)
-        if name and not stripped.startswith("#") and _norm(name.group(1)).startswith("nvidia-"):
-            raise SystemExit(f"lock_universal: an nvidia package is in the lock: {stripped!r}")
-        if name and " @ " not in stripped and "+cpu" in stripped:
-            raise SystemExit(f"lock_universal: a +cpu pin is not a direct wheel URL: {stripped!r}")
+        if not line or line.startswith("#"):
+            continue
+        name = _NAME.match(line)
+        if name and _norm(name.group(1)).startswith("nvidia-"):
+            raise SystemExit(f"lock_universal: an nvidia package is in the lock: {line!r}")
+        if _PLAIN_PIN.match(line):
+            continue
+        package = next((package for package in CPU_PACKAGES if wheel[package].match(line)), None)
+        if package is None:
+            if "+cpu" in line:
+                raise SystemExit(f"lock_universal: a +cpu pin is not a CPU wheel line: {line!r}")
+            raise SystemExit(f"lock_universal: not a plain pin or a CPU wheel line: {line!r}")
+        direct[package].append(line)
     for package in CPU_PACKAGES:
         if not any(MAC_PIN.match(line) and line.startswith(f"{package}==") for line in lines):
             raise SystemExit(f"lock_universal: no macOS pin for {package}")
-        direct = [line for line in lines if line.startswith(f"{package} @ ")]
-        wheel = re.compile(rf"^{package} @ {re.escape(CPU_INDEX)}/[^ /]+\.whl#sha256=[0-9a-f]{{64}} ; sys_platform == 'linux'")
-        if not direct or any(not wheel.match(line) for line in direct):
-            raise SystemExit(f"lock_universal: {package} Linux lines missing or without sha256")
+        if not direct[package]:
+            raise SystemExit(f"lock_universal: {package} Linux lines missing")
         for machine in MACHINES:
-            for_machine = [line for line in direct if f"platform_machine == '{machine}'" in line]
+            for_machine = [line for line in direct[package] if f"platform_machine == '{machine}'" in line]
             if not for_machine:
                 raise SystemExit(f"lock_universal: no {package} wheel for {machine}")
             if any("python_version" in line for line in for_machine):
                 found = {re.search(r"python_version == '([0-9.]+)'", line).group(1) for line in for_machine}
-                if found != set(PYTHONS):
+                if found != set(PYTHONS) or len(for_machine) != len(PYTHONS):
                     raise SystemExit(f"lock_universal: {package} {machine} covers Pythons {sorted(found)}, not {list(PYTHONS)}")
 
 

@@ -100,5 +100,37 @@ def test_validate_refuses_nvidia_packages_and_stray_cpu_pins(extra: str) -> None
 def test_validate_refuses_a_direct_wheel_from_another_host() -> None:
     text = lock.rewrite(RAW, links).replace("https://download.pytorch.org/whl/cpu/torchvision-",
                                             "https://example.org/whl/cpu/torchvision-", 1)
-    with pytest.raises(SystemExit, match="Linux lines"):
+    with pytest.raises(SystemExit, match="CPU wheel line"):
         lock.validate(text)
+
+
+@pytest.mark.parametrize("extra", [
+    "torchaudio==2.10.0+cpu ; sys_platform != 'darwin' # @ x",  # a comment must not exempt a +cpu pin
+    "requests @ https://example.org/requests-2.0-py3-none-any.whl ; sys_platform == 'linux'",
+    "--extra-index-url https://example.org/simple",
+    "Torchvision @ https://example.org/torchvision-0.29.2%2Bcpu-py3-none-manylinux_2_28_aarch64.whl",
+])
+def test_validate_accepts_only_plain_pins_and_cpu_wheel_lines(extra: str) -> None:
+    text = lock.rewrite(RAW, links) + extra + "\n"
+    with pytest.raises(SystemExit, match="lock_universal"):
+        lock.validate(text)
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    (f".whl#sha256={SHA} ; sys_platform == 'linux' and platform_machine == 'aarch64'\n",
+     f".whl#sha256={SHA} ; sys_platform == 'linux' and platform_machine == 'aarch64' or sys_platform == 'darwin'\n"),
+    ("/cpu/torchvision-0.29.2%2Bcpu-py3-none-manylinux_2_28_aarch64.whl",
+     "/cpu/x.whl#md5=00&torchvision-0.29.2%2Bcpu-py3-none-manylinux_2_28_aarch64.whl"),
+    ("torchvision @ https://download.pytorch.org/whl/cpu/torchvision-0.29.2%2Bcpu-py3-none-manylinux_2_28_aarch64",
+     "torchvision @ https://download.pytorch.org/whl/cpu/torch-2.15.0%2Bcpu-py3-none-manylinux_2_28_aarch64"),
+])
+def test_validate_refuses_a_loosened_cpu_wheel_line(old: str, new: str) -> None:
+    text = lock.rewrite(RAW, links)
+    assert old in text
+    with pytest.raises(SystemExit, match="lock_universal"):
+        lock.validate(text.replace(old, new, 1))
+
+
+def test_validate_keeps_comments_and_names_that_merely_contain_cpu() -> None:
+    text = lock.rewrite(RAW, links) + "# nvidia and +cpu in a comment\npy-cpuinfo==9.0.0\nfoo==1.0 ; platform_machine == 'arm64'\n"
+    lock.validate(text)
