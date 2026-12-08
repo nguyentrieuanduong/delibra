@@ -332,6 +332,8 @@ def create_app(
                 if models_task is not None:
                     models_task.cancel()  # the next start marks it interrupted
                     await asyncio.gather(models_task, return_exceptions=True)
+                    # Never carried into another lifespan's event loop (Python 3.14 refuses it).
+                    app.state.converter_models_task = None
                 # Checks and downloads stop first, so no settling turn holds Auto's
                 # shutdown (and a finished turn records before Auto interrupts);
                 # Auto's cancelled turns then harvest the spool, and the second

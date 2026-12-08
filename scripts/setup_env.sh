@@ -1,16 +1,24 @@
 #!/usr/bin/env bash
-# Build Delibra's Python environment from requirements.lock with conda, pip or uv.
+# Build or update Delibra's Python environment from requirements.lock.
 #
-# Usage: scripts/setup_env.sh [--tool conda|pip|uv] [ENV_PATH]
-#   --tool    conda, pip (default) or uv
-#   ENV_PATH  where the environment goes (default: envs/ in this repository)
-# It installs into ENV_PATH only; the tools keep their own package caches, and
-# conda writes a temporary requirements file while it installs the pip section.
-# An existing ENV_PATH must already be an environment of the chosen kind: a conda
-# env is never turned into a venv or the other way round. A conda update only adds.
+# Usage: scripts/setup_env.sh [--tool conda|pip|uv] [--python 3.12|3.13|3.14] [ENV_PATH]
+#   --tool    conda, pip or uv. Default: the found environment's kind (conda; for a
+#             venv, uv when installed, else pip); for a new environment, pip.
+#   --python  3.12, 3.13 or 3.14. Default: the found environment's version; else 3.12.
+#   ENV_PATH  Default: the first environment found among this repository's envs/,
+#             .venv/ and venv/, then the active one ($VIRTUAL_ENV, or $CONDA_PREFIX
+#             unless it is conda's base); else a new envs/.
+# An existing environment is updated in place: nothing is removed, its Python
+# version and kind never change, but the packages requirements.lock pins are set
+# to exactly the locked versions (an installed newer version is replaced).
+# The base environment of the conda on PATH is never used (another installation's
+# base is not detected). When a found environment is not envs/, envs becomes a
+# link to it (refused if envs already exists), so the documented envs/bin/python
+# commands work.
 set -euo pipefail
 
-tool="pip"
+tool=""
+python=""
 env_path=""
 script="${BASH_SOURCE[0]}"
 case "$script" in
@@ -18,6 +26,7 @@ case "$script" in
     *) script_dir="." ;;
 esac
 repo="$(cd "$script_dir/.." && pwd)"
+usage='Usage: scripts/setup_env.sh [--tool conda|pip|uv] [--python 3.12|3.13|3.14] [ENV_PATH]'
 
 fail() {
     printf 'setup_env: %s\n' "$1" >&2
@@ -35,8 +44,17 @@ while [ "$#" -gt 0 ]; do
             tool="${1#--tool=}"
             shift
             ;;
+        --python)
+            [ "$#" -ge 2 ] || fail "--python needs a value (3.12, 3.13 or 3.14)"
+            python="$2"
+            shift 2
+            ;;
+        --python=*)
+            python="${1#--python=}"
+            shift
+            ;;
         -h|--help)
-            printf 'Usage: scripts/setup_env.sh [--tool conda|pip|uv] [ENV_PATH]\n'
+            printf '%s\n' "$usage"
             exit 0
             ;;
         -*)
@@ -50,54 +68,182 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$tool" in
-    conda|pip|uv) ;;
+    ""|conda|pip|uv) ;;
     *) fail "unknown tool '$tool' (use conda, pip or uv)" ;;
 esac
+case "$python" in
+    ""|3.12|3.13|3.14) ;;
+    *) fail "unsupported Python '$python' (use 3.12, 3.13 or 3.14)" ;;
+esac
 
-# The default is this repository's envs/, wherever the script is run from.
-[ -n "$env_path" ] || env_path="$repo/envs"
+# Without trailing slashes: `[ -L envs/ ]` follows the link, so a dangling one would pass.
+while [ "${env_path%/}" != "$env_path" ] && [ "$env_path" != "/" ]; do
+    env_path="${env_path%/}"
+done
 
 need() {
     command -v "$1" > /dev/null 2>&1 || fail "$1 not found; install it or choose another --tool"
 }
 
+# conda, venv, or nothing for a folder that is no environment.
+kind_of() {
+    if [ -d "$1/conda-meta" ]; then
+        printf 'conda'
+    elif [ -f "$1/pyvenv.cfg" ]; then
+        printf 'venv'
+    fi
+}
+
+found=""
+if [ -z "$env_path" ]; then
+    for candidate in "$repo/envs" "$repo/.venv" "$repo/venv"; do
+        if [ -n "$(kind_of "$candidate")" ]; then
+            found="$candidate"
+            break
+        fi
+    done
+    if [ -z "$found" ] && [ -n "${VIRTUAL_ENV:-}" ] && [ -n "$(kind_of "$VIRTUAL_ENV")" ]; then
+        found="$VIRTUAL_ENV"
+    fi
+    if [ -z "$found" ] && [ -n "${CONDA_PREFIX:-}" ] && [ "${CONDA_DEFAULT_ENV:-}" != "base" ] \
+        && [ -n "$(kind_of "$CONDA_PREFIX")" ]; then
+        found="$CONDA_PREFIX"
+    fi
+    env_path="${found:-$repo/envs}"
+    [ -z "$found" ] || printf 'setup_env: found the environment at %s\n' "$found"
+fi
+kind="$(kind_of "$env_path")"
+# A link whose target is gone (say, to a .venv since deleted): no tool may build through it.
+if [ -L "$env_path" ] && [ ! -e "$env_path" ]; then
+    fail "$env_path is a link to a missing environment; remove it or recreate its target"
+fi
+
+if [ -z "$tool" ]; then
+    case "$kind" in
+        conda) tool="conda" ;;
+        venv) if command -v uv > /dev/null 2>&1; then tool="uv"; else tool="pip"; fi ;;
+        *) tool="pip" ;;
+    esac
+fi
+
 # A missing or empty path is fine; otherwise it must be this tool's kind of env.
 check_kind() {
-    local marker="$1" kind="$2"
+    local marker="$1" want="$2"
     [ -e "$env_path" ] || return 0
-    [ -d "$env_path" ] || fail "$env_path is not a $kind environment"
+    [ -d "$env_path" ] || fail "$env_path is not a $want environment"
     [ -e "$env_path/$marker" ] && return 0
     shopt -s nullglob dotglob
     local contents=("$env_path"/*)
     shopt -u nullglob dotglob
-    [ "${#contents[@]}" -eq 0 ] || fail "$env_path is not a $kind environment; choose another path or tool"
+    [ "${#contents[@]}" -eq 0 ] || fail "$env_path is not a $want environment; choose another path or tool"
 }
+
+case "$tool" in
+    conda) need conda; check_kind conda-meta conda ;;
+    pip) check_kind pyvenv.cfg venv ;;
+    uv) need uv; check_kind pyvenv.cfg venv ;;
+esac
+
+# An existing environment keeps its Python: it must run and be supported.
+if [ -n "$kind" ]; then
+    [ -x "$env_path/bin/python" ] || fail "$env_path is an environment whose bin/python cannot run; repair or remove it"
+    have="$("$env_path/bin/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null)" \
+        || fail "could not run $env_path/bin/python"
+    case "$have" in
+        3.12|3.13|3.14) ;;
+        *) fail "$env_path has Python $have; Delibra needs 3.12, 3.13 or 3.14" ;;
+    esac
+    [ -z "$python" ] || [ "$python" = "$have" ] \
+        || fail "$env_path has Python $have, not $python; choose another path or --python $have"
+    python="$have"
+fi
+python="${python:-3.12}"
+
+# Never the PATH conda's base, however it was reached (a link, an explicit path, the active env).
+if [ "$kind" = "conda" ]; then
+    base="$(conda info --base 2>/dev/null)" || base=""
+    [ -n "$base" ] || fail "could not ask conda for its base environment"
+    # -ef compares the file system identity (device and inode), so a link, a
+    # case-only spelling on a case-insensitive volume, or .. never hides the base.
+    if [ "$env_path" -ef "$base" ]; then
+        fail "$env_path is conda's base environment; Delibra never installs into it"
+    fi
+fi
+
+# A found environment other than envs/ gets an envs link; check that before installing.
+link=""
+if [ -n "$found" ] && [ "$found" != "$repo/envs" ]; then
+    if [ -e "$repo/envs" ] || [ -L "$repo/envs" ]; then
+        fail "$repo/envs exists but is not the environment found at $found; move envs away, or pass the environment's path as ENV_PATH"
+    fi
+    link="yes"
+fi
+
+# Claim the envs link before changing anything; remove it again if this run fails.
+link_made=""
+finished=""
+cleanup() {
+    [ -n "$finished" ] || [ -z "$link_made" ] || rm -f "$repo/envs"
+}
+trap cleanup EXIT
+if [ -n "$link" ]; then
+    case "$found" in
+        "$repo"/*) target="${found#"$repo"/}" ;;
+        *) target="$found" ;;
+    esac
+    ln -s "$target" "$repo/envs" 2>/dev/null || fail "could not create the envs link in $repo; is the checkout writable?"
+    link_made="yes"
+    printf 'setup_env: linked envs -> %s, so envs/bin/python works\n' "$target"
+fi
+
+# pip inside an existing environment (venv without uv, conda other than 3.12): add it if missing.
+ensure_pip() {
+    "$env_path/bin/python" -m pip --version > /dev/null 2>&1 && return 0
+    "$env_path/bin/python" -m ensurepip --upgrade \
+        || fail "$env_path has no pip and ensurepip is unavailable; install pip into it first"
+}
+
+[ -z "$kind" ] || printf 'setup_env: updating %s in place with the exact versions in requirements.lock\n' "$env_path"
 
 lock="$repo/requirements.lock"
 [ -f "$lock" ] || fail "requirements.lock not found in $repo"
 
 case "$tool" in
     conda)
-        need conda
-        check_kind conda-meta conda
-        if [ -d "$env_path/conda-meta" ]; then
-            conda env update -p "$env_path" -f "$repo/environment.yml"
+        if [ "$python" = "3.12" ]; then
+            if [ -n "$kind" ]; then
+                conda env update -p "$env_path" -f "$repo/environment.yml"
+            else
+                conda env create -p "$env_path" -f "$repo/environment.yml"
+            fi
         else
-            conda env create -p "$env_path" -f "$repo/environment.yml"
+            # environment.yml pins 3.12; other versions: conda's Python and pip, same lock.
+            if [ -n "$kind" ]; then
+                ensure_pip
+            else
+                conda create -y -p "$env_path" "python=$python" pip
+            fi
+            conda run -p "$env_path" python -m pip install -r "$lock"
         fi
         ;;
     pip)
-        need python3.12
-        check_kind pyvenv.cfg venv
-        python3.12 -m venv "$env_path"
+        if [ -z "$kind" ]; then
+            need "python$python"
+            "python$python" -m venv "$env_path"
+        else
+            ensure_pip
+        fi
         "$env_path/bin/python" -m pip install -r "$lock"
         ;;
     uv)
-        need uv
-        check_kind pyvenv.cfg venv
-        uv venv "$env_path" --python 3.12
-        uv pip sync --python "$env_path/bin/python" "$lock"
+        if [ -z "$kind" ]; then
+            uv venv "$env_path" --python "$python"
+            uv pip sync --python "$env_path/bin/python" "$lock"
+        else
+            uv pip install --python "$env_path/bin/python" -r "$lock"  # adds, never removes
+        fi
         ;;
 esac
 
-printf 'setup_env: %s environment ready at %s\n' "$tool" "$env_path"
+finished="yes"
+printf 'setup_env: %s environment (Python %s) ready at %s\n' "$tool" "$python" "$env_path"
