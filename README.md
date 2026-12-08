@@ -8,16 +8,18 @@ persists as Markdown, and can be replied to or passed to another agent for criti
 
 Requirements:
 
-- Python 3.12+
+- Python 3.12, 3.13 or 3.14 (3.12 is the default and the version requirements.lock is built on)
 - Claude Code 2.1.202, authenticated through its normal CLI login
 - Codex CLI, authenticated in Delibra's isolated home as described below —
   verified against 0.144.5 and 0.153.4; newer versions are accepted and
   rate-limit fields are feature-detected at runtime
 
-Create the project environment in `./envs` from the reproducible lock
+Create or update Delibra's environment from the reproducible lock
 (`requirements.lock` holds every pin) with pip, uv or conda:
 
 ```sh
+scripts/setup_env.sh               # finds envs/, .venv/, venv/ or your active venv/conda env and updates it; else creates envs/
+scripts/setup_env.sh --tool uv --python 3.13   # 3.12 (default), 3.13 or 3.14; an existing env is never switched
 scripts/setup_env.sh --tool pip     # python3.12 -m venv envs && envs/bin/pip install -r requirements.lock
 scripts/setup_env.sh --tool uv      # uv venv envs --python 3.12 && uv pip sync --python envs/bin/python requirements.lock
 scripts/setup_env.sh --tool conda   # conda env create -p envs -f environment.yml (updates it if it exists)
@@ -25,6 +27,17 @@ scripts/setup_env.sh --tool conda   # conda env create -p envs -f environment.ym
 
 A second argument picks another path (`scripts/setup_env.sh --tool uv /path/to/env`).
 The script stops with a message if the chosen tool is missing.
+
+An environment you made yourself is updated in place: nothing is removed (never
+`uv pip sync` or `--prune`), but the packages `requirements.lock` pins are set to
+exactly those versions, replacing a newer one you installed; use a separate
+environment if another program needs that version. Its kind (conda or venv) and
+Python version are kept. A `bin/python` that cannot run, or a Python other than
+3.12–3.14, is refused. Conda's base environment is never used, however it is
+reached (the active env, a link or an explicit path). When the environment found is
+not `envs/`, `envs` becomes a link to it, so the `envs/bin/python` commands in this
+README work; if `envs` already exists and is not that environment, setup stops before
+installing anything.
 
 **OpenMP clash in conda envs.** The document converter uses PyTorch from pip,
 which ships its own OpenMP runtime. If conda installed NumPy into the env (for
@@ -960,7 +973,11 @@ convergence works as in any discussion. Agents without it keep the capabilities 
   Empty: Delibra adopts the first of `.venv`, `venv`, `envs` that has `bin/python`,
   otherwise it creates one with **Create with** (the first available: conda
   `conda create -y -p ./envs python=3.12`, uv `uv venv --seed --python 3.12 .venv`,
-  venv `python3 -m venv .venv`) and records the folder it used. Delibra checks an
+  venv `python3.12 -m venv .venv` when `python3.12` is on `PATH`, otherwise
+  `python3 -m venv .venv` with whatever version that is) and records the folder it used.
+  So with only Python 3.13 installed and no conda or uv, a project environment gets 3.13;
+  an adopted environment can be any version. (This is the project's environment, not
+  Delibra's own.) Delibra checks an
   environment with `bin/python -I -S --version` inside a macOS sandbox (no writes,
   network or child processes), and finds the base interpreter from `pyvenv.cfg` and
   the link of `bin/python` without running it, because both are agent-writable. A folder you type
@@ -1803,6 +1820,13 @@ debug with `pdb`, add `-n 0`:
 envs/bin/python -m pytest -q -n 0
 envs/bin/python -m pytest -q -n 0 tests/test_auto.py
 ```
+
+`scripts/test_matrix.sh` runs the suite on every supported Python (3.12, 3.13 and
+3.14) with uv: uv's cache, the uv-managed Pythons and one venv per version go under
+the git-ignored `tmp/python-matrix` (`DELIBRA_MATRIX_DIR` picks another folder), and
+nothing is linked into `~/.local/bin`. Run it whenever `requirements.lock` changes.
+Name versions to run only those, and pass pytest arguments after `--`
+(`scripts/test_matrix.sh 3.14 -- -k name`).
 
 A single file also runs fine with the default options; for a small file
 `-n 0` is quicker, because starting the workers takes a few seconds. Use
