@@ -54,6 +54,7 @@ from app.global_instruction import (
     save_global_instruction,
 )
 from app.models import holds_native_chat
+from app.platform_support import capabilities, platform_refusal
 from app.path_picker import display_path, kilobytes
 from app.prompts import (
     CATALOGUE, PromptError, compare_rows, display_prompts, preview, prompt_cards, save_global_prompt,
@@ -593,6 +594,9 @@ async def download_converter_models(request: Request, force: str = Form("")):
     """Download Docling's default revisions (first download, or Update when forced)."""
 
     _require_local(request)
+    refusal = platform_refusal(capabilities().document_converter, "The document converter")
+    if refusal is not None:
+        return _models_refusal(request, refusal, 409)
     settings = request.app.state.settings
     if ready_models_dir(settings.home) is not None and force != "true":
         return RedirectResponse("/settings/converter", status_code=303)
@@ -623,6 +627,9 @@ async def choose_converter_models(request: Request):
     _require_local(request)
     form = await request.form()
     typed = {key: str(value) for key, value in form.items() if key.startswith(("revision_", "sha_"))}
+    refusal = platform_refusal(capabilities().document_converter, "The document converter")
+    if refusal is not None:
+        return _models_refusal(request, refusal, 409, typed)
     busy = _models_busy(request)
     if busy is not None:
         return _models_refusal(request, busy, 409, typed)

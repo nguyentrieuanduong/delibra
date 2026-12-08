@@ -12,6 +12,7 @@ from app.agent_defaults import EFFORT_LEVELS, typed_model
 from app.agents.claude import ClaudeAdapter
 from app.agents.codex import CodexAdapter
 from app.models import Project, SessionConfig
+from app.platform_support import capabilities, platform_refusal
 from app.project_routing import request_project
 from app.prompts import pass_template
 from app.routes.auto import project_auto_record
@@ -92,6 +93,18 @@ def _refuse_code_execution() -> None:
     raise HTTPException(status_code=403, detail=CODE_EXECUTION_HERE)
 
 
+async def _refused(reason: str) -> Response:
+    """An agent form's action that only refuses, so _on_agents_tab shows the pop-up."""
+
+    raise StorageError(reason)
+
+
+def _code_execution_refusal() -> str | None:
+    """Ubuntu U1: why an agent's code execution cannot be switched on here, else None."""
+
+    return platform_refusal(capabilities().code_execution, "Code execution")
+
+
 def _typed_roots(request: Request, roots: str, create_missing: bool) -> dict[str, str]:
     """The roots to show again after a refusal: what was typed, on this machine only.
 
@@ -169,6 +182,8 @@ async def create_session(
     } | _typed_roots(request, writable_roots, create_missing_writable_roots) | (
         {"code_execution": "true" if code_execution else ""} if is_loopback_client(request) else {}
     )
+    if code_execution and is_loopback_client(request) and (refusal := _code_execution_refusal()):
+        return await _on_agents_tab(request, project_id, return_to, typed, _refused(refusal))
     return await _on_agents_tab(request, project_id, return_to, typed, _create_session(
         request, project_id, name, agent, model, effort, role_instructions,
         writable_roots, create_missing_writable_roots, return_to, code_execution,
@@ -285,6 +300,12 @@ async def edit_session(
     # An unticked box sends nothing: only a form with the roots box decides it.
     # A network form's box is disabled, so it sends nothing and changes nothing.
     wanted_code = code_execution if "writable_roots" in sent and is_loopback_client(request) else None
+    if wanted_code is not None and (refusal := _code_execution_refusal()):
+        # Ubuntu U1: the form has no checkbox here, so saving it leaves a flag copied
+        # from macOS as it is; asking to switch it on is refused.
+        if wanted_code:
+            return await _on_agents_tab(request, project_id, return_to, typed, _refused(refusal))
+        wanted_code = None
     return await _on_agents_tab(request, project_id, return_to, typed, _edit_session(
         request, project_id, session_id, name, agent, model, effort, role_instructions,
         writable_roots, create_missing_writable_roots, return_to, selected_agent,

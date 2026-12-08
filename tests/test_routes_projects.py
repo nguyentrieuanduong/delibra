@@ -3839,3 +3839,130 @@ def test_interrupted_creation_keeps_the_folder_it_was_preparing(tmp_path, monkey
         state = ProjectStore(project).coding_policy().env
 
     assert (state.status, state.dir) == ("error", "pyenv/py312")  # R1-C3
+
+
+# --- Ubuntu U1: every platform-bound entry point refuses where the OS cannot run it ---
+
+
+def on_system(monkeypatch, system: str) -> None:
+    monkeypatch.setattr("app.platform_support.current_system", lambda: system)
+
+
+def copied_code_project(tmp_path, monkeypatch, controller=None, *, docker: DockerPolicy | None = None):
+    """A project as copied from macOS: switch on, environment in `error` (retryable)."""
+
+    app, project, project_dir, prefix = coding_project(tmp_path, monkeypatch, docker_controller=controller)
+    store = ProjectStore(project)
+    store.set_coding_enabled(True)
+    store.set_coding_env(CodingEnvState(status="error", tool="venv", dir=".venv", error="x"))
+    if docker is not None:
+        store.set_coding_docker(docker)
+    return app, project, prefix, store
+
+
+NOT_ON_LINUX = "is not available on Linux yet"
+
+
+def test_on_linux_enabling_code_execution_is_refused_with_the_pop_up(tmp_path, monkeypatch) -> None:
+    on_system(monkeypatch, "linux")
+    app, project, _dir, prefix = coding_project(tmp_path, monkeypatch)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        refused = client.post(f"{prefix}/coding", data={"enabled": "true", "env_folder": "pyenv"})
+        tasks = dict(app.state.coding_env_tasks)
+        disabled = client.post(f"{prefix}/coding", data={}, follow_redirects=False)
+    policy = ProjectStore(project).coding_policy()
+    assert refused.status_code == 422 and "Code execution is not available on Linux yet" in refused.text
+    assert 'value="pyenv"' in refused.text  # the pop-up standard keeps the input
+    assert (policy.enabled, policy.env.status, tasks) == (False, "absent", {})
+    assert disabled.status_code == 303  # switching off stays possible
+
+
+@pytest.mark.parametrize("route", ["/coding/env", "/coding/env/retry"])
+def test_on_linux_preparing_the_environment_is_refused(tmp_path, monkeypatch, route) -> None:
+    on_system(monkeypatch, "linux")
+    app, _project, prefix, store = copied_code_project(tmp_path, monkeypatch)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        refused = client.post(f"{prefix}{route}", data={"env_folder": ""})
+        tasks = dict(app.state.coding_env_tasks)
+    assert refused.status_code == 422 and "Code execution is not available on Linux yet" in refused.text
+    assert (store.coding_policy().env.status, tasks) == ("error", {})
+
+
+def test_on_macos_preparing_the_environment_is_not_refused_by_the_platform(tmp_path, monkeypatch) -> None:
+    on_system(monkeypatch, "darwin")
+    app, _project, prefix, store = copied_code_project(tmp_path, monkeypatch)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        response = client.post(f"{prefix}/coding/env/retry", data={"env_folder": ""}, follow_redirects=False)
+    assert response.status_code == 303 and store.coding_policy().env.status in ("creating", "ready", "error")
+
+
+DOCKER_ROUTES = [
+    ("/coding/docker", {"enabled": "true"}, DockerPolicy()),
+    ("/coding/docker/retry", {}, DockerPolicy(enabled=True, status="error", error="x")),
+    ("/coding/docker/lima", {}, DockerPolicy(
+        enabled=True, backend="local", status="ready", local_endpoint="/Users/me/.docker/run/docker.sock",
+        local_acknowledged_at="t", docker_version="29.0.0")),
+    ("/coding/docker/local", {"acknowledge": "true"}, DockerPolicy(enabled=True, status="error", error="x")),
+]
+
+
+@pytest.mark.parametrize("route, data, docker", DOCKER_ROUTES)
+def test_on_linux_enabling_or_preparing_docker_is_refused(tmp_path, monkeypatch, route, data, docker) -> None:
+    on_system(monkeypatch, "linux")
+    controller = FakeDockerController()
+    adopted: list[bool] = []
+    controller.on_adopt = lambda: adopted.append(True)
+    app, _project, prefix, store = copied_code_project(tmp_path, monkeypatch, controller, docker=docker)
+    before = store.coding_policy().docker.to_dict()
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        refused = client.post(f"{prefix}{route}", data=data)
+        tasks = dict(app.state.coding_docker_tasks)
+    assert refused.status_code == 422 and "Docker is not available on Linux yet" in refused.text
+    assert store.coding_policy().docker.to_dict() == before
+    assert (tasks, controller.prepared, adopted) == ({}, [], [])
+
+
+@pytest.mark.parametrize("route, data, docker", DOCKER_ROUTES)
+def test_on_macos_docker_routes_are_not_refused_by_the_platform(tmp_path, monkeypatch, route, data, docker) -> None:
+    on_system(monkeypatch, "darwin")
+    controller = FakeDockerController()
+    controller.lima_available = route != "/coding/docker/local"
+    app, _project, prefix, _store = copied_code_project(tmp_path, monkeypatch, controller, docker=docker)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        response = client.post(f"{prefix}{route}", data=data, follow_redirects=False)
+    assert response.status_code == 303 and NOT_ON_LINUX not in response.text
+
+
+def test_on_linux_switching_docker_off_and_deleting_the_vm_stay_allowed(tmp_path, monkeypatch) -> None:
+    on_system(monkeypatch, "linux")
+    controller = FakeDockerController()
+    ready = DockerPolicy(enabled=True, backend="lima", status="ready", lima_instance="delibra-0123456789",
+                         lima_version="2.2.1", host_loopback_closed=False, docker_version="29.0.0")
+    app, _project, prefix, store = copied_code_project(tmp_path, monkeypatch, controller, docker=ready)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        off = client.post(f"{prefix}/coding/docker", data={}, follow_redirects=False)
+        deleted = client.post(f"{prefix}/coding/docker/delete", data={}, follow_redirects=False)
+    assert off.status_code == 303 and store.coding_policy().docker.enabled is False
+    assert NOT_ON_LINUX not in deleted.text and deleted.status_code in (202, 303)
+
+
+@pytest.mark.parametrize("system, refused", [("linux", True), ("darwin", False)])
+def test_turning_conversion_on_is_refused_only_where_the_converter_cannot_run(
+    tmp_path, monkeypatch, system, refused
+) -> None:
+    on_system(monkeypatch, system)
+    app, project, _dir, prefix = coding_project(tmp_path, monkeypatch)
+    store = ProjectStore(project)
+    policy = store.coding_policy()
+    policy.downloads = DownloadPolicy(enabled=True, folder="raw", convert=False)
+    store.replace_coding_policy(policy)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        response = client.post(f"{prefix}/conversion-settings", data={"downloads_convert": "true"},
+                               follow_redirects=False)
+        off = client.post(f"{prefix}/conversion-settings", data={}, follow_redirects=False)
+    if refused:
+        assert response.status_code == 422
+        assert "The document converter is not available on Linux yet" in response.text
+    else:
+        assert response.status_code == 303
+    assert off.status_code == 303 and store.coding_policy().downloads.convert is False

@@ -55,6 +55,12 @@ def capabilities(system: str | None = None) -> Capabilities:
     return Capabilities(platform.system() or system, False, False, False, False, False, frozenset())
 
 
+def platform_refusal(flag: bool, feature: str) -> str | None:
+    """Ubuntu U1: the refusal text for a platform-bound action this OS cannot do, else None."""
+
+    return None if flag else f"{feature} is not available on {capabilities().os_name} yet"
+
+
 @dataclass(frozen=True)
 class Host:
     os_id: str
