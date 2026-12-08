@@ -84,3 +84,21 @@ def test_a_targeted_update_releases_only_the_named_packages() -> None:
 def test_a_changed_direct_pin_is_carried_into_the_new_lock() -> None:
     text = lock.rewrite(RAW.replace("fastapi==0.139.2", "fastapi==0.140.0"), links)
     assert "fastapi==0.140.0" in text.splitlines() and "fastapi==0.139.2" not in text
+
+
+@pytest.mark.parametrize("extra", [
+    "nvidia-cudnn-cu12==9.10.2.21 ; sys_platform == 'linux'",
+    "NVIDIA_cublas-cu12==12.8.4.1",
+    "torchaudio==2.10.0+cpu ; sys_platform != 'darwin'",
+])
+def test_validate_refuses_nvidia_packages_and_stray_cpu_pins(extra: str) -> None:
+    text = lock.rewrite(RAW, links) + extra + "\n"
+    with pytest.raises(SystemExit, match="nvidia|\\+cpu"):
+        lock.validate(text)
+
+
+def test_validate_refuses_a_direct_wheel_from_another_host() -> None:
+    text = lock.rewrite(RAW, links).replace("https://download.pytorch.org/whl/cpu/torchvision-",
+                                            "https://example.org/whl/cpu/torchvision-", 1)
+    with pytest.raises(SystemExit, match="Linux lines"):
+        lock.validate(text)

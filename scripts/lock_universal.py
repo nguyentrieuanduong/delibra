@@ -111,15 +111,24 @@ def rewrite(raw: str, links_for: Callable[[str], list[str]]) -> str:
 
 
 def validate(text: str) -> None:
-    """Before the lock is replaced: every CPU package has its macOS pin and a hash-pinned Linux
-    wheel for each machine (and each Python, for version-specific wheels)."""
+    """Before the lock is replaced: no NVIDIA package and no +cpu pin left (design D4); every CPU
+    package has its macOS pin and a hash-pinned Linux wheel from CPU_INDEX for each machine (and
+    each Python, for version-specific wheels)."""
 
     lines = text.splitlines()
+    for line in lines:
+        stripped = line.strip()
+        name = _NAME.match(stripped)
+        if name and not stripped.startswith("#") and _norm(name.group(1)).startswith("nvidia-"):
+            raise SystemExit(f"lock_universal: an nvidia package is in the lock: {stripped!r}")
+        if name and " @ " not in stripped and "+cpu" in stripped:
+            raise SystemExit(f"lock_universal: a +cpu pin is not a direct wheel URL: {stripped!r}")
     for package in CPU_PACKAGES:
         if not any(MAC_PIN.match(line) and line.startswith(f"{package}==") for line in lines):
             raise SystemExit(f"lock_universal: no macOS pin for {package}")
         direct = [line for line in lines if line.startswith(f"{package} @ ")]
-        if not direct or any(not re.search(r"\.whl#sha256=[0-9a-f]{64} ; sys_platform == 'linux'", line) for line in direct):
+        wheel = re.compile(rf"^{package} @ {re.escape(CPU_INDEX)}/[^ /]+\.whl#sha256=[0-9a-f]{{64}} ; sys_platform == 'linux'")
+        if not direct or any(not wheel.match(line) for line in direct):
             raise SystemExit(f"lock_universal: {package} Linux lines missing or without sha256")
         for machine in MACHINES:
             for_machine = [line for line in direct if f"platform_machine == '{machine}'" in line]
@@ -132,8 +141,9 @@ def validate(text: str) -> None:
 
 
 def constraints_without(lock_text: str, released: set[str]) -> str:
-    """The current pins minus the released packages (and minus direct-URL lines, which uv
-    re-derives from the +cpu pin)."""
+    """The current pins minus the released packages and the direct-URL lines. uv keeps the Linux
+    torch/torchvision version because it unifies each package's version across platform forks
+    with the darwin pin; rewrite() then turns the +cpu result into direct URLs again."""
 
     keep = []
     for line in lock_text.splitlines():
