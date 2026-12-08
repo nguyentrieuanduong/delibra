@@ -381,16 +381,15 @@ def test_a_failed_install_removes_only_the_link_it_made(tmp_path) -> None:
     assert (venv / "pyvenv.cfg").exists()
 
 
-def test_the_base_of_another_conda_installation_is_refused(tmp_path) -> None:
-    # The conda on PATH reports its own base; a second installation's base has condabin/ too.
-    other = tmp_path / "anaconda3"
-    (other / "conda-meta").mkdir(parents=True)
-    (other / "condabin").mkdir()
-    fake_python(other, "3.12", tmp_path)
-    result = run("--tool", "conda", str(other), path=fake_tools(tmp_path), cwd=tmp_path)
-    assert result.returncode != 0
-    assert f"{other} is conda's base environment; Delibra never installs into it" in result.stderr
-    assert installer_calls(tmp_path) == []
+def test_a_non_base_env_with_conda_installed_is_updated_in_place(tmp_path) -> None:
+    # The conda package ships condabin/, so condabin/ alone never marks a base installation.
+    env = tmp_path / "miniconda" / "envs" / "tools"
+    (env / "conda-meta").mkdir(parents=True)
+    (env / "condabin").mkdir()
+    fake_python(env, "3.12", tmp_path)
+    result = run("--tool", "conda", str(env), path=fake_tools(tmp_path), cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert f"conda env update -p {env} -f" in (tmp_path / "calls.txt").read_text()
 
 
 @pytest.mark.parametrize("tool", ["pip", "uv", "conda"])
@@ -403,3 +402,15 @@ def test_a_dangling_envs_link_is_refused_with_a_clear_message(tmp_path, tool) ->
     assert f"{repo / 'envs'} is a link to a missing environment; remove it or recreate its target" in result.stderr
     assert installer_calls(tmp_path) == []
     assert (repo / "envs").is_symlink()
+
+
+@pytest.mark.parametrize("spelling", ["plain", "trailing-slash", "two-slashes"])
+def test_a_dangling_env_path_is_refused_however_it_is_spelled(tmp_path, spelling) -> None:
+    link = tmp_path / "env"
+    link.symlink_to(tmp_path / "gone")
+    given = {"plain": str(link), "trailing-slash": f"{link}/", "two-slashes": f"{link}//"}[spelling]
+    result = run("--tool", "uv", given, path=fake_tools(tmp_path), cwd=tmp_path)
+    assert result.returncode != 0
+    assert f"{link} is a link to a missing environment; remove it or recreate its target" in result.stderr
+    assert installer_calls(tmp_path) == []
+    assert not (tmp_path / "gone").exists()

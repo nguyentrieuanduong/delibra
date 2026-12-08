@@ -36,12 +36,13 @@ update`; never `uv pip sync` or `--prune`), but the packages `requirements.lock`
 are set to exactly those versions, replacing a newer one you installed; use a separate
 environment if another program needs that version. Its kind (conda or venv) and Python
 version are kept. A `bin/python` that cannot run, or a Python other than 3.12–3.14, is
-refused. Conda's base environment is never used, however it is reached (the active
-env, a link or an explicit path): the base of the `conda` on `PATH`, and any folder
-with conda's `condabin/`, which only a base installation has. When the environment
-found is not `envs/`, `envs` becomes a link to it, so the `envs/bin/python` commands
-in this README work; if `envs` already exists and is not that environment, or is a
-link to a missing environment, setup stops before installing anything.
+refused. The base environment of the `conda` on `PATH` is never used, however it is
+reached (the active env, a link or an explicit path). The base of another conda
+installation is not detected: do not pass it as ENV_PATH or link `envs` to it. When
+the environment found is not `envs/`, `envs` becomes a link to it, so the
+`envs/bin/python` commands in this README work; if `envs` already exists and is not
+that environment, or is a link to a missing environment, setup stops before installing
+anything.
 
 **OpenMP clash in conda envs.** The document converter uses PyTorch from pip,
 which ships its own OpenMP runtime. If conda installed NumPy into the env (for

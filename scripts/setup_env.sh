@@ -11,9 +11,10 @@
 # An existing environment is updated in place: nothing is removed, its Python
 # version and kind never change, but the packages requirements.lock pins are set
 # to exactly the locked versions (an installed newer version is replaced).
-# Conda's base environment is never used. When a found environment is not envs/,
-# envs becomes a link to it (refused if envs already exists), so the documented
-# envs/bin/python commands work.
+# The base environment of the conda on PATH is never used (another installation's
+# base is not detected). When a found environment is not envs/, envs becomes a
+# link to it (refused if envs already exists), so the documented envs/bin/python
+# commands work.
 set -euo pipefail
 
 tool=""
@@ -74,6 +75,11 @@ case "$python" in
     ""|3.12|3.13|3.14) ;;
     *) fail "unsupported Python '$python' (use 3.12, 3.13 or 3.14)" ;;
 esac
+
+# Without trailing slashes: `[ -L envs/ ]` follows the link, so a dangling one would pass.
+while [ "${env_path%/}" != "$env_path" ] && [ "$env_path" != "/" ]; do
+    env_path="${env_path%/}"
+done
 
 need() {
     command -v "$1" > /dev/null 2>&1 || fail "$1 not found; install it or choose another --tool"
@@ -153,12 +159,8 @@ if [ -n "$kind" ]; then
 fi
 python="${python:-3.12}"
 
-# Never conda's base, however it was reached (a link, an explicit path, the active env).
+# Never the PATH conda's base, however it was reached (a link, an explicit path, the active env).
 if [ "$kind" = "conda" ]; then
-    # Only a base installation has condabin/: this catches another installation's base.
-    if [ -d "$env_path/condabin" ]; then
-        fail "$env_path is conda's base environment; Delibra never installs into it"
-    fi
     base="$(conda info --base 2>/dev/null)" || base=""
     [ -n "$base" ] || fail "could not ask conda for its base environment"
     # -ef compares the file system identity (device and inode), so a link, a
