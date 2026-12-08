@@ -134,3 +134,13 @@ def test_validate_refuses_a_loosened_cpu_wheel_line(old: str, new: str) -> None:
 def test_validate_keeps_comments_and_names_that_merely_contain_cpu() -> None:
     text = lock.rewrite(RAW, links) + "# nvidia and +cpu in a comment\npy-cpuinfo==9.0.0\nfoo==1.0 ; platform_machine == 'arm64'\n"
     lock.validate(text)
+
+
+@pytest.mark.parametrize("separator", ["\x85", "\x0b", "\x0c", " ", "\r"])
+def test_validate_refuses_line_breaks_uv_does_not_split_on(separator: str) -> None:
+    # uv splits only on \n and \r: "# c<sep>torch @ ..." would be one comment to uv
+    # and hide a CPU wheel line that validate() counted.
+    text = lock.rewrite(RAW, links)
+    hidden = text.replace("torch @ ", f"# c{separator}torch @ ", 1)
+    with pytest.raises(SystemExit, match="lock_universal"):
+        lock.validate(hidden)

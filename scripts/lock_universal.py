@@ -131,7 +131,12 @@ def validate(text: str) -> None:
     CPU wheel from CPU_INDEX with its sha256; no NVIDIA package (design D4); every CPU package has
     its macOS pin and a Linux wheel for each machine (and each Python, for version-specific wheels)."""
 
-    lines = text.splitlines()
+    odd = re.search(r"[^\n\x20-\x7e]", text)
+    if odd:
+        # Only \n separates lines: splitlines() also splits on characters uv does not
+        # (\x85, \x0b, ...), which could hide a line from uv that this check counted.
+        raise SystemExit(f"lock_universal: character {odd.group()!r} outside printable ASCII in the lock")
+    lines = text.split("\n")
     wheel = {package: _cpu_wheel_line(package) for package in CPU_PACKAGES}
     direct: dict[str, list[str]] = {package: [] for package in CPU_PACKAGES}
     for line in lines:
