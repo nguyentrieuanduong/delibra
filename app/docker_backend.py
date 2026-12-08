@@ -33,6 +33,9 @@ from app.storage import atomic_write_text, ensure_owned_directory, utc_now
 LIMA_MIN_VERSION = (2, 2, 1)
 # networkOpts.hostLoopback (lima-vm/lima#5581) ships in the first stable 2.3.
 LIMA_HOST_LOOPBACK_VERSION = (2, 3, 0)
+# curl's exit when Lima >= 2.3 drops the guest's connection to this machine's
+# loopback (spike S5 on Lima 2.3.1, spike/FINDINGS.md, 2026-12-08).
+CLOSED_LOOPBACK_CURL_EXITS = frozenset({7})
 # Guest Docker Engine verified by spike S5 (spike/FINDINGS.md, 2026-10-21);
 # any stable release at or above it is accepted (user decision).
 GUEST_DOCKER_VERIFIED = "29.9.2"
@@ -589,8 +592,8 @@ class DockerController:
 
         Lima < 2.3 cannot close it (lima#5574): there only a reached listener
         is a working probe, and the answer is always "open". On >= 2.3,
-        "closed" needs no hit on our listener and a refused or timed-out
-        connect (design §4; narrow to one exit once S5 runs on stable 2.3).
+        "closed" needs no hit on our listener and the curl exit spike S5
+        recorded on Lima 2.3.1 (`CLOSED_LOOPBACK_CURL_EXITS`).
         """
 
         hits: list[int] = []
@@ -622,7 +625,7 @@ class DockerController:
             raise DockerUnavailable(
                 "Lima was told to close host loopback (hostLoopback: false), but the VM still reached it"
             )
-        if code in (7, 28):  # connection refused / timed out, and nothing arrived
+        if code in CLOSED_LOOPBACK_CURL_EXITS:  # nothing arrived, and the exit S5 recorded
             return True
         raise DockerUnavailable(f"the host-loopback probe did not run (curl exit {code}): {tail(err)}")
 
