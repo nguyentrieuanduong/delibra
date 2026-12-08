@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from app.coding_env import developer_tools_dir, prepare_env, probe_env_python
+from tests.platform_marks import LINUX, MAC
 
 
 def stub(bin_dir: Path, name: str, body: str) -> None:
@@ -42,6 +43,12 @@ def environ(bin_dir: Path) -> dict[str, str]:
     return {"PATH": f"{bin_dir}:/bin"}
 
 
+def no_tools(bin_dir: Path) -> dict[str, str]:
+    """Only `bin_dir`: Ubuntu's /bin is /usr/bin and holds a real python3."""
+
+    return {"PATH": str(bin_dir)}
+
+
 @pytest.fixture
 def project(tmp_path: Path) -> Path:
     path = tmp_path / "project"
@@ -49,6 +56,7 @@ def project(tmp_path: Path) -> Path:
     return path
 
 
+@MAC
 @pytest.mark.asyncio
 async def test_conda_preferred(tmp_path: Path, project: Path) -> None:
     bin_dir = tmp_path / "bin"
@@ -63,6 +71,7 @@ async def test_conda_preferred(tmp_path: Path, project: Path) -> None:
     assert not (tmp_path / "python3-ran").exists()
 
 
+@MAC
 @pytest.mark.asyncio
 async def test_venv_fallback_without_conda(tmp_path: Path, project: Path) -> None:
     bin_dir = tmp_path / "bin"
@@ -75,6 +84,7 @@ async def test_venv_fallback_without_conda(tmp_path: Path, project: Path) -> Non
     assert state.created_by_delibra is True
 
 
+@MAC
 @pytest.mark.asyncio
 async def test_existing_env_adopted_untouched(tmp_path: Path, project: Path) -> None:
     python = project / "envs" / "bin" / "python"
@@ -158,6 +168,7 @@ async def test_partial_creation_is_marked_as_delibras(tmp_path: Path, project: P
     assert state.created_by_delibra is True
 
 
+@MAC
 @pytest.mark.asyncio
 async def test_non_312_venv_records_actual_version(tmp_path: Path, project: Path) -> None:
     bin_dir = tmp_path / "bin"
@@ -172,7 +183,7 @@ async def test_non_312_venv_records_actual_version(tmp_path: Path, project: Path
 async def test_nothing_found_is_error(tmp_path: Path, project: Path) -> None:
     (tmp_path / "bin").mkdir()
 
-    state = await prepare_env(project, environ=environ(tmp_path / "bin"))
+    state = await prepare_env(project, environ=no_tools(tmp_path / "bin"))
 
     assert state.status == "error"
     assert "neither conda, uv nor python3" in (state.error or "")
@@ -235,6 +246,7 @@ async def test_created_python_that_fails_is_error(tmp_path: Path, project: Path)
     assert state.created_by_delibra is True
 
 
+@MAC
 @pytest.mark.asyncio
 async def test_probe_env_python_reads_a_working_env(tmp_path: Path, project: Path) -> None:
     write_python(project / "envs" / "bin" / "python", "echo Python 3.12.1\n")
@@ -242,6 +254,7 @@ async def test_probe_env_python_reads_a_working_env(tmp_path: Path, project: Pat
     assert await probe_env_python(project, environ=environ(tmp_path / "bin")) == "3.12.1"
 
 
+@MAC
 @pytest.mark.asyncio
 async def test_probe_env_python_is_none_once_a_ready_env_breaks(
     tmp_path: Path, project: Path
@@ -288,6 +301,7 @@ def fake_python_body(version: str, base: Path | None = None) -> str:
             f'{probe}')
 
 
+@MAC
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", [".venv", "venv", "envs"])
 async def test_adopts_the_first_existing_environment(tmp_path: Path, project: Path, name: str) -> None:
@@ -298,6 +312,7 @@ async def test_adopts_the_first_existing_environment(tmp_path: Path, project: Pa
     assert (state.status, state.dir, state.tool) == ("ready", name, "existing")
 
 
+@MAC
 @pytest.mark.asyncio
 async def test_dot_venv_wins_over_envs(tmp_path: Path, project: Path) -> None:
     write_python(project / "envs" / "bin" / "python", fake_python_body("3.11.0"))
@@ -308,6 +323,7 @@ async def test_dot_venv_wins_over_envs(tmp_path: Path, project: Path) -> None:
     assert (state.dir, state.python) == (".venv", "3.12.2")
 
 
+@MAC
 @pytest.mark.asyncio
 async def test_creates_with_uv_when_chosen(tmp_path: Path, project: Path) -> None:
     bin_dir = tmp_path / "bin"
@@ -324,6 +340,7 @@ async def test_creates_with_uv_when_chosen(tmp_path: Path, project: Path) -> Non
     assert not (tmp_path / "conda-ran").exists()
 
 
+@MAC
 @pytest.mark.asyncio
 async def test_auto_prefers_conda_then_uv_then_venv(tmp_path: Path, project: Path) -> None:
     # User decision 2026-11-24 (UI review): conda first, then uv, then venv.
@@ -373,6 +390,7 @@ def linked_venv(project: Path, base: Path, name: str = ".venv") -> Path:
     return venv
 
 
+@MAC
 @pytest.mark.asyncio
 async def test_records_base_interpreter_reads_outside_the_project(tmp_path: Path, project: Path) -> None:
     base = tmp_path / "pythons" / "cpython-3.12"
@@ -416,6 +434,7 @@ async def test_base_reads_never_name_delibras_home_other_projects_or_credentials
         shutil.rmtree(venv)
 
 
+@MAC
 @pytest.mark.asyncio
 async def test_a_pyvenv_home_without_an_interpreter_is_never_granted(tmp_path: Path, project: Path) -> None:
     secrets = tmp_path / "secrets"
@@ -445,6 +464,7 @@ async def test_home_and_its_ancestors_are_never_granted(
     assert state.base_reads == [] and state.uv_dir is None
 
 
+@MAC
 @pytest.mark.asyncio
 async def test_a_planted_pth_file_never_runs(tmp_path: Path, project: Path) -> None:
     import subprocess
@@ -475,6 +495,24 @@ async def test_a_replaced_bin_python_never_runs_unsandboxed(tmp_path: Path, proj
     assert not marker.exists() and not Path(f"{marker}.net").exists()
 
 
+@LINUX
+@pytest.mark.asyncio
+async def test_without_sandbox_exec_a_created_env_is_never_ready_nor_run(tmp_path: Path, project: Path) -> None:
+    # Code execution is macOS-only for now (Ubuntu design, U2): the version probe has
+    # no sandbox here, so it never runs the env's python and the env stays in error.
+    marker = tmp_path / "env-python-ran"
+    stub(tmp_path / "bin", "python3",
+         'mkdir -p "$3/bin"\n'
+         f'printf \'#!/bin/sh\\ntouch "{marker}"\\necho Python 3.12.4\\n\' > "$3/bin/python"\n'
+         'chmod +x "$3/bin/python"\n')
+
+    state = await prepare_env(project, environ=environ(tmp_path / "bin"))
+
+    assert state.status == "error" and "does not answer --version" in (state.error or "")
+    assert (project / ".venv" / "bin" / "python").exists() and not marker.exists()
+
+
+@MAC
 @pytest.mark.asyncio
 async def test_a_real_venv_with_a_symlinked_python_is_adopted(tmp_path: Path, project: Path) -> None:
     import subprocess
@@ -508,6 +546,7 @@ async def test_a_symlinked_env_folder_or_bin_is_refused(tmp_path: Path, project:
     assert "symlink" in (state.error or "")
 
 
+@MAC
 @pytest.mark.asyncio
 async def test_probe_env_python_reads_the_recorded_folder(tmp_path: Path, project: Path) -> None:
     write_python(project / ".venv" / "bin" / "python", "echo Python 3.12.3\n")
@@ -531,6 +570,7 @@ def test_old_records_default_to_envs() -> None:
 # --- A chosen environment folder (UI review 2026-11-24, A13) ---------------
 
 
+@MAC
 @pytest.mark.asyncio
 async def test_a_chosen_folder_is_created_with_the_tool_and_recorded(tmp_path: Path, project: Path) -> None:
     bin_dir = tmp_path / "bin"
@@ -544,6 +584,7 @@ async def test_a_chosen_folder_is_created_with_the_tool_and_recorded(tmp_path: P
     assert (state.status, state.dir, state.tool, state.created_by_delibra) == ("ready", "pyenv/py312", "uv", True)
 
 
+@MAC
 @pytest.mark.asyncio
 async def test_an_existing_chosen_folder_is_adopted(tmp_path: Path, project: Path) -> None:
     write_python(project / "pyenv" / "py312" / "bin" / "python", fake_python_body("3.12.5"))
@@ -593,7 +634,7 @@ async def test_a_chosen_folder_through_a_symlink_is_refused(tmp_path: Path, proj
 async def test_an_error_keeps_the_folder_it_was_about(tmp_path: Path, project: Path) -> None:
     (tmp_path / "bin").mkdir()
 
-    state = await prepare_env(project, environ=environ(tmp_path / "bin"), previous_dir="pyenv/py312")
+    state = await prepare_env(project, environ=no_tools(tmp_path / "bin"), previous_dir="pyenv/py312")
 
     assert (state.status, state.dir) == ("error", "pyenv/py312")  # R1-C3: never a made-up "envs"
 

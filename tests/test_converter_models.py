@@ -17,6 +17,7 @@ from app.converter_models import (
     load_check, mark_interrupted, models_dir, models_state, ready_models_dir, remove_models,
     resolve_revision,
 )
+from tests.platform_marks import MAC
 
 SHA = "a" * 40
 
@@ -260,12 +261,13 @@ async def test_a_cancelled_download_stops_the_tool_and_keeps_the_old_models(tmp_
     assert (target / "old.bin").exists()
 
 
+@MAC
 @pytest.mark.asyncio
 async def test_the_real_self_test_needs_working_models(tmp_path) -> None:
     from app.converter_models import run_self_test
 
     models = os.environ.get("DELIBRA_TEST_DOCLING_MODELS")
-    if not models or not Path("/usr/bin/sandbox-exec").exists():
+    if not models:
         pytest.skip("set DELIBRA_TEST_DOCLING_MODELS to a downloaded models folder")
     assert await run_self_test(tmp_path, Path(models)) is None
     (tmp_path / "empty").mkdir()

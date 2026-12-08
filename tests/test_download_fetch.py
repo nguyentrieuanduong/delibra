@@ -3,6 +3,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import pytest
 from app.download_fetch import FILE_MAX_BYTES, FetchError, Fetcher
+from tests.platform_marks import MAC
 
 # Every server a test starts; the autouse fixture below stops them, so a
 # worker does not keep a listening thread per test for the rest of the run.
@@ -218,6 +219,7 @@ async def test_a_redirect_whose_saved_name_is_an_installer_is_refused(project):
     assert server.hits == ["/r"]
 
 
+@MAC
 @pytest.mark.asyncio
 async def test_downloads_are_quarantined_for_gatekeeper(project):
     server = Server({"/p": (200, {}, b"%PDF-1.7 hello")})

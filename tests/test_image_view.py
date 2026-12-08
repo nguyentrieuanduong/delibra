@@ -9,10 +9,10 @@ import pytest
 
 from app import image_view
 from app.storage import ProjectFileSecurityError, open_project_file
+from tests.platform_marks import MAC
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 24
 AVIF_MIF1 = (24).to_bytes(4, "big") + b"ftypmif1" + b"\0\0\0\0" + b"mif1avif"
-MAC = pytest.mark.skipif(not Path("/usr/bin/sandbox-exec").exists(), reason="macOS sandbox-exec")
 
 
 @pytest.mark.parametrize(("name", "kind"), [
