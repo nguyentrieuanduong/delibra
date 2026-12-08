@@ -699,6 +699,21 @@ def test_the_converter_tab_downloads_the_models_from_this_machine_only(tmp_path,
     assert (refused.status_code, hidden.status_code) == (403, 403)
 
 
+def test_the_converter_models_task_does_not_outlive_its_lifespan(tmp_path, monkeypatch) -> None:
+    # A second lifespan (another event loop) must never await the first one's task:
+    # Python 3.14 raises "The future belongs to a different loop".
+    app = make_app(tmp_path)
+
+    async def fake_download(home, revisions=None, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.routes.settings.download_models", fake_download)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        started = client.post("/settings/converter-models", follow_redirects=False)
+    assert started.status_code == 303
+    assert app.state.converter_models_task is None
+
+
 def test_the_models_download_is_not_restarted_needlessly(tmp_path, monkeypatch) -> None:
     import asyncio
     from app.converter_models import READY_NAME, models_dir
