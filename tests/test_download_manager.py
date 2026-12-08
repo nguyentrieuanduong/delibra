@@ -10,6 +10,7 @@ from app.download_model_check import CheckError
 from app.doc_convert import ConvertResult
 from app.download_store import DownloadStore
 from app.questions import prepare_spool
+from tests.platform_marks import MAC
 
 class FakeFetcher:
     def __init__(self, fail=None): self.calls, self.fail = [], fail
@@ -843,7 +844,7 @@ async def test_a_shutdown_leaves_queued_conversions_to_restart_recovery(tmp_path
     assert {(r.state, r.reason) for r in conversions.load()} == {("failed", "interrupted by restart")}
 
 
-@pytest.mark.skipif(not Path("/usr/bin/sandbox-exec").exists(), reason="macOS sandbox-exec")
+@MAC
 @pytest.mark.asyncio
 async def test_cancelling_a_running_conversion_kills_its_worker(tmp_path) -> None:
     import os

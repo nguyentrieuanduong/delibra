@@ -17,8 +17,7 @@ import pytest
 import app.doc_convert as doc_convert
 from app.doc_convert import convert_file, stage_source
 from app.storage import ProjectFileSecurityError
-
-MAC = pytest.mark.skipif(not Path("/usr/bin/sandbox-exec").exists(), reason="macOS sandbox-exec")
+from tests.platform_marks import MAC
 
 
 def needs(package: str) -> None:
