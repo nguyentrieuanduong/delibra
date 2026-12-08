@@ -20,24 +20,28 @@ Create or update Delibra's environment from the reproducible lock
 ```sh
 scripts/setup_env.sh               # finds envs/, .venv/, venv/ or your active venv/conda env and updates it; else creates envs/
 scripts/setup_env.sh --tool uv --python 3.13   # 3.12 (default), 3.13 or 3.14; an existing env is never switched
-scripts/setup_env.sh --tool pip     # python3.12 -m venv envs && envs/bin/pip install -r requirements.lock
+# With no environment found, a new envs/ is made:
+scripts/setup_env.sh --tool pip     # python3.12 -m venv envs && envs/bin/python -m pip install -r requirements.lock
 scripts/setup_env.sh --tool uv      # uv venv envs --python 3.12 && uv pip sync --python envs/bin/python requirements.lock
-scripts/setup_env.sh --tool conda   # conda env create -p envs -f environment.yml (updates it if it exists)
+scripts/setup_env.sh --tool conda   # conda env create -p envs -f environment.yml
 ```
 
-A second argument picks another path (`scripts/setup_env.sh --tool uv /path/to/env`).
-The script stops with a message if the chosen tool is missing.
+A path argument (ENV_PATH) picks another environment
+(`scripts/setup_env.sh --tool uv /path/to/env`); an explicit path is never linked as
+`envs`. The script stops with a message if the chosen tool is missing.
 
-An environment you made yourself is updated in place: nothing is removed (never
-`uv pip sync` or `--prune`), but the packages `requirements.lock` pins are set to
-exactly those versions, replacing a newer one you installed; use a separate
-environment if another program needs that version. Its kind (conda or venv) and
-Python version are kept. A `bin/python` that cannot run, or a Python other than
-3.12–3.14, is refused. Conda's base environment is never used, however it is
-reached (the active env, a link or an explicit path). When the environment found is
-not `envs/`, `envs` becomes a link to it, so the `envs/bin/python` commands in this
-README work; if `envs` already exists and is not that environment, setup stops before
-installing anything.
+An existing environment, whether `envs/` or one you made yourself, is updated in
+place: nothing is removed (`uv pip install -r`, `pip install -r` or `conda env
+update`; never `uv pip sync` or `--prune`), but the packages `requirements.lock` pins
+are set to exactly those versions, replacing a newer one you installed; use a separate
+environment if another program needs that version. Its kind (conda or venv) and Python
+version are kept. A `bin/python` that cannot run, or a Python other than 3.12–3.14, is
+refused. Conda's base environment is never used, however it is reached (the active
+env, a link or an explicit path): the base of the `conda` on `PATH`, and any folder
+with conda's `condabin/`, which only a base installation has. When the environment
+found is not `envs/`, `envs` becomes a link to it, so the `envs/bin/python` commands
+in this README work; if `envs` already exists and is not that environment, or is a
+link to a missing environment, setup stops before installing anything.
 
 **OpenMP clash in conda envs.** The document converter uses PyTorch from pip,
 which ships its own OpenMP runtime. If conda installed NumPy into the env (for

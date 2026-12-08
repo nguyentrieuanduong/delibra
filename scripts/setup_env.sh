@@ -107,6 +107,10 @@ if [ -z "$env_path" ]; then
     [ -z "$found" ] || printf 'setup_env: found the environment at %s\n' "$found"
 fi
 kind="$(kind_of "$env_path")"
+# A link whose target is gone (say, to a .venv since deleted): no tool may build through it.
+if [ -L "$env_path" ] && [ ! -e "$env_path" ]; then
+    fail "$env_path is a link to a missing environment; remove it or recreate its target"
+fi
 
 if [ -z "$tool" ]; then
     case "$kind" in
@@ -151,6 +155,10 @@ python="${python:-3.12}"
 
 # Never conda's base, however it was reached (a link, an explicit path, the active env).
 if [ "$kind" = "conda" ]; then
+    # Only a base installation has condabin/: this catches another installation's base.
+    if [ -d "$env_path/condabin" ]; then
+        fail "$env_path is conda's base environment; Delibra never installs into it"
+    fi
     base="$(conda info --base 2>/dev/null)" || base=""
     [ -n "$base" ] || fail "could not ask conda for its base environment"
     # -ef compares the file system identity (device and inode), so a link, a

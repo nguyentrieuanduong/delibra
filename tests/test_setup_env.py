@@ -379,3 +379,27 @@ def test_a_failed_install_removes_only_the_link_it_made(tmp_path) -> None:
     assert result.returncode != 0
     assert not (repo / "envs").exists() and not (repo / "envs").is_symlink()
     assert (venv / "pyvenv.cfg").exists()
+
+
+def test_the_base_of_another_conda_installation_is_refused(tmp_path) -> None:
+    # The conda on PATH reports its own base; a second installation's base has condabin/ too.
+    other = tmp_path / "anaconda3"
+    (other / "conda-meta").mkdir(parents=True)
+    (other / "condabin").mkdir()
+    fake_python(other, "3.12", tmp_path)
+    result = run("--tool", "conda", str(other), path=fake_tools(tmp_path), cwd=tmp_path)
+    assert result.returncode != 0
+    assert f"{other} is conda's base environment; Delibra never installs into it" in result.stderr
+    assert installer_calls(tmp_path) == []
+
+
+@pytest.mark.parametrize("tool", ["pip", "uv", "conda"])
+def test_a_dangling_envs_link_is_refused_with_a_clear_message(tmp_path, tool) -> None:
+    # For example a link this script made to a .venv the user later deleted.
+    repo = make_repo(tmp_path)
+    (repo / "envs").symlink_to(".venv")
+    result = run_repo(repo, "--tool", tool, path=fake_tools(tmp_path), cwd=tmp_path)
+    assert result.returncode != 0
+    assert f"{repo / 'envs'} is a link to a missing environment; remove it or recreate its target" in result.stderr
+    assert installer_calls(tmp_path) == []
+    assert (repo / "envs").is_symlink()
