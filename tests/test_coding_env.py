@@ -42,6 +42,12 @@ def environ(bin_dir: Path) -> dict[str, str]:
     return {"PATH": f"{bin_dir}:/bin"}
 
 
+def no_tools(bin_dir: Path) -> dict[str, str]:
+    """Only `bin_dir`: Ubuntu's /bin is /usr/bin and holds a real python3."""
+
+    return {"PATH": str(bin_dir)}
+
+
 @pytest.fixture
 def project(tmp_path: Path) -> Path:
     path = tmp_path / "project"
@@ -172,7 +178,7 @@ async def test_non_312_venv_records_actual_version(tmp_path: Path, project: Path
 async def test_nothing_found_is_error(tmp_path: Path, project: Path) -> None:
     (tmp_path / "bin").mkdir()
 
-    state = await prepare_env(project, environ=environ(tmp_path / "bin"))
+    state = await prepare_env(project, environ=no_tools(tmp_path / "bin"))
 
     assert state.status == "error"
     assert "neither conda, uv nor python3" in (state.error or "")
@@ -593,7 +599,7 @@ async def test_a_chosen_folder_through_a_symlink_is_refused(tmp_path: Path, proj
 async def test_an_error_keeps_the_folder_it_was_about(tmp_path: Path, project: Path) -> None:
     (tmp_path / "bin").mkdir()
 
-    state = await prepare_env(project, environ=environ(tmp_path / "bin"), previous_dir="pyenv/py312")
+    state = await prepare_env(project, environ=no_tools(tmp_path / "bin"), previous_dir="pyenv/py312")
 
     assert (state.status, state.dir) == ("error", "pyenv/py312")  # R1-C3: never a made-up "envs"
 
