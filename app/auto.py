@@ -40,6 +40,7 @@ from app.config import Settings
 from app.download_manager import DownloadManager, DownloadTurn, turn_spool_notes
 from app.docker_backend import DockerController, DockerStopFailed, DockerUnavailable
 from app.health import probe_build_version
+from app.platform_support import current_system, linux_research_admission
 from app.security import CODE_EXECUTION_HERE
 from app.access_requests import APPROVED, RequestStore, continuation_prompt, turn_spool_paths
 from app.change_report import ChangeReport
@@ -590,6 +591,9 @@ class AutoManager:
         project = self.registry.get(project_id)
         # Subprocesses run before any lock is held.
         discovered = ProjectStore(project).list_sessions()
+        await self._require_linux_admission(
+            [session for session in discovered if session.id in requested_ids]
+        )
         # Discussion runs whose code-execution participants may get Docker.
         coders = code_sessions(
             ProjectStore(project), kind, [session for session in discovered if session.id in requested_ids]
@@ -741,6 +745,17 @@ class AutoManager:
         self._tasks[(project_id, auto_id)] = task
         return record
 
+    async def _require_linux_admission(self, sessions: Sequence[SessionConfig]) -> None:
+        """Ubuntu U1: on Linux every participant's provider must be evidence-qualified,
+        checked before any lock is held and before the run starts or resumes."""
+
+        if not current_system().startswith("linux"):
+            return
+        for session in sessions:
+            refusal = await linux_research_admission(session.agent, await self._build_version(session.agent))
+            if refusal is not None:
+                raise StorageError(f"{session.name}: {refusal}")
+
     async def _build_version(self, agent: str) -> str | None:
         """A fresh probe of the CLI a build turn launches; None if it failed.
 
@@ -839,6 +854,9 @@ class AutoManager:
         pending = self.get(project_id, auto_id)
         pending_store = ProjectStore(self.registry.get(project_id))
         participant_ids = {participant.session_id for participant in pending.participants}
+        await self._require_linux_admission(
+            [session for session in pending_store.list_sessions() if session.id in participant_ids]
+        )
         pending_coders = code_sessions(
             pending_store, pending.kind,
             [session for session in pending_store.list_sessions() if session.id in participant_ids],

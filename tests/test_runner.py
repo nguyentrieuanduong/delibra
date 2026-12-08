@@ -3004,6 +3004,53 @@ async def test_unverified_cli_refuses_the_reply(tmp_path, monkeypatch) -> None:
     assert contexts == [] and store.load_session(session_id).rounds == []
 
 
+def _linux(monkeypatch, admission):
+    for module in ("app.platform_support", "app.runner", "app.auto"):
+        monkeypatch.setattr(f"{module}.current_system", lambda: "linux", raising=False)
+    monkeypatch.setattr("app.runner.linux_research_admission", admission)
+
+
+async def _admit(provider, version, **_kw):
+    return None
+
+
+@pytest.mark.asyncio
+async def test_on_linux_an_unqualified_provider_is_refused_before_a_round(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+
+    async def refuse(provider, version, **_kw):
+        return "Claude is not qualified on this system: no evidence for Ubuntu 24.04 on aarch64"
+
+    _linux(monkeypatch, refuse)
+    with pytest.raises(StorageError, match="is not qualified on this system: no evidence"):
+        await manager.start(project_id, session_id, "Hi")
+    assert contexts == [] and store.load_session(session_id).rounds == []
+
+
+@pytest.mark.asyncio
+async def test_on_linux_a_code_enabled_project_runs_plain_research_turns(tmp_path, monkeypatch) -> None:
+    # code_project: switch on, environment ready, the agent's code_execution on (as copied from macOS).
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    _linux(monkeypatch, _admit)
+    key = await manager.start(project_id, session_id, "Hi")
+    await manager.wait(key)
+    assert contexts and contexts[0].coding is None          # no coding context
+    assert len(store.load_session(session_id).rounds) == 1   # an ordinary research round
+
+
+@pytest.mark.asyncio
+async def test_on_macos_the_admission_is_never_consulted(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+
+    async def boom(*_a, **_kw):
+        raise AssertionError("admission consulted on macOS")
+
+    monkeypatch.setattr("app.runner.linux_research_admission", boom)
+    key = await manager.start(project_id, session_id, "Hi")
+    await manager.wait(key)
+    assert contexts[0].coding is not None                    # macOS: code execution as today
+
+
 @pytest.mark.asyncio
 async def test_auto_request_flag_must_match_the_participant(tmp_path, monkeypatch) -> None:
     manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)

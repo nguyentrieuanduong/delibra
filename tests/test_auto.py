@@ -6773,3 +6773,80 @@ async def test_a_participant_blocked_by_the_removed_folder_check_takes_its_turns
 
     assert not terminal.terminal_reason or "blocked" not in terminal.terminal_reason
     assert len(terminal.discussion) == 2 and factory.created == 2
+
+
+# --- Ubuntu U1: Linux research admission and the effective capability ------------
+
+
+def _auto_on_linux(monkeypatch, admission) -> None:
+    for module in ("app.platform_support", "app.runner", "app.auto"):
+        monkeypatch.setattr(f"{module}.current_system", lambda: "linux", raising=False)
+    monkeypatch.setattr("app.auto.linux_research_admission", admission)
+    monkeypatch.setattr("app.runner.linux_research_admission", admission)
+
+
+async def _admit_all(provider, version, **_kw):
+    return None
+
+
+@pytest.mark.asyncio
+async def test_on_linux_auto_creation_refuses_an_unqualified_participant(tmp_path, monkeypatch) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(tmp_path, [PlannedOutput("unused")])
+    config = store.load_session(session_ids[1])
+    config.agent = "codex"
+    store.save_session(config)
+    monkeypatch.setattr(AutoManager, "_build_version", fake_build_version(lambda agent: "1"))
+    seen: list[str] = []
+
+    async def refuse_codex(provider, version, **_kw):
+        seen.append(provider)
+        return "Codex is not qualified on this system: no evidence" if provider == "codex" else None
+
+    _auto_on_linux(monkeypatch, refuse_codex)
+    with pytest.raises(StorageError, match="Agent 2: Codex is not qualified on this system"):
+        await start_discussion(manager, project_id, session_ids)
+    assert sorted(seen) == ["codex", "fake"]
+    assert store.active_auto_run_id() is None and factory.created == 0
+
+
+@pytest.mark.asyncio
+async def test_on_linux_a_code_enabled_auto_run_takes_no_docker_lease(tmp_path, monkeypatch) -> None:
+    docker = FakeDocker()
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path,
+        [PlannedOutput("A", "continue"), PlannedOutput("B", "continue"),
+         PlannedOutput("C", "agree"), PlannedOutput("D", "agree")],
+        docker=docker,
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    enable_docker(store, monkeypatch)
+    _auto_on_linux(monkeypatch, _admit_all)
+
+    created = await start_discussion(manager, project_id, session_ids)
+    stopped = await wait_for_auto_terminal(manager, project_id, created.id)
+    assert stopped.status == "limit_reached"
+    await manager.resume(project_id, created.id, max_cycles=2, turn_timeout_seconds=120)
+    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert terminal.status == "converged" and factory.created == 4
+    assert docker.events == []
+    assert all(call["coding"] is None and call["docker"] is None for call in factory.calls)
+
+
+@pytest.mark.asyncio
+async def test_on_linux_auto_resume_refuses_an_unqualified_participant(tmp_path, monkeypatch) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "continue"), PlannedOutput("B", "continue")]
+    )
+    monkeypatch.setattr(AutoManager, "_build_version", fake_build_version(lambda agent: "1"))
+    _auto_on_linux(monkeypatch, _admit_all)
+    created = await start_discussion(manager, project_id, session_ids)
+    await wait_for_auto_terminal(manager, project_id, created.id)
+
+    async def refuse(provider, version, **_kw):
+        return "Claude is not qualified on this system: CLI 9.0.0 is not 2.1.322 or a newer release of that major"
+
+    _auto_on_linux(monkeypatch, refuse)
+    with pytest.raises(StorageError, match="Agent 1: Claude is not qualified on this system"):
+        await manager.resume(project_id, created.id, max_cycles=2, turn_timeout_seconds=120)
+    assert store.load_auto_run(created.id).status == "limit_reached" and factory.created == 2

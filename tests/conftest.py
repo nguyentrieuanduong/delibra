@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import atexit
+from collections.abc import Iterator
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -67,6 +68,24 @@ def _no_dns_for_access_requests(monkeypatch: pytest.MonkeyPatch) -> None:
     from app import access_requests
 
     monkeypatch.setattr(access_requests, "system_resolve", lambda host: [])
+
+
+@pytest.fixture(autouse=True, scope="session")
+def simulated_macos_platform() -> Iterator[None]:
+    """Ubuntu U1: the suite tests Delibra as on macOS on every OS, so fake providers and
+    code-execution tests also run on the Ubuntu VM. Tests of Linux behaviour monkeypatch
+    current_system to "linux" themselves, which overrides this.
+
+    Session-scoped with its own MonkeyPatch: a test that calls `monkeypatch.undo()`
+    mid-test (test_runner has one) must not undo this too, and a test's patch then
+    restores the simulated value, never the real one."""
+
+    import importlib
+
+    with pytest.MonkeyPatch.context() as patch:
+        for module in ("app.platform_support", "app.runner", "app.auto", "app.download_manager"):
+            patch.setattr(importlib.import_module(module), "current_system", lambda: "darwin", raising=False)
+        yield
 
 
 @pytest.fixture(autouse=True)

@@ -94,6 +94,7 @@ from app.code_execution import (
     render_code_execution_note,
 )
 from app.health import probe_build_version
+from app.platform_support import current_system, linux_research_admission
 from app.storage import (
     CodexRolloutState,
     ConflictError,
@@ -745,6 +746,11 @@ class RunManager:
             raise SessionBusy("session already has a running agent")
         if request.continues_round is not None and request.continues_round <= config.context_baseline_round:
             raise ConflictError(CLEARED_CONTEXT)
+        # Ubuntu U1: on Linux only evidence-qualified providers run, checked before a round exists.
+        if current_system().startswith("linux"):
+            refusal = await linux_research_admission(config.agent, await self._cli_version(config.agent))
+            if refusal is not None:
+                raise StorageError(f"{config.name}: {refusal}")
 
         # Re-creates flagged missing roots first (design 2026-11-09).
         writable_roots = store.prepare_session_writable_roots(session_id)

@@ -9,6 +9,7 @@ from pathlib import Path
 from app.coding import CodingPolicy, CodingPolicyError, normalize_network_allowlist
 from app.config import read_config_file, write_config_file
 from app.models import SessionConfig
+from app.platform_support import capabilities
 from app.project_git import GitReserved, ReservedPath, git_reserved
 from app.prompts import CODE_REQUESTS, Prompts
 from app.storage import (
@@ -312,8 +313,14 @@ def code_execution_reason(store: ProjectStore, config: SessionConfig) -> str | N
 
 
 def project_code_reason(store: ProjectStore) -> str | None:
-    """The project's part of the reason: its switch and its environment."""
+    """The project's part of the reason: the OS, its switch and its environment.
 
+    Saved flags never override the OS (Ubuntu U1): a project copied from macOS runs
+    plain research turns where code execution is not available."""
+
+    caps = capabilities()
+    if not caps.code_execution:
+        return f"code execution is not available on {caps.os_name} yet"
     policy = store.coding_policy()
     if not policy.enabled:
         return "the project does not allow code execution"
