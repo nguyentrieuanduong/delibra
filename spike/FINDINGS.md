@@ -644,39 +644,59 @@ build turn per provider, Delibra's pinned argv; the Claude build argv adds
 <!-- DOCKER-SPIKE-LIMA:START -->
 ## Docker spike: lima
 
-- limactl: `2.2.1`
-- docker (guest): `29.9.2`
+- limactl: `2.3.1`
+- docker (guest): `29.10.1`
 - Verdict: **PASS**
 
 | Probe | Result |
 |---|---|
 | prepare | PASS |
 | restart_and_probes | PASS |
-| host_loopback | RECORDED (OPEN (Delibra reachable from the VM)) |
+| host_loopback | PASS |
+| host_loopback_curl_exit | PASS (exit 7, listener hits 0; exit 7, listener hits 0; exit 7, listener hits 0) |
 | container_reads_project | PASS |
 | container_cannot_write_project | PASS |
 | privileged_cannot_write_project | PASS |
 | home_not_shared | PASS |
-| container_host_loopback | RECORDED (reached) |
+| container_host_loopback | PASS |
 | container_lan | RECORDED (not reached 192.168.1.1:80) |
 | published_port_not_on_host | PASS |
 | no_container_survives_a_run | PASS |
 
-- prepare took 91 s
-- second boot (acquire) took 17 s
-- guest mounts: ~/.dlb-docker-spike-mrikrn5d/project virtiofs ro,relatime
+- prepare took 200 s
+- second boot (acquire) took 14 s
+- guest mounts: ~/.dlb-docker-spike-sm1p9fcy/project virtiofs ro,relatime
 <!-- DOCKER-SPIKE-LIMA:END -->
+
+### S5 on Lima 2.3.1 (2026-12-08)
+
+The section above is P4 Task 0's run on the unchanged Delibra code. Homebrew's stable Lima was 2.3.1 when the
+user upgraded, so this run is on 2.3.1, not 2.3.0.
+
+- Lima `2.3.1`, guest Docker `29.10.1`. Prepare took 200 s (91 s on 2.2.1, 2026-10-22); the second boot took
+  14 s (17 s).
+- `host_loopback` PASS: Delibra's own probe recorded host loopback closed (`hostLoopback: false`).
+  `container_host_loopback` PASS: a container reached nothing on this machine's loopback. On 2.2.1 both were
+  RECORDED as open. This verifies decision D3 live; it was unverified until now.
+- Direct guest probe, three tries: curl exit 7 (connection refused) each time, with 0 listener hits.
+  `CLOSED_LOOPBACK_CURL_EXITS` is narrowed to `{7}`. A 28 (timed out) or any other exit now fails closed
+  with a visible error at the next prepare or cold start (pre-mortem 8).
+- The docker.sock forward (gRPC in 2.3) worked with the existing `FORWARD_SETTLE_SECONDS = 6.0`; no change.
+- The host socket path is fixed by Delibra's template (`{{.Dir}}/sock/docker.sock`), so it is unchanged.
+  S5 does not record the socket file's mode; it sits in the 0700 Lima home and is used by the same user.
+  S3/S4 were not re-run.
 
 ### S5 re-run after the review fixes (2026-10-22)
 
-The run above follows the fixes from the 2026-10-21 implementation review: an owner-aware VM lease, container removal at
+The run on Lima 2.2.1 (replaced above by the 2.3.1 run; its `host_loopback` and `container_host_loopback`
+rows were RECORDED open, prepare 91 s, second boot 17 s, guest Docker `29.9.2`) follows the fixes from the 2026-10-21 implementation review: an owner-aware VM lease, container removal at
 acquire and release, a guest-Docker floor of stable `29.9.2` and up, and the honest host-loopback rule. `no_container_survives_a_run`
 started a `--restart=always` container, released the VM (`release()` returned True, so `limactl` showed it stopped),
 re-acquired it, and found no container.
 
 Scope: this run exercised only today's Ubuntu image, guest Docker `29.9.2`, and Lima `2.2.1`. Under decision D2, later
 images and stable guest Docker releases are accepted without a re-run. Lima >= 2.3 host-loopback closure (decision D3)
-remains unverified live; re-run S5 when stable 2.3 ships.
+was unverified live at this point; it was verified on Lima 2.3.1 on 2026-12-08 (above).
 
 S3/S4 were not re-run: the provider sandboxes, read roots and command environment are unchanged on this machine
 (Docker Desktop's CLI and plugins resolve into `/Applications`, which the new home-directory guard accepts).

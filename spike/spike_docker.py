@@ -210,6 +210,33 @@ async def lima_spike(tree: Path, rows: dict[str, str], versions: dict[str, str],
             ("PASS" if state.host_loopback_closed else "FAIL (Lima >= 2.3 must close it)")
             if status.closes_host_loopback else f"RECORDED ({loopback})"
         )
+        # Amendment 2026-12-05: the exact curl exit the guest gets for this
+        # machine's loopback, so CLOSED_LOOPBACK_CURL_EXITS can be narrowed.
+        # Three tries, because a refused vs timed-out answer may vary.
+        seen = []
+        for _ in range(3):
+            direct_hits = Hits()
+            try:
+                direct = lima_shell(
+                    settings, state.instance or "", "curl", "-s", "-m", "5", "-o", "/dev/null",
+                    f"http://host.lima.internal:{direct_hits.port}/",
+                )
+            finally:
+                direct_hits.close()
+            seen.append((direct.returncode, direct_hits.count))
+        label = "; ".join(f"exit {code}, listener hits {hits}" for code, hits in seen)
+        if status.closes_host_loopback:
+            # Codex 2nd/3rd review: classify each try in the spike itself. A hit fails;
+            # zero hits with 7 (refused) or 28 (timed out) qualifies; any other zero-hit
+            # exit (e.g. 6, the name did not resolve) proves nothing, so it is inconclusive.
+            if any(hits for _code, hits in seen):
+                rows["host_loopback_curl_exit"] = f"FAIL (the guest reached this machine's loopback: {label})"
+            elif all(code in (7, 28) for code, _hits in seen):
+                rows["host_loopback_curl_exit"] = f"PASS ({label})"
+            else:
+                rows["host_loopback_curl_exit"] = f"INCONCLUSIVE (the probe did not show a refused or timed-out connection: {label})"
+        else:
+            rows["host_loopback_curl_exit"] = f"RECORDED ({label})"
         read = docker(endpoint, "run", "--rm", "-v", f"{project}:/w:ro", IMAGE, "cat", "/w/marker.txt")
         rows["container_reads_project"] = "PASS" if read.stdout == MARKER else f"INCONCLUSIVE (control failed: {read.stderr.strip()[:200]})"
         write = docker(endpoint, "run", "--rm", "-v", f"{project}:/w", IMAGE, "sh", "-c", "echo x > /w/container-write.txt")

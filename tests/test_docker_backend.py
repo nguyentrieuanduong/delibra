@@ -14,6 +14,7 @@ from app.coding import DockerPolicy
 from app.config import Settings
 from app.models import AutoBuildDocker
 from app.docker_backend import (
+    CLOSED_LOOPBACK_CURL_EXITS,
     DockerController,
     DockerStopFailed,
     DockerUnavailable,
@@ -373,13 +374,30 @@ async def test_lima_2_2_never_records_host_loopback_closed(short_home, curl_exit
 
 
 @pytest.mark.asyncio
-async def test_lima_2_3_records_host_loopback_closed_when_nothing_arrives(short_home) -> None:
+@pytest.mark.parametrize("curl_exit", sorted(CLOSED_LOOPBACK_CURL_EXITS))
+async def test_lima_2_3_records_host_loopback_closed_when_nothing_arrives(short_home, curl_exit) -> None:
     controller, fake, project = controller_for(short_home, version="2.3.0")
     fake.loopback_reachable = False
+    fake.loopback_exit = curl_exit
 
     policy = await controller.prepare_lima("a" * 32, project)
 
     assert (policy.status, policy.host_loopback_closed) == ("ready", True)
+
+
+@pytest.mark.asyncio
+async def test_lima_2_3_any_unrecorded_curl_exit_fails_closed(short_home) -> None:
+    # 6 (cannot resolve) is never a "closed" answer, so the loop is never empty.
+    others = [code for code in (6, 7, 28, 35) if code not in CLOSED_LOOPBACK_CURL_EXITS]
+    for index, curl_exit in enumerate(others):
+        controller, fake, project = controller_for(short_home, version="2.3.0")
+        fake.loopback_reachable = False
+        fake.loopback_exit = curl_exit
+
+        policy = await controller.prepare_lima(f"{index:x}" * 32, project)
+
+        assert policy.status == "error", curl_exit
+        assert "did not run" in (policy.error or ""), curl_exit
 
 
 @pytest.mark.asyncio
