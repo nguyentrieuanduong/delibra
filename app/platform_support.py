@@ -3,7 +3,8 @@
 macOS is the main platform and has every capability. Linux starts with none of the
 platform-bound features; each Ubuntu phase (U2-U5) turns one on after its own evidence.
 Research turns on Linux pass `linux_research_admission` before a round is allocated: the
-evidence qualifies one Ubuntu release, machine and CLI version range, plus a working sandbox.
+evidence qualifies one Ubuntu release, machine and CLI version range; Codex also needs a
+working bubblewrap sandbox (Claude uses one only for code execution, not on Linux yet).
 """
 
 from __future__ import annotations
@@ -23,6 +24,10 @@ from app.coding import cli_version_compatible
 LINUX_RESEARCH_QUALIFIED: dict[tuple[str, str, str], str] = {}
 BWRAP_PROBE = ("bwrap", "--ro-bind", "/", "/", "--unshare-user", "--unshare-net", "--", "/bin/true")
 PROBE_SECONDS = 10.0
+BWRAP_BLOCKED = (
+    "bubblewrap cannot create a sandbox. Install it (sudo apt-get install bubblewrap); on Ubuntu 24.04 "
+    "also allow it once per machine with sudo scripts/allow_bwrap_userns.sh (README, Platforms)"
+)
 
 
 @dataclass(frozen=True)
@@ -114,8 +119,8 @@ async def linux_research_admission(provider: str, cli_version: str | None, *, ho
         return prefix + f"no evidence for Ubuntu {host.version_id} on {host.machine}"
     if not cli_version_compatible(verified, cli_version):
         return prefix + f"CLI {cli_version or '(version probe failed)'} is not {verified} or a newer release of that major"
-    if not await sandbox_works():
-        return prefix + "bubblewrap cannot create a sandbox (install bubblewrap; on Ubuntu 24.04 allow it in AppArmor)"
-    if provider == "claude" and shutil.which("socat") is None:
-        return prefix + "socat is missing (Claude's sandbox needs it)"
+    # Codex sandboxes even research turns with bubblewrap. Claude uses bwrap (and socat)
+    # only for code execution, which Linux does not have yet (user decision 2026-12-09).
+    if provider != "claude" and not await sandbox_works():
+        return prefix + BWRAP_BLOCKED
     return None

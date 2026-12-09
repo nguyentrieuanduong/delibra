@@ -8,7 +8,8 @@ import pytest
 
 import app.platform_support as ps
 
-QUALIFIED = {("claude", "24.04", "aarch64"): "2.1.322 (Claude Code)"}
+QUALIFIED = {("claude", "24.04", "aarch64"): "2.1.322 (Claude Code)",
+             ("codex", "24.04", "aarch64"): "codex-cli 0.174.0"}
 UBUNTU = ps.Host("ubuntu", "24.04", "aarch64")
 
 
@@ -37,7 +38,7 @@ def test_linux_starts_with_no_platform_bound_feature_and_only_qualified_provider
     assert caps.os_name == "Linux"
     assert not (caps.code_execution or caps.document_converter or caps.image_conversion
                 or caps.docker_lima or caps.docker_local)
-    assert caps.research_providers == {"claude"}
+    assert caps.research_providers == {"claude", "codex"}
 
 
 def test_a_qualified_configuration_is_admitted(monkeypatch) -> None:
@@ -46,14 +47,16 @@ def test_a_qualified_configuration_is_admitted(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("kwargs, reason", [
-    ({"provider": "codex", "version": "codex-cli 0.172.0"}, "no evidence for Ubuntu 24.04 on aarch64"),
+    ({"provider": "codex", "version": "codex-cli 0.174.0", "host": ps.Host("ubuntu", "24.04", "x86_64")},
+     "no evidence for Ubuntu 24.04 on x86_64"),
     ({"host": ps.Host("ubuntu", "22.04", "aarch64")}, "no evidence for Ubuntu 22.04 on aarch64"),
     ({"host": ps.Host("ubuntu", "24.04", "x86_64")}, "no evidence for Ubuntu 24.04 on x86_64"),
     ({"host": ps.Host("debian", "12", "aarch64")}, "Delibra supports Ubuntu on Linux (found debian)"),
     ({"version": "3.0.0 (Claude Code)"}, "is not 2.1.322 (Claude Code) or a newer release of that major"),
     ({"version": "2.1.300 (Claude Code)"}, "is not 2.1.322 (Claude Code) or a newer release of that major"),
     ({"version": None}, "CLI (version probe failed)"),
-    ({"sandbox": False}, "bubblewrap cannot create a sandbox"),
+    ({"provider": "codex", "version": "codex-cli 0.174.0", "sandbox": False},
+     "bubblewrap cannot create a sandbox"),
 ])
 def test_an_unqualified_release_machine_version_or_sandbox_is_refused(monkeypatch, kwargs, reason) -> None:
     refusal = admit(monkeypatch=monkeypatch, **kwargs)
@@ -61,10 +64,15 @@ def test_an_unqualified_release_machine_version_or_sandbox_is_refused(monkeypatc
     assert refusal.startswith(("Claude is not qualified", "Codex is not qualified"))
 
 
-def test_claude_also_needs_socat(monkeypatch) -> None:
-    monkeypatch.setattr(ps.shutil, "which", lambda name: None if name == "socat" else f"/usr/bin/{name}")
-    refusal = admit(monkeypatch=monkeypatch)
-    assert refusal is not None and "socat is missing" in refusal
+def test_claude_research_turns_need_neither_bwrap_nor_socat(monkeypatch) -> None:
+    # User decision 2026-12-09: Claude uses bwrap only for code execution, which Linux lacks.
+    monkeypatch.setattr(ps.shutil, "which", lambda name: None)
+    assert admit(sandbox=False, monkeypatch=monkeypatch) is None
+
+
+def test_a_blocked_codex_sandbox_names_the_one_time_fix(monkeypatch) -> None:
+    refusal = admit(provider="codex", version="codex-cli 0.174.0", sandbox=False, monkeypatch=monkeypatch)
+    assert refusal is not None and "sudo scripts/allow_bwrap_userns.sh" in refusal
 
 
 def test_the_sandbox_probe_fails_closed_without_bwrap(monkeypatch) -> None:
