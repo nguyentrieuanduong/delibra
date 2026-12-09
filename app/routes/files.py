@@ -193,7 +193,7 @@ def _file_view_context(
     if suffix not in TEXT_EXTENSIONS:
         error = "This file type cannot be displayed."
         # Never read, so check that a Download link would work (review round 1, F2).
-        unreadable = not _openable(Path(project.path), path)
+        unreadable = downloadable(path) and not _openable(Path(project.path), path)
     else:
         try:
             contents = read_project_file(

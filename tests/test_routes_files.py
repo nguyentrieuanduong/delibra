@@ -1167,3 +1167,17 @@ def test_a_failing_response_setup_closes_the_descriptor(tmp_path: Path, monkeypa
 
     assert {response.status_code for response in responses} == {500}
     assert after - before < 5
+
+
+def test_viewing_a_file_that_cannot_be_downloaded_never_opens_it(tmp_path: Path, monkeypatch) -> None:
+    # Review round 2, F1: only a possible Download link is worth an open.
+    from app.routes import files
+
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / "secret.pem").write_text("KEY")
+    opened: list[str] = []
+    monkeypatch.setattr(files, "open_project_file", lambda root, path: opened.append(path))
+    with TestClient(app, base_url="http://localhost") as client:
+        client.get(f"/projects/{quote(project.name, safe='')}/files/view", params={"path": "secret.pem"})
+
+    assert opened == []

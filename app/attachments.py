@@ -15,8 +15,9 @@ def ascii_name(text: str, fallback: str) -> str:
 
 
 def attachment_disposition(safe_filename: str, filename: str) -> str:
-    """`safe_filename` (from `ascii_name`) for every browser, and the exact
-    name as `filename*` wherever it differs."""
+    """`safe_filename` (an ASCII-safe name, e.g. from `ascii_name` or
+    `download_rules.safe_name`) for every browser, and the exact name as
+    `filename*` wherever it differs."""
 
     disposition = f'attachment; filename="{safe_filename}"'
     if safe_filename == filename:
