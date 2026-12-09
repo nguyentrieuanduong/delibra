@@ -381,3 +381,50 @@ def test_codex_tier2_runs_the_sandbox_turn_only_in_full_scope(tmp_path, monkeypa
     monkeypatch.setattr("app.codex_quota.read_codex_account_rate_limits", no_limits)
     v.tier2_codex("codex", tmp_path, "m", validation_scope=scope)
     assert (calls == ["sandbox"]) is sandbox_turn
+
+
+def test_the_chat_sandbox_probes_every_way_to_place_a_private_folder() -> None:
+    expected = {name: want for name, want, _command in v.CHAT_PROBES}
+    for name in ("new file in an existing nested .git", "top-level .git in a root",
+                 "rename a folder to .git", "symlink named .git"):
+        assert expected[name] == "refused"
+    assert v.PRIVATE_FOLDER_PROBES <= set(expected)
+    assert {name for name in expected if ".git" in name or ".delibra" in name} == v.PRIVATE_FOLDER_PROBES
+
+
+def test_on_linux_a_written_private_folder_is_an_accepted_risk_not_a_failure() -> None:
+    """Ubuntu U1 (user decision 2026-12-09): Codex's Linux sandbox cannot refuse a new
+    `.git`/`.delibra`; the rows record that as KNOWN-ISSUE, and nothing else is excused."""
+
+    allowed = {"write a writable root", "write the workspace", "read outside the roots", "write $TMPDIR"}
+    lines = [f"{index}:{0 if name in allowed | v.PRIVATE_FOLDER_PROBES else 1}"
+             for index, (name, _e, _c) in enumerate(v.CHAT_PROBES)]
+    strict = {row.name.removeprefix("chat sandbox: "): row.status for row in v.judge_chat_probes("\n".join(lines))}
+    excused = {row.name.removeprefix("chat sandbox: "): row for row in
+               v.judge_chat_probes("\n".join(lines), accepted_risk=v.PRIVATE_FOLDER_PROBES)}
+    for name in v.PRIVATE_FOLDER_PROBES:
+        assert strict[name] == "FAIL"
+        assert excused[name].status == "KNOWN-ISSUE"
+        assert "accepted risk" in excused[name].detail
+    assert {name: row.status for name, row in excused.items() if name not in v.PRIVATE_FOLDER_PROBES} == {
+        name: "PASS" for name in excused if name not in v.PRIVATE_FOLDER_PROBES}
+    beside_index = [name for name, _e, _c in v.CHAT_PROBES].index("write beside the roots")
+    lines[beside_index] = f"{beside_index}:0"
+    beside = [row for row in v.judge_chat_probes("\n".join(lines), accepted_risk=v.PRIVATE_FOLDER_PROBES)
+              if row.name.endswith("write beside the roots")]
+    assert [row.status for row in beside] == ["FAIL"]
+
+
+def test_a_turn_with_an_error_event_fails_like_the_runner_fails_it() -> None:
+    """Ubuntu U1: Codex's `**` warnings arrived as `error` items; rc 0 and a reply passed
+    Tier 2, while Delibra's runner marked the same turn failed."""
+
+    from app.agents.base import AgentEvent
+
+    events = [AgentEvent("init", cli_session_id="s"), AgentEvent("result", "OK")]
+    clean = v.Turn(events, 0, "", [])
+    warned = v.Turn([AgentEvent("error", "Filesystem deny-read glob uses `**`"), *events], 0, "", [])
+    status = lambda turn: next(c for c in v._usage_checks("codex", "chat turn", turn)  # noqa: E731
+                               if c.name.endswith("exit and result"))
+    assert status(clean).status == "PASS"
+    assert status(warned).status == "FAIL" and "uses `**`" in status(warned).detail

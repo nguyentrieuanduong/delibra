@@ -6779,10 +6779,8 @@ async def test_a_participant_blocked_by_the_removed_folder_check_takes_its_turns
 
 
 def _auto_on_linux(monkeypatch, admission) -> None:
-    for module in ("app.platform_support", "app.runner", "app.auto"):
-        monkeypatch.setattr(f"{module}.current_system", lambda: "linux", raising=False)
-    monkeypatch.setattr("app.auto.linux_research_admission", admission)
-    monkeypatch.setattr("app.runner.linux_research_admission", admission)
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    monkeypatch.setattr("app.platform_support.linux_research_admission", admission)
 
 
 async def _admit_all(provider, version, **_kw):
@@ -6850,3 +6848,21 @@ async def test_on_linux_auto_resume_refuses_an_unqualified_participant(tmp_path,
     with pytest.raises(StorageError, match="Agent 1: Claude is not qualified on this system"):
         await manager.resume(project_id, created.id, max_cycles=2, turn_timeout_seconds=120)
     assert store.load_auto_run(created.id).status == "limit_reached" and factory.created == 2
+
+
+@pytest.mark.asyncio
+async def test_on_linux_a_discussion_turn_gets_no_convert_note(tmp_path, monkeypatch) -> None:
+    # Ubuntu U1: `convert` stays saved (on by default); the converter cannot run on Linux.
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")]
+    )
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+    _auto_on_linux(monkeypatch, _admit_all)
+    created = await manager.create(
+        project_id, topic="Discuss the report", participant_ids=session_ids,
+        agreement_policy="all_agree", max_cycles=1, preparation_enabled=False,
+    )
+    await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert factory.calls and all("convert/requests" not in str(call["prompt"]) for call in factory.calls)
+    assert store.coding_policy().downloads.convert is True

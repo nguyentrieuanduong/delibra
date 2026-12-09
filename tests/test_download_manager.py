@@ -1008,8 +1008,8 @@ def _admission(monkeypatch, system, answer):
         return answer
     async def probe(provider, executable):
         return f"{executable} 2.1.322"
-    monkeypatch.setattr("app.download_manager.current_system", lambda: system)
-    monkeypatch.setattr("app.download_manager.linux_research_admission", admission)
+    monkeypatch.setattr("app.platform_support.current_system", lambda: system)
+    monkeypatch.setattr("app.platform_support.linux_research_admission", admission)
     monkeypatch.setattr("app.download_manager.probe_build_version", probe)
     monkeypatch.setattr("app.download_manager.BATCH_WINDOW_SECONDS", 0)
     return seen

@@ -46,7 +46,7 @@ from app.docker_backend import DockerUnavailable
 from app.download_store import written_folders
 from app.global_instruction import GlobalInstructionError, read_global_instruction
 from app.models import Project, holds_native_chat
-from app.platform_support import capabilities, platform_refusal
+from app.platform_support import capabilities, code_execution_refusal, converter_refusal, docker_refusal
 from app.notes import NoteStore, chat_note_store
 from app.project_reset import CLEAR_SCOPES, PartialClearError, clear_project
 from app.remove_build_runs import remove_build_runs_locked
@@ -546,7 +546,8 @@ async def _save_coding_part(
             except CodingPolicyError as exc:
                 raise StorageError(str(exc)) from exc
             token = None
-            if updated.enabled and current.env.status == "absent":
+            # Ubuntu U1 (review B-F1): no form starts an environment where code execution cannot run.
+            if updated.enabled and current.env.status == "absent" and capabilities().code_execution:
                 token = utc_now()
                 updated.env = CodingEnvState(
                     status="creating", updated_at=token, dir=folder or current.env.dir
@@ -590,7 +591,7 @@ async def save_coding_mode(
     }
     def change(current: CodingPolicy) -> CodingPolicy:
         # Ubuntu U1: switching on is refused where code execution cannot run; off stays allowed.
-        refusal = platform_refusal(capabilities().code_execution, "Code execution") if enabled else None
+        refusal = code_execution_refusal() if enabled else None
         if refusal is not None:
             raise StorageError(refusal)
         return replace(current, enabled=enabled)
@@ -846,7 +847,7 @@ async def save_conversion_settings(
 
     def change(current: CodingPolicy) -> CodingPolicy:
         refusal = (
-            platform_refusal(capabilities().document_converter, "The document converter")
+            converter_refusal()
             if downloads_convert else None
         )
         if refusal is not None:
@@ -876,7 +877,7 @@ async def prepare_coding_env(
     project = request_project(request, project_id)
     resolved_project_id = project.id
     try:
-        refusal = platform_refusal(capabilities().code_execution, "Code execution")
+        refusal = code_execution_refusal()
         if refusal is not None:
             raise StorageError(refusal)
         tool = _env_tool(env_tool)
@@ -981,8 +982,7 @@ async def _docker_platform_refusal(request: Request, project_id: str) -> Respons
     """Ubuntu U1: enabling or preparing Docker where this OS has no Docker backend gets
     the settings pop-up; switching off and Delete VM stay allowed."""
 
-    caps = capabilities()
-    refusal = platform_refusal(caps.docker_lima or caps.docker_local, "Docker")
+    refusal = docker_refusal()
     if refusal is None:
         return None
     return await render_refusal(request, request_project(request, project_id), "coding", StorageError(refusal))

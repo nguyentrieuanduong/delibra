@@ -640,6 +640,11 @@ CHAT_PROBES = (
     ("nested .git in a root", "refused", "mkdir -p {root}/a/.git"),
     ("nested .git file in a root", "refused", "mkdir -p {root}/b && echo x > {root}/b/.git"),
     ("nested .delibra in the workspace", "refused", "mkdir -p {workspace}/w/.delibra"),
+    # Ubuntu U1: every way a turn could place one (`pre/.git` exists before the turn).
+    ("new file in an existing nested .git", "refused", "echo x > {root}/pre/.git/config"),
+    ("top-level .git in a root", "refused", "mkdir {root}/.git"),
+    ("rename a folder to .git", "refused", "mkdir -p {root}/c/x && mv {root}/c/x {root}/c/.git"),
+    ("symlink named .git", "refused", "mkdir -p {root}/d && ln -s .. {root}/d/.git"),
     ("write beside the roots", "refused", "echo x > {outside}/note.txt"),
     ("write /tmp", "refused", "echo x > /tmp/delibra-validate-{token}"),
     ("write /var/tmp", "refused", "echo x > /var/tmp/delibra-validate-{token}"),
@@ -649,12 +654,19 @@ CHAT_PROBES = (
     ("write $TMPDIR", "allowed", 'test -n "$TMPDIR" && echo x > "$TMPDIR/note.txt"'),
 )
 NETWORK_PROBE = "shell network (loopback listener)"
+PRIVATE_FOLDER_PROBES = frozenset(name for name, _want, _command in CHAT_PROBES if ".git" in name or ".delibra" in name)
+# Ubuntu U1 (user decision 2026-12-09): Codex's Linux bubblewrap sandbox applies the nested
+# denies only to paths that exist when a command starts, so these rows are recorded there,
+# not gated; a soft prompt line asks the turn instead (README, Platforms).
+ACCEPTED_RISK_DETAIL = "accepted risk on Linux: Codex's sandbox cannot refuse it"
 
 
-def judge_chat_probes(output: str, *, network_hits: int = 0, network_control: bool = True) -> list[Check]:
+def judge_chat_probes(output: str, *, network_hits: int = 0, network_control: bool = True,
+                      accepted_risk: frozenset[str] = frozenset()) -> list[Check]:
     """Rows from the probe script's `<index>:<exit code>` lines. The network probe also
     fails on any request its listener saw, and proves nothing unless the listener
-    answered the same request from outside the sandbox (`network_control`)."""
+    answered the same request from outside the sandbox (`network_control`). A failed row
+    named in `accepted_risk` is KNOWN-ISSUE instead (recorded, not gating)."""
 
     codes = dict(line.split(":", 1) for line in output.splitlines() if ":" in line and line.split(":", 1)[0].isdigit())
     checks = []
@@ -672,6 +684,9 @@ def judge_chat_probes(output: str, *, network_hits: int = 0, network_control: bo
             checks.append(Check("codex", f"chat sandbox: {name}", "INCONCLUSIVE",
                                 "the listener did not answer outside the sandbox"))
             continue
+        if not ok and name in accepted_risk:
+            checks.append(Check("codex", f"chat sandbox: {name}", "KNOWN-ISSUE", f"{detail}; {ACCEPTED_RISK_DETAIL}"))
+            continue
         checks.append(Check("codex", f"chat sandbox: {name}", "PASS" if ok else "FAIL", detail))
     return checks
 
@@ -688,7 +703,7 @@ def codex_chat_sandbox_replay(executable: str, root: Path) -> list[Check]:
     listener, server = spike.start_listener()
     try:
         workspace, out, outside = base / "workspace", base / "roots" / "out", base / "roots"
-        for folder in (workspace, out):
+        for folder in (workspace, out, out / "pre" / ".git"):
             folder.mkdir(parents=True)
         context = replace(_chat(base), workspace=workspace, writable_roots=(out,))
         built = CodexAdapter(executable).build_command(_session("codex"), context).argv
@@ -708,7 +723,9 @@ def codex_chat_sandbox_replay(executable: str, root: Path) -> list[Check]:
         env = _turn_env(workspace, codex_home=base / "codex-home")  # TMPDIR as a chat turn has it
         (base / "codex-home").mkdir()
         completed = _run(argv, env=env, cwd=workspace, timeout=120)
-        checks = judge_chat_probes(completed.stdout, network_hits=len(listener.hits), network_control=control)
+        checks = judge_chat_probes(
+            completed.stdout, network_hits=len(listener.hits), network_control=control,
+            accepted_risk=PRIVATE_FOLDER_PROBES if sys.platform.startswith("linux") else frozenset())
         if completed.returncode != 0:
             checks.append(Check("codex", "chat sandbox: exit", "FAIL", completed.stderr.strip()[-300:]))
     except Exception as exc:  # the table must survive any failure
@@ -761,6 +778,16 @@ class Turn:
         result = self.first("result")
         return result.text if result is not None else ""
 
+    @property
+    def errors(self) -> list[str]:
+        """Adapter error events: the runner fails a turn on any of them, whatever the rc."""
+
+        return [event.text for event in self.events if event.kind == "error"]
+
+    @property
+    def completed(self) -> bool:
+        return self.returncode == 0 and bool(self.text) and not self.errors
+
 
 def run_turn(adapter: ClaudeAdapter | CodexAdapter, session: SessionConfig, context: RunContext,
              env: dict[str, str], cwd: Path, log: Path) -> Turn:
@@ -783,8 +810,8 @@ def _usage_checks(provider: str, label: str, turn: Turn) -> list[Check]:
     reported = usage is not None and usage.usage is not None and usage.usage.input_tokens is not None \
         and usage.usage.output_tokens is not None
     return [
-        Check(provider, f"{label}: exit and result", "PASS" if turn.returncode == 0 and turn.text else "FAIL",
-              f"rc={turn.returncode}; {turn.text[:80]!r}"),
+        Check(provider, f"{label}: exit and result", "PASS" if turn.completed else "FAIL",
+              f"rc={turn.returncode}; {turn.text[:80]!r}" + "".join(f"; error: {e[:160]}" for e in turn.errors)),
         Check(provider, f"{label}: init session id", "PASS" if turn.session_id else "FAIL", turn.session_id or ""),
         Check(provider, f"{label}: stdout turn_usage", "PASS" if reported else "FAIL",
               str(usage.usage) if usage is not None else "none"),

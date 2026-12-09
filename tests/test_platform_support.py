@@ -73,7 +73,77 @@ def test_claude_research_turns_need_neither_bwrap_nor_socat(monkeypatch) -> None
 
 def test_a_blocked_codex_sandbox_names_the_one_time_fix(monkeypatch) -> None:
     refusal = admit(provider="codex", version="codex-cli 0.174.0", sandbox=False, monkeypatch=monkeypatch)
-    assert refusal is not None and "sudo scripts/allow_bwrap_userns.sh" in refusal
+    # Ubuntu's own confined profile (apparmor-profiles), not a profile of Delibra's.
+    assert refusal is not None and "bwrap-userns-restrict" in refusal and "README, Platforms" in refusal
+    assert "allow_bwrap_userns" not in refusal
+
+
+def test_macos_needs_no_admission_and_other_systems_are_refused(monkeypatch) -> None:
+    async def never(*_args, **_kwargs):
+        raise AssertionError("macOS must not probe")
+
+    monkeypatch.setattr(ps, "linux_research_admission", never)
+    for system, expected in (("darwin", False), ("linux", True), ("freebsd14", True), ("win32", True)):
+        monkeypatch.setattr(ps, "current_system", lambda system=system: system)
+        assert ps.admission_needed() is expected
+    monkeypatch.setattr(ps, "current_system", lambda: "darwin")
+    assert asyncio.run(ps.research_admission("codex", None)) is None
+    monkeypatch.setattr(ps, "current_system", lambda: "freebsd14")
+    refusal = asyncio.run(ps.research_admission("codex", "codex-cli 0.174.0"))
+    assert refusal is not None and refusal.startswith("Codex is not qualified on this system")
+    assert "macOS and Ubuntu" in refusal
+
+
+def test_on_linux_the_admission_is_the_linux_one(monkeypatch) -> None:
+    async def linux(provider, version, *, host=None):
+        return f"linux:{provider}:{version}"
+
+    monkeypatch.setattr(ps, "linux_research_admission", linux)
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    assert asyncio.run(ps.research_admission("claude", "2.1.337")) == "linux:claude:2.1.337"
+
+
+def _hung_probe(monkeypatch, tmp_path):
+    pid_file = tmp_path / "pid"
+    monkeypatch.setattr(ps, "BWRAP_PROBE", ("/bin/sh", "-c", f'echo $$ > "{pid_file}"; exec sleep 30'))
+    return pid_file
+
+
+def _gone(pid_file) -> bool:
+    import os
+    import time
+
+    pid = int(pid_file.read_text())
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_a_hung_sandbox_probe_is_killed_and_fails_closed(monkeypatch, tmp_path) -> None:
+    pid_file = _hung_probe(monkeypatch, tmp_path)
+    monkeypatch.setattr(ps, "PROBE_SECONDS", 0.5)
+    assert asyncio.run(ps.sandbox_works()) is False
+    assert _gone(pid_file)
+
+
+def test_a_cancelled_sandbox_probe_is_killed_and_not_cached(monkeypatch, tmp_path) -> None:
+    pid_file = _hung_probe(monkeypatch, tmp_path)
+
+    async def cancel_it() -> None:
+        task = asyncio.create_task(ps.sandbox_works())
+        while not pid_file.exists() or not pid_file.read_text().strip():
+            await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(cancel_it())
+    assert _gone(pid_file)
+    assert ps._sandbox_ok is None
 
 
 def test_the_sandbox_probe_fails_closed_without_bwrap(monkeypatch) -> None:
@@ -88,6 +158,21 @@ def test_os_release_is_parsed_with_quotes(tmp_path) -> None:
     assert (host.os_id, host.version_id) == ("ubuntu", "24.04")
 
 
-def test_the_u1_evidence_qualifies_claude_only() -> None:
-    # spike/FINDINGS.md "Ubuntu U1 qualification" 2026-12-09: Codex failed its chat sandbox replay.
-    assert SHIPPED == {("claude", "24.04", "aarch64"): "2.1.337 (Claude Code)"}
+def test_the_u1_evidence_qualifies_both_providers_on_arm64_only() -> None:
+    # spike/FINDINGS.md "Ubuntu U1 qualification" 2026-12-09. Codex: accepted risk (user decision),
+    # its Linux sandbox cannot refuse a new nested .git/.delibra.
+    assert SHIPPED == {("claude", "24.04", "aarch64"): "2.1.337 (Claude Code)",
+                       ("codex", "24.04", "aarch64"): "codex-cli 0.174.0"}
+
+
+def test_a_saved_conversion_switch_is_kept_but_not_used_where_the_converter_cannot_run(monkeypatch) -> None:
+    """Settings stay editable in the manifest (user decision 2026-12-09); the OS decides at use."""
+
+    from app.coding import DownloadPolicy
+
+    saved = DownloadPolicy(enabled=True, convert=True)
+    monkeypatch.setattr(ps, "current_system", lambda: "darwin")
+    assert ps.turn_download_policy(saved) is saved
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    assert ps.turn_download_policy(saved) == DownloadPolicy(enabled=True, convert=False)
+    assert saved.convert is True

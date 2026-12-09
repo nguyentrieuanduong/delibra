@@ -24,6 +24,7 @@ from app.agents.errors import (
     classify_text,
 )
 from app.models import ContextReading, SessionConfig, TurnUsage
+from app import platform_support
 
 
 def _tokens(container: Any, key: str) -> int | None:
@@ -205,6 +206,21 @@ def codex_code_overrides(coding: CodingContext, workspace: Path) -> list[str]:
 
 
 CHAT_PROFILE = "delibra_chat"
+LINUX_GLOB_SCAN_DEPTH = 64
+# Ubuntu U1 (user decision 2026-12-09, accepted risk): Codex's Linux sandbox applies the
+# nested denies only to paths that exist when a command starts (spike/FINDINGS.md), so a
+# chat turn there is also asked. A soft layer for the honest case, not a guard.
+LINUX_PRIVATE_FOLDERS_NOTE = (
+    "Never create, write, rename, move or link anything named `.git` or `.delibra`, at any "
+    "depth, in any folder you can write to. Delibra manages them; do not run `git init`."
+)
+
+
+def _chat_instructions(config: SessionConfig, context: RunContext) -> str:
+    text = system_instructions(config, context)
+    if not platform_support.current_system().startswith("linux"):
+        return text
+    return "\n\n".join(part for part in (text, LINUX_PRIVATE_FOLDERS_NOTE) if part)
 
 
 def codex_chat_overrides(writable_roots: Iterable[Path], workspace: Path) -> list[str]:
@@ -220,9 +236,13 @@ def codex_chat_overrides(writable_roots: Iterable[Path], workspace: Path) -> lis
         f"{_toml_string(path + suffix)}=\"deny\", "
         for path in (*roots, workspace.as_posix()) for suffix in NESTED_PRIVATE
     )
+    # Linux (Ubuntu U1): without a cap Codex reports each `**` deny as an `error` item, which
+    # fails the turn; 64 levels keep the masking of existing matches an unbounded scan gave.
+    depth = f"glob_scan_max_depth={LINUX_GLOB_SCAN_DEPTH}, " if platform_support.current_system().startswith("linux") else ""
     profile = (
         f"permissions={{{CHAT_PROFILE}={{extends=\":workspace\", "
-        "filesystem={\":slash_tmp\"=\"read\", \"/private/var/tmp\"=\"read\", \"/var/tmp\"=\"read\", "
+        f"filesystem={{{depth}"
+        "\":slash_tmp\"=\"read\", \"/private/var/tmp\"=\"read\", \"/var/tmp\"=\"read\", "
         + writes + nested
         + "\":workspace_roots\"={\".\"=\"write\"}}, network={enabled=false}}}"
     )
@@ -289,7 +309,7 @@ class CodexAdapter:
             "--config",
             'shell_environment_policy.inherit="all"',
             "--config",
-            _developer_instructions_config(system_instructions(config, context)),
+            _developer_instructions_config(_chat_instructions(config, context)),
             "--disable",
             "hooks",
             "--disable",

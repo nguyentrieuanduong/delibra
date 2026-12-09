@@ -83,8 +83,8 @@ def simulated_macos_platform() -> Iterator[None]:
     import importlib
 
     with pytest.MonkeyPatch.context() as patch:
-        for module in ("app.platform_support", "app.runner", "app.auto", "app.download_manager"):
-            patch.setattr(importlib.import_module(module), "current_system", lambda: "darwin", raising=False)
+        # The one seam: every platform check goes through app.platform_support.
+        patch.setattr(importlib.import_module("app.platform_support"), "current_system", lambda: "darwin")
         yield
 
 

@@ -3989,3 +3989,21 @@ def test_platform_bound_controls_show_only_where_the_os_can_run_them(tmp_path, m
     for page, feature in ((coding, "Code execution"), (coding, "Docker"), (agents, "Code execution"),
                           (general, "The document converter")):
         assert (f"{feature}: not available on Linux yet." in page) is linux
+
+
+@pytest.mark.parametrize("route, data", [
+    ("/conversion-settings", {}),
+    ("/code-roots", {"code_roots": ""}),
+    ("/coding/network", {"network_allowlist": ""}),
+])
+def test_on_linux_no_coding_form_starts_environment_creation(tmp_path, monkeypatch, route, data) -> None:
+    # Review U1 B-F1: a manifest with the switch on and no environment (hand-edited or legacy).
+    on_system(monkeypatch, "linux")
+    app, project, _dir, prefix = coding_project(tmp_path, monkeypatch)
+    store = ProjectStore(project)
+    store.set_coding_enabled(True)
+    assert store.coding_policy().env.status == "absent"
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        client.post(f"{prefix}{route}", data=data, follow_redirects=False)
+        tasks = dict(app.state.coding_env_tasks)
+    assert (tasks, store.coding_policy().env.status) == ({}, "absent")

@@ -769,3 +769,37 @@ def test_a_chat_turn_runs_a_profile_that_denies_nested_git_and_delibra(resume_id
     assert argv[argv.index("--cd") + 1] == "/session/workspace"
     assert "--search" in argv[:exec_index]
     assert 'shell_environment_policy.inherit="all"' in argv[:exec_index]
+
+
+def test_on_linux_a_codex_chat_turn_asks_not_to_write_private_folders(monkeypatch) -> None:
+    """Ubuntu U1 (user decision 2026-12-09): Codex's Linux sandbox cannot refuse a new
+    nested `.git` or `.delibra`, so the turn is asked not to write one (a soft layer)."""
+
+    import app.agents.codex as codex_module
+
+    run_context = replace(context("Investigate."), system_note="NOTE")
+    on_mac = developer_instructions(CodexAdapter().build_command(config(), run_context))
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    on_linux = developer_instructions(CodexAdapter().build_command(config(), run_context))
+    assert on_mac == "Begin with ROLE-CODEX-OK.\n\nNOTE"
+    assert on_linux == f"{on_mac}\n\n{codex_module.LINUX_PRIVATE_FOLDERS_NOTE}"
+    assert "`.git`" in codex_module.LINUX_PRIVATE_FOLDERS_NOTE
+    assert "`.delibra`" in codex_module.LINUX_PRIVATE_FOLDERS_NOTE
+    resumed = CodexAdapter().build_command(config(), replace(run_context, resume_id="t-1"))
+    assert developer_instructions(resumed) == on_linux
+
+
+def test_on_linux_the_chat_profile_caps_its_glob_scan_and_macos_is_unchanged(monkeypatch) -> None:
+    """Ubuntu U1: without a cap, Codex reports every `**` deny as an `error` item on Linux,
+    which failed every chat turn; 64 keeps the existing-file masking of an unbounded scan."""
+
+    from app.agents.codex import codex_chat_overrides
+
+    def profile() -> str:
+        return next(item for item in codex_chat_overrides([Path("/r")], Path("/w")) if item.startswith("permissions="))
+
+    on_mac = profile()
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    on_linux = profile()
+    assert "glob_scan_max_depth" not in on_mac
+    assert on_linux == on_mac.replace("filesystem={", "filesystem={glob_scan_max_depth=64, ", 1)

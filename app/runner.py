@@ -94,7 +94,7 @@ from app.code_execution import (
     render_code_execution_note,
 )
 from app.health import probe_build_version
-from app.platform_support import current_system, linux_research_admission
+from app.platform_support import admission_needed, research_admission, turn_download_policy
 from app.storage import (
     CodexRolloutState,
     ConflictError,
@@ -747,8 +747,8 @@ class RunManager:
         if request.continues_round is not None and request.continues_round <= config.context_baseline_round:
             raise ConflictError(CLEARED_CONTEXT)
         # Ubuntu U1: on Linux only evidence-qualified providers run, checked before a round exists.
-        if current_system().startswith("linux"):
-            refusal = await linux_research_admission(config.agent, await self._cli_version(config.agent))
+        if admission_needed():
+            refusal = await research_admission(config.agent, await self._cli_version(config.agent))
             if refusal is not None:
                 raise StorageError(f"{config.name}: {refusal}")
 
@@ -826,7 +826,7 @@ class RunManager:
                 prompts=prompts,
             ).strip()
             spool_notes: tuple[str, ...] = ()
-            turn_policy = store.coding_policy().downloads
+            turn_policy = turn_download_policy(store.coding_policy().downloads)
             if self.downloads is not None and (turn_policy.enabled or turn_policy.convert):
                 download_policy = turn_policy
                 spool_notes = turn_spool_notes(

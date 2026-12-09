@@ -234,21 +234,42 @@ discussions, notes, questions, downloads and the file reader.
 | Provider | On Ubuntu 24.04 arm64 |
 |---|---|
 | Claude Code | Qualified from 2.1.337 (a newer 2.x release is accepted) |
-| Codex CLI | Refused: under Codex's Linux sandbox (codex-cli 0.174.0), a turn could create a nested `.git` or `.delibra` in a folder it writes, which Delibra's sandbox rules forbid (macOS refuses them). It is refused before any round, with the reason |
+| Codex CLI | Qualified from codex-cli 0.174.0 (a newer 0.x release is accepted), **with an accepted risk** (below) and one system step per machine |
 
 A provider not listed, an older CLI or a new major version, another Ubuntu release,
-or another Linux distribution is refused before the turn starts. The evidence is in
-`spike/FINDINGS.md` ("Ubuntu U1 qualification").
+another machine type, another Linux distribution or another operating system is refused
+before the turn starts, with the reason. The evidence is in `spike/FINDINGS.md`
+("Ubuntu U1 qualification").
 
-Not available on Linux yet: code execution, the document converter, image conversion
-(HEIC, RAW, TIFF and similar; PNG, JPEG, GIF, WebP, AVIF, BMP, ICO and SVG still
-display), and Docker. Their settings show "not available on Linux yet", and the server
-refuses them.
+**Codex's accepted risk on Linux.** On macOS, Codex's sandbox refuses any `.git` or
+`.delibra` file or folder in the folders a turn writes. On Linux it cannot: its bubblewrap
+sandbox protects only what exists when a command starts. The top-level `.git` of each
+writable directory and the files already inside a nested `.git` stay protected; a *new*
+nested `.git` or `.delibra` folder (also by rename or symlink), a new file in an existing
+one, or a `.delibra` at the top of a writable directory is not refused. A turn could, for
+example, create `notes/.git/config` with a Git hook setting that runs when you or your
+editor later run Git in `notes/`. Delibra asks Codex turns on Linux not to (one line in
+its instructions), but that is no guard: in testing Codex still wrote a nested `.delibra`
+when the message asked it to. After Codex turns on Linux, check new `.git` and `.delibra`
+folders in your writable directories before running Git there:
+`find <dir> -mindepth 1 \( -name .git -o -name .delibra \)` lists every one, including
+any you created yourself. Claude is not affected: its file tools refuse these paths.
 
-Install on Ubuntu 24.04. Delibra's setup installs nothing system-wide: the
-environment goes into `envs/` (CPU-only PyTorch, no NVIDIA packages), and only pip's
-or uv's download cache is written outside the repository. The two system packages
-come first, with `sudo`:
+Not available on Linux yet: code execution, Docker, the document converter, and image
+conversion (HEIC, RAW, TIFF and similar show "Converting HEIC needs macOS."; PNG, JPEG,
+GIF, WebP, AVIF, BMP, ICO and SVG still display). Their settings pages show "not available
+on Linux yet" instead of the form, and the server refuses to switch them on.
+
+These settings stay in the project's files, so a project moved from macOS keeps them and
+you can still edit them there (with Delibra stopped): the project's `coding` object in
+`<project>/.delibra/manifest.json` (`enabled`, `docker`, `downloads.convert`) and each
+agent's `code_execution` in `<project>/.delibra/sessions/<agent>/config.json`. On Linux
+they are kept but not used: turns run without code execution, Docker or conversion.
+
+Install on Ubuntu 24.04. Delibra's setup changes nothing system-wide: the environment
+goes into `envs/` (CPU-only PyTorch, no NVIDIA packages). Outside the repository it
+writes only pip's or uv's download cache and, with `--tool uv` when the system lacks
+that Python version, the Python uv downloads into `~/.local/share/uv`. The system packages come first, with `sudo`:
 
 ```sh
 sudo apt-get install python3.12-venv git
@@ -257,27 +278,29 @@ scripts/setup_env.sh --tool pip
 
 Then install and log in to the CLIs as in [Setup](#setup).
 
-**Codex on Ubuntu 24.04 will need one more system step, once per machine.** Codex is
-not qualified on Ubuntu yet (table above); this step is part of what it needs once
-it is. Ubuntu 24.04 stops programs from creating user namespaces
-(`kernel.apparmor_restrict_unprivileged_userns=1`), and bubblewrap, the sandbox
-Codex runs every turn in, needs one. Without the step a qualified Codex is refused
-with "bubblewrap cannot create a sandbox". The step adds one AppArmor profile that
-allows user namespaces for `/usr/bin/bwrap` only; the restriction stays on for
-everything else. It survives reboots and Delibra updates, and Delibra never runs it
-for you:
+**Codex needs one system step, once per machine.** Ubuntu 24.04 stops programs from
+creating user namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`), and
+bubblewrap, the sandbox Codex runs every turn in, needs them. Without this step Codex is
+refused with "bubblewrap cannot create a sandbox". The step enables Ubuntu's own AppArmor
+profile for bubblewrap, `bwrap-userns-restrict` (shipped in `apparmor-profiles`, off by
+default): bubblewrap may create namespaces, and everything it runs gets no capabilities,
+so it cannot be used to bypass the restriction. It survives reboots and Delibra updates,
+and Delibra never runs it for you:
 
 ```sh
-sudo apt-get install bubblewrap
-sudo scripts/allow_bwrap_userns.sh
+sudo apt-get install bubblewrap apparmor-profiles
+sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 ```
 
-To undo it:
-`sudo apparmor_parser -R /etc/apparmor.d/bwrap && sudo rm /etc/apparmor.d/bwrap`.
-Claude's research turns need neither bubblewrap nor this step.
+Restart Delibra afterwards (it checks bubblewrap once per run). To undo it:
+`sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict && sudo rm /etc/apparmor.d/bwrap-userns-restrict`.
+If the machine already has another AppArmor profile for `/usr/bin/bwrap` (for example
+`/etc/apparmor.d/bwrap`), remove it first: both would attach to the same program. Claude's research turns need
+neither bubblewrap nor this step.
 
-**x86_64** is expected to work but has not been verified. **Windows** is not
-supported yet (WSL2 is planned first).
+**x86_64** is refused until it is verified ("no evidence for Ubuntu 24.04 on x86_64").
+**Windows** is not supported yet (WSL2 is planned first).
 
 ## Project settings
 

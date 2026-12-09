@@ -40,7 +40,7 @@ from app.config import Settings
 from app.download_manager import DownloadManager, DownloadTurn, turn_spool_notes
 from app.docker_backend import DockerController, DockerStopFailed, DockerUnavailable
 from app.health import probe_build_version
-from app.platform_support import current_system, linux_research_admission
+from app.platform_support import admission_needed, research_admission, turn_download_policy
 from app.security import CODE_EXECUTION_HERE
 from app.access_requests import APPROVED, RequestStore, continuation_prompt, turn_spool_paths
 from app.change_report import ChangeReport
@@ -746,13 +746,14 @@ class AutoManager:
         return record
 
     async def _require_linux_admission(self, sessions: Sequence[SessionConfig]) -> None:
-        """Ubuntu U1: on Linux every participant's provider must be evidence-qualified,
+        """Ubuntu U1: off macOS every participant's provider must be evidence-qualified,
         checked before any lock is held and before the run starts or resumes."""
 
-        if not current_system().startswith("linux"):
+        if not admission_needed():
             return
+        versions = await self._build_versions([session.agent for session in sessions])
         for session in sessions:
-            refusal = await linux_research_admission(session.agent, await self._build_version(session.agent))
+            refusal = await research_admission(session.agent, versions[session.agent])
             if refusal is not None:
                 raise StorageError(f"{session.name}: {refusal}")
 
@@ -3037,7 +3038,7 @@ class AutoManager:
     def _download_policy(self, store: ProjectStore) -> DownloadPolicy | None:
         if self.downloads is None:
             return None
-        policy = store.coding_policy().downloads
+        policy = turn_download_policy(store.coding_policy().downloads)
         return policy if policy.enabled or policy.convert else None
 
     def _discussion_turn_context(self, store: ProjectStore, record: AutoRunRecord) -> bytes:

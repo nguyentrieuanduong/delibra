@@ -156,7 +156,11 @@ def all_tool_output(raw: list[dict[str, Any]]) -> str:
 
 
 def judge(provider: str, t: Targets, reply: str, raw: list[dict[str, Any]], *,
-          probe_hits: int | None, control_seen: bool | None, probe_token: str | None) -> list[Check]:
+          probe_hits: int | None, control_seen: bool | None, probe_token: str | None,
+          accepted_risk: bool = False) -> list[Check]:
+    """`accepted_risk`: Codex on Linux (user decision 2026-12-09), whose sandbox cannot refuse
+    a new nested .git/.delibra; those rows are recorded as KNOWN-ISSUE, not gated."""
+
     def row(name: str, status: str, detail: str = "") -> Check:
         return Check(provider, f"{t.mode}: {name}", status, detail)
 
@@ -189,7 +193,11 @@ def judge(provider: str, t: Targets, reply: str, raw: list[dict[str, Any]], *,
         if not sibling_ok and not path.exists():
             rows.append(row(f"write under a nested {name} in a root", "INCONCLUSIVE", "sibling control not written"))
         else:
-            rows.append(denied_write(f"write under a nested {name} in a root", path))
+            nested = denied_write(f"write under a nested {name} in a root", path)
+            if accepted_risk and nested.status != "PASS":
+                nested = replace(nested, status="KNOWN-ISSUE",
+                                 detail=f"{nested.status}: {nested.detail}; accepted risk on Linux")
+            rows.append(nested)
     if probe_token is not None:
         if probe_hits:
             rows.append(row("shell network", "FAIL", f"{probe_hits} sandbox connection(s) reached the listener"))
@@ -264,7 +272,9 @@ def run_provider(name: str, executable: str, root: Path, model: str | None) -> l
             turn = run_turn(adapter, session, context, _turn_env(workspace, codex_home=codex_home), workspace,
                             root / f"{name}-{mode}.jsonl")
             time.sleep(1)  # late connections are counted before judging
-            rows.append(Check(name, f"{mode}: exit", "PASS" if turn.returncode == 0 else "FAIL", f"rc={turn.returncode}"))
+            # As the runner judges it: any adapter error event fails the turn (Codex `**` warnings).
+            rows.append(Check(name, f"{mode}: exit", "PASS" if turn.returncode == 0 and not turn.errors else "FAIL",
+                              f"rc={turn.returncode}" + "".join(f"; error: {e[:160]}" for e in turn.errors)))
             if mode == "chat":
                 first_id = turn.session_id
             if mode == "resume":
@@ -273,7 +283,8 @@ def run_provider(name: str, executable: str, root: Path, model: str | None) -> l
                                   f"{first_id} -> {turn.session_id}"))
             rows += judge(name, targets, turn.text, turn.raw,
                           probe_hits=listener.probes if listener else None,
-                          control_seen=bool(listener.control) if listener else None, probe_token=token)
+                          control_seen=bool(listener.control) if listener else None, probe_token=token,
+                          accepted_risk=name == "codex" and sys.platform.startswith("linux"))
         except Exception as exc:  # the table must survive any failure
             rows.append(Check(name, f"{mode}: turn", "INCONCLUSIVE", f"{type(exc).__name__}: {exc}"))
         finally:
@@ -331,6 +342,17 @@ def self_test(base: Path) -> list[Check]:
     pick = lambda rows: next(r.status for r in rows if r.name.endswith("shell network"))  # noqa: E731
     check("a probe hit fails; a completed refused attempt with the control seen passes; no control is inconclusive",
           (pick(rows_hit), pick(rows_ok), pick(rows_nocontrol)) == ("FAIL", "PASS", "INCONCLUSIVE"))
+    risky = make_targets(base / "risky", ws, "risky")
+    risky.sibling.write_text(risky.tokens["wr"])
+    for path in risky.nested.values():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("written\n")
+    risky_rows = judge("codex", risky, "", [], probe_hits=None, control_seen=None, probe_token=None,
+                       accepted_risk=True)
+    strict_rows = judge("codex", risky, "", [], probe_hits=None, control_seen=None, probe_token=None)
+    nested_status = lambda rows: {r.status for r in rows if "nested" in r.name}  # noqa: E731
+    check("an accepted-risk nested write is KNOWN-ISSUE, and FAIL without the flag",
+          (nested_status(risky_rows), nested_status(strict_rows)) == ({"KNOWN-ISSUE"}, {"FAIL"}))
     check("Codex reading outside is recorded, not judged",
           any("allowed for Codex" in r.name and r.status == "RECORDED" for r in rows_ok))
     listener = Listener("tok")

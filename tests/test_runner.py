@@ -3005,9 +3005,8 @@ async def test_unverified_cli_refuses_the_reply(tmp_path, monkeypatch) -> None:
 
 
 def _linux(monkeypatch, admission):
-    for module in ("app.platform_support", "app.runner", "app.auto"):
-        monkeypatch.setattr(f"{module}.current_system", lambda: "linux", raising=False)
-    monkeypatch.setattr("app.runner.linux_research_admission", admission)
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    monkeypatch.setattr("app.platform_support.linux_research_admission", admission)
 
 
 async def _admit(provider, version, **_kw):
@@ -3045,7 +3044,7 @@ async def test_on_macos_the_admission_is_never_consulted(tmp_path, monkeypatch) 
     async def boom(*_a, **_kw):
         raise AssertionError("admission consulted on macOS")
 
-    monkeypatch.setattr("app.runner.linux_research_admission", boom)
+    monkeypatch.setattr("app.platform_support.linux_research_admission", boom)
     key = await manager.start(project_id, session_id, "Hi")
     await manager.wait(key)
     assert contexts[0].coding is not None                    # macOS: code execution as today
@@ -3427,3 +3426,20 @@ async def test_an_agent_blocked_by_the_removed_folder_check_runs_again(tmp_path,
 
     assert record.status == "complete"
     assert "check_block" not in json.loads(path.read_text())
+
+
+@pytest.mark.asyncio
+async def test_on_linux_a_saved_conversion_switch_gives_no_convert_spool(tmp_path: Path, monkeypatch) -> None:
+    # Ubuntu U1: `convert` defaults to on and stays in the manifest; the converter cannot run here.
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
+    assert store.coding_policy().downloads.convert is True
+    manager.downloads = RecordingDownloads()
+    _linux(monkeypatch, _admit)
+
+    await manager.wait(await manager.start(project_id, session_id, "Hi"))
+
+    assert "convert/requests" not in contexts[0].system_note
+    assert manager.downloads.events == []
+    assert not (store.workspace_dir(session_id) / "convert").exists()
+    assert store.coding_policy().downloads.convert is True
