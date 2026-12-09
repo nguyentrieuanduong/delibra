@@ -1470,9 +1470,9 @@ be read, project settings shows the migration issue and offers a retry after rep
 ### Docker for code execution
 
 Settings → Code execution → **Docker for code execution** lets agents with code execution run
-`docker` and `docker compose` in Auto runs; chat
-replies get no Docker yet. Delibra prefers a per-project
-[Lima](https://lima-vm.io) VM (stable Lima ≥ 2.2.1, `vmType: vz`) and
+`docker` and `docker compose` in Auto turns and chat replies. Delibra prefers a per-project
+[Lima](https://lima-vm.io) VM (stable Lima ≥ 2.2.1; 2.3 or later recommended, because only
+2.3 closes this machine's loopback to the VM; `vmType: vz`) and
 needs the host Docker CLI with the compose plugin (Docker Desktop, or
 `brew install lima docker docker-compose docker-buildx`).
 
@@ -1483,14 +1483,34 @@ needs the host Docker CLI with the compose plugin (Docker Desktop, or
   checks by digest; once Ubuntu removes that one, it uses the current
   release image, checked only by HTTPS. Docker comes from Docker's signed
   apt repository; any stable release from 29.9.2 up is accepted.
-- It runs only while such an Auto run is active and stops when the run ends,
-  stops or pauses. Delibra removes every container when a run starts and
-  ends; images, volumes and build cache persist until **Delete Docker VM**.
-  The VM's disk is untrusted across runs: code an agent leaves inside the
-  VM (outside containers) can run again in later runs, with the same reach
-  as a container. If a VM ever fails to stop, the run's status box says so
-  and gives the `limactl stop --force` command; Delibra retries at
-  shutdown and startup.
+- **Lifecycle.** Each turn of an agent with code execution leases the
+  project's VM: the first lease starts it, and turns running at the same
+  time (chat replies and Auto turns alike) share it. When the last turn
+  ends, the VM keeps running for the idle time (**Stop the VM after this
+  many minutes without use**, 5 to 60, default 10), so the next turn
+  starts at once and containers keep running between turns. Then Delibra
+  removes every container and stops the VM; **Stop now** does the same
+  at once. A turn waits for a cold start (up to 3 minutes). If Docker
+  cannot start, a chat reply runs without it and says why; an Auto run
+  pauses with the reason.
+- **Every cold start** removes the containers a crash may have left, then
+  checks the VM's isolation again (the loopback probe). After a Lima
+  upgrade, the next VM start applies the new isolation and the status line
+  shows it, without Retry Docker. The tab shows the VM's state (used by N
+  turns, stops in M min, stopped, last start failed) and its disk use.
+- Images, volumes and build cache persist until **Delete Docker VM**.
+  The VM's disk is untrusted across turns: code an agent leaves inside the
+  VM (outside containers) can run again in later turns, with the same reach
+  as a container, and containers one agent leaves running are visible to
+  every agent in the idle window. If a VM ever fails to stop, the Code
+  execution tab says so and gives the `limactl stop --force` command
+  (shown on this machine only); Delibra retries at shutdown and startup.
+- **Deletion with the project.** Unregistering a project, or its full
+  reset, deletes its VM (from this machine only; the unregister asks first
+  and names the disk use). If that deletion fails, the project is still
+  unregistered and Settings → Agents lists the VM with **Delete**;
+  registering the folder again gives the project back its VM. Lighter
+  reset levels keep the VM.
 - Agents reach only that VM's socket: Claude's sandbox allows that one unix
   socket, and Codex reaches it through its network proxy (with no hosts
   listed, the proxy refuses every host). The Docker CLI gets a private
