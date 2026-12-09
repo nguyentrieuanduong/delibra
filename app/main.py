@@ -237,6 +237,7 @@ def create_app(
             mark_interrupted(app_settings.home)  # a models download cut by the last stop
             download_manager = DownloadManager(app_settings, commands)
             manager.downloads = download_manager  # chat replies request downloads too
+            manager.docker = docker_controller  # P4: chat replies lease Docker too
             auto_manager = AutoManager(
                 registry=registry,
                 locks=locks,

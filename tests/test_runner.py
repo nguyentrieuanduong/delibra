@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Callable
+from typing import Awaitable, Callable
 
 import pytest
 
@@ -3479,3 +3479,240 @@ async def test_on_linux_a_codex_chat_turn_quarantines_new_private_folders(tmp_pa
         assert (folder / name).exists() is not watched, folder
         assert any(f"{name} appeared during this turn and was quarantined" in item for item in record.warnings) is watched
     assert (root / "lib" / ".git").is_dir()
+
+
+# P4 Task 3: one Docker lease per code-execution turn.
+
+
+class FakeLeases:
+    """A DockerController double that tracks lease owners like the real one."""
+
+    def __init__(self, *, error: str | None = None) -> None:
+        self.error = error
+        self.owners: set[str] = set()
+        self.events: list[tuple[str, str]] = []
+        self.labels: dict[str, int] = {}
+        # Awaited right after a lease is granted, with the owner (event-controlled tests).
+        self.after_lease: Callable[[str], Awaitable[None]] | None = None
+
+    async def backend_refusal(self, policy) -> str | None:
+        return None
+
+    async def lease(self, project_id, project_root, policy, *, owner):
+        from app.docker_backend import DockerUnavailable
+        from app.models import DockerBackendState
+
+        if self.error is not None:
+            raise DockerUnavailable(self.error)
+        assert owner not in self.owners
+        self.owners.add(owner)
+        self.events.append(("lease", owner))
+        if self.after_lease is not None:
+            await self.after_lease(owner)
+        return DockerAccess(socket=project_root / "fake-docker.sock"), DockerBackendState(
+            backend="lima", instance="delibra-0123456789", lima_version="2.3.1",
+            host_loopback_closed=True, local_endpoint=None,
+        )
+
+    async def release(self, owner: str) -> None:
+        self.owners.discard(owner)
+        self.events.append(("release", owner))
+
+    def label(self, owner: str, round_n: int) -> None:
+        self.labels[owner] = round_n
+
+
+def docker_project(tmp_path, monkeypatch, *, mode: str = "success", error: str | None = None):
+    from app.coding import DOCKER_VERIFIED_VERSIONS, DockerPolicy
+
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch, mode=mode)
+    monkeypatch.setitem(DOCKER_VERIFIED_VERSIONS, "fake", "1")
+    store.set_coding_docker(DockerPolicy(
+        enabled=True, backend="lima", status="ready", lima_instance="delibra-0123456789",
+        lima_version="2.3.1", host_loopback_closed=True, docker_version="29.10.1", updated_at="t",
+    ))
+    leases = FakeLeases(error=error)
+    manager.docker = leases
+    return manager, project_id, session_id, store, contexts, leases
+
+
+def assert_turn_cleaned_up(manager, store, session_id, leases) -> None:
+    assert leases.owners == set()
+    assert not manager._active
+    assert store.load_session(session_id).status != "running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["success", "error"])
+async def test_a_code_execution_chat_reply_leases_docker_for_its_turn(tmp_path, monkeypatch, mode) -> None:
+    manager, project_id, session_id, store, contexts, leases = docker_project(tmp_path, monkeypatch, mode=mode)
+
+    key = await manager.start(project_id, session_id, "Chart it")
+    assert len(leases.owners) == 1  # held while the turn runs
+    await manager.wait(key)
+
+    coding = contexts[0].coding
+    assert coding is not None and coding.docker is not None
+    assert coding.docker.socket.name == "fake-docker.sock"
+    assert "Docker is available" in contexts[0].system_note
+    [(_kind, owner)] = [event for event in leases.events if event[0] == "lease"]
+    assert owner.startswith(f"{project_id}:{session_id}:setup-")
+    assert leases.labels[owner] == key.round_n
+    assert leases.events[-1] == ("release", owner)
+    assert_turn_cleaned_up(manager, store, session_id, leases)
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_chat_reply_releases_its_lease(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, _contexts, leases = docker_project(tmp_path, monkeypatch, mode="sleep")
+
+    key = await manager.start(project_id, session_id, "Chart it")
+    await manager.cancel(key)
+    await manager.wait(key)
+
+    assert_turn_cleaned_up(manager, store, session_id, leases)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_lease_runs_the_reply_without_docker_and_says_why(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts, leases = docker_project(
+        tmp_path, monkeypatch, error="limactl start failed: boot failed"
+    )
+
+    record = await manager.wait(await manager.start(project_id, session_id, "Chart it"))
+
+    assert record.status == "complete"
+    assert contexts[0].coding is not None and contexts[0].coding.docker is None
+    assert "Docker is available" not in contexts[0].system_note
+    assert "Docker unavailable: limactl start failed: boot failed" in record.warnings
+
+
+@pytest.mark.asyncio
+async def test_an_agent_without_code_execution_never_leases(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts, leases = docker_project(tmp_path, monkeypatch)
+    config = store.load_session(session_id)
+    config.code_execution = False
+    store.save_session(config)
+
+    await manager.wait(await manager.start(project_id, session_id, "Hi"))
+
+    assert leases.events == []
+
+
+@pytest.mark.asyncio
+async def test_a_build_command_failure_after_the_lease_releases_it(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, _contexts, leases = docker_project(tmp_path, monkeypatch)
+
+    class Broken(FakeAdapter):
+        def build_command(self, config, context):
+            raise StorageError("argv could not be built")
+
+    manager.adapter_factory = lambda config: Broken("success")
+    with pytest.raises(StorageError, match="argv could not be built"):
+        await manager.start(project_id, session_id, "Chart it")
+
+    assert leases.events[0][0] == "lease" and leases.owners == set()
+    assert not manager._active
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_before_the_turn_is_registered_releases_the_lease(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, _contexts, leases = docker_project(tmp_path, monkeypatch)
+
+    def cancelled(config):
+        raise asyncio.CancelledError
+
+    manager.adapter_factory = cancelled
+    with pytest.raises(asyncio.CancelledError):
+        await manager.start(project_id, session_id, "Chart it")
+
+    assert leases.owners == set() and not manager._active
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_during_spawn_releases_the_lease_and_ends_the_round(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, _contexts, leases = docker_project(tmp_path, monkeypatch)
+    spawning = asyncio.Event()
+
+    async def slow_spawn(*args, **kwargs):
+        spawning.set()
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr("app.runner.asyncio.create_subprocess_exec", slow_spawn)
+    start = asyncio.create_task(manager.start(project_id, session_id, "Chart it"))
+    await spawning.wait()
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+
+    assert_turn_cleaned_up(manager, store, session_id, leases)
+
+
+@pytest.mark.asyncio
+async def test_a_failure_after_spawn_kills_the_process_group_and_stops_the_watches(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, _contexts, leases = docker_project(tmp_path, monkeypatch, mode="sleep")
+    spawned: list[asyncio.subprocess.Process] = []
+    watches: list[asyncio.Task] = []
+    real_spawn = asyncio.create_subprocess_exec
+    real_watch = manager._start_access_watch
+
+    async def recording_spawn(*args, **kwargs):
+        process = await real_spawn(*args, **kwargs)
+        spawned.append(process)
+        return process
+
+    def recording_watch(project_id, turn):
+        watch = real_watch(project_id, turn)
+        watches.append(watch[1])
+        return watch
+
+    def broken_commit_turn(*args, **kwargs):
+        raise RuntimeError("commit spool unreadable")
+
+    monkeypatch.setattr("app.runner.asyncio.create_subprocess_exec", recording_spawn)
+    monkeypatch.setattr(manager, "_start_access_watch", recording_watch)
+    monkeypatch.setattr("app.runner.CommitTurn", broken_commit_turn)
+    with pytest.raises(RuntimeError, match="commit spool unreadable"):
+        await manager.start(project_id, session_id, "Chart it")
+
+    [process] = spawned
+    assert process.returncode is not None
+    with pytest.raises(ProcessLookupError):
+        os.killpg(process.pid, 0)
+    assert watches and all(task.done() for task in watches)
+    assert_turn_cleaned_up(manager, store, session_id, leases)
+
+
+@pytest.mark.asyncio
+async def test_two_simultaneous_starts_keep_their_own_leases(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, _contexts, leases = docker_project(tmp_path, monkeypatch, mode="sleep")
+    gates: dict[str, asyncio.Event] = {}
+    both_leased = asyncio.Event()
+
+    async def hold(owner: str) -> None:
+        gates[owner] = asyncio.Event()
+        if len(gates) == 2:
+            both_leased.set()
+        await gates[owner].wait()
+
+    leases.after_lease = hold
+    start_a = asyncio.create_task(manager.start(project_id, session_id, "A"))
+    await asyncio.sleep(0)
+    start_b = asyncio.create_task(manager.start(project_id, session_id, "B"))
+    await both_leased.wait()
+    token_a, token_b = list(gates)
+
+    # Both past acquisition, neither in the lock.
+    assert leases.owners == {token_a, token_b} and not manager._active
+    gates[token_a].set()
+    key = await start_a
+    gates[token_b].set()
+    with pytest.raises(ConflictError):
+        await start_b
+
+    # A registered, B refused by the busy-session check: B released only its own token.
+    assert leases.owners == {token_a}
+    assert [record.n for record in store.load_session(session_id).rounds] == [key.round_n]
+    await manager.cancel(key)
+    await manager.wait(key)
+    assert leases.owners == set()

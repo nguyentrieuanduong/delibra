@@ -38,7 +38,7 @@ from app.code_execution import (
 )
 from app.config import Settings
 from app.download_manager import DownloadManager, DownloadTurn, turn_spool_notes
-from app.docker_backend import DockerController, DockerStopFailed, DockerUnavailable
+from app.docker_backend import DockerController, DockerUnavailable, TurnLease, setup_owner
 from app.health import probe_build_version
 from app.platform_support import admission_needed, research_admission, turn_download_policy
 from app.security import CODE_EXECUTION_HERE
@@ -46,12 +46,10 @@ from app.access_requests import APPROVED, RequestStore, continuation_prompt, tur
 from app.change_report import ChangeReport
 from app.continuation import modified_files_since
 from app.live_questions import LIVE_UNAVAILABLE, LiveQuestions, watch_spool
-from app.agents.base import DockerAccess
 from app.agents.errors import is_retryable
 from app.models import (
     AUTO_KINDS,
     AutoArtifact,
-    DockerBackendState,
     AutoBaselineEntry,
     AutoCompactionAttempt,
     AutoContextPolicy,
@@ -537,8 +535,6 @@ class AutoManager:
         self.runner = runner
         self.provider_commands = dict(provider_commands or {})
         self.docker = docker if docker is not None else DockerController(settings)
-        # Live Docker leases of discussion runs this process drives (design §7).
-        self._docker_leases: dict[tuple[str, str], tuple[DockerAccess, DockerBackendState]] = {}
         self._tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._events: dict[tuple[str, str], _AutoEventState] = {}
         self._quiescing = False
@@ -636,9 +632,8 @@ class AutoManager:
             store.require_auto_inactive()
             if kind not in AUTO_KINDS:
                 raise StorageError("Auto kind is invalid")
-            docker_state = None
             if coders := code_sessions(store, kind, [by_id[item] for item in requested_ids]):
-                docker_state = self._require_docker_ready(
+                self._require_docker_ready(
                     store,
                     [(session.name, session.agent) for session in coders],
                     build_versions,
@@ -716,7 +711,6 @@ class AutoManager:
                     else None
                 ),
                 skills_digest=skill_snapshot.digest if skill_snapshot is not None else None,
-                docker=docker_state,
             )
             store.create_auto_run(
                 record,
@@ -782,8 +776,9 @@ class AutoManager:
         versions: dict[str, str | None],
         checked: DockerPolicy | None,
         refusal: str | None,
-    ) -> DockerBackendState | None:
-        """Refuse a Docker build run the backend or a provider cannot serve.
+    ) -> None:
+        """Refuse a Docker run the backend or a provider cannot serve; each
+        code-execution turn then leases the VM itself (P4).
 
         `checked` is the policy `refusal` was computed from, before the lock;
         a settings change in between must not slip through.
@@ -791,7 +786,7 @@ class AutoManager:
 
         policy = store.coding_policy().docker
         if not policy.enabled:
-            return None
+            return
         if checked is None or checked.to_dict() != policy.to_dict():
             raise ConflictError("Docker settings changed during setup; try again")
         if refusal is not None:
@@ -802,13 +797,6 @@ class AutoManager:
                     f"{name} ({agent}) is not verified for Docker code execution "
                     f"(CLI {versions.get(agent)}); turn Docker off or re-run spikes S3/S4"
                 )
-        return DockerBackendState(
-            backend=policy.backend or "lima",
-            instance=policy.lima_instance,
-            lima_version=policy.lima_version,
-            host_loopback_closed=policy.host_loopback_closed,
-            local_endpoint=policy.local_endpoint,
-        )
 
     async def resume(
         self,
@@ -944,14 +932,11 @@ class AutoManager:
                 store, record.kind,
                 [by_id[participant.session_id] for participant in record.participants],
             )
-            record.docker = (
+            if coders:
                 self._require_docker_ready(
                     store, [(session.name, session.agent) for session in coders],
                     build_versions, docker_checked, docker_refusal,
                 )
-                if coders
-                else None
-            )
 
             # Every session is idle (checked above), so the folder can be
             # rewritten; the index the resumed turns read is recorded on the
@@ -1274,13 +1259,6 @@ class AutoManager:
                         await self._begin_discussion(record)
                     continue
                 if record.status == "discussing":
-                    if (
-                        record.docker is not None
-                        and (project_id, auto_id) not in self._docker_leases
-                    ):
-                        if not await self._acquire_docker(record):
-                            return
-                        continue
                     # A sibling step, never inside the post-turn locked block:
                     # that block must not make provider calls.
                     store = ProjectStore(self.registry.get(project_id))
@@ -1316,12 +1294,6 @@ class AutoManager:
             except Exception:
                 LOGGER.exception("Auto run %s terminal transition failed", auto_id)
         finally:
-            lease = self._docker_leases.pop((project_id, auto_id), None)
-            if lease is not None:
-                # Shielded: a VM must stop even if this task is cancelled.
-                stopped = await asyncio.shield(self.docker.release_run(lease[1], owner=auto_id))
-                if not stopped:
-                    await self._record_docker_stop_failure(project_id, auto_id)
             # The terminal status and the released reservation become visible
             # before this pop runs, so a resume can already have installed a new
             # task under this key. Popping unconditionally would leave that task
@@ -1329,49 +1301,6 @@ class AutoManager:
             key = (project_id, auto_id)
             if self._tasks.get(key) is asyncio.current_task():
                 self._tasks.pop(key, None)
-
-    async def _record_docker_stop_failure(self, project_id: str, auto_id: str) -> None:
-        """The run has ended, but its VM may still run: say so on the run."""
-
-        LOGGER.error("Docker VM of Auto run %s did not stop", auto_id)
-        try:
-            store = ProjectStore(self.registry.get(project_id))
-            record = store.load_auto_run(auto_id)
-            session_ids = [participant.session_id for participant in record.participants]
-            async with self.locks.project_sessions(project_id, session_ids):
-                current = store.load_auto_run(auto_id)
-                if current.docker is not None:
-                    current.docker = replace(current.docker, stop_failed=True)
-                    store.save_auto_run(current)
-            self._publish_status(current)
-        except Exception:
-            LOGGER.exception("Could not record the Docker stop failure of Auto run %s", auto_id)
-
-    async def _acquire_docker(self, record: AutoRunRecord) -> bool:
-        """Start and verify the run's Docker backend; park the run if it cannot."""
-
-        store = ProjectStore(self.registry.get(record.project_id))
-        try:
-            access, state = await self.docker.acquire(
-                record.project_id, store.project_path, store.coding_policy().docker,
-                owner=record.id,
-            )
-        except DockerUnavailable as exc:
-            await self._transition_terminal(
-                record.project_id, record.id, "stopped",
-                f"paused: Docker is unavailable: {exc}",
-            )
-            if isinstance(exc, DockerStopFailed):
-                await self._record_docker_stop_failure(record.project_id, record.id)
-            return False
-        self._docker_leases[(record.project_id, record.id)] = (access, state)
-        session_ids = [participant.session_id for participant in record.participants]
-        async with self.locks.project_sessions(record.project_id, session_ids):
-            current = store.load_auto_run(record.id)
-            current.docker = state
-            store.save_auto_run(current)
-        self._publish_status(current)
-        return True
 
     async def _pause_for_quota(
         self,
@@ -2090,20 +2019,59 @@ class AutoManager:
         *,
         skills_warning: str | None = None,
     ) -> Literal["done", "retry"]:
-        from app.runner import AutoRunRequest
-
         project = self.registry.get(record.project_id)
         store = ProjectStore(project)
-        lease = None
+        lease: TurnLease | None = None
         coding_turn = code_on(store, record, record.participants[record.next_participant].session_id)
         if coding_turn:
-            lease = self._docker_leases.get((record.project_id, record.id))
-            refusal = await self._code_turn_refusal(record, docker=lease is not None)
-            if refusal is None and record.docker is not None and lease is None:
-                refusal = "Docker lease is missing for this code-execution turn"
+            docker_policy = store.coding_policy().docker
+            refusal = await self._code_turn_refusal(record, docker=docker_policy.enabled)
             if refusal is not None:
                 await self._transition_terminal(record.project_id, record.id, "error", refusal)
                 return "done"
+            if docker_policy.enabled:
+                lease = await self._lease_docker(record, store, docker_policy)
+                if lease is None:
+                    return "done"
+        try:
+            return await self._discussion_turn(
+                record, attempt, store, coding_turn, lease, frozen_context, skills_warning=skills_warning
+            )
+        finally:
+            # Released here only if the turn never registered (P4, Codex #4).
+            await self.runner.release_setup_lease(lease)
+
+    async def _lease_docker(
+        self, record: AutoRunRecord, store: ProjectStore, policy: DockerPolicy
+    ) -> TurnLease | None:
+        """P4: this turn's Docker lease, taken before the locks. A VM that cannot
+        start parks the run, which Continue resumes (as the run-level lease did)."""
+
+        participant = record.participants[record.next_participant]
+        owner = setup_owner(record.project_id, participant.session_id)
+        try:
+            access, state = await self.docker.lease(record.project_id, store.project_path, policy, owner=owner)
+        except DockerUnavailable as exc:
+            await self._transition_terminal(
+                record.project_id, record.id, "stopped", f"paused: Docker is unavailable: {exc}",
+            )
+            return None
+        return TurnLease(owner, access, state)
+
+    async def _discussion_turn(
+        self,
+        record: AutoRunRecord,
+        attempt: int,
+        store: ProjectStore,
+        coding_turn: bool,
+        lease: TurnLease | None,
+        frozen_context: bytes | None,
+        *,
+        skills_warning: str | None,
+    ) -> Literal["done", "retry"]:
+        from app.runner import AutoRunRequest
+
+        if coding_turn:
             await self.runner.developer_tools()
         # What git runs as the user, read off the event loop before the locks.
         git_paths = await asyncio.to_thread(git_reserved, store.project_path) if coding_turn else None
@@ -2173,8 +2141,8 @@ class AutoManager:
                             commit_spool=turn_spool_paths(outbox_root).commits,
                             commit_results=turn_spool_paths(outbox_root).commit_results,
                         ) + (
-                            docker_note(current.docker.backend, prompts=prompts)
-                            if current.docker is not None
+                            docker_note(lease.state.backend, prompts=prompts)
+                            if lease is not None
                             else ""
                         )
                     round_n = store.allocate_round(participant.session_id)
@@ -2213,7 +2181,7 @@ class AutoManager:
                             view_path, spool_dir, pause_enabled=current.pause_on_blocking_questions,
                             prompts=prompts,
                         ) + notes_prompt(notes_path, live=notes_live, marks_path=marks_path, prompts=prompts),
-                        docker=lease[0] if lease is not None else None,
+                        docker_lease=lease,
                         code_execution=coding_turn,
                         code_scope=code_paths,
                         initial_timeout_seconds=current.future_turn_timeout_seconds,

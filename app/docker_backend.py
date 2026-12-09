@@ -92,6 +92,23 @@ timeout 60s bash -c "until test -S /run/user/$(id -u)/docker.sock; do sleep 3; d
 """
 
 
+def setup_owner(project_id: str, session_id: str) -> str:
+    """A lease owner unique to one turn setup (P4 plan, Global constraints)."""
+
+    return f"{project_id}:{session_id}:setup-{secrets.token_hex(8)}"
+
+
+@dataclass
+class TurnLease:
+    """One turn's Docker lease. The turn's setup releases it until the runner
+    registers the turn (`transferred`); from then on the turn's finalize does."""
+
+    owner: str
+    access: DockerAccess
+    state: DockerBackendState
+    transferred: bool = False
+
+
 class DockerUnavailable(Exception):
     """A backend cannot serve Docker; the message is shown to the user."""
 
@@ -751,6 +768,8 @@ class DockerController:
         """Docker for one turn: cold-start and verify a stopped VM, or share a
         running one (P4 design, Leases). Release with `release(owner)`."""
 
+        if policy.status != "ready":
+            raise DockerUnavailable(f"Docker is not ready for this project ({policy.status})")
         cli = find_host_docker_cli(self._environ())
         if policy.backend == "local" and policy.local_endpoint is not None:
             endpoint = Path(policy.local_endpoint)
@@ -919,19 +938,6 @@ class DockerController:
             self._running.add(instance)
             self._stop_failures[instance] = self._stop_command(instance)
         return stopped
-
-    async def acquire(
-        self, project_id: str, project_root: Path, policy: DockerPolicy, *, owner: str
-    ) -> tuple[DockerAccess, DockerBackendState]:
-        """Auto's run-level lease until P4 Task 3 moves it to each turn."""
-
-        return await self.lease(project_id, project_root, policy, owner=owner)
-
-    async def release_run(self, docker: DockerBackendState, *, owner: str) -> bool:
-        """Auto's run-level release until P4 Task 3; the VM now idles out."""
-
-        await self.release(owner)
-        return True
 
     async def adopt_local(self) -> DockerPolicy:
         """Resolve the current Docker context's unix socket (design §5)."""

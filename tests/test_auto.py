@@ -43,7 +43,7 @@ from app.coding import (
     DockerPolicy,
     DownloadPolicy,
 )
-from app.docker_backend import DockerStopFailed, DockerUnavailable
+from app.docker_backend import DockerUnavailable
 from app.config import Settings
 from app.main import create_app
 from app.models import (
@@ -658,6 +658,7 @@ def auto_manager_fixture(
         runner=runner,
         docker=docker,
     )
+    runner.docker = docker  # main.py wires both to one controller
     return manager, factory, project.id, session_ids, store
 
 
@@ -5445,34 +5446,45 @@ async def test_create_rejects_a_non_boolean_pause_choice(tmp_path: Path) -> None
 
 
 class FakeDocker:
-    def __init__(self, *, refusal: str | None = None, acquire_error: str | None = None) -> None:
+    """Tracks lease owners like DockerController (P4: one lease per code turn)."""
+
+    def __init__(self, *, refusal: str | None = None, lease_error: str | None = None) -> None:
         self.refusal = refusal
-        self.acquire_error = acquire_error
-        self.stop_ok = True
+        self.lease_error = lease_error
         self.events: list[str] = []
-        self.owners: list[str] = []
-        self.acquire_exc: type[DockerUnavailable] = DockerUnavailable
+        self.owners: list[str] = []  # every owner ever leased, in order
+        self.held: set[str] = set()
 
     async def backend_refusal(self, policy):
         return self.refusal
 
-    async def acquire(self, project_id, project_root, policy, *, owner):
-        self.events.append("acquire")
+    async def lease(self, project_id, project_root, policy, *, owner):
+        self.events.append("lease")
+        if self.lease_error is not None:
+            raise DockerUnavailable(self.lease_error)
         self.owners.append(owner)
-        if self.acquire_error is not None:
-            raise self.acquire_exc(self.acquire_error)
+        self.held.add(owner)
         return DockerAccess(socket=project_root / "fake-docker.sock"), DockerBackendState(
             backend="lima", instance="delibra-0123456789", lima_version="2.2.1",
             host_loopback_closed=False, local_endpoint=None,
         )
 
-    async def release_run(self, docker, *, owner):
+    async def release(self, owner):
         self.events.append("release")
-        self.owners.append(owner)
-        return self.stop_ok
+        self.held.discard(owner)
+
+    def label(self, owner, round_n):
+        pass
 
     async def stop_all(self, *, include_held: bool = False):
         self.events.append("stop_all")
+
+
+async def wait_released(docker: FakeDocker) -> None:
+    for _ in range(300):
+        if not docker.held and docker.events[-1:] == ["release"]:
+            return
+        await asyncio.sleep(0.01)
 
 
 def enable_docker(store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -6137,7 +6149,7 @@ async def test_docker_is_leased_for_a_discussion_with_code_and_offered_only_to_c
     await asyncio.wait_for(asyncio.shield(driver), timeout=5)
 
     assert record.status == "converged"
-    assert docker.events == ["acquire", "release"]
+    assert docker.events == ["lease", "release"]  # Alpha's turn only
     alpha, beta = factory.calls
     assert alpha["docker"] is not None and beta["docker"] is None
     assert "Docker is available" in alpha["prompt"] and "Docker is available" not in beta["prompt"]
@@ -6253,19 +6265,27 @@ async def test_docker_code_execution_refuses_with_the_backend_reason(tmp_path, m
 
 
 @pytest.mark.asyncio
-async def test_docker_code_execution_records_the_backend_at_creation(tmp_path, monkeypatch) -> None:
+async def test_a_docker_run_leases_nothing_at_creation_and_writes_no_docker_record(tmp_path, monkeypatch) -> None:
     docker = FakeDocker()
     manager, _factory, project_id, session_ids, store = auto_manager_fixture(
         tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker
     )
     enable_code(store, monkeypatch, session_ids[0])
     enable_docker(store, monkeypatch)
+    gate = asyncio.Event()
+    leasing = docker.lease
 
+    async def held_lease(*args, **kwargs):
+        await gate.wait()
+        return await leasing(*args, **kwargs)
+
+    docker.lease = held_lease
     created = await start_discussion(manager, project_id, session_ids)
-    await wait_for_auto_terminal(manager, project_id, created.id)
 
-    assert created.docker is not None
-    assert (created.docker.backend, created.docker.instance) == ("lima", "delibra-0123456789")
+    assert docker.events == [] and created.docker is None
+    gate.set()
+    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
+    assert terminal.docker is None  # read for old records, never written (P4)
 
 
 @pytest.mark.asyncio
@@ -6284,49 +6304,32 @@ async def test_code_execution_without_docker_never_touches_the_controller(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_docker_vm_starts_once_per_run_and_stops_at_the_end(tmp_path, monkeypatch) -> None:
+async def test_each_code_turn_leases_and_releases_with_its_own_owner(tmp_path, monkeypatch) -> None:
     docker = FakeDocker()
     manager, factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker,
+        tmp_path,
+        [PlannedOutput("A", "continue"), PlannedOutput("B", "continue"),
+         PlannedOutput("A2", "agree"), PlannedOutput("B2", "agree")],
+        docker=docker,
     )
     enable_code(store, monkeypatch, session_ids[0])
     enable_docker(store, monkeypatch)
 
-    created = await start_discussion(manager, project_id, session_ids)
-    driver = manager._tasks[(project_id, created.id)]
+    created = await start_discussion(manager, project_id, session_ids, max_cycles=2)
     terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-    await asyncio.wait_for(asyncio.shield(driver), timeout=5)
+    await wait_released(docker)
 
     assert terminal.status == "converged"
-    assert len(factory.calls) == 2  # two turns, one VM start
-    assert docker.events == ["acquire", "release"]
-    assert factory.calls[0]["docker"] is not None and factory.calls[1]["docker"] is None
-    assert "Docker is available" in str(factory.calls[0]["prompt"])
-    assert terminal.docker is not None and terminal.docker.host_loopback_closed is False
-
-
-@pytest.mark.asyncio
-async def test_a_docker_run_acquires_and_releases_the_vm_as_its_own_owner(tmp_path, monkeypatch) -> None:
-    docker = FakeDocker()
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker
-    )
-    enable_code(store, monkeypatch, session_ids[0])
-    enable_docker(store, monkeypatch)
-
-    created = await start_discussion(manager, project_id, session_ids)
-    await wait_for_auto_terminal(manager, project_id, created.id)
-    for _ in range(300):
-        if docker.events[-1:] == ["release"]:
-            break
-        await asyncio.sleep(0.01)
-
-    assert docker.owners == [created.id, created.id]
+    assert docker.events == ["lease", "release", "lease", "release"]  # Agent 1's two turns
+    first, second = docker.owners
+    assert first != second and all(owner.startswith(f"{project_id}:{session_ids[0]}:setup-") for owner in docker.owners)
+    assert docker.held == set()
+    assert [call["docker"] is not None for call in factory.calls] == [True, False, True, False]
 
 
 @pytest.mark.asyncio
 async def test_a_failed_docker_start_parks_a_resumable_run(tmp_path, monkeypatch) -> None:
-    docker = FakeDocker(acquire_error="limactl start delibra-0123456789 failed: boot failed")
+    docker = FakeDocker(lease_error="limactl start delibra-0123456789 failed: boot failed")
     manager, factory, project_id, session_ids, store = auto_manager_fixture(
         tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker
     )
@@ -6339,35 +6342,14 @@ async def test_a_failed_docker_start_parks_a_resumable_run(tmp_path, monkeypatch
     assert terminal.status == "stopped"
     assert terminal.terminal_reason.startswith("paused: Docker is unavailable: limactl start")
     assert factory.created == 0
-    assert docker.events == ["acquire"]
+    assert docker.events == ["lease"]
 
-    docker.acquire_error = None
+    docker.lease_error = None
     await manager.resume(project_id, created.id, max_cycles=2, turn_timeout_seconds=60)
     resumed = await wait_for_auto_terminal(manager, project_id, created.id)
+    await wait_released(docker)
     assert resumed.status == "converged"
-    assert docker.events == ["acquire", "acquire", "release"]
-
-
-@pytest.mark.asyncio
-async def test_a_failed_docker_start_that_left_the_vm_running_is_flagged(tmp_path, monkeypatch) -> None:
-    docker = FakeDocker(acquire_error="probe failed; the Docker VM delibra-0123456789 did not stop")
-    docker.acquire_exc = DockerStopFailed
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker
-    )
-    enable_code(store, monkeypatch, session_ids[0])
-    enable_docker(store, monkeypatch)
-
-    created = await start_discussion(manager, project_id, session_ids)
-    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
-    for _ in range(300):
-        record = manager.get(project_id, created.id)
-        if record.docker is not None and record.docker.stop_failed:
-            break
-        await asyncio.sleep(0.01)
-
-    assert terminal.status == "stopped"
-    assert record.docker is not None and record.docker.stop_failed is True
+    assert docker.events == ["lease", "lease", "release"]
 
 
 @pytest.mark.asyncio
@@ -6381,36 +6363,12 @@ async def test_stopping_a_docker_run_releases_the_vm(tmp_path, monkeypatch) -> N
 
     created = await start_discussion(manager, project_id, session_ids)
     await wait_for_active_auto_key(manager, project_id, created.id)
+    assert len(docker.held) == 1
     await manager.stop(project_id, created.id)
     await wait_for_auto_terminal(manager, project_id, created.id)
-    for _ in range(100):
-        if docker.events[-1:] == ["release"]:
-            break
-        await asyncio.sleep(0.01)
+    await wait_released(docker)
 
-    assert docker.events == ["acquire", "release"]
-
-
-@pytest.mark.asyncio
-async def test_a_vm_that_did_not_stop_is_flagged_on_the_ended_run(tmp_path, monkeypatch) -> None:
-    docker = FakeDocker()
-    docker.stop_ok = False
-    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
-        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker
-    )
-    enable_code(store, monkeypatch, session_ids[0])
-    enable_docker(store, monkeypatch)
-
-    created = await start_discussion(manager, project_id, session_ids)
-    await wait_for_auto_terminal(manager, project_id, created.id)
-    for _ in range(300):
-        record = manager.get(project_id, created.id)
-        if record.docker is not None and record.docker.stop_failed:
-            break
-        await asyncio.sleep(0.01)
-
-    assert record.status == "converged"
-    assert record.docker is not None and record.docker.stop_failed is True
+    assert docker.events == ["lease", "release"] and docker.held == set()
 
 
 @pytest.mark.asyncio
@@ -6866,3 +6824,30 @@ async def test_on_linux_a_discussion_turn_gets_no_convert_note(tmp_path, monkeyp
 
     assert factory.calls and all("convert/requests" not in str(call["prompt"]) for call in factory.calls)
     assert store.coding_policy().downloads.convert is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["build_command", "cancel"])
+async def test_a_discussion_turn_that_fails_before_it_registers_releases_its_lease(
+    tmp_path, monkeypatch, failure
+) -> None:
+    docker = FakeDocker()
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+    enable_docker(store, monkeypatch)
+
+    def broken(config):
+        if failure == "cancel":
+            raise asyncio.CancelledError
+        raise StorageError("argv could not be built")
+
+    manager.runner.adapter_factory = broken
+    created = await start_discussion(manager, project_id, session_ids)
+    driver = manager._tasks[(project_id, created.id)]
+    await asyncio.wait({driver}, timeout=5)
+
+    assert docker.events[:1] == ["lease"]
+    assert docker.held == set()
+    assert not manager.runner._active
