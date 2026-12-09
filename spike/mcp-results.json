@@ -1,0 +1,142 @@
+{
+  "Ubuntu 24.04.5 LTS | aarch64 | claude | 2.1.337 (Claude Code) | default | S1": {
+    "detail": "server calls=[] init=False",
+    "status": "RECORDED",
+    "time": "2026-12-09T06:24:39Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | claude | 2.1.337 (Claude Code) | no-safe-mode | S1b": {
+    "detail": "leaks=none; server returned Q1; stream result matches; candidate skills=[] (9 controls; user and project levels not yet separated, review F5)",
+    "status": "PASS",
+    "time": "2026-12-09T06:24:39Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | claude | 2.1.337 (Claude Code) | no-safe-mode | S1|S1b": {
+    "detail": "without --safe-mode, controls excluded",
+    "status": "PASS",
+    "time": "2026-12-09T06:24:39Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | claude | 2.1.337 (Claude Code) | no-safe-mode | S8": {
+    "detail": "project 'Đồ án nghiên cứu', agent 'Người duyệt' percent-encoded",
+    "status": "PASS",
+    "time": "2026-12-09T06:24:39Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | codex | codex-cli 0.174.0 model=gpt-6-luna | default | S2": {
+    "detail": "server returned Q1; stream result matches",
+    "status": "PASS",
+    "time": "2026-12-09T06:20:09Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | codex | codex-cli 0.174.0 model=gpt-6-luna | default | S2-control": {
+    "detail": "server calls=[] init=True",
+    "status": "RECORDED",
+    "time": "2026-12-09T06:20:09Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | codex | codex-cli 0.174.0 model=gpt-6-luna | default | S8": {
+    "detail": "project 'Đồ án nghiên cứu', agent 'Người duyệt' percent-encoded",
+    "status": "PASS",
+    "time": "2026-12-09T06:20:09Z"
+  },
+  "macOS | arm64 | claude | 2.1.339 (Claude Code) | no-safe-mode | S1": {
+    "detail": "server returned Q1; stream result matches",
+    "status": "PASS",
+    "time": "2026-12-09T06:24:29Z"
+  },
+  "macOS | arm64 | claude | 2.1.339 (Claude Code) | no-safe-mode | S1|S1b": {
+    "detail": "no S1b PASS stored for this Claude version (the Ubuntu S1b ran 2.1.337)",
+    "status": "INCONCLUSIVE",
+    "time": "2026-12-09T06:24:29Z"
+  },
+  "macOS | arm64 | claude | 2.1.339 (Claude Code) | no-safe-mode | S8": {
+    "detail": "project 'Đồ án nghiên cứu', agent 'Người duyệt' percent-encoded; gate INCONCLUSIVE",
+    "status": "INCONCLUSIVE",
+    "time": "2026-12-09T06:24:29Z"
+  },
+  "macOS | arm64 | claude | 2.1.339 (Claude Code) | no-safe-mode, auto memory on | S3": {
+    "detail": "cli whoami admitted=True; shell exit ok=True",
+    "status": "PASS",
+    "time": "2026-12-09T06:20:41Z"
+  },
+  "macOS | arm64 | claude | 2.1.339 (Claude Code) | no-safe-mode, auto memory on | S4": {
+    "detail": "same non-empty native session",
+    "status": "PASS",
+    "time": "2026-12-09T06:20:41Z"
+  },
+  "macOS | arm64 | claude | 2.1.339 (Claude Code) | no-safe-mode, auto memory on | S5-call": {
+    "detail": "warning='Delibra tool call failed', expected 'Delibra tool call failed'",
+    "status": "PASS",
+    "time": "2026-12-09T06:20:41Z"
+  },
+  "macOS | arm64 | claude | 2.1.339 (Claude Code) | no-safe-mode, auto memory on | S5-down": {
+    "detail": "warning='Delibra tools were unavailable in this turn', expected 'Delibra tools were unavailable in this turn'",
+    "status": "PASS",
+    "time": "2026-12-09T06:20:41Z"
+  },
+  "macOS | arm64 | claude | 2.1.339 (Claude Code) | no-safe-mode, auto memory on | S5-list": {
+    "detail": "warning='Delibra tools were unavailable in this turn', expected 'Delibra tools were unavailable in this turn'",
+    "status": "PASS",
+    "time": "2026-12-09T06:20:41Z"
+  },
+  "macOS | arm64 | claude | 2.1.339 (Claude Code) | no-safe-mode, auto memory on | S5-quiet": {
+    "detail": "warning=None, expected None",
+    "status": "PASS",
+    "time": "2026-12-09T06:20:41Z"
+  },
+  "macOS | arm64 | claude | 2.1.339 (Claude Code) | no-safe-mode, auto memory on | S7": {
+    "detail": "total input 10783 → 11105 (delta 322)",
+    "status": "RECORDED",
+    "time": "2026-12-09T06:20:41Z"
+  },
+  "macOS | arm64 | codex | codex-cli 0.174.0 model=gpt-6-luna | default | S2": {
+    "detail": "server returned Q1; stream result matches",
+    "status": "PASS",
+    "time": "2026-12-09T06:15:41Z"
+  },
+  "macOS | arm64 | codex | codex-cli 0.174.0 model=gpt-6-luna | default | S2-control": {
+    "detail": "server calls=[] init=True",
+    "status": "RECORDED",
+    "time": "2026-12-09T06:15:41Z"
+  },
+  "macOS | arm64 | codex | codex-cli 0.174.0 model=gpt-6-luna | default | S3": {
+    "detail": "cli whoami admitted=True; shell exit ok=False",
+    "status": "PASS",
+    "time": "2026-12-09T06:15:41Z"
+  },
+  "macOS | arm64 | codex | codex-cli 0.174.0 model=gpt-6-luna | default | S4": {
+    "detail": "same non-empty native session",
+    "status": "PASS",
+    "time": "2026-12-09T06:15:41Z"
+  },
+  "macOS | arm64 | codex | codex-cli 0.174.0 model=gpt-6-luna | default | S5-call": {
+    "detail": "warning='Delibra tool call failed', expected 'Delibra tool call failed'",
+    "status": "PASS",
+    "time": "2026-12-09T06:15:41Z"
+  },
+  "macOS | arm64 | codex | codex-cli 0.174.0 model=gpt-6-luna | default | S5-cancel": {
+    "detail": "warning='Delibra tool call failed', expected 'Delibra tool call failed'",
+    "status": "PASS",
+    "time": "2026-12-09T06:15:41Z"
+  },
+  "macOS | arm64 | codex | codex-cli 0.174.0 model=gpt-6-luna | default | S5-down": {
+    "detail": "warning='Delibra tools were unavailable in this turn', expected 'Delibra tools were unavailable in this turn'",
+    "status": "PASS",
+    "time": "2026-12-09T06:15:41Z"
+  },
+  "macOS | arm64 | codex | codex-cli 0.174.0 model=gpt-6-luna | default | S5-list": {
+    "detail": "warning='Delibra tools were unavailable in this turn', expected 'Delibra tools were unavailable in this turn'",
+    "status": "PASS",
+    "time": "2026-12-09T06:15:41Z"
+  },
+  "macOS | arm64 | codex | codex-cli 0.174.0 model=gpt-6-luna | default | S5-quiet": {
+    "detail": "warning=None, expected None",
+    "status": "PASS",
+    "time": "2026-12-09T06:15:41Z"
+  },
+  "macOS | arm64 | codex | codex-cli 0.174.0 model=gpt-6-luna | default | S7": {
+    "detail": "total input 13387 → 13404 (delta 17)",
+    "status": "RECORDED",
+    "time": "2026-12-09T06:15:41Z"
+  },
+  "macOS | arm64 | codex | codex-cli 0.174.0 model=gpt-6-luna | default | S8": {
+    "detail": "project 'Đồ án nghiên cứu', agent 'Người duyệt' percent-encoded",
+    "status": "PASS",
+    "time": "2026-12-09T06:15:41Z"
+  }
+}
