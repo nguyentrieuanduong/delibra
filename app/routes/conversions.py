@@ -14,6 +14,7 @@ from app.convert_store import ACTIVE, ConversionStore
 from app.download_manager import conversion_state
 from app.download_store import DownloadStore
 from app.models import Project
+from app.platform_support import converter_refusal, turn_download_policy
 from app.project_routing import request_project
 from app.security import require_loopback_client
 from app.storage import NotFoundError, ProjectStore, StorageError
@@ -119,7 +120,9 @@ def conversions_panel_context(request: Request, project: Project) -> dict:
         "queued_count": sum(1 for r in active if r.state == "queued"),
         "requests_unreadable": requested is None,
         "downloads_unreadable": downloads is None,
-        "convert_enabled": store.coding_policy().downloads.convert,
+        # Ubuntu U1: the saved switch, unless this OS cannot run the converter (then why not).
+        "convert_enabled": turn_download_policy(store.coding_policy().downloads).convert,
+        "convert_unavailable": converter_refusal(),
         "slot_busy": manager is not None and manager.conversion_slot_busy_elsewhere(),
         "retryable": RETRYABLE,
         "revision": revision,
@@ -172,6 +175,8 @@ async def retry_conversion(request: Request, project_id: str, rid: str):
     try:
         if not rid.startswith("D") or not _known(store, rid):
             raise NotFoundError("conversion not found")
+        if (refusal := converter_refusal()) is not None:
+            raise StorageError(refusal)
         if not store.coding_policy().downloads.convert:
             raise StorageError("Document conversion is off for this project (Settings → General)")
         request.app.state.download_manager.retry_conversion(store.project_path, store.root, rid, project.id)
