@@ -94,7 +94,7 @@
   {% endif %}
   {% if docker_vm %}
     {% set vm = docker_vm.state %}
-    <p class="coding-docker-vm">Docker VM: {% if vm.status == 'running' and vm.leases %}running (used by {{ vm.leases }} turn{{ '' if vm.leases == 1 else 's' }}){% elif vm.status == 'running' %}running, stops in {{ docker_vm.minutes_left }} min{% elif vm.status == 'stop_failed' %}stop failed{% if coding_local %} — run <code>{{ vm.command }}</code>{% endif %}{% else %}stopped{% endif %} · Disk used: {{ docker_vm.disk }}</p>
+    <p class="coding-docker-vm">Docker VM: {% if vm.status == 'running' and vm.leases %}running (used by {{ vm.leases }} turn{{ '' if vm.leases == 1 else 's' }}){% elif vm.status == 'running' %}running, stops in {{ docker_vm.minutes_left }} min{% elif vm.status == 'stop_failed' %}stop failed{% if coding_local %} — run <code>{{ vm.command }}</code>{% endif %}{% else %}stopped{% if vm.start_error %} · last start failed: {{ vm.start_error }}{% endif %}{% endif %} · Disk used: {{ docker_vm.disk }}</p>
     {% if docker_vm.upgrade_hint %}
       <p class="hint">Lima {{ docker.lima_version }} cannot close this machine's loopback to the VM. Upgrade to Lima 2.3 or later{% if coding_local %} (<code>brew upgrade lima</code>){% endif %}; the next VM start applies it.</p>
     {% endif %}

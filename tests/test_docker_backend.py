@@ -1016,3 +1016,20 @@ async def test_the_idle_stop_follows_the_projects_setting(short_home) -> None:
     assert controller.state(name) == VmState("running", seconds_left=300)
     await clock.advance(minutes=5)
     assert fake.instances[name] == "Stopped"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_cold_start_is_shown_until_the_next_start_succeeds(short_home) -> None:
+    controller, fake, project, _clock = leased_controller(short_home)
+    policy = await prepared(controller, project)
+    name = instance_name("a" * 32)
+    fake.start_code = 1
+
+    with pytest.raises(DockerUnavailable):
+        await controller.lease("a" * 32, project, policy, owner="p:s1:1")
+
+    failed = controller.state(name)
+    assert failed.status == "stopped" and failed.start_error and "start" in failed.start_error
+    fake.start_code = 0
+    await controller.lease("a" * 32, project, policy, owner="p:s1:2")
+    assert controller.state(name) == VmState("running", leases=1)

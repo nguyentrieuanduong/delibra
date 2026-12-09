@@ -8,7 +8,6 @@ instances and _config overrides are never read or touched.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import os
@@ -25,7 +24,13 @@ from pathlib import Path
 from typing import Literal
 
 from app.agents.base import DockerAccess
-from app.coding import DOCKER_IDLE_MINUTES_DEFAULT, DockerPolicy, version_at_least
+from app.coding import (
+    DOCKER_IDLE_MINUTES_DEFAULT,
+    LIMA_INSTANCE_PREFIX,
+    DockerPolicy,
+    lima_instance_name,
+    version_at_least,
+)
 from app.coding_env import server_environment
 from app.config import Settings
 from app.models import DockerBackendState
@@ -40,7 +45,7 @@ CLOSED_LOOPBACK_CURL_EXITS = frozenset({7})
 # Guest Docker Engine verified by spike S5 (spike/FINDINGS.md, 2026-10-21);
 # any stable release at or above it is accepted (user decision).
 GUEST_DOCKER_VERIFIED = "29.9.2"
-INSTANCE_PREFIX = "delibra-"
+INSTANCE_PREFIX = LIMA_INSTANCE_PREFIX
 # macOS sun_path is 104 bytes including the terminating NUL.
 SUN_PATH_MAX = 103
 ERROR_TAIL_BYTES = 4_000
@@ -135,8 +140,7 @@ def dotted(version: tuple[int, int, int]) -> str:
     return ".".join(str(part) for part in version)
 
 
-def instance_name(project_id: str) -> str:
-    return INSTANCE_PREFIX + hashlib.sha256(project_id.encode("utf-8")).hexdigest()[:10]
+instance_name = lima_instance_name
 
 
 def socket_path(lima_home: Path, instance: str) -> Path:
@@ -371,6 +375,8 @@ class VmState:
     seconds_left: float | None = None
     # stop_failed: the command that stops it by hand.
     command: str | None = None
+    # stopped: why the last cold start failed, until one succeeds (P4 4.0b).
+    start_error: str | None = None
 
 
 class DockerController:
@@ -410,6 +416,8 @@ class DockerController:
         self._idle_deadline: dict[str, float] = {}
         self._idle_minutes: dict[str, int] = {}
         self._stop_failures: dict[str, str] = {}
+        # In memory only: a transient failure never changes the stored policy.
+        self._start_errors: dict[str, str] = {}
         # Lima 2.3 amendment: after a cold start the caller learns which Lima
         # started the VM. Fire and forget, so a lease never waits on project
         # locks its caller may already hold.
@@ -797,7 +805,12 @@ class DockerController:
                 warm = None
             cold = warm is None
             if warm is None:
-                warm = await self._cold_start(cli, instance, project_root)
+                try:
+                    warm = await self._cold_start(cli, instance, project_root)
+                except DockerUnavailable as exc:
+                    self._start_errors[instance] = str(exc)
+                    raise
+                self._start_errors.pop(instance, None)
             self._cancel_idle(instance)
             self._leases.setdefault(instance, set()).add(owner)
             self._owner_instance[owner] = instance
@@ -866,7 +879,7 @@ class DockerController:
         if instance in self._stop_failures:
             return VmState("stop_failed", command=self._stop_failures[instance])
         if instance not in self._warm:
-            return VmState("stopped")
+            return VmState("stopped", start_error=self._start_errors.get(instance))
         leases = self.leased(instance)
         if leases:
             return VmState("running", leases=leases)
@@ -1010,6 +1023,7 @@ class DockerController:
         if code != 0 and (self.lima_home / instance).exists():
             raise DockerUnavailable(f"limactl delete failed: {tail(err)}")
         (self.settings.home / "lima-config" / f"{instance}.yaml").unlink(missing_ok=True)
+        self._start_errors.pop(instance, None)
 
     def existing_instance(self, project_id: str) -> str | None:
         """The project's VM name if its directory exists (it may hold a disk)."""

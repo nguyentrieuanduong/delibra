@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import hashlib
 import re
 import socket
 import stat
@@ -71,6 +72,13 @@ DOCKER_IDLE_MINUTES_RANGE = (5, 60)
 DOCKER_STATUSES = frozenset({"absent", "preparing", "ready", "error", "deleting"})
 DOCKER_BACKENDS = frozenset({"lima", "local"})
 LIMA_INSTANCE = re.compile(r"delibra-[0-9a-f]{10}")
+LIMA_INSTANCE_PREFIX = "delibra-"
+
+
+def lima_instance_name(project_id: str) -> str:
+    """The project's one Lima VM: destructive actions target only this name (P4)."""
+
+    return LIMA_INSTANCE_PREFIX + hashlib.sha256(project_id.encode("utf-8")).hexdigest()[:10]
 
 
 class CodingPolicyError(ValueError):

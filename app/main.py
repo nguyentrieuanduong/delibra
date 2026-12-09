@@ -7,7 +7,6 @@ import functools
 import os
 import shutil
 from contextlib import asynccontextmanager
-from dataclasses import replace
 import logging
 from pathlib import Path
 import re
@@ -23,12 +22,12 @@ from app.agents.codex import CodexAdapter
 from app.auto import AutoManager
 from app.converter_models import mark_interrupted
 from app.download_manager import DownloadManager
-from app.coding import CodingEnvState, DockerPolicy, build_capable, cli_newer_than_verified
+from app.coding import CodingEnvState, build_capable, cli_newer_than_verified
 from app.config import Settings
 from app.docker_backend import DockerController
 from app.platform_support import capabilities
 from app.health import checking_health, probe_all
-from app.image_view import ImageService
+from app.image_view import ImageService, human_size
 from app.log_setup import LOG_DIRNAME, LOG_FILENAME, install_logging
 from app.markdown import render_markdown
 from app.project_list import DEFAULT_SORT, SORTS, list_projects
@@ -37,7 +36,7 @@ from app.project_routing import CanonicalProjectMiddleware, request_project
 from app.routes.auto import router as auto_router
 from app.routes.chat import router as chat_router
 from app.routes.files import router as files_router
-from app.routes.projects import record_docker_backend
+from app.routes.projects import record_docker_backend, recover_interrupted_docker
 from app.routes.projects import router as projects_router
 from app.routes.notes import router as notes_router
 from app.routes.picker import router as picker_router
@@ -118,31 +117,6 @@ def _recover_interrupted_env(store: ProjectStore) -> None:
                 dir=current.dir,  # the folder it was preparing (R1-C3)
             )
         )
-
-
-def _recover_interrupted_docker(store: ProjectStore, controller: DockerController) -> None:
-    """A "preparing"/"deleting" state at startup means the server died mid-way."""
-
-    docker = store.coding_policy().docker
-    if docker.status not in ("preparing", "deleting"):
-        return
-    if docker.status == "deleting" and docker.backend == "local":
-        # Deleting a local project's leftover VM was interrupted: local
-        # Docker stays, and the VM name stays so Delete can be retried.
-        store.set_coding_docker(replace(docker, status="ready", updated_at=utc_now()))
-        return
-    preparing = docker.status == "preparing"
-    store.set_coding_docker(
-        DockerPolicy.failed(
-            "Docker preparation was interrupted; retry to continue"
-            if preparing
-            else "Docker VM deletion was interrupted; delete again to continue",
-            # `limactl create` may have run: keep the disk deletable.
-            instance=docker.lima_instance or controller.existing_instance(store.project.id),
-            updated_at=utc_now(),
-            enabled=docker.enabled and preparing,
-        )
-    )
 
 
 def resolve_commands(commands: dict[str, str]) -> dict[str, str]:
@@ -269,6 +243,11 @@ def create_app(
                 refresh_health(),
                 name="delibra-health-probe",
             )
+            try:
+                # An orphan Delete the server died in: listed again, deletable.
+                registry.recover_orphans()
+            except StorageError:
+                LOGGER.exception("Orphaned Docker VM recovery failed")
             for project in registry.list_projects():
                 try:
                     ProjectStore(project).sync_manifest_name(project.name)
@@ -280,7 +259,7 @@ def create_app(
                 try:
                     store = ProjectStore(project)
                     _recover_interrupted_env(store)
-                    _recover_interrupted_docker(store, docker_controller)
+                    recover_interrupted_docker(store, docker_controller)
                     download_manager.recover(store.root)
                     migration = store.migrate_session_directories()
                     if migration.issues:
@@ -429,9 +408,18 @@ def create_app(
         listing = await asyncio.to_thread(
             list_projects, registry.list_projects(), q, sort, number
         )
+        controller = request.app.state.docker_controller
+
+        def vm_disk(project_id: str) -> str | None:
+            # The unregister confirmation names what goes with the project (P4).
+            instance = controller.existing_instance(project_id)
+            return None if instance is None else human_size(controller.disk_usage(instance))
+
+        disks = await asyncio.to_thread(lambda: [vm_disk(item.project.id) for item in listing.projects])
         cards = [
-            {**project_card(item.project), "registered": item.registered, "activity": item.activity}
-            for item in listing.projects
+            {**project_card(item.project), "registered": item.registered, "activity": item.activity,
+             "vm_disk": disk}
+            for item, disk in zip(listing.projects, disks, strict=True)
         ]
         # A history-cache miss asks for the whole page even though it is an htmx request.
         partial = (
