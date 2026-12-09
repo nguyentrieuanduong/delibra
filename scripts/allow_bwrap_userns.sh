@@ -13,7 +13,7 @@
 #
 #     sudo scripts/allow_bwrap_userns.sh
 #
-# Undo: sudo rm /etc/apparmor.d/bwrap, then sudo apparmor_parser -R /usr/bin/bwrap or reboot.
+# Undo: sudo apparmor_parser -R /etc/apparmor.d/bwrap && sudo rm /etc/apparmor.d/bwrap
 set -euo pipefail
 
 PROFILE=/etc/apparmor.d/bwrap

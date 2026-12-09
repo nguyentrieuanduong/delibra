@@ -46,18 +46,8 @@ the environment found is not `envs/`, `envs` becomes a link to it, so the
 that environment, or is a link to a missing environment, setup stops before installing
 anything.
 
-**Ubuntu 24.04 (in progress).** macOS is the main platform. On Ubuntu 24.04, Delibra
-installs and its test suite passes:
-
-```sh
-sudo apt-get install python3.12-venv git
-scripts/setup_env.sh --tool pip
-```
-
-The install uses CPU-only PyTorch (no NVIDIA packages). Running Claude and Codex
-turns on Ubuntu (the research features) is the next step and is not supported yet.
-Code execution, the document converter, image conversion and Docker are macOS-only
-for now.
+**Ubuntu 24.04 (beta).** See [Platforms](#platforms): what runs there, and the
+system packages to install first.
 
 **OpenMP clash in conda envs.** The document converter uses PyTorch from pip,
 which ships its own OpenMP runtime. If conda installed NumPy into the env (for
@@ -79,9 +69,12 @@ claude --version
 codex --version
 ```
 
-Authenticate Codex in Delibra's isolated provider home:
+Authenticate Codex in Delibra's isolated provider home. On a new machine the folder
+does not exist until Delibra has run once, and `codex login` refuses a missing
+`CODEX_HOME`, so create it first (readable by you only):
 
 ```sh
+(umask 077; mkdir -p "${DELIBRA_HOME:-$HOME/.delibra}/codex-home")
 env CODEX_HOME="${DELIBRA_HOME:-$HOME/.delibra}/codex-home" codex login --device-auth
 ```
 
@@ -230,6 +223,61 @@ as `<agent>-round-NN.md`, never the prompt; it is hidden while the round runs or
 when the output is empty. **Manage** opens
 the project's settings (see "Project settings"). The footer starts in a checking state, then reports missing CLIs and version drift
 without delaying or preventing the rest of the UI from loading.
+
+## Platforms
+
+**macOS** is the main platform: every feature, and every change is tested there.
+
+**Ubuntu 24.04 on arm64 (beta)** runs the research flows: chat replies, Auto
+discussions, notes, questions, downloads and the file reader.
+
+| Provider | On Ubuntu 24.04 arm64 |
+|---|---|
+| Claude Code | Qualified from 2.1.337 (a newer 2.x release is accepted) |
+| Codex CLI | Refused: under Codex's Linux sandbox (codex-cli 0.174.0), a turn could create a nested `.git` or `.delibra` in a folder it writes, which Delibra's sandbox rules forbid (macOS refuses them). It is refused before any round, with the reason |
+
+A provider not listed, an older CLI or a new major version, another Ubuntu release,
+or another Linux distribution is refused before the turn starts. The evidence is in
+`spike/FINDINGS.md` ("Ubuntu U1 qualification").
+
+Not available on Linux yet: code execution, the document converter, image conversion
+(HEIC, RAW, TIFF and similar; PNG, JPEG, GIF, WebP, AVIF, BMP, ICO and SVG still
+display), and Docker. Their settings show "not available on Linux yet", and the server
+refuses them.
+
+Install on Ubuntu 24.04. Delibra's setup installs nothing system-wide: the
+environment goes into `envs/` (CPU-only PyTorch, no NVIDIA packages), and only pip's
+or uv's download cache is written outside the repository. The two system packages
+come first, with `sudo`:
+
+```sh
+sudo apt-get install python3.12-venv git
+scripts/setup_env.sh --tool pip
+```
+
+Then install and log in to the CLIs as in [Setup](#setup).
+
+**Codex on Ubuntu 24.04 will need one more system step, once per machine.** Codex is
+not qualified on Ubuntu yet (table above); this step is part of what it needs once
+it is. Ubuntu 24.04 stops programs from creating user namespaces
+(`kernel.apparmor_restrict_unprivileged_userns=1`), and bubblewrap, the sandbox
+Codex runs every turn in, needs one. Without the step a qualified Codex is refused
+with "bubblewrap cannot create a sandbox". The step adds one AppArmor profile that
+allows user namespaces for `/usr/bin/bwrap` only; the restriction stays on for
+everything else. It survives reboots and Delibra updates, and Delibra never runs it
+for you:
+
+```sh
+sudo apt-get install bubblewrap
+sudo scripts/allow_bwrap_userns.sh
+```
+
+To undo it:
+`sudo apparmor_parser -R /etc/apparmor.d/bwrap && sudo rm /etc/apparmor.d/bwrap`.
+Claude's research turns need neither bubblewrap nor this step.
+
+**x86_64** is expected to work but has not been verified. **Windows** is not
+supported yet (WSL2 is planned first).
 
 ## Project settings
 
