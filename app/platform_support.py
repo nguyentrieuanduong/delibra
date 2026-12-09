@@ -1,0 +1,221 @@
+"""What this operating system can do (Ubuntu support design 2026-12-05).
+
+macOS is the main platform and has every capability. Linux starts with none of the
+platform-bound features; each Ubuntu phase (U2-U5) turns one on after its own evidence.
+Research turns off macOS pass `research_admission` before a round is allocated: on Linux the
+evidence qualifies one Ubuntu release, machine and CLI version range; Codex also needs a
+working bubblewrap sandbox (Claude uses one only for code execution, not on Linux yet).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import platform
+import shutil
+import sys
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from app.coding import DownloadPolicy, cli_version_compatible
+from app.health import terminate_process_group
+
+# (provider, Ubuntu VERSION_ID, machine) -> the CLI version the U1 evidence ran on. Accepted:
+# that version or a newer release of the same major (cli_version_compatible). Filled only from
+# spike/FINDINGS.md "Ubuntu U1 qualification", each gap a recorded user decision (fail closed).
+LINUX_RESEARCH_QUALIFIED: dict[tuple[str, str, str], str] = {
+    # spike/FINDINGS.md "Ubuntu U1 qualification", 2026-12-09: Tier 1 and Tier 2 research,
+    # the 25-row evidence matrix, chat and Auto end to end all PASS on Ubuntu 24.04 aarch64.
+    ("claude", "24.04", "aarch64"): "2.1.337 (Claude Code)",
+    # Accepted risk (user decision 2026-12-09): Codex's bubblewrap sandbox cannot refuse a new
+    # nested .git/.delibra (KNOWN-ISSUE rows); its other boundary rows pass in the model-free
+    # replay, and its model turns skip writes they can see are refused (INCONCLUSIVE rows).
+    ("codex", "24.04", "aarch64"): "codex-cli 0.174.0",
+}
+BWRAP_PROBE = ("bwrap", "--ro-bind", "/", "/", "--unshare-user", "--unshare-net", "--", "/bin/true")
+# Must fail where Ubuntu restricts user namespaces: a program bubblewrap runs creating its own.
+# A fresh /proc as Codex's sandbox has: through the read-only host /proc the uid_map write
+# fails under any profile ("Read-only file system"), which would hide a weak one.
+ESCAPE_PROBE = ("bwrap", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--unshare-user",
+                "--unshare-pid", "--unshare-net", "--", "unshare", "--user", "--map-root-user", "/bin/true")
+USERNS_RESTRICT = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+PROBE_SECONDS = 10.0
+BWRAP_BLOCKED = (
+    "bubblewrap cannot create a sandbox. Install it (sudo apt-get install bubblewrap); on Ubuntu 24.04 "
+    "also enable Ubuntu's bwrap-userns-restrict AppArmor profile once per machine (README, Platforms)"
+)
+BWRAP_WEAK = (
+    "bubblewrap's AppArmor profile lets the programs it sandboxes create user namespaces. Remove "
+    "an unconfined profile such as /etc/apparmor.d/bwrap and enable Ubuntu's bwrap-userns-restrict "
+    "instead (README, Platforms), then restart Delibra"
+)
+
+
+@dataclass(frozen=True)
+class Capabilities:
+    os_name: str
+    code_execution: bool
+    document_converter: bool
+    image_conversion: bool
+    docker_lima: bool
+    docker_local: bool
+    research_providers: frozenset[str]
+
+
+MACOS = Capabilities("macOS", True, True, True, True, True, frozenset({"claude", "codex"}))
+
+
+def current_system() -> str:
+    """A seam for tests: sys.platform, which the rest of Delibra already branches on."""
+
+    return sys.platform
+
+
+def capabilities(system: str | None = None) -> Capabilities:
+    system = current_system() if system is None else system
+    if system == "darwin":
+        return MACOS
+    if system.startswith("linux"):
+        providers = frozenset(provider for provider, _release, _machine in LINUX_RESEARCH_QUALIFIED)
+        return Capabilities("Linux", False, False, False, False, False, providers)
+    return Capabilities(platform.system() or system, False, False, False, False, False, frozenset())
+
+
+def _refusal(flag: bool, feature: str) -> str | None:
+    return None if flag else f"{feature} is not available on {capabilities().os_name} yet"
+
+
+# Ubuntu U1: the refusal text for a platform-bound action this OS cannot do, else None.
+def code_execution_refusal() -> str | None:
+    return _refusal(capabilities().code_execution, "Code execution")
+
+
+def converter_refusal() -> str | None:
+    return _refusal(capabilities().document_converter, "The document converter")
+
+
+def docker_refusal() -> str | None:
+    caps = capabilities()
+    return _refusal(caps.docker_lima or caps.docker_local, "Docker")
+
+
+def turn_download_policy(saved: DownloadPolicy) -> DownloadPolicy:
+    """What a turn uses: the saved policy, with conversion off where the converter cannot run.
+    The manifest keeps the saved value (settings stay editable there, user decision 2026-12-09)."""
+
+    if saved.convert and not capabilities().document_converter:
+        return replace(saved, convert=False)
+    return saved
+
+
+@dataclass(frozen=True)
+class Host:
+    os_id: str
+    version_id: str
+    machine: str
+
+
+def read_host(os_release: Path = Path("/etc/os-release")) -> Host:
+    values: dict[str, str] = {}
+    try:
+        for line in os_release.read_text(encoding="utf-8").splitlines():
+            key, sep, value = line.partition("=")
+            if sep:
+                values[key.strip()] = value.strip().strip('"')
+    except OSError:
+        pass
+    return Host(values.get("ID", ""), values.get("VERSION_ID", ""), platform.machine())
+
+
+_sandbox_state: str | None = None  # "ok" or the refusal; None until probed
+
+
+async def _probe(argv: tuple[str, ...]) -> bool:
+    """True when argv exits 0 within PROBE_SECONDS. A hung or cancelled probe never
+    outlives it (its whole process group is killed)."""
+
+    process: asyncio.subprocess.Process | None = None
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *argv, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True)
+        return await asyncio.wait_for(process.wait(), PROBE_SECONDS) == 0
+    except asyncio.CancelledError:
+        if process is not None:
+            await terminate_process_group(process)
+        raise
+    except (OSError, TimeoutError):
+        if process is not None:
+            await terminate_process_group(process)
+        return False
+
+
+def _userns_restricted() -> bool:
+    try:
+        return USERNS_RESTRICT.read_text(encoding="ascii").strip() == "1"
+    except (OSError, ValueError):
+        return False
+
+
+async def sandbox_problem() -> str | None:
+    """None when bubblewrap can sandbox Codex here, else the refusal. Fails when bwrap
+    cannot create user and network namespaces (Ubuntu's AppArmor block), and when Ubuntu's
+    restriction is on yet a program inside bubblewrap may still create a user namespace
+    (an unconfined bwrap profile). Cached for the process; a cancelled probe is not cached."""
+
+    global _sandbox_state
+    if _sandbox_state is None:
+        if shutil.which("bwrap") is None or not await _probe(BWRAP_PROBE):
+            _sandbox_state = BWRAP_BLOCKED
+        elif _userns_restricted() and await _probe(ESCAPE_PROBE):
+            _sandbox_state = BWRAP_WEAK
+        else:
+            _sandbox_state = "ok"
+    return None if _sandbox_state == "ok" else _sandbox_state
+
+
+def private_folders_unguarded(provider: str) -> bool:
+    """Codex on Linux: its sandbox cannot refuse a new nested .git/.delibra or moving one
+    aside (accepted risk, user decision 2026-12-09), so Delibra checks after the turn."""
+
+    return provider == "codex" and current_system().startswith("linux")
+
+
+def admission_needed() -> bool:
+    """macOS is the main platform; every other system passes `research_admission`."""
+
+    return current_system() != "darwin"
+
+
+async def research_admission(provider: str, cli_version: str | None) -> str | None:
+    """None when this provider may run a research turn on this system, else the reason."""
+
+    system = current_system()
+    if system == "darwin":
+        return None
+    if system.startswith("linux"):
+        return await linux_research_admission(provider, cli_version)
+    return (f"{_label(provider)} is not qualified on this system: Delibra runs on macOS and Ubuntu "
+            f"(found {capabilities().os_name})")
+
+
+def _label(provider: str) -> str:
+    return "Claude" if provider == "claude" else "Codex" if provider == "codex" else provider
+
+
+async def linux_research_admission(provider: str, cli_version: str | None, *, host: Host | None = None) -> str | None:
+    """None when this provider may run a research turn on this Linux host, else the reason."""
+
+    host = read_host() if host is None else host
+    prefix = f"{_label(provider)} is not qualified on this system: "
+    if host.os_id != "ubuntu":
+        return prefix + f"Delibra supports Ubuntu on Linux (found {host.os_id or 'an unknown system'})"
+    verified = LINUX_RESEARCH_QUALIFIED.get((provider, host.version_id, host.machine))
+    if verified is None:
+        return prefix + f"no evidence for Ubuntu {host.version_id} on {host.machine}"
+    if not cli_version_compatible(verified, cli_version):
+        return prefix + f"CLI {cli_version or '(version probe failed)'} is not {verified} or a newer release of that major"
+    # Codex sandboxes even research turns with bubblewrap. Claude uses bwrap (and socat)
+    # only for code execution, which Linux does not have yet (user decision 2026-12-09).
+    if provider != "claude" and (problem := await sandbox_problem()) is not None:
+        return prefix + problem
+    return None

@@ -31,6 +31,8 @@ from app.download_rules import (
     STATUS_NAME, TURN_MAX_CONVERSIONS, TURN_MAX_REQUESTS, RequestError, convert_prompt, converted_output,
     downloads_prompt, parse_convert_request, parse_request, url_flags,
 )
+from app.health import probe_build_version
+from app.platform_support import admission_needed, research_admission
 from app.download_store import (
     DownloadRecord, DownloadStore, render_index, render_status,
     write_project_file, write_turn_status,
@@ -517,6 +519,12 @@ class DownloadManager:
             command = self.commands.get(policy.check_provider)
             if not command:
                 raise CheckError("model check unavailable: the CLI is not configured")
+            if admission_needed():
+                # Ubuntu U1: this CLI runs outside the runner, so it passes the same admission.
+                refusal = await research_admission(
+                    policy.check_provider, await probe_build_version(policy.check_provider, command))
+                if refusal is not None:
+                    raise CheckError(f"model check unavailable: {refusal}")
             items = [(rid, store.get(rid).url) for rid in chunk]
             try:
                 prompts = await asyncio.to_thread(turn.prompts_loader)

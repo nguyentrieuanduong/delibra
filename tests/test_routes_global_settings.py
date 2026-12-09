@@ -1053,3 +1053,54 @@ def test_an_invalid_stored_roots_list_is_shown_one_per_line(tmp_path) -> None:
         page = client.get("/settings/agents").text
 
     assert ">.env\nfigures</textarea>" in page  # R1 nit: never a Python list repr
+
+
+# --- Ubuntu U1: the converter models where the converter cannot run ------------
+
+
+@pytest.mark.parametrize("route, data", [
+    ("/settings/converter-models", {"force": "true"}),
+    ("/settings/converter-models/version", {"revision_0": "main"}),
+])
+def test_on_linux_downloading_converter_models_is_refused(tmp_path, monkeypatch, route, data) -> None:
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    app = make_app(tmp_path)
+    downloads: list[object] = []
+
+    async def fake_download(home, revisions=None, **kwargs):
+        downloads.append(revisions)
+
+    monkeypatch.setattr("app.routes.settings.download_models", fake_download)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        refused = client.post(route, data=data, follow_redirects=False)
+        task = app.state.converter_models_task
+        locked = app.state.converter_models_lock.locked()
+        checked = client.post("/settings/converter-models/remove", follow_redirects=False)
+    assert refused.status_code == 409
+    assert "The document converter is not available on Linux yet" in refused.text
+    assert (task, locked, downloads) == (None, False, [])
+    assert checked.status_code == 303  # removing stays allowed
+
+
+def test_on_macos_downloading_converter_models_is_not_refused_by_the_platform(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "darwin")
+    app = make_app(tmp_path)
+
+    async def fake_download(home, revisions=None, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.routes.settings.download_models", fake_download)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        started = client.post("/settings/converter-models", data={"force": "true"}, follow_redirects=False)
+    assert started.status_code == 303
+
+
+@pytest.mark.parametrize("system", ["linux", "darwin"])
+def test_the_models_download_button_shows_only_where_the_converter_runs(tmp_path, monkeypatch, system) -> None:
+    monkeypatch.setattr("app.platform_support.current_system", lambda: system)
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get("/settings/converter").text
+    assert ("Download models (about 0.7 GB)" in page) is (system == "darwin")
+    assert ("The document converter: not available on Linux yet." in page) is (system == "linux")
+    assert "/settings/converter-models/check" in page  # checking stays available

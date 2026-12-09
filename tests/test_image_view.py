@@ -9,7 +9,7 @@ import pytest
 
 from app import image_view
 from app.storage import ProjectFileSecurityError, open_project_file
-from tests.platform_marks import MAC
+from tests.platform_marks import LINUX, MAC
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 24
 AVIF_MIF1 = (24).to_bytes(4, "big") + b"ftypmif1" + b"\0\0\0\0" + b"mif1avif"
@@ -411,3 +411,17 @@ async def test_spellings_of_one_path_share_one_cache_entry(tmp_path: Path, monke
         assert _body(served) == JPEG
     assert calls == ["sips-info", "sips"] and len(etags) == 1
     assert len(list((tmp_path / "cache").iterdir())) == 2
+
+
+@LINUX
+@pytest.mark.asyncio
+async def test_on_linux_a_png_preview_works_and_heic_needs_macos(tmp_path: Path) -> None:
+    # Ubuntu U1: today's behaviour with the default sandbox path, which Linux lacks.
+    root = tmp_path / "p"
+    root.mkdir()
+    _image(root / "a.png")
+    (root / "b.heic").write_bytes(b"\x00\x00\x00\x18ftypheic" + b"\x00" * 64)
+    service = _service(tmp_path)
+    assert _body(await service.serve("p" * 32, root, "a.png", "preview")).startswith(b"\x89PNG")
+    with pytest.raises(image_view.ImageRefused, match="Converting HEIC needs macOS."):
+        await service.info("p" * 32, root, "b.heic")

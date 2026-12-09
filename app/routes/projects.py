@@ -46,6 +46,7 @@ from app.docker_backend import DockerUnavailable
 from app.download_store import written_folders
 from app.global_instruction import GlobalInstructionError, read_global_instruction
 from app.models import Project, holds_native_chat
+from app.platform_support import capabilities, code_execution_refusal, converter_refusal, docker_refusal
 from app.notes import NoteStore, chat_note_store
 from app.project_reset import CLEAR_SCOPES, PartialClearError, clear_project
 from app.remove_build_runs import remove_build_runs_locked
@@ -545,7 +546,8 @@ async def _save_coding_part(
             except CodingPolicyError as exc:
                 raise StorageError(str(exc)) from exc
             token = None
-            if updated.enabled and current.env.status == "absent":
+            # Ubuntu U1 (review B-F1): no form starts an environment where code execution cannot run.
+            if updated.enabled and current.env.status == "absent" and capabilities().code_execution:
                 token = utc_now()
                 updated.env = CodingEnvState(
                     status="creating", updated_at=token, dir=folder or current.env.dir
@@ -587,8 +589,15 @@ async def save_coding_mode(
     typed = {"enabled": "true" if enabled else ""} | {
         key: str(sent[key]) for key in ("env_tool", "env_folder") if key in sent
     }
+    def change(current: CodingPolicy) -> CodingPolicy:
+        # Ubuntu U1: switching on is refused where code execution cannot run; off stays allowed.
+        refusal = code_execution_refusal() if enabled else None
+        if refusal is not None:
+            raise StorageError(refusal)
+        return replace(current, enabled=enabled)
+
     return await _save_coding_part(
-        request, project_id, lambda current: replace(current, enabled=enabled),
+        request, project_id, change,
         locked=True, refresh_excludes=True, typed=typed,
         env_tool=env_tool, env_folder=env_folder,
     )
@@ -837,6 +846,12 @@ async def save_conversion_settings(
     require_loopback_client(request)
 
     def change(current: CodingPolicy) -> CodingPolicy:
+        refusal = (
+            converter_refusal()
+            if downloads_convert else None
+        )
+        if refusal is not None:
+            raise StorageError(refusal)
         return replace(current, downloads=replace(current.downloads, convert=downloads_convert))
 
     return await _save_coding_part(
@@ -862,6 +877,9 @@ async def prepare_coding_env(
     project = request_project(request, project_id)
     resolved_project_id = project.id
     try:
+        refusal = code_execution_refusal()
+        if refusal is not None:
+            raise StorageError(refusal)
         tool = _env_tool(env_tool)
         folder = normalize_env_folder(env_folder)
         async with request.app.state.locks.registry_project_sessions(resolved_project_id):
@@ -960,6 +978,16 @@ def _docker_mutation(request: Request, project_id: str) -> str:
     return request_project(request, project_id).id
 
 
+async def _docker_platform_refusal(request: Request, project_id: str) -> Response | None:
+    """Ubuntu U1: enabling or preparing Docker where this OS has no Docker backend gets
+    the settings pop-up; switching off and Delete VM stay allowed."""
+
+    refusal = docker_refusal()
+    if refusal is None:
+        return None
+    return await render_refusal(request, request_project(request, project_id), "coding", StorageError(refusal))
+
+
 def _locked_docker_store(request: Request, resolved_project_id: str) -> ProjectStore:
     _reject_in_memory_work(request, resolved_project_id)
     store = ProjectStore(request.app.state.registry.get(resolved_project_id))
@@ -981,6 +1009,8 @@ def _begin_preparation(request: Request, store: ProjectStore, resolved_project_i
 @router.post("/projects/{project_id}/coding/docker")
 async def save_docker(request: Request, project_id: str, enabled: bool = Form(False)):
     resolved = _docker_mutation(request, project_id)
+    if enabled and (refused := await _docker_platform_refusal(request, resolved)) is not None:
+        return refused
     async with request.app.state.locks.registry_project_sessions(resolved):
         store = _locked_docker_store(request, resolved)
         docker = store.coding_policy().docker
@@ -996,6 +1026,8 @@ async def save_docker(request: Request, project_id: str, enabled: bool = Form(Fa
 @router.post("/projects/{project_id}/coding/docker/retry")
 async def retry_docker(request: Request, project_id: str):
     resolved = _docker_mutation(request, project_id)
+    if (refused := await _docker_platform_refusal(request, resolved)) is not None:
+        return refused
     async with request.app.state.locks.registry_project_sessions(resolved):
         store = _locked_docker_store(request, resolved)
         if store.coding_policy().docker.status != "error":
@@ -1008,6 +1040,8 @@ async def retry_docker(request: Request, project_id: str):
 @router.post("/projects/{project_id}/coding/docker/lima")
 async def switch_docker_to_lima(request: Request, project_id: str):
     resolved = _docker_mutation(request, project_id)
+    if (refused := await _docker_platform_refusal(request, resolved)) is not None:
+        return refused
     status = await request.app.state.docker_controller.lima_status()
     if not status.available:
         raise StorageError(f"Lima is unavailable: {status.reason}")
@@ -1023,6 +1057,8 @@ async def switch_docker_to_lima(request: Request, project_id: str):
 @router.post("/projects/{project_id}/coding/docker/local")
 async def use_local_docker(request: Request, project_id: str, acknowledge: bool = Form(False)):
     resolved = _docker_mutation(request, project_id)
+    if (refused := await _docker_platform_refusal(request, resolved)) is not None:
+        return refused
     if not acknowledge:
         raise StorageError("Tick the acknowledgement: local Docker is not isolated")
     controller = request.app.state.docker_controller

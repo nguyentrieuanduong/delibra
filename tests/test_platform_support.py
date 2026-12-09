@@ -1,0 +1,202 @@
+"""app/platform_support.py: capabilities per OS and the Linux research admission (no real bwrap)."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+import app.platform_support as ps
+
+QUALIFIED = {("claude", "24.04", "aarch64"): "2.1.322 (Claude Code)",
+             ("codex", "24.04", "aarch64"): "codex-cli 0.174.0"}
+UBUNTU = ps.Host("ubuntu", "24.04", "aarch64")
+SHIPPED = dict(ps.LINUX_RESEARCH_QUALIFIED)  # before the fixture below replaces it
+
+
+@pytest.fixture(autouse=True)
+def fresh_probe(monkeypatch):
+    monkeypatch.setattr(ps, "_sandbox_state", None)
+    monkeypatch.setattr(ps, "LINUX_RESEARCH_QUALIFIED", dict(QUALIFIED))
+    monkeypatch.setattr(ps.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+
+def admit(provider="claude", version="2.1.322 (Claude Code)", host=UBUNTU, sandbox=True, monkeypatch=None):
+    async def probe():
+        return None if sandbox else ps.BWRAP_BLOCKED
+    monkeypatch.setattr(ps, "sandbox_problem", probe)
+    return asyncio.run(ps.linux_research_admission(provider, version, host=host))
+
+
+def test_macos_keeps_every_capability() -> None:
+    caps = ps.capabilities("darwin")
+    assert caps.code_execution and caps.document_converter and caps.image_conversion and caps.docker_lima
+    assert caps.research_providers == {"claude", "codex"}
+
+
+def test_linux_starts_with_no_platform_bound_feature_and_only_qualified_providers() -> None:
+    caps = ps.capabilities("linux")
+    assert caps.os_name == "Linux"
+    assert not (caps.code_execution or caps.document_converter or caps.image_conversion
+                or caps.docker_lima or caps.docker_local)
+    assert caps.research_providers == {"claude", "codex"}
+
+
+def test_a_qualified_configuration_is_admitted(monkeypatch) -> None:
+    assert admit(monkeypatch=monkeypatch) is None
+    assert admit(version="2.4.0 (Claude Code)", monkeypatch=monkeypatch) is None  # same major, newer
+
+
+@pytest.mark.parametrize("kwargs, reason", [
+    ({"provider": "codex", "version": "codex-cli 0.174.0", "host": ps.Host("ubuntu", "24.04", "x86_64")},
+     "no evidence for Ubuntu 24.04 on x86_64"),
+    ({"host": ps.Host("ubuntu", "22.04", "aarch64")}, "no evidence for Ubuntu 22.04 on aarch64"),
+    ({"host": ps.Host("ubuntu", "24.04", "x86_64")}, "no evidence for Ubuntu 24.04 on x86_64"),
+    ({"host": ps.Host("debian", "12", "aarch64")}, "Delibra supports Ubuntu on Linux (found debian)"),
+    ({"version": "3.0.0 (Claude Code)"}, "is not 2.1.322 (Claude Code) or a newer release of that major"),
+    ({"version": "2.1.300 (Claude Code)"}, "is not 2.1.322 (Claude Code) or a newer release of that major"),
+    ({"version": None}, "CLI (version probe failed)"),
+    ({"provider": "codex", "version": "codex-cli 0.174.0", "sandbox": False},
+     "bubblewrap cannot create a sandbox"),
+])
+def test_an_unqualified_release_machine_version_or_sandbox_is_refused(monkeypatch, kwargs, reason) -> None:
+    refusal = admit(monkeypatch=monkeypatch, **kwargs)
+    assert refusal is not None and reason in refusal
+    assert refusal.startswith(("Claude is not qualified", "Codex is not qualified"))
+
+
+def test_claude_research_turns_need_neither_bwrap_nor_socat(monkeypatch) -> None:
+    # User decision 2026-12-09: Claude uses bwrap only for code execution, which Linux lacks.
+    monkeypatch.setattr(ps.shutil, "which", lambda name: None)
+    assert admit(sandbox=False, monkeypatch=monkeypatch) is None
+
+
+def test_a_blocked_codex_sandbox_names_the_one_time_fix(monkeypatch) -> None:
+    refusal = admit(provider="codex", version="codex-cli 0.174.0", sandbox=False, monkeypatch=monkeypatch)
+    # Ubuntu's own confined profile (apparmor-profiles), not a profile of Delibra's.
+    assert refusal is not None and "bwrap-userns-restrict" in refusal and "README, Platforms" in refusal
+    assert "allow_bwrap_userns" not in refusal
+
+
+def test_macos_needs_no_admission_and_other_systems_are_refused(monkeypatch) -> None:
+    async def never(*_args, **_kwargs):
+        raise AssertionError("macOS must not probe")
+
+    monkeypatch.setattr(ps, "linux_research_admission", never)
+    for system, expected in (("darwin", False), ("linux", True), ("freebsd14", True), ("win32", True)):
+        monkeypatch.setattr(ps, "current_system", lambda system=system: system)
+        assert ps.admission_needed() is expected
+    monkeypatch.setattr(ps, "current_system", lambda: "darwin")
+    assert asyncio.run(ps.research_admission("codex", None)) is None
+    monkeypatch.setattr(ps, "current_system", lambda: "freebsd14")
+    refusal = asyncio.run(ps.research_admission("codex", "codex-cli 0.174.0"))
+    assert refusal is not None and refusal.startswith("Codex is not qualified on this system")
+    assert "macOS and Ubuntu" in refusal
+
+
+def test_on_linux_the_admission_is_the_linux_one(monkeypatch) -> None:
+    async def linux(provider, version, *, host=None):
+        return f"linux:{provider}:{version}"
+
+    monkeypatch.setattr(ps, "linux_research_admission", linux)
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    assert asyncio.run(ps.research_admission("claude", "2.1.337")) == "linux:claude:2.1.337"
+
+
+def _hung_probe(monkeypatch, tmp_path):
+    pid_file = tmp_path / "pid"
+    # A grandchild: only killing the process group ends it, not killing the shell alone.
+    monkeypatch.setattr(ps, "BWRAP_PROBE", ("/bin/sh", "-c", f'sleep 30 & echo $! > "{pid_file}"; wait'))
+    return pid_file
+
+
+def _gone(pid_file) -> bool:
+    import os
+    import time
+
+    pid = int(pid_file.read_text())
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_a_hung_sandbox_probe_is_killed_and_fails_closed(monkeypatch, tmp_path) -> None:
+    pid_file = _hung_probe(monkeypatch, tmp_path)
+    monkeypatch.setattr(ps, "PROBE_SECONDS", 0.5)
+    assert asyncio.run(ps.sandbox_problem()) == ps.BWRAP_BLOCKED
+    assert _gone(pid_file)
+
+
+def test_a_cancelled_sandbox_probe_is_killed_and_not_cached(monkeypatch, tmp_path) -> None:
+    pid_file = _hung_probe(monkeypatch, tmp_path)
+
+    async def cancel_it() -> None:
+        task = asyncio.create_task(ps.sandbox_problem())
+        while not pid_file.exists() or not pid_file.read_text().strip():
+            await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(cancel_it())
+    assert _gone(pid_file)
+    assert ps._sandbox_state is None
+
+
+def test_the_sandbox_probe_fails_closed_without_bwrap(monkeypatch) -> None:
+    monkeypatch.setattr(ps.shutil, "which", lambda name: None)
+    assert asyncio.run(ps.sandbox_problem()) == ps.BWRAP_BLOCKED
+
+
+def test_os_release_is_parsed_with_quotes(tmp_path) -> None:
+    release = tmp_path / "os-release"
+    release.write_text('NAME="Ubuntu"\nID=ubuntu\nVERSION_ID="24.04"\n')
+    host = ps.read_host(release)
+    assert (host.os_id, host.version_id) == ("ubuntu", "24.04")
+
+
+def test_the_u1_evidence_qualifies_both_providers_on_arm64_only() -> None:
+    # spike/FINDINGS.md "Ubuntu U1 qualification" 2026-12-09. Codex: accepted risk (user decision),
+    # its Linux sandbox cannot refuse a new nested .git/.delibra.
+    assert SHIPPED == {("claude", "24.04", "aarch64"): "2.1.337 (Claude Code)",
+                       ("codex", "24.04", "aarch64"): "codex-cli 0.174.0"}
+
+
+def test_a_saved_conversion_switch_is_kept_but_not_used_where_the_converter_cannot_run(monkeypatch) -> None:
+    """Settings stay editable in the manifest (user decision 2026-12-09); the OS decides at use."""
+
+    from app.coding import DownloadPolicy
+
+    saved = DownloadPolicy(enabled=True, convert=True)
+    monkeypatch.setattr(ps, "current_system", lambda: "darwin")
+    assert ps.turn_download_policy(saved) is saved
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    assert ps.turn_download_policy(saved) == DownloadPolicy(enabled=True, convert=False)
+    assert saved.convert is True
+
+
+
+@pytest.mark.parametrize("restricted, escapes, expected", [
+    ("1\n", True, "weak"),     # Ubuntu's restriction on, yet a sandboxed program got a user namespace
+    ("1\n", False, None),      # bwrap-userns-restrict: bubblewrap works, its programs get none
+    ("0\n", True, None),       # no restriction on this machine: every program may, nothing to detect
+    (None, True, None),         # no such setting (another kernel)
+])
+def test_a_bubblewrap_profile_that_lets_sandboxed_programs_escape_is_refused(
+        monkeypatch, tmp_path, restricted, escapes, expected) -> None:
+    setting = tmp_path / "apparmor_restrict_unprivileged_userns"
+    if restricted is not None:
+        setting.write_text(restricted)
+    monkeypatch.setattr(ps, "USERNS_RESTRICT", setting)
+    monkeypatch.setattr(ps, "BWRAP_PROBE", ("/bin/sh", "-c", "exit 0"))
+    monkeypatch.setattr(ps, "ESCAPE_PROBE", ("/bin/sh", "-c", f"exit {0 if escapes else 1}"))
+    problem = asyncio.run(ps.sandbox_problem())
+    if expected is None:
+        assert problem is None
+    else:
+        assert problem == ps.BWRAP_WEAK
+        assert "/etc/apparmor.d/bwrap" in problem and "bwrap-userns-restrict" in problem

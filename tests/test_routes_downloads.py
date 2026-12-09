@@ -425,3 +425,21 @@ def test_retry_is_refused_while_document_conversion_is_off(tmp_path):
     assert 'id="conversion-D1"' in listing and "/retry" not in listing
     assert response.status_code == 409 and "Document conversion is off for this project" in response.text
     assert store.get("D1").convert_state == "cancelled"
+
+
+def test_on_linux_a_saved_conversion_switch_offers_no_retry_and_names_the_os(tmp_path, monkeypatch):
+    """Ubuntu U1: `convert` stays saved (on by default); the converter cannot run on Linux."""
+
+    app, project, store = downloads_app(tmp_path)
+    assert ProjectStore(project).coding_policy().downloads.convert is True
+    record = add(store, "https://arxiv.org/pdf/1")
+    store.update(record.id, state="downloaded", path="raw/paper.pdf", convert=True,
+                 convert_state="failed", convert_reason="timed out")
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        listing = client.get(f"{base(project)}/conversions/list").text
+        response = client.post(f"{base(project)}/conversions/D1/retry")
+    assert 'id="conversion-D1"' in listing and "/retry" not in listing
+    assert response.status_code == 409 and "The document converter is not available on Linux yet" in response.text
+    assert store.get("D1").convert_state == "failed"
+    assert ProjectStore(project).coding_policy().downloads.convert is True

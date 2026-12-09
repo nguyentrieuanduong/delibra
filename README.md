@@ -46,18 +46,8 @@ the environment found is not `envs/`, `envs` becomes a link to it, so the
 that environment, or is a link to a missing environment, setup stops before installing
 anything.
 
-**Ubuntu 24.04 (in progress).** macOS is the main platform. On Ubuntu 24.04, Delibra
-installs and its test suite passes:
-
-```sh
-sudo apt-get install python3.12-venv git
-scripts/setup_env.sh --tool pip
-```
-
-The install uses CPU-only PyTorch (no NVIDIA packages). Running Claude and Codex
-turns on Ubuntu (the research features) is the next step and is not supported yet.
-Code execution, the document converter, image conversion and Docker are macOS-only
-for now.
+**Ubuntu 24.04 (beta).** See [Platforms](#platforms): what runs there, and the
+system packages to install first.
 
 **OpenMP clash in conda envs.** The document converter uses PyTorch from pip,
 which ships its own OpenMP runtime. If conda installed NumPy into the env (for
@@ -79,9 +69,12 @@ claude --version
 codex --version
 ```
 
-Authenticate Codex in Delibra's isolated provider home:
+Authenticate Codex in Delibra's isolated provider home. On a new machine the folder
+does not exist until Delibra has run once, and `codex login` refuses a missing
+`CODEX_HOME`, so create it first (readable by you only):
 
 ```sh
+(umask 077; mkdir -p "${DELIBRA_HOME:-$HOME/.delibra}/codex-home")
 env CODEX_HOME="${DELIBRA_HOME:-$HOME/.delibra}/codex-home" codex login --device-auth
 ```
 
@@ -230,6 +223,103 @@ as `<agent>-round-NN.md`, never the prompt; it is hidden while the round runs or
 when the output is empty. **Manage** opens
 the project's settings (see "Project settings"). The footer starts in a checking state, then reports missing CLIs and version drift
 without delaying or preventing the rest of the UI from loading.
+
+## Platforms
+
+**macOS** is the main platform: every feature, and every change is tested there.
+
+**Ubuntu 24.04 on arm64 (beta)** runs the research flows: chat replies, Auto
+discussions, notes, questions, downloads and the file reader.
+
+| Provider | On Ubuntu 24.04 arm64 |
+|---|---|
+| Claude Code | Qualified from 2.1.337 (a newer 2.x release is accepted) |
+| Codex CLI | Qualified from codex-cli 0.174.0 (a newer 0.x release is accepted), **with an accepted risk** (below) and one system step per machine |
+
+A provider not listed, an older CLI or a new major version, another Ubuntu release,
+another machine type, another Linux distribution or another operating system is refused
+before the turn starts, with the reason. The evidence is in `spike/FINDINGS.md`
+("Ubuntu U1 qualification").
+
+**Codex's accepted risk on Linux.** On macOS, Codex's sandbox refuses any `.git` or
+`.delibra` file or folder in the folders a turn writes. On Linux it cannot: its bubblewrap
+sandbox protects only what exists when each command starts. The top-level `.git` of each
+writable directory stays protected, and so do files already inside a nested `.git`. But a
+turn can create a new nested `.git` or `.delibra` folder (also by rename or symlink), add a
+new file to an existing one (a Git hook, for example), move an existing nested `.git` aside
+and put another in its place, or create `.delibra` at the top of a writable directory. Such
+a folder could, for example, hold a Git setting that runs a program when you or your editor
+later run Git there.
+
+Delibra narrows this in two ways, neither a guard. It asks Codex turns on Linux not to
+write these (in testing Codex still wrote a nested `.delibra` when the message asked it
+to). And after every Codex turn on Linux it compares the writable directories and the
+workspace with what was there before, and renames any nested `.git` or `.delibra` that
+appeared or replaced one to `.git.quarantined-<time>` (or `.delibra.…`), with a warning on
+the reply. This runs after the turn, so for the turn's duration the folder is live. It
+does not see a file added inside an existing `.git` (a hook, a `config`, or a `commondir`
+that points Git at a config the turn wrote). And it gives up on a whole writable directory
+when part of it cannot be read or it is too large or deep (a turn can cause that with one
+`chmod 000`): the reply then warns "not checked …; nothing there was renamed", and until
+you fix that folder every later turn checks nothing there either. Before running Git in
+a writable directory after Codex turns, read the reply warnings, then list every file
+under any nested `.git` that changed in the last day, by change time, which a program
+cannot set back: `find <dir> -path '*/.git/*' -cmin -1440`. Anything there you did not
+do, remove before running Git. Claude is not affected: its file tools refuse these paths.
+
+Each Codex shell command on Linux also walks the writable directories (up to 64 levels)
+to protect the files that exist; a very large writable directory makes every command
+slower.
+
+Not available on Linux yet: code execution, Docker, the document converter, and image
+conversion (HEIC, RAW, TIFF and similar show "Converting HEIC needs macOS."; PNG, JPEG,
+GIF, WebP, AVIF, BMP, ICO and SVG still display). Their settings pages show "not available
+on Linux yet" instead of the form, and the server refuses to switch them on.
+
+These settings stay in the project's files, so a project moved from macOS keeps them and
+you can still edit them there (with Delibra stopped): the project's `coding` object in
+`<project>/.delibra/manifest.json` (`enabled`, `docker`, `downloads.convert`) and each
+agent's `code_execution` in `<project>/.delibra/sessions/<agent>/config.json`. On Linux
+they are kept but not used: turns run without code execution, Docker or conversion.
+
+Install on Ubuntu 24.04. Delibra's setup changes nothing system-wide: the environment
+goes into `envs/` (CPU-only PyTorch, no NVIDIA packages). Outside the repository it
+writes only pip's or uv's download cache and, with `--tool uv` when the system lacks
+that Python version, the Python uv downloads into `~/.local/share/uv`. The system packages come first, with `sudo`:
+
+```sh
+sudo apt-get install python3.12-venv git
+scripts/setup_env.sh --tool pip
+```
+
+Then install and log in to the CLIs as in [Setup](#setup).
+
+**Codex needs one system step, once per machine.** Ubuntu 24.04 stops programs from
+creating user namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`), and
+bubblewrap, the sandbox Codex runs every turn in, needs them. Without this step Codex is
+refused with "bubblewrap cannot create a sandbox". The step enables Ubuntu's own AppArmor
+profile for bubblewrap, `bwrap-userns-restrict` (shipped in `apparmor-profiles`, off by
+default): bubblewrap may create namespaces, and everything it runs gets no capabilities,
+so it cannot be used to bypass the restriction. It survives reboots and Delibra updates,
+and Delibra never runs it for you:
+
+```sh
+sudo apt-get install bubblewrap apparmor-profiles
+sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+```
+
+Restart Delibra afterwards: it checks bubblewrap once per server process. To undo it:
+`sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict && sudo rm /etc/apparmor.d/bwrap-userns-restrict`.
+If the machine already has another AppArmor profile for `/usr/bin/bwrap`, remove it first:
+both would attach to the same program. In particular, an earlier Delibra beta told you to
+install `/etc/apparmor.d/bwrap`; that profile let anything bubblewrap runs create user
+namespaces with full rights, so remove it:
+`sudo apparmor_parser -R /etc/apparmor.d/bwrap && sudo rm /etc/apparmor.d/bwrap`. Claude's research turns need
+neither bubblewrap nor this step.
+
+**x86_64** is refused until it is verified ("no evidence for Ubuntu 24.04 on x86_64").
+**Windows** is not supported yet (WSL2 is planned first).
 
 ## Project settings
 

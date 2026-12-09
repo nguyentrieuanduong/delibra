@@ -40,7 +40,7 @@ def _environment() -> dict[str, str]:
     }
 
 
-async def _terminate(process: asyncio.subprocess.Process) -> None:
+async def terminate_process_group(process: asyncio.subprocess.Process) -> None:
     if process.returncode is not None:
         return
     try:
@@ -80,11 +80,11 @@ async def probe_provider(
         stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
     except asyncio.CancelledError:
         if process is not None:
-            await _terminate(process)
+            await terminate_process_group(process)
         raise
     except TimeoutError:
         if process is not None:
-            await _terminate(process)
+            await terminate_process_group(process)
         return ProviderHealth(
             name=name,
             executable=executable,
@@ -94,7 +94,7 @@ async def probe_provider(
         )
     except OSError:
         if process is not None:
-            await _terminate(process)
+            await terminate_process_group(process)
         return ProviderHealth(
             name=name,
             executable=executable,
@@ -104,7 +104,7 @@ async def probe_provider(
         )
     except Exception:
         if process is not None:
-            await _terminate(process)
+            await terminate_process_group(process)
         return ProviderHealth(
             name=name,
             executable=executable,

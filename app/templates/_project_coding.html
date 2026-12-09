@@ -1,5 +1,5 @@
 {% from "_path_picker_macros.html" import browse_button %}
-{% from "_form_macros.html" import takes_effect %}
+{% from "_form_macros.html" import takes_effect, unavailable_here %}
 {% set coding_disabled = auto_active or not coding_local %}
 {% macro env_fields(folder, tool) -%}
   <label>Environment folder
@@ -20,6 +20,7 @@
   {% if not coding_local %}<p class="hint">Only this machine can change code execution settings.</p>{% endif %}
 
   <h3 id="coding-mode-heading">Project switch</h3>
+  {% if platform().code_execution %}
   {{ takes_effect("locked") }}
   <form method="post" action="{{ project_url(project.name, '/coding') }}">
     <label class="auto-choice">
@@ -45,8 +46,13 @@
       <button type="submit" data-disable-during-auto{% if coding_disabled %} disabled{% endif %}{% if auto_active %} data-auto-disabled="true"{% endif %}>{% if coding.env.status == 'error' %}Retry environment{% else %}Prepare environment{% endif %}</button>
     </form>
   {% endif %}
+  {% else %}
+  {{ unavailable_here("Code execution") }}
+  {% endif %}
 
   <h3 id="docker-heading">Docker for code execution</h3>
+  {% set docker = coding.docker %}
+  {% if platform().docker_lima or platform().docker_local %}
   <form method="post" action="{{ project_url(project.name, '/coding/docker') }}">
     <label class="auto-choice">
       <input type="checkbox" name="enabled" value="true"{% if coding.docker.enabled %} checked{% endif %}>
@@ -54,7 +60,6 @@
     </label>
     <button type="submit" data-disable-during-auto{% if auto_active or not coding_local or not coding.enabled %} disabled{% endif %}{% if auto_active %} data-auto-disabled="true"{% endif %}>Save Docker setting</button>
   </form>
-  {% set docker = coding.docker %}
   <p class="coding-docker-status">Docker: {{ docker.status }}{% if docker.backend == 'lima' %} · Lima VM{% if docker.lima_version %} {{ docker.lima_version }}{% endif %} · {% if docker.host_loopback_closed %}Isolated{% else %}Not isolated: containers can reach this machine's 127.0.0.1, including Delibra{% endif %}{% elif docker.backend == 'local' %} · local Docker ({{ docker.local_endpoint }}) · Not isolated{% endif %}</p>
   <p class="hint">Containers see the project read-only, so they can read its secrets (for example .env); they have unrestricted internet access and reach your LAN, and the command allowlist does not apply to them. Preparation downloads an Ubuntu image and Docker over this machine's network.</p>
   {% if docker.status == 'error' %}
@@ -74,6 +79,9 @@
     <form method="post" action="{{ project_url(project.name, '/coding/docker/lima') }}">
       <button type="submit" data-disable-during-auto{% if coding_disabled %} disabled{% endif %}{% if auto_active %} data-auto-disabled="true"{% endif %}>Switch to a Lima VM</button>
     </form>
+  {% endif %}
+  {% else %}
+  {{ unavailable_here("Docker") }}
   {% endif %}
   {% if docker.lima_instance %}
     <form method="post" action="{{ project_url(project.name, '/coding/docker/delete') }}" onsubmit="return confirm('Delete this project\'s Docker VM? Its images, volumes and caches are lost.')">

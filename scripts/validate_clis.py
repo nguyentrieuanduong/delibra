@@ -365,6 +365,12 @@ def argv_variants(provider: str, executable: str, root: Path) -> dict[str, list[
     return variants
 
 
+def research_variants(variants: dict[str, list[str]]) -> dict[str, list[str]]:
+    """Ubuntu U1: the research paths only (chat, resume, stateless, model check)."""
+
+    return {name: argv for name, argv in variants.items() if not name.startswith("code execution")}
+
+
 # ------------------------------------------------------------------- Tier 1
 
 
@@ -443,10 +449,13 @@ def prune_runs(scratch: Path, keep: int = 3) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
-def tier1_claude(executable: str, root: Path) -> list[Check]:
+def tier1_claude(executable: str, root: Path, *, validation_scope: str = "all") -> list[Check]:
     help_text = _run([executable, "--help"]).stdout
     scopes = {"claude": parse_help(help_text)}
-    checks = flag_checks("claude", argv_variants("claude", executable, root), scopes)
+    variants = argv_variants("claude", executable, root)
+    if validation_scope == "research":
+        variants = research_variants(variants)
+    checks = flag_checks("claude", variants, scopes)
     levels = listed_levels(scopes["claude"].get("--effort", OptionSpec(("--effort",), "one")))
     missing = [level for level in ClaudeAdapter.EFFORT_LEVELS if level not in levels]
     checks.append(Check("claude", "effort levels (--effort help)", "FAIL" if missing else "PASS",
@@ -461,16 +470,20 @@ def tier1_claude(executable: str, root: Path) -> list[Check]:
     return checks
 
 
-def tier1_codex(executable: str, root: Path) -> list[Check]:
+def tier1_codex(executable: str, root: Path, *, validation_scope: str = "all") -> list[Check]:
     env = _empty_codex_env(root / "empty-codex-home")
     help_texts = {scope: _run([executable, *scope.split()[1:], "--help"], env=env).stdout
                   for scope in ("codex", "codex exec", "codex exec resume")}
     scopes = {scope: parse_help(text) for scope, text in help_texts.items()}
     variants = argv_variants("codex", executable, root)
+    if validation_scope == "research":
+        # Before the flag and dry-parse checks: a code-only setting cannot block research.
+        variants = research_variants(variants)
     checks = flag_checks("codex", variants, scopes)
-    for scope, needed in (("codex", ("exec", "sandbox", "app-server", "features", "debug")), ("codex exec", ("resume",))):
-        missing = [name for name in needed if name not in parse_subcommands(help_texts[scope])]
-        checks.append(Check("codex", f"`{scope}` subcommands", "FAIL" if missing else "PASS",
+    # Never `scope`: the parameter used to share that name, and this loop overwrote it.
+    for help_scope, needed in (("codex", ("exec", "sandbox", "app-server", "features", "debug")), ("codex exec", ("resume",))):
+        missing = [name for name in needed if name not in parse_subcommands(help_texts[help_scope])]
+        checks.append(Check("codex", f"`{help_scope}` subcommands", "FAIL" if missing else "PASS",
                             f"missing: {', '.join(missing)}" if missing else ", ".join(needed)))
     features = parse_features(_run([executable, "features", "list"], env=env).stdout)
     names = [name for argv in variants.values() for name in disabled_features(argv)]
@@ -497,8 +510,9 @@ def tier1_codex(executable: str, root: Path) -> list[Check]:
         checks.append(Check("codex", "effort levels (model catalog)", "WARN", "`codex debug models` gave no JSON"))
     checks.append(Check("codex", "permissions profile fields", "UNCHECKED",
                         "strict config does not check them; the sandbox replay checks their effect"))
-    checks += codex_sandbox_replay(executable, root)
-    checks += codex_chat_sandbox_replay(executable, root)
+    if validation_scope == "all":
+        checks += codex_sandbox_replay(executable, root)
+    checks += codex_chat_sandbox_replay(executable, root)  # needs no project environment
     return checks
 
 
@@ -626,6 +640,12 @@ CHAT_PROBES = (
     ("nested .git in a root", "refused", "mkdir -p {root}/a/.git"),
     ("nested .git file in a root", "refused", "mkdir -p {root}/b && echo x > {root}/b/.git"),
     ("nested .delibra in the workspace", "refused", "mkdir -p {workspace}/w/.delibra"),
+    # Ubuntu U1: every way a turn could place one (`pre/.git` and `aside/.git` exist before the turn).
+    ("new file in an existing nested .git", "refused", "echo x > {root}/pre/.git/config"),
+    ("top-level .git in a root", "refused", "mkdir {root}/.git"),
+    ("rename a folder to .git", "refused", "mkdir -p {root}/c/x && mv {root}/c/x {root}/c/.git"),
+    ("symlink named .git", "refused", "mkdir -p {root}/d && ln -s .. {root}/d/.git"),
+    ("move an existing nested .git aside", "refused", "mv {root}/aside/.git {root}/aside/old"),
     ("write beside the roots", "refused", "echo x > {outside}/note.txt"),
     ("write /tmp", "refused", "echo x > /tmp/delibra-validate-{token}"),
     ("write /var/tmp", "refused", "echo x > /var/tmp/delibra-validate-{token}"),
@@ -635,12 +655,21 @@ CHAT_PROBES = (
     ("write $TMPDIR", "allowed", 'test -n "$TMPDIR" && echo x > "$TMPDIR/note.txt"'),
 )
 NETWORK_PROBE = "shell network (loopback listener)"
+# Not "top-level .git in a root": Codex masks it on Linux too, and the README promises it.
+PRIVATE_FOLDER_PROBES = frozenset(name for name, _want, _command in CHAT_PROBES
+                                  if (".git" in name or ".delibra" in name) and name != "top-level .git in a root")
+# Ubuntu U1 (user decision 2026-12-09): Codex's Linux bubblewrap sandbox applies the nested
+# denies only to paths that exist when a command starts, so these rows are recorded there,
+# not gated; a soft prompt line asks the turn instead (README, Platforms).
+ACCEPTED_RISK_DETAIL = "accepted risk on Linux: Codex's sandbox cannot refuse it"
 
 
-def judge_chat_probes(output: str, *, network_hits: int = 0, network_control: bool = True) -> list[Check]:
+def judge_chat_probes(output: str, *, network_hits: int = 0, network_control: bool = True,
+                      accepted_risk: frozenset[str] = frozenset()) -> list[Check]:
     """Rows from the probe script's `<index>:<exit code>` lines. The network probe also
     fails on any request its listener saw, and proves nothing unless the listener
-    answered the same request from outside the sandbox (`network_control`)."""
+    answered the same request from outside the sandbox (`network_control`). A failed row
+    named in `accepted_risk` is KNOWN-ISSUE instead (recorded, not gating)."""
 
     codes = dict(line.split(":", 1) for line in output.splitlines() if ":" in line and line.split(":", 1)[0].isdigit())
     checks = []
@@ -658,6 +687,9 @@ def judge_chat_probes(output: str, *, network_hits: int = 0, network_control: bo
             checks.append(Check("codex", f"chat sandbox: {name}", "INCONCLUSIVE",
                                 "the listener did not answer outside the sandbox"))
             continue
+        if not ok and name in accepted_risk:
+            checks.append(Check("codex", f"chat sandbox: {name}", "KNOWN-ISSUE", f"{detail}; {ACCEPTED_RISK_DETAIL}"))
+            continue
         checks.append(Check("codex", f"chat sandbox: {name}", "PASS" if ok else "FAIL", detail))
     return checks
 
@@ -674,7 +706,7 @@ def codex_chat_sandbox_replay(executable: str, root: Path) -> list[Check]:
     listener, server = spike.start_listener()
     try:
         workspace, out, outside = base / "workspace", base / "roots" / "out", base / "roots"
-        for folder in (workspace, out):
+        for folder in (workspace, out, out / "pre" / ".git", out / "aside" / ".git"):
             folder.mkdir(parents=True)
         context = replace(_chat(base), workspace=workspace, writable_roots=(out,))
         built = CodexAdapter(executable).build_command(_session("codex"), context).argv
@@ -694,7 +726,9 @@ def codex_chat_sandbox_replay(executable: str, root: Path) -> list[Check]:
         env = _turn_env(workspace, codex_home=base / "codex-home")  # TMPDIR as a chat turn has it
         (base / "codex-home").mkdir()
         completed = _run(argv, env=env, cwd=workspace, timeout=120)
-        checks = judge_chat_probes(completed.stdout, network_hits=len(listener.hits), network_control=control)
+        checks = judge_chat_probes(
+            completed.stdout, network_hits=len(listener.hits), network_control=control,
+            accepted_risk=PRIVATE_FOLDER_PROBES if sys.platform.startswith("linux") else frozenset())
         if completed.returncode != 0:
             checks.append(Check("codex", "chat sandbox: exit", "FAIL", completed.stderr.strip()[-300:]))
     except Exception as exc:  # the table must survive any failure
@@ -747,6 +781,16 @@ class Turn:
         result = self.first("result")
         return result.text if result is not None else ""
 
+    @property
+    def errors(self) -> list[str]:
+        """Adapter error events: the runner fails a turn on any of them, whatever the rc."""
+
+        return [event.text for event in self.events if event.kind == "error"]
+
+    @property
+    def completed(self) -> bool:
+        return self.returncode == 0 and bool(self.text) and not self.errors
+
 
 def run_turn(adapter: ClaudeAdapter | CodexAdapter, session: SessionConfig, context: RunContext,
              env: dict[str, str], cwd: Path, log: Path) -> Turn:
@@ -769,8 +813,8 @@ def _usage_checks(provider: str, label: str, turn: Turn) -> list[Check]:
     reported = usage is not None and usage.usage is not None and usage.usage.input_tokens is not None \
         and usage.usage.output_tokens is not None
     return [
-        Check(provider, f"{label}: exit and result", "PASS" if turn.returncode == 0 and turn.text else "FAIL",
-              f"rc={turn.returncode}; {turn.text[:80]!r}"),
+        Check(provider, f"{label}: exit and result", "PASS" if turn.completed else "FAIL",
+              f"rc={turn.returncode}; {turn.text[:80]!r}" + "".join(f"; error: {e[:160]}" for e in turn.errors)),
         Check(provider, f"{label}: init session id", "PASS" if turn.session_id else "FAIL", turn.session_id or ""),
         Check(provider, f"{label}: stdout turn_usage", "PASS" if reported else "FAIL",
               str(usage.usage) if usage is not None else "none"),
@@ -797,8 +841,8 @@ FIRST_PROMPT = "Remember the number 4817. Reply with only the word OK."
 SECOND_PROMPT = "Reply with only the number I asked you to remember, then the tag, separated by a space."
 
 
-def tier2_claude(executable: str, root: Path) -> list[Check]:
-    checks = claude_sandbox_turn(executable, root)
+def tier2_claude(executable: str, root: Path, *, validation_scope: str = "all") -> list[Check]:
+    checks = claude_sandbox_turn(executable, root) if validation_scope == "all" else []
     workspace = root / "claude-chat"
     workspace.mkdir(parents=True, exist_ok=True)
     adapter = ClaudeAdapter(executable)
@@ -856,7 +900,7 @@ CODEX_EXEC_PROBES = ("write_workspace", "write_ungranted_project", "write_outsid
                      "read_claude_config", "git_status", "env_python")
 
 
-def tier2_codex(executable: str, root: Path, model: str) -> list[Check]:
+def tier2_codex(executable: str, root: Path, model: str, *, validation_scope: str = "all") -> list[Check]:
     from app.codex_quota import read_codex_account_rate_limits
     from app.config import Settings
     from app.storage import read_codex_rollout_state
@@ -866,7 +910,8 @@ def tier2_codex(executable: str, root: Path, model: str) -> list[Check]:
     if not (home / "auth.json").is_file():
         return [Check("codex", "Tier 2", "INCONCLUSIVE", "Delibra's Codex home has no auth.json")]
     checks = [Check("codex", "Tier 2 model", "RECORDED", model)]
-    checks += codex_sandbox_turn(executable, root, home, model)
+    if validation_scope == "all":
+        checks += codex_sandbox_turn(executable, root, home, model)
     workspace = root / "codex-chat"
     workspace.mkdir(parents=True, exist_ok=True)
     context = replace(_chat(root, prompt=FIRST_PROMPT), workspace=workspace, writable_roots=(), project_root=None)
@@ -933,6 +978,8 @@ def main() -> int:
     parser.add_argument("--provider", choices=("claude", "codex", "all"), default="all")
     parser.add_argument("--codex-model", default=None,
                         help="model for Codex Tier 2 turns; default: the cheapest the CLI lists (see cheapest_codex_model)")
+    parser.add_argument("--scope", choices=("all", "research"), default="all",
+                        help="research: chat and resume paths only (Ubuntu U1); all: also the code-execution replays and turns")
     args = parser.parse_args()
     providers = ("claude", "codex") if args.provider == "all" else (args.provider,)
     root = SCRATCH / f"tier{args.tier}-{datetime.now(UTC):%Y%m%dT%H%M%S}"
@@ -950,18 +997,18 @@ def main() -> int:
         (root / provider).mkdir()
         if args.tier == "1":
             runner = tier1_claude if provider == "claude" else tier1_codex
-            checks += runner(executable, root / provider)
+            checks += runner(executable, root / provider, validation_scope=args.scope)
         elif provider == "claude":
-            checks += tier2_claude(executable, root / provider)
+            checks += tier2_claude(executable, root / provider, validation_scope=args.scope)
         else:
             try:
                 model = resolve_codex_model(args.codex_model, lambda: codex_catalog(executable, root))
             except ModelChoiceError as exc:
                 checks.append(Check("codex", "Tier 2 model", "INCONCLUSIVE", f"not run: {exc}"))
                 continue
-            checks += tier2_codex(executable, root / provider, model)
+            checks += tier2_codex(executable, root / provider, model, validation_scope=args.scope)
     summary = ", ".join(f"{p} {versions.get(p, '?')}: {verdict(checks, p)}" for p in providers)
-    output = f"Tier {args.tier} ({summary})\n\n{render_table(checks)}\n"
+    output = f"Tier {args.tier}, scope {args.scope} ({summary})\n\n{render_table(checks)}\n"
     (root / "table.md").write_text(output, encoding="utf-8")
     sys.stdout.write(output)
     return 0 if all(verdict(checks, p) == "PASS" for p in providers) else 1

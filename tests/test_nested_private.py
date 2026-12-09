@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from app.nested_private import quarantine_new_entries, scan_private_entries
+from app.nested_private import PrivateWatch, quarantine_new_entries, scan_private_entries
 
 
 @pytest.fixture
@@ -438,3 +438,25 @@ def test_the_environment_folder_is_not_scanned(tree, env_root) -> None:
     # Reached by its real path once, not through the `.venv` link.
     assert len(list((linked / "inner").glob(".git.quarantined-*"))) == 1
 
+
+
+def test_an_unreadable_folder_says_a_new_private_folder_there_may_be_live(tmp_path) -> None:
+    """Ubuntu U1 review round 3: one unreadable subfolder stops the whole root's check; the
+    warning must say nothing there was renamed, not just "not checked"."""
+
+    import os
+
+    project = tmp_path / "project"
+    out = project / "out"
+    out.mkdir(parents=True)
+    watch = PrivateWatch.for_research([out], project / ".delibra" / "ws", project)
+    (out / "a" / ".git").mkdir(parents=True)
+    (out / "b").mkdir()
+    os.chmod(out / "b", 0)
+    try:
+        warnings = watch.finish()
+    finally:
+        os.chmod(out / "b", 0o700)
+    [warning] = [item for item in warnings if "out not checked" in item]
+    assert "nothing there was renamed" in warning and "may be live" in warning
+    assert (out / "a" / ".git").is_dir()

@@ -3004,6 +3004,52 @@ async def test_unverified_cli_refuses_the_reply(tmp_path, monkeypatch) -> None:
     assert contexts == [] and store.load_session(session_id).rounds == []
 
 
+def _linux(monkeypatch, admission):
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    monkeypatch.setattr("app.platform_support.linux_research_admission", admission)
+
+
+async def _admit(provider, version, **_kw):
+    return None
+
+
+@pytest.mark.asyncio
+async def test_on_linux_an_unqualified_provider_is_refused_before_a_round(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+
+    async def refuse(provider, version, **_kw):
+        return "Claude is not qualified on this system: no evidence for Ubuntu 24.04 on aarch64"
+
+    _linux(monkeypatch, refuse)
+    with pytest.raises(StorageError, match="is not qualified on this system: no evidence"):
+        await manager.start(project_id, session_id, "Hi")
+    assert contexts == [] and store.load_session(session_id).rounds == []
+
+
+@pytest.mark.asyncio
+async def test_on_linux_a_code_enabled_project_runs_plain_research_turns(tmp_path, monkeypatch) -> None:
+    # code_project: switch on, environment ready, the agent's code_execution on (as copied from macOS).
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+    _linux(monkeypatch, _admit)
+    key = await manager.start(project_id, session_id, "Hi")
+    await manager.wait(key)
+    assert contexts and contexts[0].coding is None          # no coding context
+    assert len(store.load_session(session_id).rounds) == 1   # an ordinary research round
+
+
+@pytest.mark.asyncio
+async def test_on_macos_the_admission_is_never_consulted(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
+
+    async def boom(*_a, **_kw):
+        raise AssertionError("admission consulted on macOS")
+
+    monkeypatch.setattr("app.platform_support.linux_research_admission", boom)
+    key = await manager.start(project_id, session_id, "Hi")
+    await manager.wait(key)
+    assert contexts[0].coding is not None                    # macOS: code execution as today
+
+
 @pytest.mark.asyncio
 async def test_auto_request_flag_must_match_the_participant(tmp_path, monkeypatch) -> None:
     manager, project_id, session_id, store, contexts = code_project(tmp_path, monkeypatch)
@@ -3380,3 +3426,56 @@ async def test_an_agent_blocked_by_the_removed_folder_check_runs_again(tmp_path,
 
     assert record.status == "complete"
     assert "check_block" not in json.loads(path.read_text())
+
+
+@pytest.mark.asyncio
+async def test_on_linux_a_saved_conversion_switch_gives_no_convert_spool(tmp_path: Path, monkeypatch) -> None:
+    # Ubuntu U1: `convert` defaults to on and stays in the manifest; the converter cannot run here.
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
+    assert store.coding_policy().downloads.convert is True
+    manager.downloads = RecordingDownloads()
+    _linux(monkeypatch, _admit)
+
+    await manager.wait(await manager.start(project_id, session_id, "Hi"))
+
+    assert "convert/requests" not in contexts[0].system_note
+    assert manager.downloads.events == []
+    assert not (store.workspace_dir(session_id) / "convert").exists()
+    assert store.coding_policy().downloads.convert is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("system, watched", [("linux", True), ("darwin", False)])
+async def test_on_linux_a_codex_chat_turn_quarantines_new_private_folders(tmp_path, monkeypatch, system, watched) -> None:
+    """Ubuntu U1 (review round 2): Codex's Linux sandbox cannot refuse a new nested `.git`/
+    `.delibra`, nor moving an existing one aside, so the turn is checked afterwards as a code
+    turn is. macOS refuses them in the sandbox and is not scanned."""
+
+    manager, project_id, session_id, store = setup_manager(tmp_path, agent="codex")
+    manager.settings.codex_home.mkdir(parents=True, exist_ok=True)
+    (manager.settings.codex_home / "auth.json").write_text("{}", encoding="utf-8")
+    root = store.project_path / "notes"
+    (root / "repo" / ".git").mkdir(parents=True)
+    (root / "repo" / ".git" / "config").write_text("[core]\n")
+    (root / "lib" / ".git").mkdir(parents=True)  # present before the turn, untouched
+    store.set_writable_roots(["notes"], create_missing=False)
+    workspace = store.workspace_dir(session_id)
+    plant = " && ".join((
+        f"mkdir -p {shlex.quote(str(root / 'a' / '.git'))}",
+        f"mv {shlex.quote(str(root / 'repo' / '.git'))} {shlex.quote(str(root / 'repo' / 'old'))}",
+        f"mkdir {shlex.quote(str(root / 'repo' / '.git'))}",
+        f"mkdir -p {shlex.quote(str(workspace / 'w' / '.delibra'))}",
+    ))
+    manager.adapter_factory = lambda config: PlantsNestedFoldersAdapter(plant)
+    if system == "linux":
+        _linux(monkeypatch, _admit)
+
+    await manager.wait(await manager.start(project_id, session_id, "Hi"))
+
+    [record] = store.load_session(session_id).rounds
+    assert record.status == "complete", record.error
+    for folder, name in ((root / "a", ".git"), (root / "repo", ".git"), (workspace / "w", ".delibra")):
+        assert (folder / name).exists() is not watched, folder
+        assert any(f"{name} appeared during this turn and was quarantined" in item for item in record.warnings) is watched
+    assert (root / "lib" / ".git").is_dir()

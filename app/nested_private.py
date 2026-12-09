@@ -279,7 +279,8 @@ def quarantine_new_entries(
             incomplete = incomplete or "root changed since scan"
         if incomplete:
             warnings.append(
-                f"Nested .git/.delibra check: {_label(root, project_root)} not checked ({incomplete})"
+                f"Nested .git/.delibra check: {_label(root, project_root)} not checked ({incomplete}); "
+                "nothing there was renamed, so a new .git or .delibra there may be live"
             )
         else:
             eligible.update(scan.found)
@@ -329,6 +330,16 @@ class PrivateWatch:
             if not Path(os.path.abspath(root)).is_relative_to(env)
         )
         excluded = (project / ".git", project / ".delibra", env)
+        return cls(roots, excluded, project, scan_private_entries(roots, excluded))
+
+    @classmethod
+    def for_research(cls, roots: Sequence[Path], workspace: Path, project_root: Path) -> "PrivateWatch":
+        """A research turn whose sandbox cannot refuse new private folders (Codex on Linux,
+        Ubuntu U1): its writable roots and workspace, checked as a code turn's are."""
+
+        project = Path(project_root)
+        roots = tuple(Path(root) for root in (*roots, workspace))
+        excluded = (project / ".git", project / ".delibra")
         return cls(roots, excluded, project, scan_private_entries(roots, excluded))
 
     def finish(self) -> list[str]:

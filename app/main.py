@@ -25,6 +25,7 @@ from app.download_manager import DownloadManager
 from app.coding import CodingEnvState, DockerPolicy, build_capable, cli_newer_than_verified
 from app.config import Settings
 from app.docker_backend import DockerController
+from app.platform_support import capabilities
 from app.health import checking_health, probe_all
 from app.image_view import ImageService
 from app.log_setup import LOG_DIRNAME, LOG_FILENAME, install_logging
@@ -194,6 +195,8 @@ def create_app(
     templates.env.globals["agent_defaults_json"] = lambda: defaults_json(read_agent_defaults(app_settings.home))
     templates.env.filters["model_label"] = lambda model: model or "CLI default"
     templates.env.globals["static_url"] = static_url
+    # Ubuntu U1: a callable, so each render reads the OS (tests switch it).
+    templates.env.globals["platform"] = capabilities
     templates.env.globals["is_loopback_client"] = is_loopback_client
     templates.env.globals["code_local_only"] = code_local_only
     templates.env.globals["agent_grants_view"] = agent_grants_view

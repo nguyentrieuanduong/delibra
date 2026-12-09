@@ -1162,3 +1162,38 @@ def test_a_refused_agents_tab_form_keeps_the_code_execution_tick(tmp_path: Path)
     for response in (created, edited):
         assert response.status_code == 422
         assert 'name="code_execution" value="true" checked' in response.text
+
+
+# --- Ubuntu U1: an agent's code execution where the OS cannot run it ----------
+
+
+def test_on_linux_creating_an_agent_with_code_execution_is_refused_with_the_pop_up(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    client, project, store = seeded_client(tmp_path, local=True)
+    with client:
+        refused = create_session(client, project.id, code_execution="true", return_to="settings")
+        plain = create_session(client, project.id, name="Plain")
+    assert refused.status_code == 422
+    assert "Code execution is not available on Linux yet" in refused.text
+    assert "Be rigorous." in refused.text  # the typed form comes back
+    assert [config.name for config in store.list_sessions()] == ["Plain"]
+    assert plain.status_code == 303
+
+
+def test_on_linux_an_agent_edit_cannot_turn_code_execution_on_and_keeps_a_copied_flag(
+    tmp_path: Path, monkeypatch
+) -> None:
+    client, project, store = seeded_client(tmp_path, local=True)
+    off_id = _code_agent(store, client, project.id)
+    with client:
+        on_id = created_session_id(create_session(client, project.id, name="Copied", code_execution="true"))
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    with client:
+        refused = client.post(f"/projects/{project.id}/sessions/{off_id}/edit",
+                              data={"writable_roots": "", "code_execution": "true"})
+        # The Linux form has no checkbox: saving the roots leaves a copied flag alone.
+        kept = client.post(f"/projects/{project.id}/sessions/{on_id}/edit",
+                           data={"writable_roots": ""}, follow_redirects=False)
+    assert refused.status_code == 422 and "Code execution is not available on Linux yet" in refused.text
+    assert store.load_session(off_id).code_execution is False
+    assert kept.status_code == 303 and ProjectStore(project).load_session(on_id).code_execution is True

@@ -94,6 +94,9 @@ from app.code_execution import (
     render_code_execution_note,
 )
 from app.health import probe_build_version
+from app.platform_support import (
+    admission_needed, private_folders_unguarded, research_admission, turn_download_policy,
+)
 from app.storage import (
     CodexRolloutState,
     ConflictError,
@@ -745,6 +748,11 @@ class RunManager:
             raise SessionBusy("session already has a running agent")
         if request.continues_round is not None and request.continues_round <= config.context_baseline_round:
             raise ConflictError(CLEARED_CONTEXT)
+        # Ubuntu U1: on Linux only evidence-qualified providers run, checked before a round exists.
+        if admission_needed():
+            refusal = await research_admission(config.agent, await self._cli_version(config.agent))
+            if refusal is not None:
+                raise StorageError(f"{config.name}: {refusal}")
 
         # Re-creates flagged missing roots first (design 2026-11-09).
         writable_roots = store.prepare_session_writable_roots(session_id)
@@ -820,7 +828,7 @@ class RunManager:
                 prompts=prompts,
             ).strip()
             spool_notes: tuple[str, ...] = ()
-            turn_policy = store.coding_policy().downloads
+            turn_policy = turn_download_policy(store.coding_policy().downloads)
             if self.downloads is not None and (turn_policy.enabled or turn_policy.convert):
                 download_policy = turn_policy
                 spool_notes = turn_spool_notes(
@@ -1009,11 +1017,12 @@ class RunManager:
                 auto_request.docker if auto_request is not None else None,
                 scope_paths=code_paths, config=config,
             )
-        private_watch = (
-            await asyncio.to_thread(PrivateWatch.start, coding_context, workspace)
-            if coding_context is not None
-            else None
-        )
+        private_watch = None
+        if coding_context is not None:
+            private_watch = await asyncio.to_thread(PrivateWatch.start, coding_context, workspace)
+        elif private_folders_unguarded(config.agent):
+            private_watch = await asyncio.to_thread(
+                PrivateWatch.for_research, writable_roots, workspace, store.project_path)
         # The change report's "before" (P2); the environment folder is left out:
         # an install there is not the turn's work and would flood the report.
         change_scope = (

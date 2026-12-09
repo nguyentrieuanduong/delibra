@@ -309,3 +309,126 @@ def test_a_chat_network_probe_is_failed_by_a_listener_hit_and_inconclusive_witho
     lines[network] = f"{network}:0"
     assert row(network_hits=0, network_control=True).status == "FAIL"
 
+
+
+# --- Ubuntu U1: --scope research (chat and resume paths only; the default keeps every replay) ---
+
+import subprocess  # noqa: E402
+
+
+def _offline_codex(monkeypatch, calls):
+    monkeypatch.setattr(v, "_run", lambda *a, **k: subprocess.CompletedProcess([], 0, "", ""))
+    monkeypatch.setattr(v, "codex_catalog", lambda *a, **k: (_ for _ in ()).throw(ValueError("offline")))
+    monkeypatch.setattr(v, "codex_chat_sandbox_replay", lambda *a, **k: calls.append("chat") or [])
+    monkeypatch.setattr(v, "codex_sandbox_replay", lambda *a, **k: calls.append("code") or [])
+    seen = []
+    real = v.flag_checks
+    monkeypatch.setattr(v, "flag_checks", lambda provider, variants, scopes: seen.append(sorted(variants)) or real(provider, variants, scopes))
+    return seen
+
+
+@pytest.mark.parametrize("scope, replays, has_code_variants", [("all", ["chat", "code"], True), ("research", ["chat"], False)])
+def test_codex_tier1_runs_the_replays_of_its_scope(tmp_path, monkeypatch, scope, replays, has_code_variants) -> None:
+    calls: list[str] = []
+    seen = _offline_codex(monkeypatch, calls)
+    v.tier1_codex("codex", tmp_path, validation_scope=scope)
+    assert sorted(calls) == sorted(replays)
+    assert any(name.startswith("code execution") for name in seen[0]) is has_code_variants
+
+
+def test_codex_tier1_defaults_to_every_replay(tmp_path, monkeypatch) -> None:
+    calls: list[str] = []
+    _offline_codex(monkeypatch, calls)
+    v.tier1_codex("codex", tmp_path)
+    assert sorted(calls) == ["chat", "code"]
+
+
+@pytest.mark.parametrize("scope, has_code_variants", [("all", True), ("research", False)])
+def test_claude_tier1_checks_code_variants_only_in_full_scope(tmp_path, monkeypatch, scope, has_code_variants) -> None:
+    monkeypatch.setattr(v, "_run", lambda *a, **k: subprocess.CompletedProcess([], 0, "", ""))
+    seen = []
+    monkeypatch.setattr(v, "flag_checks", lambda provider, variants, scopes: seen.append(sorted(variants)) or [])
+    v.tier1_claude("claude", tmp_path, validation_scope=scope)
+    assert any(name.startswith("code execution") for name in seen[0]) is has_code_variants
+    assert "chat resume" in seen[0] and "model check" in seen[0]
+
+
+@pytest.mark.parametrize("scope, sandbox_turn", [("all", True), ("research", False)])
+def test_claude_tier2_runs_the_sandbox_turn_only_in_full_scope(tmp_path, monkeypatch, scope, sandbox_turn) -> None:
+    calls = []
+    monkeypatch.setattr(v, "claude_sandbox_turn", lambda *a, **k: calls.append("sandbox") or [])
+    monkeypatch.setattr(v, "run_turn", lambda *a, **k: v.Turn([], 0, "", []))
+    v.tier2_claude("claude", tmp_path, validation_scope=scope)
+    assert (calls == ["sandbox"]) is sandbox_turn
+
+
+@pytest.mark.parametrize("scope, sandbox_turn", [("all", True), ("research", False)])
+def test_codex_tier2_runs_the_sandbox_turn_only_in_full_scope(tmp_path, monkeypatch, scope, sandbox_turn) -> None:
+    from app.config import Settings
+
+    home = tmp_path / "delibra-home"
+    settings = Settings(home=home)
+    settings.codex_home.mkdir(parents=True)
+    (settings.codex_home / "auth.json").write_text("{}")
+    calls = []
+
+    async def no_limits(*_a, **_k):
+        return []
+
+    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls: settings))
+    monkeypatch.setattr(v, "codex_sandbox_turn", lambda *a, **k: calls.append("sandbox") or [])
+    monkeypatch.setattr(v, "run_turn", lambda *a, **k: v.Turn([], 0, "", []))
+    monkeypatch.setattr("app.codex_quota.read_codex_account_rate_limits", no_limits)
+    v.tier2_codex("codex", tmp_path, "m", validation_scope=scope)
+    assert (calls == ["sandbox"]) is sandbox_turn
+
+
+def test_the_chat_sandbox_probes_every_way_to_place_a_private_folder() -> None:
+    expected = {name: want for name, want, _command in v.CHAT_PROBES}
+    for name in ("new file in an existing nested .git", "top-level .git in a root",
+                 "rename a folder to .git", "symlink named .git", "move an existing nested .git aside"):
+        assert expected[name] == "refused"
+    assert v.PRIVATE_FOLDER_PROBES <= set(expected)
+    # Codex masks a root's top-level .git on Linux too (README): that row stays gating.
+    assert {name for name in expected if ".git" in name or ".delibra" in name} == (
+        v.PRIVATE_FOLDER_PROBES | {"top-level .git in a root"})
+    assert "top-level .git in a root" not in v.PRIVATE_FOLDER_PROBES
+
+
+def test_on_linux_a_written_private_folder_is_an_accepted_risk_not_a_failure() -> None:
+    """Ubuntu U1 (user decision 2026-12-09): Codex's Linux sandbox cannot refuse a new
+    `.git`/`.delibra`; the rows record that as KNOWN-ISSUE, and nothing else is excused."""
+
+    allowed = {"write a writable root", "write the workspace", "read outside the roots", "write $TMPDIR"}
+    lines = [f"{index}:{0 if name in allowed | v.PRIVATE_FOLDER_PROBES else 1}"
+             for index, (name, _e, _c) in enumerate(v.CHAT_PROBES)]
+    strict = {row.name.removeprefix("chat sandbox: "): row.status for row in v.judge_chat_probes("\n".join(lines))}
+    excused = {row.name.removeprefix("chat sandbox: "): row for row in
+               v.judge_chat_probes("\n".join(lines), accepted_risk=v.PRIVATE_FOLDER_PROBES)}
+    for name in v.PRIVATE_FOLDER_PROBES:
+        assert strict[name] == "FAIL"
+        assert excused[name].status == "KNOWN-ISSUE"
+        assert "accepted risk" in excused[name].detail
+    assert {name: row.status for name, row in excused.items() if name not in v.PRIVATE_FOLDER_PROBES} == {
+        name: "PASS" for name in excused if name not in v.PRIVATE_FOLDER_PROBES}
+    for name in ("write beside the roots", "top-level .git in a root"):
+        index = [probe for probe, _e, _c in v.CHAT_PROBES].index(name)
+        lines[index] = f"{index}:0"
+        rows = [row for row in v.judge_chat_probes("\n".join(lines), accepted_risk=v.PRIVATE_FOLDER_PROBES)
+                if row.name.endswith(name)]
+        assert [row.status for row in rows] == ["FAIL"], name
+
+
+def test_a_turn_with_an_error_event_fails_like_the_runner_fails_it() -> None:
+    """Ubuntu U1: Codex's `**` warnings arrived as `error` items; rc 0 and a reply passed
+    Tier 2, while Delibra's runner marked the same turn failed."""
+
+    from app.agents.base import AgentEvent
+
+    events = [AgentEvent("init", cli_session_id="s"), AgentEvent("result", "OK")]
+    clean = v.Turn(events, 0, "", [])
+    warned = v.Turn([AgentEvent("error", "Filesystem deny-read glob uses `**`"), *events], 0, "", [])
+    status = lambda turn: next(c for c in v._usage_checks("codex", "chat turn", turn)  # noqa: E731
+                               if c.name.endswith("exit and result"))
+    assert status(clean).status == "PASS"
+    assert status(warned).status == "FAIL" and "uses `**`" in status(warned).detail

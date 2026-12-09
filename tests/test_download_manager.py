@@ -997,3 +997,39 @@ async def test_a_cancelled_requested_file_can_simply_be_requested_again(tmp_path
     ]
     await manager.stop_watch(turn)
     manager.end_turn(turn)
+
+
+# --- Ubuntu U1: the download-check CLI runs outside the runner, so it needs the admission too ---
+
+def _admission(monkeypatch, system, answer):
+    seen = []
+    async def admission(provider, version, **_kw):
+        seen.append((provider, version))
+        return answer
+    async def probe(provider, executable):
+        return f"{executable} 2.1.322"
+    monkeypatch.setattr("app.platform_support.current_system", lambda: system)
+    monkeypatch.setattr("app.platform_support.linux_research_admission", admission)
+    monkeypatch.setattr("app.download_manager.probe_build_version", probe)
+    monkeypatch.setattr("app.download_manager.BATCH_WINDOW_SECONDS", 0)
+    return seen
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("system, answer, reason", [
+    ("linux", "Claude is not qualified on this system: no evidence for Ubuntu 24.04 on aarch64",
+     "model check unavailable: Claude is not qualified on this system: no evidence for Ubuntu 24.04 on aarch64"),
+    ("linux", None, "flagged by model check"),
+    ("darwin", "never consulted", "flagged by model check"),
+])
+async def test_the_download_check_cli_runs_only_where_its_provider_is_admitted(tmp_path, monkeypatch, system, answer, reason):
+    seen = _admission(monkeypatch, system, answer)
+    calls = []
+    async def check(provider, executable, model, items, work_root, prompts=None):
+        calls.append(provider)
+        return {rid: ("flag", "looks encoded") for rid, _ in items}
+    manager, turn = setup(tmp_path, approval="automatic", model_check=True, check=check)
+    manager.begin_turn(turn); drop(turn, "a", url="https://a.org/x.pdf")
+    manager.harvest(turn, final=True); await manager.settle(turn); await drain(manager)
+    assert status(turn)[0]["reason"] == reason
+    assert seen == ([] if system == "darwin" else [("claude", "claude 2.1.322")])
+    assert calls == ([] if answer is not None and system == "linux" else ["claude"])
