@@ -1093,3 +1093,14 @@ def test_on_macos_downloading_converter_models_is_not_refused_by_the_platform(tm
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
         started = client.post("/settings/converter-models", data={"force": "true"}, follow_redirects=False)
     assert started.status_code == 303
+
+
+@pytest.mark.parametrize("system", ["linux", "darwin"])
+def test_the_models_download_button_shows_only_where_the_converter_runs(tmp_path, monkeypatch, system) -> None:
+    monkeypatch.setattr("app.platform_support.current_system", lambda: system)
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get("/settings/converter").text
+    assert ("Download models (about 0.7 GB)" in page) is (system == "darwin")
+    assert ("The document converter: not available on Linux yet." in page) is (system == "linux")
+    assert "/settings/converter-models/check" in page  # checking stays available

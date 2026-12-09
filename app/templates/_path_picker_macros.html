@@ -1,3 +1,4 @@
+{% from "_form_macros.html" import unavailable_here %}
 {% macro browse_button(url, target, files_list="", label="Browse…", list_name="") -%}
 <button type="button" class="path-picker-open" data-path-picker-open data-picker-url="{{ url }}" data-picker-target="{{ target }}"{% if files_list %} data-picker-files-list="{{ files_list }}"{% endif %}{% if list_name %} data-picker-list="{{ list_name }}"{% endif %} aria-controls="path-picker">{{ label }}</button>
 {%- endmacro %}
@@ -18,9 +19,13 @@
 
 {# Under the writable roots box: only a form with that box decides the flag. #}
 {% macro code_execution_field(checked, local, reason) -%}
+{% if not platform().code_execution %}
+{{ unavailable_here("Code execution") }}
+{% else %}
 <label class="auto-choice"><input type="checkbox" name="code_execution" value="true"{% if checked %} checked{% endif %}{% if not local %} disabled{% endif %}> Code execution (experimental): shell, the project's Python environment and its command network</label>
 <p class="hint">Known risk: see Code execution settings.</p>
 {% if checked and reason %}
   <p class="hint warning">Code execution is not in effect: {{ reason }}.</p>
+{% endif %}
 {% endif %}
 {%- endmacro %}

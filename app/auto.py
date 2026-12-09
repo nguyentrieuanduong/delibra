@@ -854,13 +854,11 @@ class AutoManager:
         pending = self.get(project_id, auto_id)
         pending_store = ProjectStore(self.registry.get(project_id))
         participant_ids = {participant.session_id for participant in pending.participants}
-        await self._require_linux_admission(
-            [session for session in pending_store.list_sessions() if session.id in participant_ids]
-        )
-        pending_coders = code_sessions(
-            pending_store, pending.kind,
-            [session for session in pending_store.list_sessions() if session.id in participant_ids],
-        )
+        pending_participants = [
+            session for session in pending_store.list_sessions() if session.id in participant_ids
+        ]
+        await self._require_linux_admission(pending_participants)
+        pending_coders = code_sessions(pending_store, pending.kind, pending_participants)
         build_versions = (
             await self._build_versions([session.agent for session in pending_coders])
             if pending_coders

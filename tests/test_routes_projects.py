@@ -3872,7 +3872,7 @@ def test_on_linux_enabling_code_execution_is_refused_with_the_pop_up(tmp_path, m
         disabled = client.post(f"{prefix}/coding", data={}, follow_redirects=False)
     policy = ProjectStore(project).coding_policy()
     assert refused.status_code == 422 and "Code execution is not available on Linux yet" in refused.text
-    assert 'value="pyenv"' in refused.text  # the pop-up standard keeps the input
+    assert 'name="env_folder"' not in refused.text  # Task 4: no switch form to refill on Linux
     assert (policy.enabled, policy.env.status, tasks) == (False, "absent", {})
     assert disabled.status_code == 303  # switching off stays possible
 
@@ -3966,3 +3966,26 @@ def test_turning_conversion_on_is_refused_only_where_the_converter_cannot_run(
     else:
         assert response.status_code == 303
     assert off.status_code == 303 and store.coding_policy().downloads.convert is False
+
+
+@pytest.mark.parametrize("system", ["linux", "darwin"])
+def test_platform_bound_controls_show_only_where_the_os_can_run_them(tmp_path, monkeypatch, system) -> None:
+    on_system(monkeypatch, system)
+    app, project, _dir, prefix = coding_project(tmp_path, monkeypatch, docker_controller=FakeDockerController())
+    ProjectStore(project).create_session(SessionConfig(
+        id="a" * 32, name="Alpha", agent="claude", model="sonnet", effort="low", role_instructions="",
+        cli_session_id=None, status="idle", created_at="2026-12-09T00:00:00Z", rounds=[]))
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        coding = client.get(f"{prefix}/settings/coding").text
+        agents = client.get(f"{prefix}/settings/agents").text
+        general = client.get(f"{prefix}/settings/general").text
+        chat = client.get(f"{prefix}/chat?agent={'a' * 32}").text
+    linux = system == "linux"
+    assert ('name="enabled"' in coding) is not linux  # the project switch and the Docker form
+    assert ("/coding/docker\"" in coding) is not linux
+    assert ('name="code_execution"' in agents) is not linux
+    assert ('name="code_execution"' in chat) is not linux
+    assert ('name="downloads_convert"' in general) is not linux
+    for page, feature in ((coding, "Code execution"), (coding, "Docker"), (agents, "Code execution"),
+                          (general, "The document converter")):
+        assert (f"{feature}: not available on Linux yet." in page) is linux

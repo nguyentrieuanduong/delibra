@@ -1,5 +1,5 @@
 {% from "_path_picker_macros.html" import browse_button, writable_roots_field %}
-{% from "_form_macros.html" import confirm_ongoing_chats, takes_effect %}
+{% from "_form_macros.html" import confirm_ongoing_chats, takes_effect, unavailable_here %}
 <section aria-labelledby="turn-timeout-heading">
   <h2 id="turn-timeout-heading">Default message turn time limit</h2>
   {{ takes_effect("now") }}
@@ -110,6 +110,9 @@
 <section aria-labelledby="conversion-heading">
   <h2 id="conversion-heading">Document conversion</h2>
   {{ takes_effect("new_session") }}
+  {% if not platform().document_converter %}
+  {{ unavailable_here("The document converter") }}
+  {% else %}
   {% if not coding_local %}<p class="hint">Only this machine can change document conversion.</p>{% endif %}
   <form method="post" action="{{ project_url(project.name, '/conversion-settings') }}"{{ confirm_ongoing_chats(ongoing_chats, "downloads_convert", 'downloads_convert' in typed) }}>
     {% set dl_convert = typed.get('downloads_convert') if 'downloads_convert' in typed else coding.downloads.convert %}
@@ -124,4 +127,5 @@
     <p class="converter-models">Converter models: {% if models.status == "ready" %}Ready · {{ (models.size_bytes / 1048576)|round|int }} MB{% elif models.status == "downloading" %}Downloading…{% elif models.status == "failed" %}Failed{% else %}Not downloaded{% endif %}{% if coding_local %} · <a href="/settings/converter">Settings → Converter</a>{% endif %}</p>
     <button type="submit"{% if not coding_local %} disabled{% endif %}>Save document conversion</button>
   </form>
+  {% endif %}
 </section>
