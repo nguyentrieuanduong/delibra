@@ -927,3 +927,41 @@ async def test_a_failing_cold_start_report_never_fails_the_lease(short_home) -> 
     await controller.wait_background()
 
     assert access.socket.name == "docker.sock"
+
+
+def edits(fake: FakeLima) -> list[str]:
+    """The share path of every `limactl edit --mount-only`."""
+
+    return [argv[argv.index("--mount-only") + 1] for argv in fake.calls if "--mount-only" in argv]
+
+
+@pytest.mark.asyncio
+async def test_a_warm_vm_with_another_project_root_is_cold_started_on_the_new_root(short_home) -> None:
+    controller, fake, root_a, _clock = leased_controller(short_home)
+    policy = await prepared(controller, root_a)
+    root_b = short_home / "moved"
+    root_b.mkdir()
+    fake.calls.clear()
+    await controller.lease("a" * 32, root_a, policy, owner="p:s1:1")
+    await controller.release("p:s1:1")  # idle, VM still running on root_a
+    fake.findmnt = f"{root_b} virtiofs ro,relatime\n"  # the guest now shares the new path
+
+    await controller.lease("a" * 32, root_b, policy, owner="p:s1:2")  # project was rebound
+
+    assert (count(fake, "stop"), count(fake, "start")) == (1, 2)
+    assert edits(fake)[-1] == str(root_b)  # _reshare ran before the new start
+    assert controller.state(instance_name("a" * 32)) == VmState("running", leases=1)
+
+
+@pytest.mark.asyncio
+async def test_a_root_change_while_another_turn_holds_the_vm_is_refused(short_home) -> None:
+    controller, fake, root_a, _clock = leased_controller(short_home)
+    policy = await prepared(controller, root_a)
+    await controller.lease("a" * 32, root_a, policy, owner="p:s1:1")
+    fake.calls.clear()
+
+    with pytest.raises(DockerUnavailable, match="the project moved"):
+        await controller.lease("a" * 32, short_home / "moved", policy, owner="p:s2:1")
+
+    assert controller.leased(instance_name("a" * 32)) == 1
+    assert count(fake, "stop") == 0

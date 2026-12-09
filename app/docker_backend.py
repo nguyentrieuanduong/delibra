@@ -390,6 +390,8 @@ class DockerController:
         # A VM whose cold start passed its probes, until it stops: the state a
         # warm lease returns.
         self._warm: dict[str, DockerBackendState] = {}
+        # The project path each warm VM shares (Codex #3: a rebind moves it).
+        self._bound_root: dict[str, Path] = {}
         self._idle: dict[str, asyncio.Task] = {}
         self._idle_deadline: dict[str, float] = {}
         self._idle_minutes: dict[str, int] = {}
@@ -542,7 +544,7 @@ class DockerController:
             LOGGER.error("Lima instance %s did not stop: %s", instance, tail(err))
             return False
         self._running.discard(instance)
-        self._warm.pop(instance, None)
+        self._forget_warm(instance)
         self._stop_failures.pop(instance, None)
         return True
 
@@ -768,6 +770,15 @@ class DockerController:
         endpoint = socket_path(self.lima_home, instance)
         async with self._instance_lock(instance):
             warm = self._warm.get(instance)
+            if warm is not None and self._bound_root.get(instance) != project_root:
+                if self.leased(instance):
+                    raise DockerUnavailable(
+                        "the project moved while another turn uses its Docker VM; try again when it ends"
+                    )
+                self._cancel_idle(instance)
+                if not await self._stop_unused(instance):
+                    raise DockerUnavailable(self._stop_failed(instance))
+                warm = None
             cold = warm is None
             if warm is None:
                 warm = await self._cold_start(cli, instance, project_root)
@@ -804,6 +815,7 @@ class DockerController:
             host_loopback_closed=closed, local_endpoint=None,
         )
         self._warm[instance] = state
+        self._bound_root[instance] = project_root
         return state
 
     async def release(self, owner: str) -> None:
@@ -845,6 +857,10 @@ class DockerController:
         deadline = self._idle_deadline.get(instance)
         return VmState("running", seconds_left=None if deadline is None else max(0.0, deadline - self._clock()))
 
+    def _forget_warm(self, instance: str) -> None:
+        self._warm.pop(instance, None)
+        self._bound_root.pop(instance, None)
+
     def _cancel_idle(self, instance: str) -> asyncio.Task | None:
         self._idle_deadline.pop(instance, None)
         task = self._idle.pop(instance, None)
@@ -873,7 +889,7 @@ class DockerController:
         except Exception:
             LOGGER.exception("Could not stop Lima instance %s", instance)
             stopped = False
-        self._warm.pop(instance, None)
+        self._forget_warm(instance)
         if stopped:
             self._stop_failures.pop(instance, None)
         else:
