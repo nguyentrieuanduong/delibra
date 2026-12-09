@@ -20,7 +20,9 @@ from app.agents.base import AgentEvent, Command, RunContext
 from app.coding import DEFAULT_NETWORK_ALLOWLIST, CodingEnvState, DockerPolicy, DownloadPolicy
 from app.config import GuidancePreset, Settings
 from app.main import create_app
-from app.models import RoundRecord, SessionConfig, SourceDescriptor
+from app.docker_backend import instance_name
+from app.models import DockerBackendState, RoundRecord, SessionConfig, SourceDescriptor
+from app.routes.projects import record_docker_backend
 from app.notes import NoteStore
 from app.pass_prompts import BUILT_IN_PASS_PROMPT_TEMPLATE
 from app.security import CODING_ONLY_HERE
@@ -4007,3 +4009,50 @@ def test_on_linux_no_coding_form_starts_environment_creation(tmp_path, monkeypat
         client.post(f"{prefix}{route}", data=data, follow_redirects=False)
         tasks = dict(app.state.coding_env_tasks)
     assert (tasks, store.coding_policy().env.status) == ({}, "absent")
+
+
+async def _record_after_startup(app, project_id: str, state: DockerBackendState) -> None:
+    await record_docker_backend(app, project_id, state)
+
+
+def test_the_stored_docker_policy_follows_the_lima_that_started_the_vm(tmp_path, monkeypatch) -> None:
+    app, project, _dir, _prefix = docker_project(tmp_path, monkeypatch, FakeDockerController())
+    instance = instance_name(project.id)
+    ProjectStore(project).set_coding_docker(DockerPolicy(
+        enabled=True, backend="lima", status="ready", lima_instance=instance,
+        lima_version="2.2.1", host_loopback_closed=False, docker_version="29.0.0", updated_at="t",
+    ))
+    state = DockerBackendState(
+        backend="lima", instance=instance, lima_version="2.3.0", host_loopback_closed=True, local_endpoint=None,
+    )
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        client.portal.call(_record_after_startup, app, project.id, state)
+
+    stored = ProjectStore(project).coding_policy().docker
+    assert (stored.lima_version, stored.host_loopback_closed, stored.status) == ("2.3.0", True, "ready")
+    assert stored.updated_at != "t"
+    assert app.state.docker_controller.on_cold_start is not None  # main.py wires the report
+
+
+@pytest.mark.parametrize("case", ["another_instance", "error_policy", "local_backend"])
+def test_a_report_for_another_instance_or_a_non_ready_policy_changes_nothing(tmp_path, monkeypatch, case) -> None:
+    app, project, _dir, _prefix = docker_project(tmp_path, monkeypatch, FakeDockerController())
+    instance = instance_name(project.id)
+    policy = {
+        "another_instance": DockerPolicy(
+            enabled=True, backend="lima", status="ready", lima_instance="delibra-0123456789",
+            lima_version="2.2.1", host_loopback_closed=False, updated_at="t",
+        ),
+        "error_policy": DockerPolicy.failed("boot failed", instance=instance, updated_at="t"),
+        "local_backend": DockerPolicy(
+            enabled=True, backend="local", status="ready", local_endpoint="/x/docker.sock", updated_at="t",
+        ),
+    }[case]
+    ProjectStore(project).set_coding_docker(policy)
+    state = DockerBackendState(
+        backend="lima", instance=instance, lima_version="2.3.0", host_loopback_closed=True, local_endpoint=None,
+    )
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        client.portal.call(_record_after_startup, app, project.id, state)
+
+    assert ProjectStore(project).coding_policy().docker == policy

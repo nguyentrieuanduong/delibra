@@ -45,7 +45,7 @@ from app.coding_env import ENV_TOOL_CHOICES, EnvTool, prepare_env, server_enviro
 from app.docker_backend import DockerUnavailable
 from app.download_store import written_folders
 from app.global_instruction import GlobalInstructionError, read_global_instruction
-from app.models import Project, holds_native_chat
+from app.models import DockerBackendState, Project, holds_native_chat
 from app.platform_support import capabilities, code_execution_refusal, converter_refusal, docker_refusal
 from app.notes import NoteStore, chat_note_store
 from app.project_reset import CLEAR_SCOPES, PartialClearError, clear_project
@@ -949,6 +949,22 @@ async def _save_docker_result(app, project_id: str, token: str, result: DockerPo
         if current.status == "preparing" and current.updated_at == token:
             result.enabled = current.enabled  # a toggle during preparation wins
             store.set_coding_docker(result)
+
+
+async def record_docker_backend(app, project_id: str, state: DockerBackendState) -> None:
+    """Lima 2.3 amendment: the stored policy follows the Lima that started the VM."""
+
+    async with app.state.locks.registry_project_sessions(project_id):
+        store = ProjectStore(app.state.registry.get(project_id))
+        current = store.coding_policy().docker
+        if current.backend != "lima" or current.status != "ready" or current.lima_instance != state.instance:
+            return
+        if (current.lima_version, current.host_loopback_closed) == (state.lima_version, state.host_loopback_closed):
+            return
+        store.set_coding_docker(replace(
+            current, lima_version=state.lima_version,
+            host_loopback_closed=state.host_loopback_closed, updated_at=utc_now(),
+        ))
 
 
 async def _prepare_docker(app, project_id: str, token: str) -> None:

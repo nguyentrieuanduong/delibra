@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 import shutil
 from contextlib import asynccontextmanager
@@ -36,6 +37,7 @@ from app.project_routing import CanonicalProjectMiddleware, request_project
 from app.routes.auto import router as auto_router
 from app.routes.chat import router as chat_router
 from app.routes.files import router as files_router
+from app.routes.projects import record_docker_backend
 from app.routes.projects import router as projects_router
 from app.routes.notes import router as notes_router
 from app.routes.picker import router as picker_router
@@ -250,6 +252,7 @@ def create_app(
             app.state.auto_manager = auto_manager
             app.state.download_manager = download_manager
             app.state.docker_controller = docker_controller
+            docker_controller.on_cold_start = functools.partial(record_docker_backend, app)
             app.state.usage_monitor = usage_monitor
             app.state.health = checking_health(commands)
 

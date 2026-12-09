@@ -49,7 +49,7 @@ from app.main import create_app
 from app.models import (
     AutoArtifact,
     AutoBaselineEntry,
-    AutoBuildDocker,
+    DockerBackendState,
     AutoCompactionAttempt,
     AutoContextPolicy,
     AutoParticipant,
@@ -5461,7 +5461,7 @@ class FakeDocker:
         self.owners.append(owner)
         if self.acquire_error is not None:
             raise self.acquire_exc(self.acquire_error)
-        return DockerAccess(socket=project_root / "fake-docker.sock"), AutoBuildDocker(
+        return DockerAccess(socket=project_root / "fake-docker.sock"), DockerBackendState(
             backend="lima", instance="delibra-0123456789", lima_version="2.2.1",
             host_loopback_closed=False, local_endpoint=None,
         )

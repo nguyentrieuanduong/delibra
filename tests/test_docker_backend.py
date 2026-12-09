@@ -892,3 +892,38 @@ async def test_a_releases_of_an_unknown_owner_changes_nothing(short_home) -> Non
     await clock.advance(minutes=30)
 
     assert controller.state(name) == VmState("running", leases=1)
+
+
+@pytest.mark.asyncio
+async def test_a_cold_start_reports_the_lima_that_started_it(short_home) -> None:
+    controller, fake, project, _clock = leased_controller(short_home)
+    policy = await prepared(controller, project)
+    seen = []
+
+    async def record(project_id, state):
+        seen.append((project_id, state.lima_version, state.host_loopback_closed))
+
+    controller.on_cold_start = record
+    fake.version = "2.3.0"
+    fake.loopback_reachable = False
+    fake.loopback_exit = next(iter(CLOSED_LOOPBACK_CURL_EXITS))
+    await controller.lease("a" * 32, project, policy, owner="p:s1:1")
+    await controller.lease("a" * 32, project, policy, owner="p:s2:1")  # warm: no second report
+    await controller.wait_background()
+
+    assert seen == [("a" * 32, "2.3.0", True)]
+
+
+@pytest.mark.asyncio
+async def test_a_failing_cold_start_report_never_fails_the_lease(short_home) -> None:
+    controller, _fake, project, _clock = leased_controller(short_home)
+    policy = await prepared(controller, project)
+
+    async def broken(project_id, state):
+        raise RuntimeError("disk full")
+
+    controller.on_cold_start = broken
+    access, _state = await controller.lease("a" * 32, project, policy, owner="p:s1:1")
+    await controller.wait_background()
+
+    assert access.socket.name == "docker.sock"

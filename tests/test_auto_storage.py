@@ -1596,7 +1596,7 @@ BASE = {
 def test_a_discussion_record_round_trips_docker_and_keeps_its_shape_without_it() -> None:
     record = models.AutoRunRecord.from_dict(dict(BASE))
     assert record.kind == "discussion" and "docker" not in record.to_dict()
-    record.docker = models.AutoBuildDocker(
+    record.docker = models.DockerBackendState(
         backend="lima", instance="delibra-0123456789", lima_version="2.2.1",
         host_loopback_closed=False, local_endpoint=None,
     )
@@ -1607,10 +1607,10 @@ def test_a_discussion_record_round_trips_docker_and_keeps_its_shape_without_it()
 @pytest.mark.parametrize(
     ("docker", "isolated", "gap"),
     [
-        (models.AutoBuildDocker("lima", "delibra-0123456789", "2.3.0", True, None), True, None),
-        (models.AutoBuildDocker("lima", "delibra-0123456789", "2.2.1", False, None), False, "containers can reach this machine's 127.0.0.1, including Delibra"),
-        (models.AutoBuildDocker("lima", "delibra-0123456789", None, None, None), False, "isolation has not been probed yet"),
-        (models.AutoBuildDocker("local", None, None, None, "/example/.docker/run/docker.sock"), False, "local Docker: containers can reach this machine's files and 127.0.0.1"),
+        (models.DockerBackendState("lima", "delibra-0123456789", "2.3.0", True, None), True, None),
+        (models.DockerBackendState("lima", "delibra-0123456789", "2.2.1", False, None), False, "containers can reach this machine's 127.0.0.1, including Delibra"),
+        (models.DockerBackendState("lima", "delibra-0123456789", None, None, None), False, "isolation has not been probed yet"),
+        (models.DockerBackendState("local", None, None, None, "/example/.docker/run/docker.sock"), False, "local Docker: containers can reach this machine's files and 127.0.0.1"),
     ],
 )
 def test_only_a_probed_closed_lima_vm_is_isolated(docker, isolated, gap) -> None:

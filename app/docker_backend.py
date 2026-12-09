@@ -28,7 +28,7 @@ from app.agents.base import DockerAccess
 from app.coding import DockerPolicy, version_at_least
 from app.coding_env import server_environment
 from app.config import Settings
-from app.models import AutoBuildDocker
+from app.models import DockerBackendState
 from app.storage import atomic_write_text, ensure_owned_directory, utc_now
 
 LIMA_MIN_VERSION = (2, 2, 1)
@@ -389,11 +389,34 @@ class DockerController:
         self._labels: dict[str, int] = {}
         # A VM whose cold start passed its probes, until it stops: the state a
         # warm lease returns.
-        self._warm: dict[str, AutoBuildDocker] = {}
+        self._warm: dict[str, DockerBackendState] = {}
         self._idle: dict[str, asyncio.Task] = {}
         self._idle_deadline: dict[str, float] = {}
         self._idle_minutes: dict[str, int] = {}
         self._stop_failures: dict[str, str] = {}
+        # Lima 2.3 amendment: after a cold start the caller learns which Lima
+        # started the VM. Fire and forget, so a lease never waits on project
+        # locks its caller may already hold.
+        self.on_cold_start: Callable[[str, DockerBackendState], Awaitable[None]] | None = None
+        self._background: set[asyncio.Task] = set()
+
+    def _report_cold_start(self, project_id: str, state: DockerBackendState) -> None:
+        callback = self.on_cold_start
+        if callback is None:
+            return
+
+        async def report() -> None:
+            try:
+                await callback(project_id, state)
+            except Exception:
+                LOGGER.exception("Could not record the Docker backend of project %s", project_id)
+
+        task = asyncio.create_task(report(), name="delibra-docker-cold-start")
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def wait_background(self) -> None:
+        await asyncio.gather(*self._background, return_exceptions=True)
 
     @property
     def lima_home(self) -> Path:
@@ -725,7 +748,7 @@ class DockerController:
 
     async def lease(
         self, project_id: str, project_root: Path, policy: DockerPolicy, *, owner: str
-    ) -> tuple[DockerAccess, AutoBuildDocker]:
+    ) -> tuple[DockerAccess, DockerBackendState]:
         """Docker for one turn: cold-start and verify a stopped VM, or share a
         running one (P4 design, Leases). Release with `release(owner)`."""
 
@@ -735,7 +758,7 @@ class DockerController:
             require_user_socket(endpoint)
             await self._docker_version(cli, endpoint)
             self._owner_instance[owner] = None
-            return cli.access(endpoint), AutoBuildDocker(
+            return cli.access(endpoint), DockerBackendState(
                 backend="local", instance=None, lima_version=None,
                 host_loopback_closed=None, local_endpoint=endpoint.as_posix(),
             )
@@ -745,15 +768,18 @@ class DockerController:
         endpoint = socket_path(self.lima_home, instance)
         async with self._instance_lock(instance):
             warm = self._warm.get(instance)
+            cold = warm is None
             if warm is None:
                 warm = await self._cold_start(cli, instance, project_root)
             self._cancel_idle(instance)
             self._leases.setdefault(instance, set()).add(owner)
             self._owner_instance[owner] = instance
             self._idle_minutes[instance] = IDLE_MINUTES_DEFAULT
+        if cold:
+            self._report_cold_start(project_id, warm)
         return cli.access(endpoint), warm
 
-    async def _cold_start(self, cli: HostDockerCli, instance: str, project_root: Path) -> AutoBuildDocker:
+    async def _cold_start(self, cli: HostDockerCli, instance: str, project_root: Path) -> DockerBackendState:
         """Under the instance lock: re-share, start, verify (design §7, Acquire)."""
 
         status = await self.lima_status()
@@ -773,7 +799,7 @@ class DockerController:
                 raise DockerStopFailed(f"{exc}; {self._stop_failed(instance)}") from exc
             raise
         self._stop_failures.pop(instance, None)
-        state = AutoBuildDocker(
+        state = DockerBackendState(
             backend="lima", instance=instance, lima_version=status.version_text,
             host_loopback_closed=closed, local_endpoint=None,
         )
@@ -857,12 +883,12 @@ class DockerController:
 
     async def acquire(
         self, project_id: str, project_root: Path, policy: DockerPolicy, *, owner: str
-    ) -> tuple[DockerAccess, AutoBuildDocker]:
+    ) -> tuple[DockerAccess, DockerBackendState]:
         """Auto's run-level lease until P4 Task 3 moves it to each turn."""
 
         return await self.lease(project_id, project_root, policy, owner=owner)
 
-    async def release_run(self, docker: AutoBuildDocker, *, owner: str) -> bool:
+    async def release_run(self, docker: DockerBackendState, *, owner: str) -> bool:
         """Auto's run-level release until P4 Task 3; the VM now idles out."""
 
         await self.release(owner)
@@ -950,6 +976,7 @@ class DockerController:
         """Stop running Delibra VMs: at startup (unheld only) and shutdown (all)."""
 
         if include_held:
+            await self.wait_background()
             for instance in list(self._idle):
                 idle = self._cancel_idle(instance)
                 if idle is not None:

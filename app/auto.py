@@ -51,7 +51,7 @@ from app.agents.errors import is_retryable
 from app.models import (
     AUTO_KINDS,
     AutoArtifact,
-    AutoBuildDocker,
+    DockerBackendState,
     AutoBaselineEntry,
     AutoCompactionAttempt,
     AutoContextPolicy,
@@ -538,7 +538,7 @@ class AutoManager:
         self.provider_commands = dict(provider_commands or {})
         self.docker = docker if docker is not None else DockerController(settings)
         # Live Docker leases of discussion runs this process drives (design §7).
-        self._docker_leases: dict[tuple[str, str], tuple[DockerAccess, AutoBuildDocker]] = {}
+        self._docker_leases: dict[tuple[str, str], tuple[DockerAccess, DockerBackendState]] = {}
         self._tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._events: dict[tuple[str, str], _AutoEventState] = {}
         self._quiescing = False
@@ -782,7 +782,7 @@ class AutoManager:
         versions: dict[str, str | None],
         checked: DockerPolicy | None,
         refusal: str | None,
-    ) -> AutoBuildDocker | None:
+    ) -> DockerBackendState | None:
         """Refuse a Docker build run the backend or a provider cannot serve.
 
         `checked` is the policy `refusal` was computed from, before the lock;
@@ -802,7 +802,7 @@ class AutoManager:
                     f"{name} ({agent}) is not verified for Docker code execution "
                     f"(CLI {versions.get(agent)}); turn Docker off or re-run spikes S3/S4"
                 )
-        return AutoBuildDocker(
+        return DockerBackendState(
             backend=policy.backend or "lima",
             instance=policy.lima_instance,
             lima_version=policy.lima_version,
