@@ -5,9 +5,10 @@
 >
   <header class="file-view-header">
     <h3>{{ path }}</h3>
-    {% if not focused %}
+    {% if download_url or not focused %}
       <div class="file-view-actions">
-        {% if not file_error %}
+        {% if download_url %}<a class="download-link" href="{{ download_url }}" download>Download</a>{% endif %}
+        {% if not focused and not file_error %}
           <button
             type="button"
             hx-get="{{ focus_url }}"
@@ -15,7 +16,7 @@
             hx-swap="innerHTML"
           >Focus</button>
         {% endif %}
-        <button type="button" data-file-reader-close>Close</button>
+        {% if not focused %}<button type="button" data-file-reader-close>Close</button>{% endif %}
       </div>
     {% endif %}
   </header>

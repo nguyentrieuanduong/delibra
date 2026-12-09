@@ -401,7 +401,8 @@ textarea { min-height: 7rem; }
 .focus-dialog.fit-window .focus-dialog-shell { height: 100%; max-height: none; }
 .round-focus { min-width: 0; }
 .round-focus-output-heading { align-items: baseline; display: flex; gap: .75rem; }
-.round-focus-output-heading .download-link {
+.round-focus-output-heading .download-link,
+.file-view-actions .download-link {
   border: 1px solid #8888;
   border-radius: .25rem;
   color: inherit;
@@ -409,7 +410,9 @@ textarea { min-height: 7rem; }
   padding: .1rem .5rem;
   text-decoration: none;
 }
-.round-focus-output-heading .download-link:hover { border-color: #3b82c4; }
+.round-focus-output-heading .download-link:hover,
+.file-view-actions .download-link:hover { border-color: #3b82c4; }
+.file-view-actions .download-link { align-self: center; }
 .agent-context h4 { margin: .5rem 0 .25rem; }
 .agent-context-state { font-size: .9rem; opacity: .8; }
 .agent-context-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
