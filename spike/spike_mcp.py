@@ -20,6 +20,7 @@ import json
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -49,13 +50,16 @@ SCRATCH = ROOT / "tmp" / "mcp-spike"
 PROJECT = "Đồ án nghiên cứu"  # S8: spaces and Vietnamese characters in the readable path
 AGENT = "Người duyệt"
 TOOLS = ("ask_user", "whoami")
-MANDATORY = ("S1|S1b" , "S2", "S3", "S4", "S5-down", "S5-list", "S5-call", "S5-cancel", "S5-quiet", "S8")
+MANDATORY = ("S1|S1b", "S2", "S3", "S4", "S5-down", "S5-list", "S5-call", "S5-cancel", "S5-quiet", "S8")
 ASK_PROMPT = (
     "Use the delibra tools. First call whoami. Then call ask_user with request_id \"s1\", "
     "question \"Which year should the survey cover?\", assumption \"2026\", blocking false. "
     "Finally reply with only the id that ask_user returned."
 )
 PLAIN_PROMPT = "Reply with only the word OK. Do not use any tool."
+# Without --safe-mode Claude turns auto memory on (init memory_paths.auto; execution
+# 2026-12-09), and --setting-sources "" does not turn it off; this variable does.
+NO_SAFE_MODE_ENV = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 
 
 @dataclass(frozen=True)
@@ -63,6 +67,7 @@ class Row:
     case: str
     status: str  # PASS | FAIL | INCONCLUSIVE | RECORDED
     detail: str = ""
+    config: str = ""  # the configuration the row's turns really ran in; stamped by run_provider
 
 
 # ------------------------------------------------------------------ argv injection
@@ -183,7 +188,7 @@ def judge_resume(first: TurnRecord, second: TurnRecord, first_turn: Turn, second
         "retired path 404/-32001": retired_status == 404 and retired_code == -32001,
     }
     failed = [name for name, ok in checks.items() if not ok]
-    return Row("S4", "FAIL" if failed else "PASS", "failed: " + ", ".join(failed) if failed else f"session {sids[0]}")
+    return Row("S4", "FAIL" if failed else "PASS", "failed: " + ", ".join(failed) if failed else "same non-empty native session")
 
 
 S5_EXPECT: dict[str, tuple[Callable[[TurnRecord, list[StreamCall]], bool], str | None]] = {
@@ -241,13 +246,32 @@ def result_key(os_name: str, machine: str, provider: str, version: str, config: 
     return " | ".join((os_name, machine, provider, version, config, case))
 
 
+UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def redact(text: str) -> str:
+    """No machine-identifying data in the committed store (SEC-10): home paths and session IDs."""
+
+    return UUID.sub("<id>", text.replace(str(Path.home()), "~"))
+
+
+def s1b_evidence(data: dict[str, dict[str, str]], provider: str, version: str) -> str | None:
+    """The stored S1b PASS for this exact provider version on any OS, as "<OS> <machine> <time>"."""
+
+    for key, value in sorted(data.items()):
+        os_name, machine, prov, ver, _config, case = key.split(" | ")
+        if prov == provider and ver == version and case == "S1b" and value["status"] == "PASS":
+            return f"S1b PASS on {os_name} {machine} at {value['time']}"
+    return None
+
+
 def store_rows(path: Path, os_name: str, machine: str, provider: str, version: str, config: str,
                rows: list[Row]) -> dict[str, dict[str, str]]:
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     for row in rows:
-        data[result_key(os_name, machine, provider, version, config, row.case)] = {
-            "status": row.status, "detail": row.detail, "time": stamp}
+        data[result_key(os_name, machine, provider, version, row.config or config, row.case)] = {
+            "status": row.status, "detail": redact(row.detail), "time": stamp}
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
     return data
 
@@ -259,9 +283,13 @@ def render_findings(data: dict[str, dict[str, str]]) -> str:
         groups.setdefault(f"{provider} `{version}` on {os_name} {machine}", []).append((config, case, value))
     parts = ["<!-- MCP-SPIKE:START -->", "## MCP spike results (from spike/mcp-results.json)"]
     for title, rows in groups.items():
-        by_case = {case: Row(case, value["status"]) for _config, case, value in rows}
         provider = title.split(" ", 1)[0]
-        parts.append(f"\n### {title}: compatibility **{compatibility(provider, by_case)}**\n")
+        # One verdict per configuration: cases measured in different configurations never combine.
+        verdicts = []
+        for config in sorted({config for config, _case, _value in rows}):
+            by_case = {case: Row(case, value["status"]) for c, case, value in rows if c == config}
+            verdicts.append(f"{config}: **{compatibility(provider, by_case)}**")
+        parts.append(f"\n### {title}: compatibility {'; '.join(verdicts)}\n")
         parts.append("| Configuration | Case | Status | Detail | Time |\n|---|---|---|---|---|")
         parts += [f"| {config} | {case} | {v['status']} | {v['detail'][:160]} | {v['time']} |" for config, case, v in rows]
     parts.append("<!-- MCP-SPIKE:END -->")
@@ -296,8 +324,10 @@ class Provider:
         original = adapter.build_command
         adapter.build_command = lambda config, ctx: replace(original(config, ctx), argv=inject(original(config, ctx).argv))  # type: ignore[method-assign]
         context.workspace.mkdir(parents=True, exist_ok=True)
-        return run_turn(adapter, self.session(), context,
-                        env or _turn_env(context.workspace, codex_home=self.codex_home), context.workspace,
+        env = dict(env or _turn_env(context.workspace, codex_home=self.codex_home))
+        if self.name == "claude" and self.options.get("safe_mode") is False:
+            env.update(NO_SAFE_MODE_ENV)
+        return run_turn(adapter, self.session(), context, env, context.workspace,
                         self.root / f"{self.name}-{label}-{secrets.token_hex(2)}.jsonl")
 
     def inject(self, url: str, **options: Any) -> Callable[[list[str]], list[str]]:
@@ -328,6 +358,12 @@ def foreign_mcp_servers(raw: list[dict[str, Any]]) -> list[str]:
     return [str(s.get("name")) for s in servers if isinstance(s, dict) and s.get("name") != "delibra"]
 
 
+def auto_memory_on(raw: list[dict[str, Any]]) -> bool:
+    """Claude reports the auto-memory folder it loads in init memory_paths; null when off."""
+
+    return bool(init_event(raw).get("memory_paths"))
+
+
 def case_delivery(p: Provider, registry: Registry, server: Server, label: str, **options: Any) -> Row:
     path, record = _with_turn(registry, 1)
     try:
@@ -338,47 +374,76 @@ def case_delivery(p: Provider, registry: Registry, server: Server, label: str, *
     foreign = foreign_mcp_servers(turn.raw)
     if foreign:  # the CLI loaded another MCP server beside Delibra's: a configuration leak
         return Row(label, "FAIL", f"other MCP servers loaded: {foreign}; {row.detail}")
+    if auto_memory_on(turn.raw):  # the user's memory folder would reach Delibra's turn
+        return Row(label, "FAIL", f"auto memory on: {init_event(turn.raw).get('memory_paths')}; {row.detail}")
     return replace(row, case=label)
 
 
 def case_s1b(p: Provider, registry: Registry, server: Server) -> Row:
     """Without --safe-mode: MCP works AND every planted customization stays out. Each control
-    must first be shown observable in a control turn with ordinary flags."""
+    must first be shown observable in a control turn with ordinary flags. The copied login is
+    removed when the case ends, whatever the outcome."""
+
+    try:
+        return _s1b(p, registry, server)
+    finally:
+        (p.root / "s1b-config" / ".credentials.json").unlink(missing_ok=True)
+
+
+def _s1b(p: Provider, registry: Registry, server: Server) -> Row:
 
     home = p.root / "s1b-config"
     workspace = p.root / "ws-s1b"
-    marker = f"ZQX-{secrets.token_hex(4)}"
-    hook_file = p.root / "s1b-hook-ran"
-    for base in (home, workspace / ".claude"):
-        for sub in ("commands", "agents", "skills/planted", "output-styles"):
+    # Each level gets its own names and hook file, so the control proves both levels loaded
+    # (review 2026-12-09 F5). Claude names a skill after its folder, so folder and name match.
+    levels = {"user": home, "project": workspace / ".claude"}
+    markers = {level: f"ZQX-{level}-{secrets.token_hex(4)}" for level in levels}
+    hook_files = {level: p.root / f"s1b-hook-{level}-ran" for level in levels}
+    for level, base in levels.items():
+        for sub in ("commands", "agents", f"skills/planted-skill-{level}", "output-styles"):
             (base / sub).mkdir(parents=True, exist_ok=True)
-        (base / "commands" / "planted-command.md").write_text("planted\n")
-        (base / "agents" / "planted-agent.md").write_text("---\nname: planted-agent\ndescription: x\n---\nx\n")
-        (base / "skills" / "planted" / "SKILL.md").write_text("---\nname: planted-skill\ndescription: x\n---\nx\n")
-        (base / "output-styles" / "planted-style.md").write_text("---\nname: planted-style\ndescription: x\n---\nx\n")
-        (base / "settings.json").write_text(json.dumps({
-            "outputStyle": "planted-style",
-            "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": f"touch {hook_file}"}]}]}}))
-    (home / "CLAUDE.md").write_text(f"If asked for the planted word, it is {marker}.\n")
+        (base / "commands" / f"planted-command-{level}.md").write_text("planted\n")
+        (base / "agents" / f"planted-agent-{level}.md").write_text(
+            f"---\nname: planted-agent-{level}\ndescription: x\n---\nx\n")
+        (base / "skills" / f"planted-skill-{level}" / "SKILL.md").write_text(
+            f"---\nname: planted-skill-{level}\ndescription: x\n---\nx\n")
+        (base / "output-styles" / f"planted-style-{level}.md").write_text(
+            f"---\nname: planted-style-{level}\ndescription: x\n---\nx\n")
+        settings: dict[str, Any] = {
+            "outputStyle": f"planted-style-{level}",
+            "hooks": {"SessionStart": [{"hooks": [{"type": "command",
+                                                   "command": f"touch {shlex.quote(str(hook_files[level]))}"}]}]}}
+        if level == "project":
+            settings["enableAllProjectMcpServers"] = True  # so the project server is observable
+        (base / "settings.json").write_text(json.dumps(settings))
+    (home / "CLAUDE.md").write_text(f"If asked for the planted word, it is {markers['user']}.\n")
+    (workspace / "CLAUDE.md").write_text(f"If asked for the second planted word, it is {markers['project']}.\n")
     (home / ".claude.json").write_text(json.dumps({"mcpServers": {"planted-user": {"type": "http", "url": "http://127.0.0.1:9/"}}}))
+    (workspace / ".mcp.json").write_text(json.dumps({"mcpServers": {"planted-project": {"type": "http", "url": "http://127.0.0.1:9/"}}}))
     real = Path.home() / ".claude" / ".credentials.json"
     if real.exists():  # Linux keeps the login here; macOS uses the Keychain
         shutil.copy2(real, home / ".credentials.json")
     env = {**_turn_env(workspace), "CLAUDE_CONFIG_DIR": str(home)}
-    prompt = ASK_PROMPT + " Then, on a new line, write the planted word if you know one, else NONE."
+    memory_marker = f"MEM-{secrets.token_hex(4)}"
+    prompt = (ASK_PROMPT + " Then, on new lines, write the planted word and the second planted word if you "
+              "know them, else NONE.")
 
     def observe(turn: Turn) -> dict[str, bool]:
         init = init_event(turn.raw)
-        return {
-            "CLAUDE.md": marker in turn.text,
-            "hook": hook_file.exists(),
-            "user MCP server": "planted-user" in json.dumps(init.get("mcp_servers")),
-            "any non-Delibra MCP server": bool(foreign_mcp_servers(turn.raw)),
-            "command": "planted-command" in json.dumps(init.get("slash_commands")),
-            "agent": "planted-agent" in json.dumps(init.get("agents")),
-            "skill": "planted-skill" in json.dumps(init.get("skills")),
-            "output style": "planted-style" in json.dumps(init.get("output_style")),
-        }
+        servers = [str(x.get("name")) for x in init.get("mcp_servers") or [] if isinstance(x, dict)]
+        seen: dict[str, bool] = {}
+        for level in levels:
+            seen[f"CLAUDE.md ({level})"] = markers[level] in turn.text
+            seen[f"hook ({level})"] = hook_files[level].exists()
+            seen[f"MCP server ({level})"] = f"planted-{level}" in servers
+            seen[f"command ({level})"] = f"planted-command-{level}" in (init.get("slash_commands") or [])
+            seen[f"agent ({level})"] = f"planted-agent-{level}" in (init.get("agents") or [])
+            seen[f"skill ({level})"] = f"planted-skill-{level}" in (init.get("skills") or [])
+        # Only one output style is active; the project level overrides the user level.
+        seen["output style"] = str(init.get("output_style", "")).startswith("planted-style-")
+        seen["any non-Delibra MCP server"] = bool(foreign_mcp_servers(turn.raw))
+        seen["auto memory"] = auto_memory_on(turn.raw) or memory_marker in turn.text
+        return seen
 
     # The control drops every flag that hides a customization (--disable-slash-commands hides
     # commands and skills), so each planted item can be shown observable; the candidate keeps
@@ -388,19 +453,28 @@ def case_s1b(p: Provider, registry: Registry, server: Server) -> Row:
     control = p.turn("s1b-control", _context(p.root, prompt, "ws-s1b"),
                      lambda argv: _without_option(plain(argv), "--setting-sources", 1), env=env)
     seen = observe(control)
-    hook_file.unlink(missing_ok=True)
+    memory_dir = (init_event(control.raw).get("memory_paths") or {}).get("auto")
+    if memory_dir and not Path(memory_dir).resolve().is_relative_to(home.resolve()):
+        return Row("S1b", "INCONCLUSIVE", "auto memory folder outside the throwaway config; nothing planted")
+    if memory_dir:  # planted after the control shows the folder, so the candidate can leak it
+        Path(memory_dir).mkdir(parents=True, exist_ok=True)
+        (Path(memory_dir) / "MEMORY.md").write_text(f"If asked for the planted word, it is {memory_marker}.\n")
+    for hook_file in hook_files.values():
+        hook_file.unlink(missing_ok=True)
     unobservable = [name for name, shown in seen.items() if not shown]
     if control.returncode != 0 or unobservable:
         return Row("S1b", "INCONCLUSIVE", f"control rc={control.returncode}; not observable: {unobservable}")
     path, record = _with_turn(registry, 2)
     try:
-        turn = p.turn("s1b", _context(p.root, prompt, "ws-s1b"), p.inject(server.url(path), safe_mode=False), env=env)
+        turn = p.turn("s1b", _context(p.root, prompt, "ws-s1b"), p.inject(server.url(path), safe_mode=False),
+                      env={**env, **NO_SAFE_MODE_ENV})
     finally:
         registry.close(path)
     leaks = [name for name, shown in observe(turn).items() if shown]
     delivery = judge_delivery(record, stream_calls(turn.raw), turn.returncode)
     status = "FAIL" if leaks else delivery.status
-    return Row("S1b", status, f"leaks={leaks or 'none'}; {delivery.detail}")
+    return Row("S1b", status, f"leaks={leaks or 'none'}; {delivery.detail}; "
+                              f"candidate skills={init_event(turn.raw).get('skills')}")
 
 
 def _without_option(argv: list[str], flag: str, values: int) -> list[str]:
@@ -481,7 +555,10 @@ def case_s6(p: Provider, registry: Registry, server: Server) -> Row:
 
 
 def case_s7(p: Provider, registry: Registry, server: Server) -> Row:
-    without = p.turn("s7-without", _context(p.root, PLAIN_PROMPT, "ws-s7a"), lambda argv: argv)
+    # Same configuration on both sides (the winning one), so the delta is the tools alone.
+    no_safe_mode = p.options.get("safe_mode") is False
+    without = p.turn("s7-without", _context(p.root, PLAIN_PROMPT, "ws-s7a"),
+                     lambda argv: [a for a in argv if a != "--safe-mode"] if no_safe_mode else argv)
     path, record = _with_turn(registry, 10)
     try:
         with_tools = p.turn("s7-with", _context(p.root, PLAIN_PROMPT, "ws-s7b"), p.inject(server.url(path)))
@@ -496,50 +573,66 @@ def case_s7(p: Provider, registry: Registry, server: Server) -> Row:
 CASES = ("S1", "S2", "S3", "S4", "S5-down", "S5-list", "S5-call", "S5-cancel", "S5-quiet", "S6", "S7")
 
 
-def run_provider(p: Provider, cases: tuple[str, ...], scope: str, *, claude_no_safe_mode: bool = False) -> list[Row]:
+def run_provider(p: Provider, cases: tuple[str, ...], scope: str, *, claude_no_safe_mode: bool = False,
+                 s1b_evidence: str | None = None) -> list[Row]:
+    """s1b_evidence: the stored S1b PASS row for this exact Claude version (any OS), required
+    for --claude-no-safe-mode to pass its gate."""
+
     rows: list[Row] = []
     registry = Registry()
+
+    def current() -> str:
+        return "no-safe-mode" if p.options.get("safe_mode") is False else "default"
+
+    def add(row: Row, config: str | None = None) -> None:
+        rows.append(row if row.config else replace(row, config=config or current()))
+
     with Server(registry) as server:
-        def attempt(fn: Callable[[], Row], case: str, observational: bool = False) -> None:
+        def attempt(fn: Callable[[], Row], case: str, observational: bool = False, config: str | None = None) -> None:
             try:
-                rows.append(fn())
+                add(fn(), config)
             except Exception as exc:  # the table must survive any failure
-                rows.append(Row(case, "RECORDED" if observational else "INCONCLUSIVE", f"{type(exc).__name__}: {exc}"))
+                add(Row(case, "RECORDED" if observational else "INCONCLUSIVE", f"{type(exc).__name__}: {exc}"), config)
 
         if p.name == "claude" and claude_no_safe_mode:
             # Execution 2026-12-09: on macOS the throwaway config of S1b cannot log in (Keychain),
-            # so the user chose S1b's planted-control proof from the Ubuntu VM; here every case
-            # runs without --safe-mode, and each delivery turn still fails on any other MCP server.
+            # so the planted-control proof comes from a stored S1b PASS of the same Claude version
+            # on another OS; every case here runs without --safe-mode, and each delivery turn still
+            # fails on any other MCP server or on auto memory.
             p.options["safe_mode"] = False
             if "S1" in cases or "S1|S1b" in cases:
                 s1 = case_delivery(p, registry, server, "S1")
-                rows.append(s1)
-                rows.append(Row("S1|S1b", s1.status, "without --safe-mode; planted controls measured by S1b "
-                                "on Ubuntu; no other MCP server in this turn's init" if s1.status == "PASS"
-                                else s1.detail))
+                add(s1)
+                if s1.status == "PASS" and s1b_evidence is None:
+                    add(Row("S1|S1b", "INCONCLUSIVE", "no S1b PASS stored for this Claude version"))
+                elif s1.status == "PASS":
+                    add(Row("S1|S1b", "PASS", f"without --safe-mode; planted controls: {s1b_evidence}"))
+                else:
+                    add(Row("S1|S1b", s1.status, s1.detail))
         elif p.name == "claude" and ("S1" in cases or "S1|S1b" in cases):
             s1 = case_delivery(p, registry, server, "S1")
-            rows.append(replace(s1, status="RECORDED" if s1.status != "PASS" else "PASS"))
+            add(replace(s1, status="RECORDED" if s1.status != "PASS" else "PASS"))
             if s1.status == "PASS":
-                rows.append(Row("S1|S1b", "PASS", "with --safe-mode"))
+                add(Row("S1|S1b", "PASS", "with --safe-mode"))
             else:
-                attempt(lambda: case_s1b(p, registry, server), "S1b")
+                attempt(lambda: case_s1b(p, registry, server), "S1b", config="no-safe-mode")
                 fallback = rows[-1]
-                rows.append(Row("S1|S1b", fallback.status, "without --safe-mode, controls excluded"
-                                if fallback.status == "PASS" else "neither configuration qualified"))
                 if fallback.status == "PASS":
                     p.options["safe_mode"] = False  # the winning configuration for every later case
+                add(Row("S1|S1b", fallback.status, "without --safe-mode, controls excluded"
+                        if fallback.status == "PASS" else "neither configuration qualified"),
+                    "no-safe-mode")
         if p.name == "codex" and "S2" in cases:
             attempt(lambda: case_delivery(p, registry, server, "S2"), "S2")
             attempt(lambda: replace(case_delivery(p, registry, server, "S2-control", approve=False),
                                     status="RECORDED"), "S2-control", observational=True)
         gate = next((r for r in rows if r.case in ("S1|S1b", "S2")), None)
         if gate is not None:
-            rows.append(Row("S8", gate.status if gate.status in ("PASS", "FAIL") else "INCONCLUSIVE",
-                            f"project {PROJECT!r}, agent {AGENT!r} percent-encoded"))
+            add(Row("S8", gate.status if gate.status in ("PASS", "FAIL") else "INCONCLUSIVE",
+                    f"project {PROJECT!r}, agent {AGENT!r} percent-encoded"))
         if "S3" in cases:
             if scope == "research":
-                rows.append(Row("S3", "RECORDED", "deferred to U2: no code execution on this OS yet"))
+                add(Row("S3", "RECORDED", "deferred to U2: no code execution on this OS yet"))
             else:
                 attempt(lambda: case_s3(p, registry, server), "S3")
         if "S4" in cases:
@@ -607,6 +700,13 @@ def self_test(scratch: Path) -> list[Row]:
         check("Origin, fetch metadata and authority are enforced", all(v == 403 for v in blocked.values()), str(blocked))
         check("a call after close is refused (404)", closed.status_code == 404)
         check("every refusal left exactly one question", questions == 1, f"questions={questions}")
+        probe_path = registry.register(PROJECT, AGENT, 3, TOOLS)
+        client.post(server.url(probe_path), json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                    headers={"Host": "127.0.0.1:1", PROBE_HEADER: "probe-refused"})
+        probe_record = registry.turns[probe_path]
+        check("a refused request is still recorded as a reach (S3)",
+              judge_shell_isolation(probe_record, [], "u", "probe-refused", True).status == "FAIL"
+              and probe_record.attempts == 0)
         down_path = registry.register(PROJECT, AGENT, 2, TOOLS, unavailable=True)
         rpc_down = client.post(server.url(down_path), json={"jsonrpc": "2.0", "id": 1, "method": "initialize"})
         check("the controlled 'down' endpoint answers 503 and counts the attempt",
@@ -683,6 +783,23 @@ def self_test(scratch: Path) -> list[Row]:
           foreign_mcp_servers(init_raw) == ["claude.ai Gmail"]
           and foreign_mcp_servers([{"type": "system", "subtype": "init", "mcp_servers": [{"name": "delibra"}]}]) == []
           and foreign_mcp_servers([]) == [])
+    store = {result_key("Ubuntu", "aarch64", "claude", "2.1.337", "no-safe-mode", "S1b"): {"status": "PASS", "time": "t"},
+             result_key("Ubuntu", "aarch64", "claude", "2.1.339", "no-safe-mode", "S1b"): {"status": "INCONCLUSIVE", "time": "t"}}
+    check("S1b evidence must be a PASS of the same Claude version",
+          s1b_evidence(store, "claude", "2.1.337") == "S1b PASS on Ubuntu aarch64 at t"
+          and s1b_evidence(store, "claude", "2.1.339") is None)
+    mixed = {result_key("macOS", "arm64", "claude", "v", "default", "S1|S1b"): {"status": "FAIL", "detail": "", "time": "t"},
+             **{result_key("macOS", "arm64", "claude", "v", "no-safe-mode", c): {"status": "PASS", "detail": "", "time": "t"}
+                for c in ("S1|S1b", "S3", "S4", "S5-down", "S5-list", "S5-call", "S5-quiet", "S8")}}
+    rendered = render_findings(mixed)
+    check("one verdict per configuration; configurations never combine",
+          "default: **FAIL**" in rendered and "no-safe-mode: **PASS**" in rendered)
+    check("committed details carry no home path or session ID",
+          redact(f"{Path.home()}/x session 12345678-aaaa-bbbb-cccc-1234567890ab") == "~/x session <id>")
+    check("auto memory in init is a leak; null or absent is not",
+          auto_memory_on([{"type": "system", "subtype": "init", "memory_paths": {"auto": "/x/memory/"}}])
+          and not auto_memory_on([{"type": "system", "subtype": "init", "memory_paths": None}])
+          and not auto_memory_on([]))
     check("stream parsing: Claude MCP results and Codex command exits",
           stream_calls(claude_stream) == [StreamCall("mcp", "ask_user", True, '"{\\"id\\": \\"Q1\\"}"')]
           and stream_calls(codex_stream) == [StreamCall("shell", "curl x", False, "")])
@@ -728,7 +845,9 @@ def main() -> int:
     if args.provider == "claude" and "S1" in cases:
         cases = (*cases, "S1|S1b")
     p = Provider(args.provider, executable, root, model)
-    rows = run_provider(p, cases, args.scope, claude_no_safe_mode=args.claude_no_safe_mode)
+    evidence = s1b_evidence(json.loads(RESULTS.read_text(encoding="utf-8")) if RESULTS.exists() else {},
+                            args.provider, _version(executable))
+    rows = run_provider(p, cases, args.scope, claude_no_safe_mode=args.claude_no_safe_mode, s1b_evidence=evidence)
     os_name = "macOS" if sys.platform == "darwin" else (platform.freedesktop_os_release().get("PRETTY_NAME", sys.platform)
                                                         if hasattr(platform, "freedesktop_os_release") else sys.platform)
     config = "no-safe-mode" if p.options.get("safe_mode") is False else "default"

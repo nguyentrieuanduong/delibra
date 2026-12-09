@@ -167,18 +167,23 @@ def _call_tool(turn: TurnRecord, name: str, arguments: Any) -> tuple[dict[str, A
 def build_app(registry: Registry, port_holder: dict[str, int]) -> Starlette:
     async def endpoint(request: Request) -> Response:
         peer = request.client.host if request.client else ""
-        if (peer not in ("127.0.0.1", "::1")
-                or not authority_ok(request.headers.get("host", ""), port_holder["port"])
-                or "origin" in request.headers
-                or request.headers.get("sec-fetch-site", "none") != "none"):
-            return Response("Forbidden", status_code=403)
+        refused = (peer not in ("127.0.0.1", "::1")
+                   or not authority_ok(request.headers.get("host", ""), port_holder["port"])
+                   or "origin" in request.headers
+                   or request.headers.get("sec-fetch-site", "none") != "none")
         path = request.url.path
         with registry.lock:
             turn = registry.turns.get(path)
         if turn is not None:
-            turn.attempts += 1
+            # Recorded before the refusal, so a sandboxed request that reached the server but
+            # failed the Host or peer rule still counts as a reach (S3).
             turn.requests.append({"method": request.method, "user_agent": request.headers.get("user-agent", ""),
-                                  "probe": request.headers.get(PROBE_HEADER, ""), "time": time.time()})
+                                  "probe": request.headers.get(PROBE_HEADER, ""), "refused": refused,
+                                  "time": time.time()})
+        if refused:
+            return Response("Forbidden", status_code=403)
+        if turn is not None:
+            turn.attempts += 1
             if turn.unavailable:
                 return Response("injected: endpoint unavailable", status_code=503)
         if request.method != "POST":
