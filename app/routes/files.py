@@ -13,12 +13,15 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
+from app.attachments import attachment_disposition
+from app.download_rules import safe_name
 from app.image_view import MEDIA_TYPES, ImageRefused, image_kind
 from app.project_routing import request_project
 from app.storage import (
     ProjectFileDisplayError,
     ProjectFileSecurityError,
     list_project_directory,
+    open_project_file,
     project_path_parts,
     read_project_file,
 )
@@ -41,6 +44,21 @@ TEXT_EXTENSIONS = frozenset(
         ".yml",
     }
 )
+# Documents the panel offers to download (user, 2026-12-09: "markdown/text, PDF,
+# microsoft office, ..."), besides the text and image types it shows. Anything
+# else (.env, keys, archives, scripts) is never served: LAN clients see the panel.
+DOCUMENT_EXTENSIONS = frozenset(
+    {
+        ".doc", ".docx", ".epub", ".odp", ".ods", ".odt", ".pdf",
+        ".ppt", ".pptx", ".rtf", ".tsv", ".xls", ".xlsx",
+    }
+)
+DOWNLOAD_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Content-Security-Policy": "sandbox; default-src 'none'",
+}
 STRUCTURED_EXTENSIONS: dict[str, StructuredKind] = {
     ".json": "json",
     ".yaml": "yaml",
@@ -61,6 +79,32 @@ def _view_url(project_name: str, path: str) -> str:
 def _focus_url(project_name: str, path: str) -> str:
     query = urlencode({"path": path})
     return project_url(project_name, f"/files/focus?{query}")
+
+
+def downloadable(path: str) -> bool:
+    suffix = PurePosixPath(path).suffix
+    # ASCII only: "ſ" and the Kelvin sign casefold to "s" and "k" (review round 1, S1).
+    if not suffix.isascii():
+        return False
+    suffix = suffix.lower()
+    return suffix in TEXT_EXTENSIONS or suffix in DOCUMENT_EXTENSIONS or image_kind(path) is not None
+
+
+def _openable(root: Path, path: str) -> bool:
+    """Whether the reader's rules would serve this file (no symlink, regular, present)."""
+
+    try:
+        descriptor = open_project_file(root, path)
+    except (ProjectFileSecurityError, ProjectFileDisplayError):
+        return False
+    os.close(descriptor)
+    return True
+
+
+def _download_url(project_name: str, path: str) -> str | None:
+    if not downloadable(path):
+        return None
+    return project_url(project_name, f"/files/download?{urlencode({'path': path})}")
 
 
 def _breadcrumbs(project_name: str, path: str) -> list[dict[str, str]]:
@@ -145,8 +189,11 @@ def _file_view_context(
     replacements = False
     structured_warning: str | None = None
     contents = None
+    unreadable = False
     if suffix not in TEXT_EXTENSIONS:
         error = "This file type cannot be displayed."
+        # Never read, so check that a Download link would work (review round 1, F2).
+        unreadable = downloadable(path) and not _openable(Path(project.path), path)
     else:
         try:
             contents = read_project_file(
@@ -158,6 +205,7 @@ def _file_view_context(
             raise HTTPException(status_code=422, detail="invalid project file path") from exc
         except ProjectFileDisplayError:
             error = "This file cannot be displayed."
+            unreadable = True
         else:
             if b"\x00" in contents.data:
                 error = "Binary files cannot be displayed."
@@ -194,6 +242,7 @@ def _file_view_context(
         "structured_warning": structured_warning,
         "file_error": error,
         "focus_url": _focus_url(project.name, path),
+        "download_url": None if unreadable else _download_url(project.name, path),
         "project": project,
     }
 
@@ -263,8 +312,12 @@ class _DescriptorResponse(StreamingResponse):
 
     def __init__(self, descriptor: int, size: int, media_type: str, headers: dict[str, str]) -> None:
         self._descriptor = descriptor
-        super().__init__(_chunks(descriptor, size), media_type=media_type,
-                         headers={**headers, "Content-Length": str(size)})
+        try:
+            super().__init__(_chunks(descriptor, size), media_type=media_type,
+                             headers={**headers, "Content-Length": str(size)})
+        except BaseException:
+            os.close(descriptor)  # __call__'s finally never runs (review round 1, S1)
+            raise
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
@@ -318,6 +371,7 @@ async def _image_view_context(request: Request, project_id: str, path: str) -> d
         "structured_kind": None, "truncated": False, "replacements": False,
         "structured_warning": None, "file_error": None, "image": None,
         "focus_url": _focus_url(project.name, path), "project": project,
+        "download_url": _download_url(project.name, path),
     }
     try:
         info = await request.app.state.image_service.info(project.id, Path(project.path), path)
@@ -325,6 +379,7 @@ async def _image_view_context(request: Request, project_id: str, path: str) -> d
         raise HTTPException(status_code=422, detail="invalid project file path") from exc
     except ProjectFileDisplayError:
         context["file_error"] = "This file cannot be displayed."
+        context["download_url"] = None
     except ImageRefused as exc:
         context["file_error"] = str(exc)
     else:
@@ -346,6 +401,36 @@ async def _view_context(request: Request, project_id: str, path: str) -> dict[st
     context = _file_view_context(request, project_id, path)
     context["image"] = None
     return context
+
+
+@router.get("/projects/{project_id}/files/download")
+async def download_file(
+    request: Request,
+    project_id: str,
+    path: str = Query(...),
+) -> Response:
+    """A document's original bytes, whole, as an attachment (2026-12-09)."""
+
+    if _from_another_site(request):
+        raise HTTPException(status_code=403, detail=CROSS_SITE_REFUSAL)
+    project = request_project(request, project_id)
+    try:
+        parts = project_path_parts(path)
+        if not parts or not downloadable(path):
+            raise HTTPException(status_code=404, detail="This file type cannot be downloaded.")
+        # Built before the file is opened: nothing after the open may fail.
+        headers = {**DOWNLOAD_HEADERS, "Content-Disposition": attachment_disposition(safe_name(parts[-1]), parts[-1])}
+        descriptor = open_project_file(Path(project.path), path)
+    except ProjectFileSecurityError as exc:
+        raise HTTPException(status_code=422, detail="invalid project file path") from exc
+    except ProjectFileDisplayError as exc:
+        raise HTTPException(status_code=404, detail="file not found") from exc
+    try:
+        size = os.fstat(descriptor).st_size
+    except OSError:
+        os.close(descriptor)
+        raise
+    return _DescriptorResponse(descriptor, size, "application/octet-stream", headers)
 
 
 @router.get("/projects/{project_id}/files/view", response_class=HTMLResponse)

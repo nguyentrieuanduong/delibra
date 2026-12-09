@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import re
-import unicodedata
-from urllib.parse import quote
-
 from fastapi import APIRouter, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 
+from app.attachments import ascii_name, attachment_disposition
 from app.auto import ACTIVE_AUTO_STATUSES
 from app.models import Project, SessionConfig
 from app.project_routing import request_project
@@ -325,12 +322,7 @@ def _output_disposition(agent_name: str, round_n: int) -> str:
     """An attachment header that no agent name can break out of (RFC 6266)."""
 
     suffix = f"-round-{round_n:02d}.md"
-    ascii_name = unicodedata.normalize("NFKD", agent_name).encode("ascii", "ignore").decode()
-    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", ascii_name).strip("._-") or "agent"
-    disposition = f'attachment; filename="{safe_name}{suffix}"'
-    if safe_name == agent_name:
-        return disposition
-    return f"{disposition}; filename*=UTF-8''{quote(agent_name + suffix, safe='')}"
+    return attachment_disposition(ascii_name(agent_name, "agent") + suffix, agent_name + suffix)
 
 
 @router.get("/projects/{project_id}/sessions/{session_id}/rounds/{round_n}/output.md")

@@ -8,7 +8,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from fastapi.testclient import TestClient
 import pytest
@@ -983,3 +983,201 @@ def test_reader_and_focus_refuse_other_sites(tmp_path: Path) -> None:
                 for headers in ({"Sec-Fetch-Site": "same-origin", "HX-Request": "true"},
                                 {"Sec-Fetch-Site": "none"}, {}):
                     assert client.get(url, params={"path": path}, headers=headers).status_code == 200
+
+
+# File-panel download (2026-12-09): documents only, whole original bytes, attachment.
+
+
+def _download(client, project, path: str, **kwargs):
+    return client.get(f"/projects/{quote(project.name, safe='')}/files/download", params={"path": path}, **kwargs)
+
+
+def test_a_document_downloads_whole_as_an_attachment(tmp_path: Path) -> None:
+    app, project, project_path = setup_file_project(tmp_path, file_view_limit=1024)
+    body = ("# Report\n" + "x" * 5000).encode()  # past the view limit
+    (project_path / "docs").mkdir()
+    (project_path / "docs" / "report.md").write_bytes(body)
+    pdf = b"%PDF-1.7\n" + bytes(range(256)) * 40
+    (project_path / "paper.pdf").write_bytes(pdf)
+
+    with TestClient(app, base_url="http://localhost") as client:
+        markdown = _download(client, project, "docs/report.md")
+        document = _download(client, project, "paper.pdf")
+
+    assert markdown.status_code == 200 and markdown.content == body
+    assert markdown.headers["content-disposition"] == 'attachment; filename="report.md"'
+    assert document.status_code == 200 and document.content == pdf
+    for response in (markdown, document):
+        assert response.headers["content-type"] == "application/octet-stream"
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["cache-control"] == "no-store"
+        assert response.headers["cross-origin-resource-policy"] == "same-origin"
+        assert response.headers["content-security-policy"].startswith("sandbox")
+
+
+@pytest.mark.parametrize("name", ["Báo cáo.docx", 'Lead "QA"; x.xlsx'])
+def test_a_download_name_cannot_break_the_header(tmp_path: Path, name: str) -> None:
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / name).write_bytes(b"PK\x03\x04")
+
+    with TestClient(app, base_url="http://localhost") as client:
+        response = _download(client, project, name)
+
+    disposition = response.headers["content-disposition"]
+    ascii_part = re.fullmatch(r'attachment; filename="([A-Za-z0-9._-]+)"; filename\*=UTF-8\'\'(\S+)', disposition)
+    assert response.status_code == 200 and ascii_part is not None, disposition
+    assert ascii_part[1].endswith(Path(name).suffix)
+    assert unquote(ascii_part[2]) == name
+
+
+@pytest.mark.parametrize("name", [".env", "id_rsa", "server.pem", "archive.zip", "run.sh", "Makefile"])
+def test_files_that_are_not_documents_are_not_downloadable(tmp_path: Path, name: str) -> None:
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / name).write_text("SECRET-VALUE", encoding="utf-8")
+
+    with TestClient(app, base_url="http://localhost") as client:
+        response = _download(client, project, name)
+        reader = client.get(f"/projects/{quote(project.name, safe='')}/files/view", params={"path": name})
+
+    assert response.status_code == 404 and "SECRET-VALUE" not in response.text
+    assert response.json() == {"detail": "This file type cannot be downloaded."}
+    assert "files/download" not in reader.text
+
+
+def test_download_follows_the_readers_path_rules(tmp_path: Path) -> None:
+    app, project, project_path = setup_file_project(tmp_path)
+    outside = tmp_path / "outside.md"
+    outside.write_text("DO-NOT-LEAK", encoding="utf-8")
+    (project_path / "link.md").symlink_to(outside)
+    (project_path / "folder.md").mkdir()
+
+    with TestClient(app, base_url="http://localhost") as client:
+        traversal = _download(client, project, "../outside.md")
+        absolute = _download(client, project, str(outside))
+        link = _download(client, project, "link.md")
+        missing = _download(client, project, "missing.md")
+        folder = _download(client, project, "folder.md")
+
+    assert (traversal.status_code, absolute.status_code, link.status_code) == (422, 422, 422)
+    assert (missing.status_code, folder.status_code) == (404, 404)
+    for response in (traversal, absolute, link, missing, folder):
+        assert "DO-NOT-LEAK" not in response.text
+
+
+def test_download_refuses_other_sites(tmp_path: Path) -> None:
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / "notes.md").write_text("# Notes\n")
+    with TestClient(app, base_url="http://localhost") as client:
+        for site in ("cross-site", "same-site"):
+            assert _download(client, project, "notes.md", headers={"Sec-Fetch-Site": site}).status_code == 403
+        for site in ("same-origin", "none"):
+            assert _download(client, project, "notes.md", headers={"Sec-Fetch-Site": site}).status_code == 200
+
+
+def test_reader_and_focus_offer_download_for_documents(tmp_path: Path) -> None:
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / "notes.md").write_text("# Notes\n")
+    (project_path / "paper.pdf").write_bytes(b"%PDF-1.7\n")
+    (project_path / "a.png").write_bytes(_png_bytes())
+    prefix = f"/projects/{quote(project.name, safe='')}/files"
+
+    with TestClient(app, base_url="http://localhost") as client:
+        pages = {
+            (endpoint, path): client.get(f"{prefix}/{endpoint}", params={"path": path}).text
+            for endpoint in ("view", "focus") for path in ("notes.md", "a.png")
+        }
+        pdf_reader = client.get(f"{prefix}/view", params={"path": "paper.pdf"}).text
+
+    for (endpoint, path), page in pages.items():
+        link = f'href="{prefix}/download?path={quote(path, safe="")}"'
+        assert link in page and "download>Download</a>" in page, (endpoint, path)
+    # A PDF cannot be shown, but it can be downloaded.
+    assert "This file type cannot be displayed." in pdf_reader
+    assert f'href="{prefix}/download?path=paper.pdf"' in pdf_reader
+
+
+def _open_descriptors() -> int:
+    return len(os.listdir("/dev/fd"))
+
+
+@pytest.mark.parametrize("name", ["x.c\u017fv", "x.t\u017fv", "x.\u017fvg", "x.mar\u212adown"])  # ſ and the Kelvin sign casefold to ASCII
+def test_a_lookalike_extension_is_not_downloadable_and_leaks_nothing(tmp_path: Path, name: str) -> None:
+    # Review round 1, S1: the allowlist matched these, then the header failed
+    # to encode and the open descriptor leaked on every request.
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / name).write_text("data", encoding="utf-8")
+
+    with TestClient(app, base_url="http://localhost") as client:
+        _download(client, project, name)
+        before = _open_descriptors()
+        responses = [_download(client, project, name) for _ in range(20)]
+        after = _open_descriptors()
+        reader = client.get(f"/projects/{quote(project.name, safe='')}/files/view", params={"path": name})
+
+    assert {response.status_code for response in responses} == {404}
+    assert after - before < 5
+    assert "files/download" not in reader.text
+
+
+@pytest.mark.parametrize(
+    ("name", "ascii_filename"),
+    [("Đề cương.docx", "De_cuong.docx"), ("line\nbreak.pdf", "line_break.pdf"), ("con.md", "con_.md")],
+)
+def test_download_names_are_portable_ascii(tmp_path: Path, name: str, ascii_filename: str) -> None:
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / name).write_bytes(b"doc")
+
+    with TestClient(app, base_url="http://localhost") as client:
+        response = _download(client, project, name)
+
+    assert response.status_code == 200
+    assert response.headers["content-disposition"] == (
+        f'attachment; filename="{ascii_filename}"; filename*=UTF-8\'\'{quote(name, safe="")}'
+    )
+
+
+def test_a_document_the_panel_cannot_open_gets_no_download_link(tmp_path: Path) -> None:
+    # Review round 1, F2: a missing or symlinked PDF offered a link that failed.
+    app, project, project_path = setup_file_project(tmp_path)
+    outside = tmp_path / "outside.pdf"
+    outside.write_bytes(b"%PDF")
+    (project_path / "link.pdf").symlink_to(outside)
+
+    with TestClient(app, base_url="http://localhost") as client:
+        for path in ("missing.pdf", "link.pdf"):
+            page = client.get(f"/projects/{quote(project.name, safe='')}/files/view", params={"path": path})
+            assert "files/download" not in page.text, path
+
+
+def test_a_failing_response_setup_closes_the_descriptor(tmp_path: Path, monkeypatch) -> None:
+    from app.routes import files
+
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / "notes.md").write_text("# Notes\n")
+
+    def broken_init(self, *args, **kwargs):
+        raise RuntimeError("headers refused")
+
+    with TestClient(app, base_url="http://localhost", raise_server_exceptions=False) as client:
+        assert _download(client, project, "notes.md").status_code == 200
+        before = _open_descriptors()
+        monkeypatch.setattr(files.StreamingResponse, "__init__", broken_init)
+        responses = [_download(client, project, "notes.md") for _ in range(20)]
+        after = _open_descriptors()
+
+    assert {response.status_code for response in responses} == {500}
+    assert after - before < 5
+
+
+def test_viewing_a_file_that_cannot_be_downloaded_never_opens_it(tmp_path: Path, monkeypatch) -> None:
+    # Review round 2, F1: only a possible Download link is worth an open.
+    from app.routes import files
+
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / "secret.pem").write_text("KEY")
+    opened: list[str] = []
+    monkeypatch.setattr(files, "open_project_file", lambda root, path: opened.append(path))
+    with TestClient(app, base_url="http://localhost") as client:
+        client.get(f"/projects/{quote(project.name, safe='')}/files/view", params={"path": "secret.pem"})
+
+    assert opened == []
