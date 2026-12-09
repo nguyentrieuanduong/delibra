@@ -16,15 +16,15 @@ SHIPPED = dict(ps.LINUX_RESEARCH_QUALIFIED)  # before the fixture below replaces
 
 @pytest.fixture(autouse=True)
 def fresh_probe(monkeypatch):
-    monkeypatch.setattr(ps, "_sandbox_ok", None)
+    monkeypatch.setattr(ps, "_sandbox_state", None)
     monkeypatch.setattr(ps, "LINUX_RESEARCH_QUALIFIED", dict(QUALIFIED))
     monkeypatch.setattr(ps.shutil, "which", lambda name: f"/usr/bin/{name}")
 
 
 def admit(provider="claude", version="2.1.322 (Claude Code)", host=UBUNTU, sandbox=True, monkeypatch=None):
     async def probe():
-        return sandbox
-    monkeypatch.setattr(ps, "sandbox_works", probe)
+        return None if sandbox else ps.BWRAP_BLOCKED
+    monkeypatch.setattr(ps, "sandbox_problem", probe)
     return asyncio.run(ps.linux_research_admission(provider, version, host=host))
 
 
@@ -105,7 +105,8 @@ def test_on_linux_the_admission_is_the_linux_one(monkeypatch) -> None:
 
 def _hung_probe(monkeypatch, tmp_path):
     pid_file = tmp_path / "pid"
-    monkeypatch.setattr(ps, "BWRAP_PROBE", ("/bin/sh", "-c", f'echo $$ > "{pid_file}"; exec sleep 30'))
+    # A grandchild: only killing the process group ends it, not killing the shell alone.
+    monkeypatch.setattr(ps, "BWRAP_PROBE", ("/bin/sh", "-c", f'sleep 30 & echo $! > "{pid_file}"; wait'))
     return pid_file
 
 
@@ -126,7 +127,7 @@ def _gone(pid_file) -> bool:
 def test_a_hung_sandbox_probe_is_killed_and_fails_closed(monkeypatch, tmp_path) -> None:
     pid_file = _hung_probe(monkeypatch, tmp_path)
     monkeypatch.setattr(ps, "PROBE_SECONDS", 0.5)
-    assert asyncio.run(ps.sandbox_works()) is False
+    assert asyncio.run(ps.sandbox_problem()) == ps.BWRAP_BLOCKED
     assert _gone(pid_file)
 
 
@@ -134,7 +135,7 @@ def test_a_cancelled_sandbox_probe_is_killed_and_not_cached(monkeypatch, tmp_pat
     pid_file = _hung_probe(monkeypatch, tmp_path)
 
     async def cancel_it() -> None:
-        task = asyncio.create_task(ps.sandbox_works())
+        task = asyncio.create_task(ps.sandbox_problem())
         while not pid_file.exists() or not pid_file.read_text().strip():
             await asyncio.sleep(0.02)
         task.cancel()
@@ -143,12 +144,12 @@ def test_a_cancelled_sandbox_probe_is_killed_and_not_cached(monkeypatch, tmp_pat
 
     asyncio.run(cancel_it())
     assert _gone(pid_file)
-    assert ps._sandbox_ok is None
+    assert ps._sandbox_state is None
 
 
 def test_the_sandbox_probe_fails_closed_without_bwrap(monkeypatch) -> None:
     monkeypatch.setattr(ps.shutil, "which", lambda name: None)
-    assert asyncio.run(ps.sandbox_works()) is False
+    assert asyncio.run(ps.sandbox_problem()) == ps.BWRAP_BLOCKED
 
 
 def test_os_release_is_parsed_with_quotes(tmp_path) -> None:
@@ -176,3 +177,26 @@ def test_a_saved_conversion_switch_is_kept_but_not_used_where_the_converter_cann
     monkeypatch.setattr(ps, "current_system", lambda: "linux")
     assert ps.turn_download_policy(saved) == DownloadPolicy(enabled=True, convert=False)
     assert saved.convert is True
+
+
+
+@pytest.mark.parametrize("restricted, escapes, expected", [
+    ("1\n", True, "weak"),     # Ubuntu's restriction on, yet a sandboxed program got a user namespace
+    ("1\n", False, None),      # bwrap-userns-restrict: bubblewrap works, its programs get none
+    ("0\n", True, None),       # no restriction on this machine: every program may, nothing to detect
+    (None, True, None),         # no such setting (another kernel)
+])
+def test_a_bubblewrap_profile_that_lets_sandboxed_programs_escape_is_refused(
+        monkeypatch, tmp_path, restricted, escapes, expected) -> None:
+    setting = tmp_path / "apparmor_restrict_unprivileged_userns"
+    if restricted is not None:
+        setting.write_text(restricted)
+    monkeypatch.setattr(ps, "USERNS_RESTRICT", setting)
+    monkeypatch.setattr(ps, "BWRAP_PROBE", ("/bin/sh", "-c", "exit 0"))
+    monkeypatch.setattr(ps, "ESCAPE_PROBE", ("/bin/sh", "-c", f"exit {0 if escapes else 1}"))
+    problem = asyncio.run(ps.sandbox_problem())
+    if expected is None:
+        assert problem is None
+    else:
+        assert problem == ps.BWRAP_WEAK
+        assert "/etc/apparmor.d/bwrap" in problem and "bwrap-userns-restrict" in problem

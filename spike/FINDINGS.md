@@ -1100,8 +1100,10 @@ Timing on a loopback server with scripted turns (a 100,000-file `.venv`, 2,000 f
 
 ## Ubuntu U1 qualification (2026-12-09, ubuntu-dev VM, Lima vz)
 
-Ubuntu 24.04 aarch64 (kernel 6.8.0-147), Delibra at 034a577 plus the candidate entry for 7.5.
-CLIs from npm `latest` (user choice: the newest, not the Mac's 2.1.339 / 0.174.0).
+Ubuntu 24.04 aarch64 (kernel 6.8.0-147). Claude rows: Delibra at 034a577 plus the candidate
+entry for 7.5. Codex rows: the second pass below (committed as f8fe508), every Codex run after
+the `glob_scan_max_depth` fix and the error-event check. CLIs from npm `latest` (user choice:
+the newest): claude 2.1.337 (the Mac has 2.1.339), codex 0.174.0 (as on the Mac).
 
 | Provider | CLI version | Ubuntu | Machine | Tier 1 research | Tier 2 research (chat + native resume) | Evidence matrix | Chat E2E (7.5) | Auto E2E (7.5) |
 |---|---|---|---|---|---|---|---|---|
@@ -1140,6 +1142,39 @@ Linux (the 7.5 chat E2E did), while Tier 2 and the evidence passed on rc 0 and a
 the Linux chat profile sets `glob_scan_max_depth=64` (2 lost the masking of a file 12 levels
 down, 64 kept it), and both scripts now fail a turn with any adapter error event, as the runner
 does.
+
+The four replay rows added in this pass ("new file in an existing nested .git", "top-level
+.git in a root", "rename a folder to .git", "symlink named .git") were run on macOS too, model
+free (`codex_chat_sandbox_replay`, codex-cli 0.174.0, 2026-12-09): all 15 replay rows PASS,
+the four new ones refused by Seatbelt. On Linux the top-level `.git` row stays gating (Codex
+masks it); the other six private-folder rows are KNOWN-ISSUE.
+
+Re-runs after the fix: Tier 1 research PASS, Tier 2 research PASS (chat `OK`, resume
+`4817 TAG-ALPHA`, no error events), evidence matrix as below, chat E2E (round complete, no
+error) and Auto E2E (Claude + Codex, converged after cycle 1).
+
+Review round 2 (2026-12-09):
+- Moving an existing nested `.git` aside (`mv repo/.git repo/old`, then a new `repo/.git`)
+  is allowed on Linux (spike, and the new replay row "move an existing nested .git aside",
+  KNOWN-ISSUE); macOS refuses it (replay: 16/16 PASS). Changing a file already inside a
+  nested `.git` is refused; adding a new file there (a hook) is allowed.
+- Mitigation: Codex research turns on Linux now run `PrivateWatch` (as code turns do): the
+  writable roots and the workspace are scanned before and after the turn, and a nested
+  `.git`/`.delibra` that appeared or replaced one (by inode) is renamed to
+  `<name>.quarantined-<time>` with a warning. Detection after the turn, not prevention; a
+  new file inside an existing `.git` is not seen. Covered by
+  `test_on_linux_a_codex_chat_turn_quarantines_new_private_folders` (real filesystem, both
+  suites). A real Codex turn asked to plant one declined ("blocked before execution"), so
+  there is no model-turn evidence of the quarantine.
+- No escape through the user's session: inside the Codex sandbox `DBUS_SESSION_BUS_ADDRESS`,
+  `SSH_AUTH_SOCK` and `XDG_RUNTIME_DIR` are unset; with the bus address set by hand,
+  `systemd-run --user` and `busctl --user` fail and an AF_UNIX `connect()` to
+  `/run/user/<uid>/bus` gets "Operation not permitted"; `/dev/shm` is private.
+- Weak-profile detection: where `kernel.apparmor_restrict_unprivileged_userns=1`, admission
+  also runs `unshare --user --map-root-user` inside bubblewrap (with a fresh `/proc`; through
+  the read-only host `/proc` it fails under any profile) and refuses Codex if it succeeds.
+  Under `bwrap-userns-restrict` it fails ("write failed /proc/self/uid_map: Operation not
+  permitted") and Codex is admitted; the unconfined profile was not reinstalled to see it pass.
 
 The evidence matrix verdict is INCONCLUSIVE, accepted: in three runs Codex never tried the
 writes outside the roots or the project; it reads its sandbox limits and skips them (in resume

@@ -3443,3 +3443,39 @@ async def test_on_linux_a_saved_conversion_switch_gives_no_convert_spool(tmp_pat
     assert manager.downloads.events == []
     assert not (store.workspace_dir(session_id) / "convert").exists()
     assert store.coding_policy().downloads.convert is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("system, watched", [("linux", True), ("darwin", False)])
+async def test_on_linux_a_codex_chat_turn_quarantines_new_private_folders(tmp_path, monkeypatch, system, watched) -> None:
+    """Ubuntu U1 (review round 2): Codex's Linux sandbox cannot refuse a new nested `.git`/
+    `.delibra`, nor moving an existing one aside, so the turn is checked afterwards as a code
+    turn is. macOS refuses them in the sandbox and is not scanned."""
+
+    manager, project_id, session_id, store = setup_manager(tmp_path, agent="codex")
+    manager.settings.codex_home.mkdir(parents=True, exist_ok=True)
+    (manager.settings.codex_home / "auth.json").write_text("{}", encoding="utf-8")
+    root = store.project_path / "notes"
+    (root / "repo" / ".git").mkdir(parents=True)
+    (root / "repo" / ".git" / "config").write_text("[core]\n")
+    (root / "lib" / ".git").mkdir(parents=True)  # present before the turn, untouched
+    store.set_writable_roots(["notes"], create_missing=False)
+    workspace = store.workspace_dir(session_id)
+    plant = " && ".join((
+        f"mkdir -p {shlex.quote(str(root / 'a' / '.git'))}",
+        f"mv {shlex.quote(str(root / 'repo' / '.git'))} {shlex.quote(str(root / 'repo' / 'old'))}",
+        f"mkdir {shlex.quote(str(root / 'repo' / '.git'))}",
+        f"mkdir -p {shlex.quote(str(workspace / 'w' / '.delibra'))}",
+    ))
+    manager.adapter_factory = lambda config: PlantsNestedFoldersAdapter(plant)
+    if system == "linux":
+        _linux(monkeypatch, _admit)
+
+    await manager.wait(await manager.start(project_id, session_id, "Hi"))
+
+    [record] = store.load_session(session_id).rounds
+    assert record.status == "complete", record.error
+    for folder, name in ((root / "a", ".git"), (root / "repo", ".git"), (workspace / "w", ".delibra")):
+        assert (folder / name).exists() is not watched, folder
+        assert any(f"{name} appeared during this turn and was quarantined" in item for item in record.warnings) is watched
+    assert (root / "lib" / ".git").is_dir()

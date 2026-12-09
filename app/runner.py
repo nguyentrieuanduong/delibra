@@ -94,7 +94,9 @@ from app.code_execution import (
     render_code_execution_note,
 )
 from app.health import probe_build_version
-from app.platform_support import admission_needed, research_admission, turn_download_policy
+from app.platform_support import (
+    admission_needed, private_folders_unguarded, research_admission, turn_download_policy,
+)
 from app.storage import (
     CodexRolloutState,
     ConflictError,
@@ -1015,11 +1017,12 @@ class RunManager:
                 auto_request.docker if auto_request is not None else None,
                 scope_paths=code_paths, config=config,
             )
-        private_watch = (
-            await asyncio.to_thread(PrivateWatch.start, coding_context, workspace)
-            if coding_context is not None
-            else None
-        )
+        private_watch = None
+        if coding_context is not None:
+            private_watch = await asyncio.to_thread(PrivateWatch.start, coding_context, workspace)
+        elif private_folders_unguarded(config.agent):
+            private_watch = await asyncio.to_thread(
+                PrivateWatch.for_research, writable_roots, workspace, store.project_path)
         # The change report's "before" (P2); the environment folder is left out:
         # an install there is not the turn's work and would flood the report.
         change_scope = (

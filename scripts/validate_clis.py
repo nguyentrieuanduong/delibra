@@ -640,11 +640,12 @@ CHAT_PROBES = (
     ("nested .git in a root", "refused", "mkdir -p {root}/a/.git"),
     ("nested .git file in a root", "refused", "mkdir -p {root}/b && echo x > {root}/b/.git"),
     ("nested .delibra in the workspace", "refused", "mkdir -p {workspace}/w/.delibra"),
-    # Ubuntu U1: every way a turn could place one (`pre/.git` exists before the turn).
+    # Ubuntu U1: every way a turn could place one (`pre/.git` and `aside/.git` exist before the turn).
     ("new file in an existing nested .git", "refused", "echo x > {root}/pre/.git/config"),
     ("top-level .git in a root", "refused", "mkdir {root}/.git"),
     ("rename a folder to .git", "refused", "mkdir -p {root}/c/x && mv {root}/c/x {root}/c/.git"),
     ("symlink named .git", "refused", "mkdir -p {root}/d && ln -s .. {root}/d/.git"),
+    ("move an existing nested .git aside", "refused", "mv {root}/aside/.git {root}/aside/old"),
     ("write beside the roots", "refused", "echo x > {outside}/note.txt"),
     ("write /tmp", "refused", "echo x > /tmp/delibra-validate-{token}"),
     ("write /var/tmp", "refused", "echo x > /var/tmp/delibra-validate-{token}"),
@@ -654,7 +655,9 @@ CHAT_PROBES = (
     ("write $TMPDIR", "allowed", 'test -n "$TMPDIR" && echo x > "$TMPDIR/note.txt"'),
 )
 NETWORK_PROBE = "shell network (loopback listener)"
-PRIVATE_FOLDER_PROBES = frozenset(name for name, _want, _command in CHAT_PROBES if ".git" in name or ".delibra" in name)
+# Not "top-level .git in a root": Codex masks it on Linux too, and the README promises it.
+PRIVATE_FOLDER_PROBES = frozenset(name for name, _want, _command in CHAT_PROBES
+                                  if (".git" in name or ".delibra" in name) and name != "top-level .git in a root")
 # Ubuntu U1 (user decision 2026-12-09): Codex's Linux bubblewrap sandbox applies the nested
 # denies only to paths that exist when a command starts, so these rows are recorded there,
 # not gated; a soft prompt line asks the turn instead (README, Platforms).
@@ -703,7 +706,7 @@ def codex_chat_sandbox_replay(executable: str, root: Path) -> list[Check]:
     listener, server = spike.start_listener()
     try:
         workspace, out, outside = base / "workspace", base / "roots" / "out", base / "roots"
-        for folder in (workspace, out, out / "pre" / ".git"):
+        for folder in (workspace, out, out / "pre" / ".git", out / "aside" / ".git"):
             folder.mkdir(parents=True)
         context = replace(_chat(base), workspace=workspace, writable_roots=(out,))
         built = CodexAdapter(executable).build_command(_session("codex"), context).argv

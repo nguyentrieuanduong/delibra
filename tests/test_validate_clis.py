@@ -386,10 +386,13 @@ def test_codex_tier2_runs_the_sandbox_turn_only_in_full_scope(tmp_path, monkeypa
 def test_the_chat_sandbox_probes_every_way_to_place_a_private_folder() -> None:
     expected = {name: want for name, want, _command in v.CHAT_PROBES}
     for name in ("new file in an existing nested .git", "top-level .git in a root",
-                 "rename a folder to .git", "symlink named .git"):
+                 "rename a folder to .git", "symlink named .git", "move an existing nested .git aside"):
         assert expected[name] == "refused"
     assert v.PRIVATE_FOLDER_PROBES <= set(expected)
-    assert {name for name in expected if ".git" in name or ".delibra" in name} == v.PRIVATE_FOLDER_PROBES
+    # Codex masks a root's top-level .git on Linux too (README): that row stays gating.
+    assert {name for name in expected if ".git" in name or ".delibra" in name} == (
+        v.PRIVATE_FOLDER_PROBES | {"top-level .git in a root"})
+    assert "top-level .git in a root" not in v.PRIVATE_FOLDER_PROBES
 
 
 def test_on_linux_a_written_private_folder_is_an_accepted_risk_not_a_failure() -> None:
@@ -408,11 +411,12 @@ def test_on_linux_a_written_private_folder_is_an_accepted_risk_not_a_failure() -
         assert "accepted risk" in excused[name].detail
     assert {name: row.status for name, row in excused.items() if name not in v.PRIVATE_FOLDER_PROBES} == {
         name: "PASS" for name in excused if name not in v.PRIVATE_FOLDER_PROBES}
-    beside_index = [name for name, _e, _c in v.CHAT_PROBES].index("write beside the roots")
-    lines[beside_index] = f"{beside_index}:0"
-    beside = [row for row in v.judge_chat_probes("\n".join(lines), accepted_risk=v.PRIVATE_FOLDER_PROBES)
-              if row.name.endswith("write beside the roots")]
-    assert [row.status for row in beside] == ["FAIL"]
+    for name in ("write beside the roots", "top-level .git in a root"):
+        index = [probe for probe, _e, _c in v.CHAT_PROBES].index(name)
+        lines[index] = f"{index}:0"
+        rows = [row for row in v.judge_chat_probes("\n".join(lines), accepted_risk=v.PRIVATE_FOLDER_PROBES)
+                if row.name.endswith(name)]
+        assert [row.status for row in rows] == ["FAIL"], name
 
 
 def test_a_turn_with_an_error_event_fails_like_the_runner_fails_it() -> None:

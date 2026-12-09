@@ -243,17 +243,27 @@ before the turn starts, with the reason. The evidence is in `spike/FINDINGS.md`
 
 **Codex's accepted risk on Linux.** On macOS, Codex's sandbox refuses any `.git` or
 `.delibra` file or folder in the folders a turn writes. On Linux it cannot: its bubblewrap
-sandbox protects only what exists when a command starts. The top-level `.git` of each
-writable directory and the files already inside a nested `.git` stay protected; a *new*
-nested `.git` or `.delibra` folder (also by rename or symlink), a new file in an existing
-one, or a `.delibra` at the top of a writable directory is not refused. A turn could, for
-example, create `notes/.git/config` with a Git hook setting that runs when you or your
-editor later run Git in `notes/`. Delibra asks Codex turns on Linux not to (one line in
-its instructions), but that is no guard: in testing Codex still wrote a nested `.delibra`
-when the message asked it to. After Codex turns on Linux, check new `.git` and `.delibra`
-folders in your writable directories before running Git there:
-`find <dir> -mindepth 1 \( -name .git -o -name .delibra \)` lists every one, including
-any you created yourself. Claude is not affected: its file tools refuse these paths.
+sandbox protects only what exists when each command starts. The top-level `.git` of each
+writable directory stays protected, and so do files already inside a nested `.git`. But a
+turn can create a new nested `.git` or `.delibra` folder (also by rename or symlink), add a
+new file to an existing one (a Git hook, for example), move an existing nested `.git` aside
+and put another in its place, or create `.delibra` at the top of a writable directory. Such
+a folder could, for example, hold a Git setting that runs a program when you or your editor
+later run Git there.
+
+Delibra narrows this in two ways, neither a guard. It asks Codex turns on Linux not to
+write these (in testing Codex still wrote a nested `.delibra` when the message asked it
+to). And after every Codex turn on Linux it compares the writable directories and the
+workspace with what was there before, and renames any nested `.git` or `.delibra` that
+appeared or replaced one to `.git.quarantined-<time>` (or `.delibra.…`), with a warning on
+the reply. This runs after the turn, so for the turn's duration the folder is live, and it
+does not see a file added inside an existing `.git`. Before running Git in a writable
+directory after Codex turns, check the reply warnings and any hooks you did not add:
+`find <dir> -path '*/.git/hooks/*' -mtime -1` lists hooks changed in the last day. Claude is not affected: its file tools refuse these paths.
+
+Each Codex shell command on Linux also walks the writable directories (up to 64 levels)
+to protect the files that exist; a very large writable directory makes every command
+slower.
 
 Not available on Linux yet: code execution, Docker, the document converter, and image
 conversion (HEIC, RAW, TIFF and similar show "Converting HEIC needs macOS."; PNG, JPEG,
@@ -293,10 +303,13 @@ sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d
 sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 ```
 
-Restart Delibra afterwards (it checks bubblewrap once per run). To undo it:
+Restart Delibra afterwards: it checks bubblewrap once per server process. To undo it:
 `sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict && sudo rm /etc/apparmor.d/bwrap-userns-restrict`.
-If the machine already has another AppArmor profile for `/usr/bin/bwrap` (for example
-`/etc/apparmor.d/bwrap`), remove it first: both would attach to the same program. Claude's research turns need
+If the machine already has another AppArmor profile for `/usr/bin/bwrap`, remove it first:
+both would attach to the same program. In particular, an earlier Delibra beta told you to
+install `/etc/apparmor.d/bwrap`; that profile let anything bubblewrap runs create user
+namespaces with full rights, so remove it:
+`sudo apparmor_parser -R /etc/apparmor.d/bwrap && sudo rm /etc/apparmor.d/bwrap`. Claude's research turns need
 neither bubblewrap nor this step.
 
 **x86_64** is refused until it is verified ("no evidence for Ubuntu 24.04 on x86_64").

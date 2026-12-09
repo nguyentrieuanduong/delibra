@@ -591,7 +591,7 @@ class AutoManager:
         project = self.registry.get(project_id)
         # Subprocesses run before any lock is held.
         discovered = ProjectStore(project).list_sessions()
-        await self._require_linux_admission(
+        await self._require_admission(
             [session for session in discovered if session.id in requested_ids]
         )
         # Discussion runs whose code-execution participants may get Docker.
@@ -745,7 +745,7 @@ class AutoManager:
         self._tasks[(project_id, auto_id)] = task
         return record
 
-    async def _require_linux_admission(self, sessions: Sequence[SessionConfig]) -> None:
+    async def _require_admission(self, sessions: Sequence[SessionConfig]) -> None:
         """Ubuntu U1: off macOS every participant's provider must be evidence-qualified,
         checked before any lock is held and before the run starts or resumes."""
 
@@ -858,7 +858,7 @@ class AutoManager:
         pending_participants = [
             session for session in pending_store.list_sessions() if session.id in participant_ids
         ]
-        await self._require_linux_admission(pending_participants)
+        await self._require_admission(pending_participants)
         pending_coders = code_sessions(pending_store, pending.kind, pending_participants)
         build_versions = (
             await self._build_versions([session.agent for session in pending_coders])

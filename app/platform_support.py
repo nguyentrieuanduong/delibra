@@ -32,10 +32,21 @@ LINUX_RESEARCH_QUALIFIED: dict[tuple[str, str, str], str] = {
     ("codex", "24.04", "aarch64"): "codex-cli 0.174.0",
 }
 BWRAP_PROBE = ("bwrap", "--ro-bind", "/", "/", "--unshare-user", "--unshare-net", "--", "/bin/true")
+# Must fail where Ubuntu restricts user namespaces: a program bubblewrap runs creating its own.
+# A fresh /proc as Codex's sandbox has: through the read-only host /proc the uid_map write
+# fails under any profile ("Read-only file system"), which would hide a weak one.
+ESCAPE_PROBE = ("bwrap", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--unshare-user",
+                "--unshare-pid", "--unshare-net", "--", "unshare", "--user", "--map-root-user", "/bin/true")
+USERNS_RESTRICT = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
 PROBE_SECONDS = 10.0
 BWRAP_BLOCKED = (
     "bubblewrap cannot create a sandbox. Install it (sudo apt-get install bubblewrap); on Ubuntu 24.04 "
     "also enable Ubuntu's bwrap-userns-restrict AppArmor profile once per machine (README, Platforms)"
+)
+BWRAP_WEAK = (
+    "bubblewrap's AppArmor profile lets the programs it sandboxes create user namespaces. Remove "
+    "an unconfined profile such as /etc/apparmor.d/bwrap and enable Ubuntu's bwrap-userns-restrict "
+    "instead (README, Platforms), then restart Delibra"
 )
 
 
@@ -115,34 +126,58 @@ def read_host(os_release: Path = Path("/etc/os-release")) -> Host:
     return Host(values.get("ID", ""), values.get("VERSION_ID", ""), platform.machine())
 
 
-_sandbox_ok: bool | None = None
+_sandbox_state: str | None = None  # "ok" or the refusal; None until probed
 
 
-async def sandbox_works() -> bool:
-    """bwrap can create user and network namespaces (also catches Ubuntu's AppArmor block).
-    Cached for the life of the process; tests reset `_sandbox_ok`."""
+async def _probe(argv: tuple[str, ...]) -> bool:
+    """True when argv exits 0 within PROBE_SECONDS. A hung or cancelled probe never
+    outlives it (its whole process group is killed)."""
 
-    global _sandbox_ok
-    if _sandbox_ok is None:
-        if shutil.which("bwrap") is None:
-            _sandbox_ok = False
+    process: asyncio.subprocess.Process | None = None
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *argv, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True)
+        return await asyncio.wait_for(process.wait(), PROBE_SECONDS) == 0
+    except asyncio.CancelledError:
+        if process is not None:
+            await terminate_process_group(process)
+        raise
+    except (OSError, TimeoutError):
+        if process is not None:
+            await terminate_process_group(process)
+        return False
+
+
+def _userns_restricted() -> bool:
+    try:
+        return USERNS_RESTRICT.read_text(encoding="ascii").strip() == "1"
+    except (OSError, ValueError):
+        return False
+
+
+async def sandbox_problem() -> str | None:
+    """None when bubblewrap can sandbox Codex here, else the refusal. Fails when bwrap
+    cannot create user and network namespaces (Ubuntu's AppArmor block), and when Ubuntu's
+    restriction is on yet a program inside bubblewrap may still create a user namespace
+    (an unconfined bwrap profile). Cached for the process; a cancelled probe is not cached."""
+
+    global _sandbox_state
+    if _sandbox_state is None:
+        if shutil.which("bwrap") is None or not await _probe(BWRAP_PROBE):
+            _sandbox_state = BWRAP_BLOCKED
+        elif _userns_restricted() and await _probe(ESCAPE_PROBE):
+            _sandbox_state = BWRAP_WEAK
         else:
-            process: asyncio.subprocess.Process | None = None
-            try:
-                process = await asyncio.create_subprocess_exec(
-                    *BWRAP_PROBE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-                    start_new_session=True)
-                _sandbox_ok = await asyncio.wait_for(process.wait(), PROBE_SECONDS) == 0
-            except asyncio.CancelledError:
-                # Not cached: the next admission probes again. A hung probe never outlives it.
-                if process is not None:
-                    await terminate_process_group(process)
-                raise
-            except (OSError, TimeoutError):
-                if process is not None:
-                    await terminate_process_group(process)
-                _sandbox_ok = False
-    return _sandbox_ok
+            _sandbox_state = "ok"
+    return None if _sandbox_state == "ok" else _sandbox_state
+
+
+def private_folders_unguarded(provider: str) -> bool:
+    """Codex on Linux: its sandbox cannot refuse a new nested .git/.delibra or moving one
+    aside (accepted risk, user decision 2026-12-09), so Delibra checks after the turn."""
+
+    return provider == "codex" and current_system().startswith("linux")
 
 
 def admission_needed() -> bool:
@@ -181,6 +216,6 @@ async def linux_research_admission(provider: str, cli_version: str | None, *, ho
         return prefix + f"CLI {cli_version or '(version probe failed)'} is not {verified} or a newer release of that major"
     # Codex sandboxes even research turns with bubblewrap. Claude uses bwrap (and socat)
     # only for code execution, which Linux does not have yet (user decision 2026-12-09).
-    if provider != "claude" and not await sandbox_works():
-        return prefix + BWRAP_BLOCKED
+    if provider != "claude" and (problem := await sandbox_problem()) is not None:
+        return prefix + problem
     return None

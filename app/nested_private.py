@@ -331,6 +331,16 @@ class PrivateWatch:
         excluded = (project / ".git", project / ".delibra", env)
         return cls(roots, excluded, project, scan_private_entries(roots, excluded))
 
+    @classmethod
+    def for_research(cls, roots: Sequence[Path], workspace: Path, project_root: Path) -> "PrivateWatch":
+        """A research turn whose sandbox cannot refuse new private folders (Codex on Linux,
+        Ubuntu U1): its writable roots and workspace, checked as a code turn's are."""
+
+        project = Path(project_root)
+        roots = tuple(Path(root) for root in (*roots, workspace))
+        excluded = (project / ".git", project / ".delibra")
+        return cls(roots, excluded, project, scan_private_entries(roots, excluded))
+
     def finish(self) -> list[str]:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         return quarantine_new_entries(self.before, self.roots, self.excluded, self.project_root, stamp=stamp)
