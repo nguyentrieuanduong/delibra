@@ -11,6 +11,7 @@ import app.platform_support as ps
 QUALIFIED = {("claude", "24.04", "aarch64"): "2.1.322 (Claude Code)",
              ("codex", "24.04", "aarch64"): "codex-cli 0.174.0"}
 UBUNTU = ps.Host("ubuntu", "24.04", "aarch64")
+SHIPPED = dict(ps.LINUX_RESEARCH_QUALIFIED)  # before the fixture below replaces it
 
 
 @pytest.fixture(autouse=True)
@@ -85,3 +86,8 @@ def test_os_release_is_parsed_with_quotes(tmp_path) -> None:
     release.write_text('NAME="Ubuntu"\nID=ubuntu\nVERSION_ID="24.04"\n')
     host = ps.read_host(release)
     assert (host.os_id, host.version_id) == ("ubuntu", "24.04")
+
+
+def test_the_u1_evidence_qualifies_claude_only() -> None:
+    # spike/FINDINGS.md "Ubuntu U1 qualification" 2026-12-09: Codex failed its chat sandbox replay.
+    assert SHIPPED == {("claude", "24.04", "aarch64"): "2.1.337 (Claude Code)"}

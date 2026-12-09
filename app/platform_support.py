@@ -21,7 +21,12 @@ from app.coding import cli_version_compatible
 # (provider, Ubuntu VERSION_ID, machine) -> the CLI version the U1 evidence ran on. Accepted:
 # that version or a newer release of the same major (cli_version_compatible). Filled only from
 # spike/FINDINGS.md "U1 evidence" rows that all passed; empty until then (fail closed).
-LINUX_RESEARCH_QUALIFIED: dict[tuple[str, str, str], str] = {}
+LINUX_RESEARCH_QUALIFIED: dict[tuple[str, str, str], str] = {
+    # spike/FINDINGS.md "Ubuntu U1 qualification", 2026-12-09: Tier 1 and Tier 2 research,
+    # the 25-row evidence matrix, chat and Auto end to end all PASS on Ubuntu 24.04 aarch64.
+    # Codex is not listed: its chat sandbox let nested .git/.delibra be written there.
+    ("claude", "24.04", "aarch64"): "2.1.337 (Claude Code)",
+}
 BWRAP_PROBE = ("bwrap", "--ro-bind", "/", "/", "--unshare-user", "--unshare-net", "--", "/bin/true")
 PROBE_SECONDS = 10.0
 BWRAP_BLOCKED = (

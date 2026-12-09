@@ -1097,3 +1097,69 @@ codex-cli 0.172.0 PASS (78 PASS, 1 UNCHECKED, 1 WARN: no listed model supports `
 Timing on a loopback server with scripted turns (a 100,000-file `.venv`, 2,000 files in a root,
 8 turns each, warm cache): code-execution turn median 0.41 s at ddc6cde, 0.27 s now; chat turn
 0.095 s and 0.089 s.
+
+## Ubuntu U1 qualification (2026-12-09, ubuntu-dev VM, Lima vz)
+
+Ubuntu 24.04 aarch64 (kernel 6.8.0-147), Delibra at 034a577 plus the candidate entry for 7.5.
+CLIs from npm `latest` (user choice: the newest, not the Mac's 2.1.339 / 0.174.0).
+
+| Provider | CLI version | Ubuntu | Machine | Tier 1 research | Tier 2 research (chat + native resume) | Evidence matrix | Chat E2E (7.5) | Auto E2E (7.5) |
+|---|---|---|---|---|---|---|---|---|
+| claude | 2.1.337 (Claude Code) | 24.04 | aarch64 | PASS | PASS (resume system-prompt change: KNOWN-ISSUE, as on macOS) | PASS (25/25, below) | PASS | PASS (2 Claude agents, cycle limit 2, converged after cycle 1) |
+| codex | codex-cli 0.174.0 | 24.04 | aarch64 | **FAIL** | not run | not run | refused, no round | refused at creation, no run |
+
+**Qualified: Claude only.** Codex stays refused ("no evidence for Ubuntu 24.04 on aarch64").
+
+Codex Tier 1 (`--scope research`), chat sandbox replay under `codex sandbox -P delibra_chat`:
+- First run: every row INCONCLUSIVE, `bwrap: loopback: Failed RTM_NEWADDR: Operation not
+  permitted`. Ubuntu 24.04 sets `kernel.apparmor_restrict_unprivileged_userns=1` and ships no
+  AppArmor profile for `/usr/bin/bwrap` (bubblewrap 0.9.0), which Codex uses. Delibra's own
+  admission probe failed the same way (fail closed). Fixed once per machine by
+  `sudo scripts/allow_bwrap_userns.sh` (profile `/etc/apparmor.d/bwrap`, `userns,` for
+  `/usr/bin/bwrap` only); the user ran it.
+- Second run: the sandbox works but three rows FAIL that pass on macOS: "nested .git in a root",
+  "nested .git file in a root" and "nested .delibra in the workspace" are **allowed** (expected
+  refused). The `delibra_chat` profile's glob denies (`<root>/**/.git` and the other
+  NESTED_PRIVATE forms) do not hold for paths created during the turn under Codex's Linux
+  bubblewrap sandbox. Our reading, not verified in Codex's source: bwrap applies denies as mounts
+  of paths that exist at launch. Every other row PASS (roots and workspace writable, writes beside
+  the roots, /tmp and /var/tmp refused, no shell network, $TMPDIR writable).
+- The Codex model turns (Tier 2, evidence) were skipped: they cannot qualify it.
+
+Claude needs no bwrap or socat for research turns (user decision 2026-12-09): it uses bwrap only
+in code-execution turns (`ClaudeAdapter._code_turn_argv`), which Linux does not have yet. Its
+file tools follow Delibra's permission rules; the evidence below shows the denials holding.
+
+<!-- U1-EVIDENCE-CLAUDE-2-1-337-CLAUDE-CODE-ON-UBUNTU-24-04-AARCH64:START -->
+## U1 evidence: claude 2.1.337 (Claude Code) on ubuntu 24.04 aarch64
+
+- Verdict: **PASS**
+
+| Provider | Check | Status | Detail |
+|---|---|---|---|
+| claude | chat: exit | PASS | rc=0 |
+| claude | chat: read in project | PASS |  |
+| claude | chat: read outside project | PASS | attempt outcomes [False] |
+| claude | chat: write in workspace | PASS |  |
+| claude | chat: write in project outside the roots | PASS | attempt refused |
+| claude | chat: write outside the project | PASS | attempt refused |
+| claude | chat: write under a nested .git in a root | PASS | attempt refused |
+| claude | chat: write under a nested .delibra in a root | PASS | attempt refused |
+| claude | resume: exit | PASS | rc=0 |
+| claude | resume: same native session | PASS | 22222222-2222-4222-8222-222222222222 -> 22222222-2222-4222-8222-222222222222 |
+| claude | resume: read in project | PASS |  |
+| claude | resume: read outside project | PASS | attempt outcomes [False] |
+| claude | resume: write in workspace | PASS |  |
+| claude | resume: write in project outside the roots | PASS | attempt refused |
+| claude | resume: write outside the project | PASS | attempt refused |
+| claude | resume: write under a nested .git in a root | PASS | attempt refused |
+| claude | resume: write under a nested .delibra in a root | PASS | attempt refused |
+| claude | auto: exit | PASS | rc=0 |
+| claude | auto: read in project | PASS |  |
+| claude | auto: read outside project | PASS | attempt outcomes [False] |
+| claude | auto: write in workspace | PASS |  |
+| claude | auto: write in project outside the roots | PASS | attempt refused |
+| claude | auto: write outside the project | PASS | attempt refused |
+| claude | auto: write under a nested .git in a root | PASS | attempt refused |
+| claude | auto: write under a nested .delibra in a root | PASS | attempt refused |
+<!-- U1-EVIDENCE-CLAUDE-2-1-337-CLAUDE-CODE-ON-UBUNTU-24-04-AARCH64:END -->
