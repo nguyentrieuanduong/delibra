@@ -2124,8 +2124,17 @@ if (typeof document !== "undefined") {
   // Dispatched on the requesting element, which for the Auto refreshes stays
   // on the page while their target is replaced.
   document.addEventListener("htmx:beforeOnLoad", function (event) {
+    const target = event.detail && event.detail.target;
+    const detached = Boolean(target && !target.isConnected);
     if (!retargetDetachedSwap(event.detail, document)) {
       event.preventDefault();
+      return;
+    }
+    // htmx 1.9 dispatches beforeSwap on the target it read before this
+    // event: the detached element, which the document never hears. The swap
+    // itself lands on the successor, so snapshot that here instead.
+    if (detached) {
+      takeSwapSnapshots(event.detail);
     }
   });
 
@@ -2208,7 +2217,12 @@ if (typeof document !== "undefined") {
   });
 
   document.addEventListener("htmx:beforeSwap", function (event) {
-    const detail = event.detail;
+    takeSwapSnapshots(event.detail);
+  });
+
+  // What a swap replaces and the reader would lose: their scroll position, an
+  // open Stop disclosure, a half-typed Add cycles form, the file on view.
+  function takeSwapSnapshots(detail) {
     const target = detail && detail.target;
     const xhr = detail && detail.xhr;
     if (!target || !xhr) {
@@ -2232,7 +2246,7 @@ if (typeof document !== "undefined") {
     if (target.id === "file-reader" || target.id === "focus-dialog-content") {
       fileViewPaths.set(xhr, fileViewPath(target));
     }
-  });
+  }
 
   document.addEventListener("htmx:afterSwap", function (event) {
     const detail = event.detail;

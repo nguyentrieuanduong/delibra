@@ -469,3 +469,42 @@ def test_a_status_refresh_keeps_the_open_stop_disclosure_open(
     expect(
         stop_controls.locator("form[hx-post$='/stop'] button[type=submit]")
     ).to_be_visible()
+
+
+@pytest.mark.browser
+def test_overlapping_status_refreshes_keep_the_open_stop_disclosure_open(
+    live_server: LiveServer,
+    page: Any,
+    tmp_path: Path,
+) -> None:
+    """Two refreshes sent before either lands: the second targets a detached element.
+
+    htmx fixes the target when a request is sent, so the later response is
+    retargeted to the live #auto-status (retargetDetachedSwap), and htmx
+    dispatches its beforeSwap on the detached element, out of the document's
+    hearing. An sse:status refresh overlapping any other status swap does this.
+    """
+
+    app = live_server(["sleep"], tmp_path)
+    first = app["session_ids"][0]
+    _start_auto(page, app["base_url"], [first], "Overlapping refreshes")
+    expect(page.locator(f"section.live-round#round-{first}-1")).to_be_visible(
+        timeout=30_000
+    )
+
+    stop_controls = page.locator("#auto-status details.auto-stop")
+    stop_controls.locator("summary").click()
+    expect(stop_controls).to_have_attribute("open", "")
+    page.evaluate(
+        """async () => {
+          const path = document
+            .querySelector("#auto-status span[hx-get][hx-target='#auto-status']")
+            .getAttribute("hx-get");
+          const refresh = () =>
+            htmx.ajax("GET", path, { target: "#auto-status", swap: "outerHTML" });
+          await Promise.all([refresh(), refresh()]);
+        }"""
+    )
+    page.wait_for_function("() => !document.querySelector('.htmx-settling')")
+
+    expect(stop_controls).to_have_attribute("open", "")
