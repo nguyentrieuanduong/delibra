@@ -313,6 +313,35 @@ def test_invalid_docker_settings_are_rejected(bad: dict) -> None:
         DockerPolicy.from_dict(bad)
 
 
+@pytest.mark.parametrize("minutes", [4, 61, 0, True, "10", 10.5])
+def test_docker_idle_minutes_must_be_from_5_to_60(minutes) -> None:
+    with pytest.raises(CodingPolicyError, match="idle minutes must be from 5 to 60"):
+        DockerPolicy.from_dict({"idle_minutes": minutes})
+
+
+def test_docker_idle_minutes_default_to_10_and_accept_the_bounds() -> None:
+    assert DockerPolicy().idle_minutes == 10
+    assert DockerPolicy.from_dict({}).idle_minutes == 10
+    assert DockerPolicy.from_dict({"idle_minutes": 5}).idle_minutes == 5
+    assert DockerPolicy.from_dict({"idle_minutes": 60}).idle_minutes == 60
+
+
+def test_the_idle_setting_survives_every_docker_state_change(tmp_path) -> None:
+    project_dir = tmp_path / "p"
+    project_dir.mkdir()
+    store = ProjectStore(RegistryStore(tmp_path / "home").register("P", project_dir))
+    store.set_docker_idle_minutes(25)
+
+    # Preparation, failures and deletion write whole new states.
+    store.set_coding_docker(DockerPolicy(enabled=True, status="preparing", updated_at="t"))
+    store.set_coding_docker(DockerPolicy.failed("boot failed", instance=None, updated_at="t"))
+
+    assert store.coding_policy().docker.idle_minutes == 25
+    with pytest.raises(CodingPolicyError, match="idle minutes must be from 5 to 60"):
+        store.set_docker_idle_minutes(61)
+    assert store.coding_policy().docker.idle_minutes == 25
+
+
 def test_docker_capability_follows_the_same_major_rule(monkeypatch) -> None:
     monkeypatch.delitem(DOCKER_VERIFIED_VERSIONS, "claude", raising=False)
     assert not docker_capable("claude", "2.1.296 (Claude Code)")

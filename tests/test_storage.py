@@ -2172,3 +2172,64 @@ def test_reset_settings_waits_for_env_and_docker_work(tmp_path: Path, setup, mes
         store.reset_settings()
 
     assert store.use_global_instruction() is False
+
+
+# P4 review round 1, M3/L1: the registry's orphaned VMs.
+
+
+def _orphan_registry(tmp_path: Path, orphans: list[object]) -> RegistryStore:
+    registry = RegistryStore(tmp_path / "home")
+    document = json.loads(registry.path.read_text())
+    document["orphaned_vms"] = orphans
+    registry.path.write_text(json.dumps(document))
+    return registry
+
+
+def test_a_stale_orphan_claim_changes_nothing(tmp_path: Path) -> None:
+    from app.coding import lima_instance_name
+
+    instance = lima_instance_name("a" * 32)
+    registry = _orphan_registry(tmp_path, [{"instance": instance, "state": "orphaned", "project_name": "A"}])
+    claim = registry.claim_orphan(instance)
+
+    registry.finish_orphan(instance, "0" * 16, deleted=True)  # not the claimant
+
+    assert registry.orphaned_vms() == [
+        {"instance": instance, "state": "deleting", "project_name": "A", "claim": claim}
+    ]
+    registry.finish_orphan(instance, claim, deleted=False)
+    assert registry.orphaned_vms() == [{"instance": instance, "state": "orphaned", "project_name": "A"}]
+
+
+def test_unregister_with_a_vm_claim_replaces_the_projects_orphan_entry(tmp_path: Path) -> None:
+    from app.coding import lima_instance_name
+
+    project_dir = tmp_path / "alpha"
+    project_dir.mkdir()
+    registry = RegistryStore(tmp_path / "home")
+    project = registry.register("Alpha", project_dir)
+    instance = lima_instance_name(project.id)
+    document = json.loads(registry.path.read_text())
+    document["orphaned_vms"] = [{"instance": instance, "state": "orphaned", "project_name": "Old"}]
+    registry.path.write_text(json.dumps(document))
+
+    registry.unregister(project.id, vm_claim="1" * 16)
+
+    assert registry.orphaned_vms() == [
+        {"instance": instance, "state": "deleting", "project_name": "Alpha", "claim": "1" * 16}
+    ]
+
+
+def test_an_invalid_orphan_entry_is_skipped_and_never_blocks_the_registry(tmp_path: Path, caplog) -> None:
+    from app.coding import lima_instance_name
+
+    good = {"instance": lima_instance_name("b" * 32), "state": "orphaned", "project_name": "B"}
+    registry = _orphan_registry(tmp_path, [{"instance": "not-a-vm", "state": "orphaned"}, good])
+    project_dir = tmp_path / "alpha"
+    project_dir.mkdir()
+
+    assert registry.orphaned_vms() == [good]
+    project = registry.register("Alpha", project_dir)  # a registry write still works
+    registry.unregister(project.id)
+    assert registry.orphaned_vms() == [good]
+    assert "invalid orphaned VM entry" in caplog.text

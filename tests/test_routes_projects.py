@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import html
+from dataclasses import replace
 import json
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import sys
 import time
 import types
@@ -20,7 +23,9 @@ from app.agents.base import AgentEvent, Command, RunContext
 from app.coding import DEFAULT_NETWORK_ALLOWLIST, CodingEnvState, DockerPolicy, DownloadPolicy
 from app.config import GuidancePreset, Settings
 from app.main import create_app
-from app.models import RoundRecord, SessionConfig, SourceDescriptor
+from app.docker_backend import VmState, instance_name
+from app.models import DockerBackendState, RoundRecord, SessionConfig, SourceDescriptor
+from app.routes.projects import record_docker_backend
 from app.notes import NoteStore
 from app.pass_prompts import BUILT_IN_PASS_PROMPT_TEMPLATE
 from app.security import CODING_ONLY_HERE
@@ -1886,6 +1891,14 @@ class FakeDockerController:
         self.on_delete = None  # async callable run inside delete
         self.prepare_gate: asyncio.Event | None = None
         self.instance: str | None = None
+        self.vm_state = VmState("stopped")
+        self.disk_bytes = 0
+        self.leases = 0
+        self.stopped_now: list[str] = []
+        self.delete_error: str | None = None
+        self.starting = False  # a cold start holds the instance lock (review M1)
+        self.delete_in_use = False  # a lease arrived after the route's check
+        self.idle_set: list[tuple[str, int]] = []
 
     async def stop_all(self, *, include_held: bool = False) -> None:
         self.stopped += 1
@@ -1916,12 +1929,39 @@ class FakeDockerController:
         )
 
     async def delete(self, instance: str) -> None:
+        from app.docker_backend import DockerUnavailable
         if self.on_delete is not None:
             await self.on_delete()
+        if self.delete_in_use:
+            from app.docker_backend import DockerInUse
+            raise DockerInUse("the VM is in use by an agent")
+        if self.delete_error is not None:
+            raise DockerUnavailable(self.delete_error)
         self.deleted.append(instance)
 
     def existing_instance(self, project_id: str) -> str | None:
         return self.instance
+
+    def state(self, instance: str) -> VmState:
+        return self.vm_state
+
+    def disk_usage(self, instance: str) -> int:
+        return self.disk_bytes
+
+    def leased(self, instance: str) -> int:
+        return self.leases
+
+    def busy(self, instance: str) -> bool:
+        return bool(self.leases) or self.starting
+
+    def set_idle_minutes(self, instance: str, minutes: int) -> None:
+        self.idle_set.append((instance, minutes))
+
+    async def stop_now(self, instance: str) -> None:
+        from app.docker_backend import DockerUnavailable
+        if self.leases:
+            raise DockerUnavailable("the VM is in use by an agent")
+        self.stopped_now.append(instance)
 
 
 def test_startup_marks_interrupted_docker_preparation_and_stops_stale_vms(tmp_path) -> None:
@@ -1983,7 +2023,7 @@ def test_docker_needs_coding_enabled(tmp_path, monkeypatch) -> None:
     assert ProjectStore(project).coding_policy().docker.enabled is False
 
 
-@pytest.mark.parametrize("route", ["", "/retry", "/local", "/lima", "/delete"])
+@pytest.mark.parametrize("route", ["", "/retry", "/local", "/lima", "/delete", "/idle", "/stop"])
 def test_lan_client_cannot_change_docker(tmp_path, monkeypatch, route) -> None:
     app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, FakeDockerController())
     with TestClient(app, base_url="http://localhost", client=LAN) as client:
@@ -2034,7 +2074,7 @@ def test_deleting_the_vm_turns_docker_off(tmp_path, monkeypatch) -> None:
         deleted = client.post(f"{prefix}/coding/docker/delete", follow_redirects=False)
 
     assert deleted.status_code == 303
-    assert controller.deleted == ["delibra-0123456789"]
+    assert controller.deleted == [instance_name(project.id)]  # its own VM, never the stored name
     docker = ProjectStore(project).coding_policy().docker
     assert (docker.enabled, docker.status, docker.lima_instance) == (False, "absent", None)
 
@@ -2066,7 +2106,7 @@ def test_deleting_a_leftover_vm_keeps_local_docker(tmp_path, monkeypatch) -> Non
         deleted = client.post(f"{prefix}/coding/docker/delete", follow_redirects=False)
 
     assert deleted.status_code == 303
-    assert controller.deleted == ["delibra-0123456789"]
+    assert controller.deleted == [instance_name(project.id)]  # its own VM, never the stored name
     docker = ProjectStore(project).coding_policy().docker
     assert (docker.enabled, docker.backend, docker.status, docker.lima_instance) == (True, "local", "ready", None)
 
@@ -4007,3 +4047,750 @@ def test_on_linux_no_coding_form_starts_environment_creation(tmp_path, monkeypat
         client.post(f"{prefix}{route}", data=data, follow_redirects=False)
         tasks = dict(app.state.coding_env_tasks)
     assert (tasks, store.coding_policy().env.status) == ({}, "absent")
+
+
+async def _record_after_startup(app, project_id: str, state: DockerBackendState) -> None:
+    await record_docker_backend(app, project_id, state)
+
+
+def test_the_stored_docker_policy_follows_the_lima_that_started_the_vm(tmp_path, monkeypatch) -> None:
+    app, project, _dir, _prefix = docker_project(tmp_path, monkeypatch, FakeDockerController())
+    instance = instance_name(project.id)
+    ProjectStore(project).set_coding_docker(DockerPolicy(
+        enabled=True, backend="lima", status="ready", lima_instance=instance,
+        lima_version="2.2.1", host_loopback_closed=False, docker_version="29.0.0", updated_at="t",
+    ))
+    state = DockerBackendState(
+        backend="lima", instance=instance, lima_version="2.3.0", host_loopback_closed=True, local_endpoint=None,
+    )
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        client.portal.call(_record_after_startup, app, project.id, state)
+
+    stored = ProjectStore(project).coding_policy().docker
+    assert (stored.lima_version, stored.host_loopback_closed, stored.status) == ("2.3.0", True, "ready")
+    assert stored.updated_at != "t"
+    assert app.state.docker_controller.on_cold_start is not None  # main.py wires the report
+
+
+@pytest.mark.parametrize("case", ["another_instance", "error_policy", "local_backend"])
+def test_a_report_for_another_instance_or_a_non_ready_policy_changes_nothing(tmp_path, monkeypatch, case) -> None:
+    app, project, _dir, _prefix = docker_project(tmp_path, monkeypatch, FakeDockerController())
+    instance = instance_name(project.id)
+    policy = {
+        "another_instance": DockerPolicy(
+            enabled=True, backend="lima", status="ready", lima_instance="delibra-0123456789",
+            lima_version="2.2.1", host_loopback_closed=False, updated_at="t",
+        ),
+        "error_policy": DockerPolicy.failed("boot failed", instance=instance, updated_at="t"),
+        "local_backend": DockerPolicy(
+            enabled=True, backend="local", status="ready", local_endpoint="/x/docker.sock", updated_at="t",
+        ),
+    }[case]
+    ProjectStore(project).set_coding_docker(policy)
+    state = DockerBackendState(
+        backend="lima", instance=instance, lima_version="2.3.0", host_loopback_closed=True, local_endpoint=None,
+    )
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        client.portal.call(_record_after_startup, app, project.id, state)
+
+    assert ProjectStore(project).coding_policy().docker == policy
+
+
+def ready_lima(project, *, version: str = "2.3.1", closed: bool = True, idle: int = 10) -> str:
+    instance = instance_name(project.id)
+    store = ProjectStore(project)
+    store.set_coding_enabled(True)
+    store.set_coding_docker(DockerPolicy(
+        enabled=True, backend="lima", status="ready", lima_instance=instance,
+        lima_version=version, host_loopback_closed=closed, docker_version="29.10.1", updated_at="t",
+    ))
+    store.set_docker_idle_minutes(idle)
+    return instance
+
+
+def test_the_docker_idle_time_is_saved_from_this_machine(tmp_path, monkeypatch) -> None:
+    app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, FakeDockerController())
+    ready_lima(project)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        saved = client.post(f"{prefix}/coding/docker/idle", data={"idle_minutes": "60"}, follow_redirects=False)
+        page = client.get(f"{prefix}/settings/coding").text
+
+    assert saved.status_code == 303
+    assert ProjectStore(project).coding_policy().docker.idle_minutes == 60
+    assert re.search(r'name="idle_minutes"[^>]*value="60"', page)
+
+
+@pytest.mark.parametrize("typed", ["4", "61", "ten"])
+def test_an_idle_time_out_of_range_is_refused_with_the_pop_up(tmp_path, monkeypatch, typed) -> None:
+    app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, FakeDockerController())
+    ready_lima(project, idle=15)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        refused = client.post(f"{prefix}/coding/docker/idle", data={"idle_minutes": typed})
+
+    assert refused.status_code == 422
+    assert "Nothing was saved: Idle minutes must be from 5 to 60" in refused.text
+    assert "data-page-alert" in refused.text
+    assert re.search(rf'name="idle_minutes"[^>]*value="{typed}"', refused.text)  # the input is kept
+    assert ProjectStore(project).coding_policy().docker.idle_minutes == 15
+
+
+def test_stop_now_stops_an_unused_vm_and_refuses_a_leased_one(tmp_path, monkeypatch) -> None:
+    controller = FakeDockerController()
+    app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, controller)
+    instance = ready_lima(project)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        stopped = client.post(f"{prefix}/coding/docker/stop", follow_redirects=False)
+        controller.leases = 1
+        refused = client.post(f"{prefix}/coding/docker/stop")
+
+    assert stopped.status_code == 303
+    assert controller.stopped_now == [instance]
+    assert refused.status_code == 409
+    assert "in use by an agent" in refused.text and "data-page-alert" in refused.text
+
+
+@pytest.mark.parametrize(
+    ("vm_state", "line"),
+    [
+        (VmState("running", leases=2), "Docker VM: running (used by 2 turns)"),
+        (VmState("running", leases=1), "Docker VM: running (used by 1 turn)"),
+        (VmState("running", seconds_left=400), "Docker VM: running, stops in 7 min"),
+        (VmState("stopping"), "Docker VM: stopping"),
+        (VmState("stopped"), "Docker VM: stopped"),
+    ],
+)
+def test_the_coding_tab_shows_the_vm_state_and_disk_use(tmp_path, monkeypatch, vm_state, line) -> None:
+    controller = FakeDockerController()
+    controller.vm_state = vm_state
+    controller.disk_bytes = 6_200_000_000
+    app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, controller)
+    ready_lima(project)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get(f"{prefix}/settings/coding").text
+
+    assert line in page
+    assert "Disk used: 6.2 GB" in page
+    assert ("coding/docker/stop" in page) is (vm_state.status == "running" and not vm_state.leases)
+
+
+@pytest.mark.parametrize(("client_address", "shows_command"), [(LOCAL, True), (LAN, False)])
+def test_a_failed_stop_shows_its_command_on_this_machine_only(tmp_path, monkeypatch, client_address, shows_command) -> None:
+    controller = FakeDockerController()
+    controller.vm_state = VmState("stop_failed", command="LIMA_HOME=/h/lima limactl stop --force delibra-0123456789")
+    app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, controller)
+    ready_lima(project)
+    with TestClient(app, base_url="http://localhost", client=client_address) as client:
+        page = client.get(f"{prefix}/settings/coding").text
+
+    assert "Docker VM: stop failed" in page
+    assert ("limactl stop --force delibra-0123456789" in page) is shows_command
+
+
+@pytest.mark.parametrize(
+    ("version", "client_address", "hint", "command"),
+    [("2.2.1", LOCAL, True, True), ("2.3.0", LOCAL, False, False), ("2.2.1", LAN, True, False)],
+)
+def test_lima_before_2_3_shows_the_upgrade_hint(tmp_path, monkeypatch, version, client_address, hint, command) -> None:
+    app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, FakeDockerController())
+    ready_lima(project, version=version, closed=version != "2.2.1")
+    with TestClient(app, base_url="http://localhost", client=client_address) as client:
+        page = client.get(f"{prefix}/settings/coding").text
+
+    assert (f"Lima {version} cannot close this machine's loopback to the VM." in page) is hint
+    assert ("brew upgrade lima" in page) is command
+
+
+# P4 Task 4: the VM goes with the project.
+
+
+def vm_project(tmp_path, monkeypatch, *, status: str = "ready", stored: str | None = None):
+    """A Lima project whose canonical VM folder exists (the fake reports it)."""
+
+    controller = FakeDockerController()
+    app, project, project_dir, prefix = docker_project(tmp_path, monkeypatch, controller)
+    instance = instance_name(project.id)
+    controller.instance = instance
+    store = ProjectStore(project)
+    store.set_coding_enabled(True)
+    policy = DockerPolicy(
+        enabled=True, backend="lima", status=status, lima_instance=stored or instance,
+        lima_version="2.3.1", host_loopback_closed=True, docker_version="29.10.1", updated_at="t",
+    )
+    if status == "preparing":
+        policy = DockerPolicy(enabled=True, status="preparing", updated_at="t")
+    store.set_coding_docker(policy)
+    return app, controller, project, project_dir, prefix, instance
+
+
+def orphans(settings_home: Path) -> list[dict]:
+    return json.loads((settings_home / "registry.json").read_text()).get("orphaned_vms", [])
+
+
+def registered(app, project_id: str) -> bool:
+    return any(item.id == project_id for item in app.state.registry.list_projects())
+
+
+def test_a_lan_client_cannot_unregister_a_project_with_a_vm(tmp_path, monkeypatch) -> None:
+    app, controller, project, _dir, prefix, _instance = vm_project(tmp_path, monkeypatch)
+    with TestClient(app, base_url="http://localhost", client=LAN) as client:
+        refused = client.post(f"{prefix}/unregister", follow_redirects=False)
+
+        assert refused.status_code == 403
+        assert registered(app, project.id) and controller.deleted == []
+
+
+def test_a_lan_client_still_unregisters_a_project_without_a_vm(tmp_path, monkeypatch) -> None:
+    app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, FakeDockerController())
+    with TestClient(app, base_url="http://localhost", client=LAN) as client:
+        response = client.post(f"{prefix}/unregister", follow_redirects=False)
+
+        assert response.status_code == 303 and not registered(app, project.id)
+
+
+def test_unregister_deletes_the_vm_and_records_docker_absent(tmp_path, monkeypatch) -> None:
+    app, controller, project, _dir, prefix, instance = vm_project(tmp_path, monkeypatch)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        response = client.post(f"{prefix}/unregister", follow_redirects=False)
+
+        assert response.status_code == 303 and not registered(app, project.id)
+    assert controller.deleted == [instance]
+    assert ProjectStore(project).coding_policy().docker.status == "absent"
+    assert orphans(tmp_path / "home") == []
+
+
+def test_a_failed_delete_still_unregisters_and_lists_the_orphan(tmp_path, monkeypatch) -> None:
+    app, controller, project, _dir, prefix, instance = vm_project(tmp_path, monkeypatch)
+    controller.delete_error = "limactl delete failed: busy"
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        response = client.post(f"{prefix}/unregister", follow_redirects=False)
+        page = client.get("/settings/agents").text
+
+    assert response.status_code == 303 and not registered(app, project.id)
+    assert orphans(tmp_path / "home") == [{"instance": instance, "state": "orphaned", "project_name": project.name}]
+    assert ProjectStore(project).coding_policy().docker.status == "ready"  # the manifest is unchanged
+    assert instance in page and "/settings/docker-orphans/delete" in page
+
+
+@pytest.mark.parametrize("client_address", [LAN, LOCAL])
+def test_an_unreadable_project_with_a_vm_is_guarded_by_the_canonical_disk(tmp_path, monkeypatch, client_address) -> None:
+    app, controller, project, project_dir, prefix, instance = vm_project(tmp_path, monkeypatch)
+    project_dir.rename(tmp_path / "moved-away")  # the manifest cannot be read
+    with TestClient(app, base_url="http://localhost", client=client_address) as client:
+        response = client.post(f"/projects/{project.id}/unregister", follow_redirects=False)
+
+        if client_address == LAN:
+            assert response.status_code == 403
+            assert registered(app, project.id) and controller.deleted == []
+        else:
+            assert response.status_code == 303 and not registered(app, project.id)
+            assert controller.deleted == [instance]
+
+
+def test_unregister_and_full_reset_wait_for_docker_preparation(tmp_path, monkeypatch) -> None:
+    app, controller, project, _dir, prefix, _instance = vm_project(tmp_path, monkeypatch, status="preparing")
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        # Startup recovery marked it interrupted: preparing again, as by a task.
+        ProjectStore(project).set_coding_docker(DockerPolicy(enabled=True, status="preparing", updated_at="t"))
+        unregister = client.post(f"{prefix}/unregister", follow_redirects=False)
+        reset = client.post(f"{prefix}/reset", data={"scope": "full"}, follow_redirects=False)
+
+        assert unregister.status_code == 409 and reset.status_code == 409
+        assert "Docker is preparing; wait for it to finish" in unregister.text
+        assert registered(app, project.id) and controller.deleted == []
+
+
+def test_a_running_preparation_task_blocks_destructive_actions_without_readable_state(tmp_path, monkeypatch) -> None:
+    app, controller, project, project_dir, prefix, _instance = vm_project(tmp_path, monkeypatch)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        never = client.portal.call(_pending_task)
+        app.state.coding_docker_tasks[project.id] = never
+        project_dir.rename(tmp_path / "moved-away")
+        try:
+            response = client.post(f"/projects/{project.id}/unregister", follow_redirects=False)
+            delete = client.post(f"/projects/{project.id}/coding/docker/delete", follow_redirects=False)
+        finally:
+            client.portal.call(_cancel, never)
+
+        assert response.status_code == 409 and "Docker is preparing" in response.text
+        assert delete.status_code == 409
+        assert registered(app, project.id) and controller.deleted == []
+
+
+async def _pending_task():
+    return asyncio.get_running_loop().create_task(asyncio.Event().wait())
+
+
+async def _cancel(task) -> None:
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+def test_only_the_canonical_vm_is_deleted_whatever_the_manifest_names(tmp_path, monkeypatch, caplog) -> None:
+    app, controller, project, _dir, prefix, instance = vm_project(tmp_path, monkeypatch, stored="delibra-0123456789")
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        deleted = client.post(f"{prefix}/coding/docker/delete", follow_redirects=False)
+        assert deleted.status_code == 303
+        assert controller.deleted == [instance]
+        ProjectStore(project).set_coding_docker(replace(
+            ProjectStore(project).coding_policy().docker, enabled=True, backend="lima", status="ready",
+            lima_instance="delibra-0123456789",
+        ))
+        client.post(f"{prefix}/unregister", follow_redirects=False)
+
+    assert controller.deleted == [instance, instance]
+    assert "delibra-0123456789" in caplog.text  # the other name is logged, never deleted
+
+
+def test_delete_docker_vm_follows_leases_not_running_chats(tmp_path, monkeypatch) -> None:
+    app, controller, project, _dir, prefix, instance = vm_project(tmp_path, monkeypatch)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        monkeypatch.setattr(app.state.manager, "has_active_project", lambda project_id: True)
+        controller.leases = 1
+        refused = client.post(f"{prefix}/coding/docker/delete")
+        controller.leases = 0
+        deleted = client.post(f"{prefix}/coding/docker/delete", follow_redirects=False)
+
+    assert refused.status_code == 409 and "Docker VM is busy" in refused.text
+    assert deleted.status_code == 303 and controller.deleted == [instance]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_full_reset_deletes_the_vm_and_the_docker_record(tmp_path, monkeypatch, fails) -> None:
+    app, controller, project, _dir, prefix, instance = vm_project(tmp_path, monkeypatch)
+    if fails:
+        controller.delete_error = "limactl delete failed: busy"
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        client.post(f"{prefix}/reset", data={"scope": "full"}, follow_redirects=False)
+
+    docker = ProjectStore(project).coding_policy().docker
+    if fails:
+        assert (docker.status, docker.lima_instance) == ("error", instance)
+        assert docker.error == "Docker VM deletion failed: limactl delete failed: busy"
+    else:
+        assert controller.deleted == [instance]
+        assert docker == DockerPolicy(updated_at=docker.updated_at)
+
+
+@pytest.mark.parametrize("scope", ["history", "agents"])
+def test_lighter_resets_keep_the_vm(tmp_path, monkeypatch, scope) -> None:
+    app, controller, project, _dir, prefix, _instance = vm_project(tmp_path, monkeypatch)
+    with TestClient(app, base_url="http://localhost", client=LAN) as client:
+        response = client.post(f"{prefix}/reset", data={"scope": scope}, follow_redirects=False)
+
+    assert response.status_code == 303 and controller.deleted == []
+    assert ProjectStore(project).coding_policy().docker.status == "ready"
+
+
+def test_a_lan_client_cannot_fully_reset_a_project_with_a_vm(tmp_path, monkeypatch) -> None:
+    app, controller, project, _dir, prefix, _instance = vm_project(tmp_path, monkeypatch)
+    ProjectStore(project).set_turn_timeout_seconds(77, maximum=3600)
+    with TestClient(app, base_url="http://localhost", client=LAN) as client:
+        response = client.post(f"{prefix}/reset", data={"scope": "full"}, follow_redirects=False)
+
+    assert response.status_code == 403 and controller.deleted == []
+    assert ProjectStore(project).configured_turn_timeout_seconds() == 77
+
+
+def _register(client, name: str, path: Path):
+    return client.post("/projects", data={"name": name, "path": str(path)}, follow_redirects=False)
+
+
+@pytest.mark.parametrize(
+    ("backend", "expected"),
+    [("lima", ("absent", None, None)), ("local", ("ready", "local", None))],
+)
+def test_registration_matches_the_docker_record_to_the_disk(tmp_path, monkeypatch, backend, expected) -> None:
+    app, controller, project, project_dir, prefix, instance = vm_project(tmp_path, monkeypatch)
+    if backend == "local":
+        ProjectStore(project).set_coding_docker(DockerPolicy(
+            enabled=True, backend="local", status="ready", local_endpoint="/x/docker.sock",
+            lima_instance=instance, updated_at="t",
+        ))
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        controller.delete_error = "limactl delete failed: busy"
+        client.post(f"{prefix}/unregister", follow_redirects=False)  # the manifest stays as it was
+        controller.instance = None  # the disk went later (an orphan Delete)
+        assert _register(client, "Again", project_dir).status_code == 303
+
+    docker = ProjectStore(project).coding_policy().docker
+    assert (docker.status, docker.backend, docker.lima_instance) == expected
+
+
+def test_registration_keeps_a_record_whose_disk_exists_and_drops_its_orphan(tmp_path, monkeypatch) -> None:
+    app, controller, project, project_dir, prefix, instance = vm_project(tmp_path, monkeypatch)
+    controller.delete_error = "limactl delete failed: busy"
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        client.post(f"{prefix}/unregister", follow_redirects=False)
+        assert [item["instance"] for item in orphans(tmp_path / "home")] == [instance]
+        assert _register(client, "Again", project_dir).status_code == 303
+        # A Delete rendered before the re-registration is now stale.
+        stale = client.post("/settings/docker-orphans/delete", data={"instance": instance})
+
+    assert orphans(tmp_path / "home") == []
+    assert ProjectStore(project).coding_policy().docker.status == "ready"
+    # The manifest's name is adopted, not the typed one.
+    owner = app.state.registry.get(project.id).name
+    assert stale.status_code == 409 and f"This VM belongs to project {owner}" in stale.text
+    assert controller.deleted == []
+
+
+def test_a_lan_client_cannot_delete_an_orphan(tmp_path, monkeypatch) -> None:
+    app, controller, project, _dir, prefix, instance = vm_project(tmp_path, monkeypatch)
+    controller.delete_error = "limactl delete failed: busy"
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        client.post(f"{prefix}/unregister", follow_redirects=False)
+    controller.delete_error = None
+    with TestClient(app, base_url="http://localhost", client=LAN) as client:
+        refused = client.post("/settings/docker-orphans/delete", data={"instance": instance})
+
+    assert refused.status_code == 403
+    assert [item["instance"] for item in orphans(tmp_path / "home")] == [instance]
+    assert controller.deleted == []
+
+
+@pytest.mark.parametrize("outcome", ["deleted", "failed"])
+def test_orphan_delete_end_states_with_a_duplicate_delete_and_a_registration(tmp_path, monkeypatch, outcome) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    app, controller, project, project_dir, prefix, instance = vm_project(tmp_path, monkeypatch)
+    home = tmp_path / "home"
+    controller.delete_error = "limactl delete failed: busy"
+    entered, resume = threading.Event(), threading.Event()
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        client.post(f"{prefix}/unregister", follow_redirects=False)
+        controller.delete_error = None if outcome == "deleted" else "limactl delete failed: still busy"
+
+        async def paused() -> None:
+            entered.set()
+            await asyncio.to_thread(resume.wait)
+
+        controller.on_delete = paused
+        with ThreadPoolExecutor(1) as pool:
+            first = pool.submit(client.post, "/settings/docker-orphans/delete", data={"instance": instance})
+            assert entered.wait(5)
+            # 1 paused: deleting, claimed by 1; the disk is still there.
+            [entry] = orphans(home)
+            assert entry["state"] == "deleting" and entry.get("claim")
+            second = client.post("/settings/docker-orphans/delete", data={"instance": instance})
+            assert second.status_code == 409 and "This VM is already being deleted" in second.text
+            assert orphans(home) == [entry]
+            blocked = _register(client, "Again", project_dir)
+            assert blocked.status_code == 409 and "Its old Docker VM is being deleted; try again in a minute" in blocked.text
+            assert orphans(home) == [entry]
+            controller.on_delete = None
+            resume.set()
+            first.result(10)
+        if outcome == "deleted":
+            assert orphans(home) == [] and controller.deleted == [instance]
+            controller.instance = None
+            assert _register(client, "Again", project_dir).status_code == 303
+            assert ProjectStore(project).coding_policy().docker.status == "absent"
+        else:
+            assert [(item["instance"], item["state"]) for item in orphans(home)] == [(instance, "orphaned")]
+            assert _register(client, "Again", project_dir).status_code == 303
+            assert orphans(home) == []
+            assert ProjectStore(project).coding_policy().docker.status == "ready"
+
+
+def test_startup_turns_an_interrupted_orphan_delete_back_into_an_orphan(tmp_path, monkeypatch) -> None:
+    app, controller, project, _dir, prefix, instance = vm_project(tmp_path, monkeypatch)
+    registry = tmp_path / "home" / "registry.json"
+    data = json.loads(registry.read_text())
+    data["orphaned_vms"] = [{"instance": instance, "state": "deleting", "project_name": "Old", "claim": "0123456789abcdef"}]
+    registry.write_text(json.dumps(data))
+    with TestClient(app, base_url="http://localhost", client=LOCAL):
+        pass
+
+    assert orphans(tmp_path / "home") == [{"instance": instance, "state": "orphaned", "project_name": "Old"}]
+
+
+def test_the_project_list_confirms_unregister_with_the_vms_disk_use(tmp_path, monkeypatch) -> None:
+    app, controller, project, _dir, prefix, _instance = vm_project(tmp_path, monkeypatch)
+    controller.disk_bytes = 6_200_000_000
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get("/").text
+
+    assert "its Docker VM (6.2 GB) is deleted with it" in page
+
+
+def test_unregister_inside_the_idle_window_deletes_the_vm(tmp_path, monkeypatch) -> None:
+    from tests.test_docker_backend import controller_for
+
+    lima_home = Path(tempfile.mkdtemp(prefix="dlb-", dir="/tmp")).resolve()
+    try:
+        controller, fake, root = controller_for(lima_home)
+        app, project, project_dir, prefix = docker_project(tmp_path, monkeypatch, controller)
+        with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+            fake.findmnt = f"{project_dir.resolve()} virtiofs ro,relatime\n"
+            policy = client.portal.call(controller.prepare_lima, project.id, project_dir.resolve())
+            assert policy.status == "ready", policy.error
+            ProjectStore(project).set_coding_enabled(True)
+            ProjectStore(project).set_coding_docker(policy)
+            client.portal.call(_lease_and_release, controller, project.id, project_dir.resolve(), policy)
+            assert controller.state(instance_name(project.id)).status == "running"  # idle window
+            response = client.post(f"{prefix}/unregister", follow_redirects=False)
+
+        assert response.status_code == 303
+        assert not (lima_home / "lima" / instance_name(project.id)).exists()
+    finally:
+        shutil.rmtree(lima_home, ignore_errors=True)
+
+
+async def _lease_and_release(controller, project_id, root, policy) -> None:
+    await controller.lease(project_id, root, policy, owner="p:s1:setup-x")
+    await controller.release("p:s1:setup-x")
+
+
+def test_the_code_tab_shows_a_failed_start_beside_stopped(tmp_path, monkeypatch) -> None:
+    app, controller, project, _dir, prefix, _instance = vm_project(tmp_path, monkeypatch)
+    controller.vm_state = VmState("stopped", start_error="limactl start failed: no space left on device")
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get(f"{prefix}/settings/coding").text
+
+    assert "stopped · last start failed: limactl start failed: no space left on device" in page
+    assert ProjectStore(project).coding_policy().docker.status == "ready"  # a failure never disables Docker
+
+
+# P4 review round 1.
+
+
+def _alert(page: str) -> str:
+    match = re.search(r"<div hidden data-page-alert>(.*?)</div>", page, re.S)
+    assert match, "no pop-up on the page"
+    return html.unescape(match.group(1)).strip()
+
+
+def test_a_vm_being_cold_started_refuses_delete_reset_and_unregister(tmp_path, monkeypatch) -> None:
+    # M1: no lease yet, but the cold start holds the VM; nothing is written.
+    app, controller, project, _dir, prefix, instance = vm_project(tmp_path, monkeypatch)
+    controller.starting = True
+    before = ProjectStore(project).coding_policy().docker
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        delete = client.post(f"{prefix}/coding/docker/delete")
+        reset = client.post(f"{prefix}/reset", data={"scope": "full"})
+        unregister = client.post(f"{prefix}/unregister")
+
+    assert (delete.status_code, reset.status_code, unregister.status_code) == (409, 409, 409)
+    busy = "The Docker VM is busy: a turn is using it, or it is starting or stopping; try again shortly"
+    assert _alert(delete.text) == f"Could not delete the Docker VM: {busy}"
+    assert _alert(reset.text) == f"Nothing was cleared: {busy}"
+    assert _alert(unregister.text) == f"Could not unregister: {busy}"
+    assert "<h1>Projects</h1>" in unregister.text
+    assert registered(app, project.id) and controller.deleted == []
+    assert ProjectStore(project).coding_policy().docker == before
+    assert not list(ProjectStore(project).root.rglob("*.zip"))  # nothing was cleared
+
+
+@pytest.mark.parametrize("route", ["delete", "reset"])
+def test_a_lease_taken_during_the_deletion_restores_the_docker_record(tmp_path, monkeypatch, route) -> None:
+    app, controller, project, _dir, prefix, instance = vm_project(tmp_path, monkeypatch)
+    controller.delete_in_use = True
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        if route == "delete":
+            response = client.post(f"{prefix}/coding/docker/delete")
+        else:
+            response = client.post(f"{prefix}/reset", data={"scope": "full"})
+
+    docker = ProjectStore(project).coding_policy().docker
+    assert (docker.status, docker.lima_instance, docker.backend) == ("ready", instance, "lima")
+    assert response.status_code == 409
+    assert "The VM is in use by an agent" in _alert(response.text)
+
+
+def test_a_refused_unregister_pops_up_over_the_project_list(tmp_path, monkeypatch) -> None:
+    # M2: an active Auto run refuses it; the list comes back with the reason.
+    app, controller, project, _dir, prefix, _instance = vm_project(tmp_path, monkeypatch)
+    monkeypatch.setattr(ProjectStore, "active_auto_run_id", lambda self: "1" * 32)
+    monkeypatch.setattr(ProjectStore, "load_auto_run", lambda self, run_id: None)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        refused = client.post(f"{prefix}/unregister")
+
+    assert refused.status_code == 409
+    assert _alert(refused.text) == "Could not unregister: Project has an active Auto run"
+    assert registered(app, project.id)
+
+
+def test_registration_waits_while_unregister_deletes_the_old_vm(tmp_path, monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    # M3: the reservation written with the unregister keeps registration out.
+    app, controller, project, project_dir, prefix, instance = vm_project(tmp_path, monkeypatch)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        holding, release = client.portal.call(_gate_pair)
+        controller.on_delete = _waiter(holding, release)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            unregister = pool.submit(client.post, f"{prefix}/unregister", follow_redirects=False)
+            client.portal.call(holding.wait)
+            refused = _register(client, "Again", project_dir)
+            client.portal.call(release.set)
+            done = unregister.result(timeout=5)
+
+    assert refused.status_code == 409
+    assert "Its old Docker VM is being deleted; try again in a minute" in refused.text
+    assert done.status_code == 303 and controller.deleted == [instance]
+    assert orphans(tmp_path / "home") == []
+
+
+async def _gate_pair():
+    return asyncio.Event(), asyncio.Event()
+
+
+def _waiter(holding, release):
+    async def wait() -> None:
+        holding.set()
+        await release.wait()
+    return wait
+
+
+@pytest.mark.parametrize("vm", [False, True])
+def test_full_reset_sets_the_idle_time_back_to_ten_minutes(tmp_path, monkeypatch, vm) -> None:
+    app, controller, project, _dir, prefix, instance = vm_project(tmp_path, monkeypatch)
+    ProjectStore(project).set_docker_idle_minutes(25)
+    if not vm:
+        controller.instance = None
+        ProjectStore(project).set_coding_docker(DockerPolicy(
+            enabled=True, backend="local", status="ready", local_endpoint="/x/docker.sock",
+            idle_minutes=25, updated_at="t",
+        ))
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        response = client.post(f"{prefix}/reset", data={"scope": "full"}, follow_redirects=False)
+
+    assert response.status_code == 303
+    assert ProjectStore(project).coding_policy().docker.idle_minutes == 10
+
+
+def test_full_reset_keeps_local_docker_when_it_deletes_a_leftover_vm(tmp_path, monkeypatch) -> None:
+    # L7: as Delete Docker VM does.
+    app, controller, project, _dir, prefix, instance = vm_project(tmp_path, monkeypatch)
+    ProjectStore(project).set_coding_docker(DockerPolicy(
+        enabled=True, backend="local", status="ready", local_endpoint="/x/docker.sock",
+        lima_instance=instance, idle_minutes=25, updated_at="t",
+    ))
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        response = client.post(f"{prefix}/reset", data={"scope": "full"}, follow_redirects=False)
+
+    docker = ProjectStore(project).coding_policy().docker
+    assert response.status_code == 303 and controller.deleted == [instance]
+    assert (docker.backend, docker.status, docker.lima_instance, docker.idle_minutes) == ("local", "ready", None, 10)
+
+
+def test_a_saved_idle_time_reaches_the_controller(tmp_path, monkeypatch) -> None:
+    # L5: a turn already holding the VM ends with the new time.
+    controller = FakeDockerController()
+    app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, controller)
+    instance = ready_lima(project)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        client.post(f"{prefix}/coding/docker/idle", data={"idle_minutes": "20"}, follow_redirects=False)
+        client.post(f"{prefix}/coding/docker/idle", data={"idle_minutes": "2"})
+
+    assert controller.idle_set == [(instance, 20)]
+
+
+def test_recording_the_backend_of_an_unregistered_project_is_quiet(tmp_path, monkeypatch, caplog) -> None:
+    # L8: a cold-start report may land after the project went.
+    from app.models import DockerBackendState
+    from app.routes.projects import record_docker_backend
+
+    app, controller, project, _dir, prefix, instance = vm_project(tmp_path, monkeypatch)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        app.state.registry.unregister(project.id)
+        client.portal.call(record_docker_backend, app, project.id, DockerBackendState(
+            backend="lima", instance=instance, lima_version="2.3.1", host_loopback_closed=True, local_endpoint=None,
+        ))
+
+    assert "Traceback" not in caplog.text
+
+
+def test_the_coding_tab_shows_a_canonical_vm_the_record_does_not_name(tmp_path, monkeypatch) -> None:
+    # L4: the disk exists, the record says absent: disk use and Delete stay visible.
+    app, controller, project, _dir, prefix, instance = vm_project(tmp_path, monkeypatch)
+    ProjectStore(project).set_coding_docker(DockerPolicy(updated_at="t"))
+    controller.disk_bytes = 3_340_000_000
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get(f"{prefix}/settings/coding").text
+
+    assert "Disk used: 3.34 GB" in page and "coding/docker/delete" in page
+
+
+def test_the_coding_tab_ignores_a_vm_name_that_is_not_the_projects(tmp_path, monkeypatch) -> None:
+    # S-L1: an edited manifest names another project's VM; no disk of our own.
+    app, controller, project, _dir, prefix, _instance = vm_project(tmp_path, monkeypatch, stored="delibra-0123456789")
+    controller.instance = None
+    controller.disk_bytes = 3_340_000_000
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get(f"{prefix}/settings/coding").text
+
+    assert "Docker VM:" not in page and "Disk used" not in page
+
+
+def test_registration_drops_a_vm_name_that_is_not_the_projects(tmp_path, monkeypatch) -> None:
+    app, controller, project, project_dir, prefix, instance = vm_project(tmp_path, monkeypatch, stored="delibra-0123456789")
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        app.state.registry.unregister(project.id)
+        assert _register(client, "Again", project_dir).status_code == 303
+
+    assert ProjectStore(project).coding_policy().docker.lima_instance is None
+
+
+@pytest.mark.parametrize(("client_address", "shows_reason"), [(LOCAL, True), (LAN, False)])
+def test_a_failed_start_shows_its_reason_on_this_machine_only(tmp_path, monkeypatch, client_address, shows_reason) -> None:
+    # S-L2.
+    controller = FakeDockerController()
+    controller.vm_state = VmState("stopped", start_error="limactl start failed: boot failed at /Users/me/x")
+    app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, controller)
+    ready_lima(project)
+    controller.instance = instance_name(project.id)
+    with TestClient(app, base_url="http://localhost", client=client_address) as client:
+        page = client.get(f"{prefix}/settings/coding").text
+
+    assert "last start failed" in page
+    assert ("boot failed at /Users/me/x" in page) is shows_reason
+
+
+def test_rebind_is_refused_while_the_vm_is_busy(tmp_path, monkeypatch) -> None:
+    # LL5: a chat lease taken before the locks shares the old path.
+    app, controller, project, project_dir, prefix, _instance = vm_project(tmp_path, monkeypatch)
+    moved = tmp_path / "moved"
+    shutil.copytree(project_dir, moved)
+    controller.starting = True
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        refused = client.post(f"{prefix}/rebind", data={"path": str(moved)})
+
+    assert refused.status_code == 409 and "Docker VM is busy" in refused.text
+    assert app.state.registry.get(project.id).path == str(project_dir.resolve())
+
+
+def test_an_unexpected_delete_failure_never_leaves_the_orphan_deleting(tmp_path, monkeypatch) -> None:
+    # L2.
+    app, controller, project, _dir, prefix, instance = vm_project(tmp_path, monkeypatch)
+
+    async def broken() -> None:
+        raise RuntimeError("limactl crashed")
+
+    controller.on_delete = broken
+    with TestClient(app, base_url="http://localhost", client=LOCAL, raise_server_exceptions=False) as client:
+        client.post(f"{prefix}/unregister", follow_redirects=False)
+
+    assert orphans(tmp_path / "home") == [{"instance": instance, "state": "orphaned", "project_name": project.name}]
+
+
+def test_a_failed_vm_deletion_stores_no_stop_command(tmp_path, monkeypatch) -> None:
+    # Review round 2: the stored error is shown to LAN viewers too.
+    from app.docker_backend import DockerStopFailed
+
+    app, controller, project, _dir, prefix, instance = vm_project(tmp_path, monkeypatch)
+
+    async def stuck() -> None:
+        raise DockerStopFailed(
+            f"the Docker VM {instance} did not stop; stop it with `LIMA_HOME=/h/lima limactl stop --force {instance}`",
+            "the VM did not stop, so it was not deleted",
+        )
+
+    controller.on_delete = stuck
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        response = client.post(f"{prefix}/coding/docker/delete")
+
+    docker = ProjectStore(project).coding_policy().docker
+    assert response.status_code == 500 and "LIMA_HOME" in _alert(response.text)  # the requester is this machine
+    assert docker.error == "Docker VM deletion failed: the VM did not stop, so it was not deleted"

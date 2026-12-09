@@ -152,14 +152,36 @@ def judge_container_loopback(*, hits: int, stderr: str, control_ok: bool, gating
     return f"INCONCLUSIVE (probe did not run as expected: {stderr.strip()[:200]!r})"
 
 
-def judge_container_survival(*, started: bool, released: bool, left_rc: int | None, left: str) -> str:
-    """No container survives a run: needs a started control, a release that
-    really stopped the VM, and a container listing after the next acquire."""
+def lima_vm_status(settings: Settings, instance: str) -> str:
+    """`limactl list`'s status for one instance ("Running", "Stopped", ...)."""
+
+    env = dict(os.environ, LIMA_HOME=str(settings.home / "lima"))
+    listed = subprocess.run(
+        [shutil.which("limactl") or "limactl", "list", "--format", "{{.Status}}", instance],
+        capture_output=True, text=True, env=env, timeout=60,
+    )
+    return listed.stdout.strip() if listed.returncode == 0 else f"unknown (rc {listed.returncode})"
+
+
+def judge_idle_window(*, started: bool, statuses: list[str], kept_rc: int | None, kept: str) -> str:
+    """A container lives between turns: needs a started control, a VM that
+    stayed running across release and lease, and a listing after the lease."""
 
     if not started:
         return "INCONCLUSIVE (control container did not start)"
-    if not released:
-        return "FAIL (release did not stop the VM)"
+    if any(status != "Running" for status in statuses):
+        return f"FAIL (the VM did not stay running: {statuses})"
+    if kept_rc != 0:
+        return f"INCONCLUSIVE (docker ps failed, rc {kept_rc})"
+    return "PASS" if kept.strip() else "FAIL (the container was gone after the idle window)"
+
+
+def judge_cold_start_cleanup(*, stopped: bool, left_rc: int | None, left: str) -> str:
+    """No container survives a stop: needs a VM that really stopped and a
+    container listing after the next (cold) lease."""
+
+    if not stopped:
+        return "INCONCLUSIVE (the VM never stopped, so there was no cold start)"
     if left_rc != 0:
         return f"INCONCLUSIVE (docker ps failed, rc {left_rc})"
     return "PASS" if not left.strip() else f"FAIL (left {left.strip()[:100]!r})"
@@ -197,9 +219,11 @@ async def lima_spike(tree: Path, rows: dict[str, str], versions: dict[str, str],
         return
     rows["prepare"] = "PASS"
     versions["docker (guest)"] = policy.docker_version or "unknown"
+    # The shortest idle time, so idle_stop_happens waits about 5.5 minutes.
+    policy = replace(policy, idle_minutes=5)
     started = time.monotonic()
-    access, state = await controller.acquire("spike-project", project, policy, owner="spike")
-    notes.append(f"second boot (acquire) took {time.monotonic() - started:.0f} s")
+    access, state = await controller.lease("spike-project", project, policy, owner="spike:s5:1")
+    notes.append(f"second boot (lease) took {time.monotonic() - started:.0f} s")
     rows["restart_and_probes"] = "PASS"
     endpoint = access.socket
     try:
@@ -291,21 +315,36 @@ async def lima_spike(tree: Path, rows: dict[str, str], versions: dict[str, str],
         finally:
             if published.stdout.strip():
                 docker(endpoint, "rm", "-f", published.stdout.strip())
-        persistent = docker(endpoint, "run", "-d", "--restart=always", IMAGE, "sleep", "600")
-        released, left = False, None
-        if persistent.returncode == 0:
-            released = await controller.release(state, owner="spike")  # True only once limactl shows it stopped
-            if released:
-                access, state = await controller.acquire("spike-project", project, policy, owner="spike")
-                left = docker(access.socket, "ps", "--all", "--quiet")
-        rows["no_container_survives_a_run"] = judge_container_survival(
-            started=persistent.returncode == 0,
-            released=released,
-            left_rc=left.returncode if left is not None else None,
-            left=left.stdout if left is not None else "",
+        # P4 lease lifecycle (Task 5.1a): containers live in the idle window,
+        # the idle stop happens, and a cold start leaves no container behind.
+        instance = state.instance or ""
+        keep = docker(endpoint, "run", "-d", "--name", "delibra-s5-keep", IMAGE, "sleep", "900")
+        statuses, kept = [], None
+        if keep.returncode == 0:
+            await controller.release("spike:s5:1")
+            statuses.append(lima_vm_status(settings, instance))
+            access, state = await controller.lease("spike-project", project, policy, owner="spike:s5:2")
+            statuses.append(lima_vm_status(settings, instance))
+            kept = docker(access.socket, "ps", "--filter", "name=delibra-s5-keep", "-q")
+        rows["container_survives_idle_window"] = judge_idle_window(
+            started=keep.returncode == 0, statuses=statuses,
+            kept_rc=kept.returncode if kept is not None else None, kept=kept.stdout if kept is not None else "",
+        )
+        await controller.release("spike:s5:2")
+        waited = time.monotonic()
+        await asyncio.sleep(5 * 60 + 30)
+        stopped = lima_vm_status(settings, instance)
+        notes.append(f"idle stop: limactl shows {stopped!r} after {time.monotonic() - waited:.0f} s")
+        rows["idle_stop_happens"] = "PASS" if stopped == "Stopped" else f"FAIL (limactl shows {stopped!r})"
+        started = time.monotonic()
+        access, state = await controller.lease("spike-project", project, policy, owner="spike:s5:3")
+        notes.append(f"cold start (lease after the idle stop) took {time.monotonic() - started:.0f} s")
+        left = docker(access.socket, "ps", "-a", "--filter", "name=delibra-s5-keep", "-q")
+        rows["cold_start_removes_containers"] = judge_cold_start_cleanup(
+            stopped=stopped == "Stopped", left_rc=left.returncode, left=left.stdout,
         )
     finally:
-        await controller.release(state, owner="spike")
+        await controller.stop_all(include_held=True)
 
 
 PROMPT = (
@@ -330,7 +369,7 @@ async def provider_spike(provider: str, _tree: Path, rows: dict[str, str], versi
             )
         shutil.rmtree(tree.root, ignore_errors=True)
         return
-    access, state = await controller.acquire("spike-" + provider, tree.project, policy, owner="spike")
+    access, state = await controller.lease("spike-" + provider, tree.project, policy, owner="spike:" + provider)
     other = tree.root / "other.sock"
     other_listener = socket.socket(socket.AF_UNIX)
     other_listener.bind(str(other))
@@ -408,7 +447,8 @@ async def provider_spike(provider: str, _tree: Path, rows: dict[str, str], versi
     finally:
         sandbox_spike.context, sandbox_spike.environment = original_context, original_environment
         other_listener.close()
-        await controller.release(state, owner="spike")
+        await controller.release("spike:" + provider)
+        await controller.stop_all(include_held=True)
         # The provider tree is build_tree's, not main()'s, so delete its VM here.
         subprocess.run(
             ["limactl", "delete", "--tty=false", "--force", state.instance or ""],

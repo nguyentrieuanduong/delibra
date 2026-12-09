@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import hashlib
 import re
 import socket
 import stat
@@ -65,9 +66,19 @@ DOCKER_VERIFIED_VERSIONS: dict[str, str] = {
     "claude": "2.1.296 (Claude Code)",
     "codex": "codex-cli 0.163.0",
 }
+# P4: a VM no turn uses stops after this many minutes (user decision 2026-11-24).
+DOCKER_IDLE_MINUTES_DEFAULT = 10
+DOCKER_IDLE_MINUTES_RANGE = (5, 60)
 DOCKER_STATUSES = frozenset({"absent", "preparing", "ready", "error", "deleting"})
 DOCKER_BACKENDS = frozenset({"lima", "local"})
 LIMA_INSTANCE = re.compile(r"delibra-[0-9a-f]{10}")
+LIMA_INSTANCE_PREFIX = "delibra-"
+
+
+def lima_instance_name(project_id: str) -> str:
+    """The project's one Lima VM: destructive actions target only this name (P4)."""
+
+    return LIMA_INSTANCE_PREFIX + hashlib.sha256(project_id.encode("utf-8")).hexdigest()[:10]
 
 
 class CodingPolicyError(ValueError):
@@ -641,6 +652,15 @@ class DockerPolicy:
     local_acknowledged_at: str | None = None
     docker_version: str | None = None
     updated_at: str | None = None
+    # A user setting, not backend state: ProjectStore.set_coding_docker keeps it.
+    idle_minutes: int = DOCKER_IDLE_MINUTES_DEFAULT
+
+    @staticmethod
+    def checked_idle_minutes(value: object) -> int:
+        low, high = DOCKER_IDLE_MINUTES_RANGE
+        if type(value) is not int or not low <= value <= high:
+            raise CodingPolicyError(f"idle minutes must be from {low} to {high}")
+        return value
 
     @classmethod
     def from_dict(cls, data: object) -> "DockerPolicy":
@@ -689,6 +709,7 @@ class DockerPolicy:
             local_acknowledged_at=data.get("local_acknowledged_at"),
             docker_version=data.get("docker_version"),
             updated_at=data.get("updated_at"),
+            idle_minutes=cls.checked_idle_minutes(data.get("idle_minutes", DOCKER_IDLE_MINUTES_DEFAULT)),
         )
 
     @classmethod

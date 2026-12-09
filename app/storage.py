@@ -23,6 +23,7 @@ import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
+import secrets
 import shutil
 import stat
 from typing import Any, AsyncIterator, Callable, Iterable, Iterator, Literal
@@ -30,10 +31,13 @@ import unicodedata
 from uuid import uuid4
 
 from app.coding import (
+    DOCKER_IDLE_MINUTES_DEFAULT,
+    LIMA_INSTANCE,
     CodingEnvState,
     CodingPolicy,
     CodingPolicyError,
     DockerPolicy,
+    lima_instance_name,
     normalize_guidance_paths,
     normalize_skill_paths,
     normalize_network_allowlist,
@@ -1554,6 +1558,28 @@ def _migrated_project_names(projects: list[Project]) -> dict[str, str]:
     return migrated
 
 
+ORPHAN_STATES = ("orphaned", "deleting")
+_CLAIM = re.compile(r"[0-9a-f]{16}")
+
+
+def _orphan_entry(item: object) -> dict[str, str]:
+    """One `orphaned_vms` entry: a VM an unregister could not delete (P4)."""
+
+    if not isinstance(item, dict) or set(item) - {"instance", "state", "project_name", "claim"}:
+        raise StorageError("registry has an invalid orphaned VM entry")
+    instance, state, name = item.get("instance"), item.get("state"), item.get("project_name")
+    claim = item.get("claim")
+    if (
+        not isinstance(instance, str) or not LIMA_INSTANCE.fullmatch(instance)
+        or state not in ORPHAN_STATES
+        or not isinstance(name, str) or len(name) > 1_000
+        or (claim is not None and (not isinstance(claim, str) or not _CLAIM.fullmatch(claim)))
+        or (state == "deleting") != (claim is not None)
+    ):
+        raise StorageError("registry has an invalid orphaned VM entry")
+    return dict(item)
+
+
 class RegistryStore:
     def __init__(self, home: Path):
         self.home = home.expanduser().absolute()
@@ -1564,11 +1590,30 @@ class RegistryStore:
             atomic_write_json(self.path, {"projects": []})
         self.migrate_project_names()
 
-    def _load_raw_projects(self) -> list[Project]:
+    def _load_document(self) -> dict[str, Any]:
         data = load_json_recover(self.path)
         if not isinstance(data, dict) or not isinstance(data.get("projects"), list):
             raise StorageError("registry has an invalid shape")
-        return [_raw_project(item) for item in data["projects"]]
+        # Absent in registries from before P4.
+        if not isinstance(data.get("orphaned_vms", []), list):
+            raise StorageError("registry has an invalid shape")
+        return data
+
+    def _load_raw_projects(self) -> list[Project]:
+        return [_raw_project(item) for item in self._load_document()["projects"]]
+
+    def orphaned_vms(self) -> list[dict[str, str]]:
+        """VMs whose project was unregistered while their deletion failed or ran."""
+
+        entries = []
+        for item in self._load_document().get("orphaned_vms", []):
+            try:
+                entries.append(_orphan_entry(item))
+            except StorageError as exc:
+                # One bad entry must not block every registry write (review
+                # L1); the next write drops it, and its VM stays on disk.
+                logging.getLogger(__name__).warning("Skipping %s: %.200r", exc, item)
+        return entries
 
     def _load(self) -> list[Project]:
         projects = self._load_raw_projects()
@@ -1588,8 +1633,63 @@ class RegistryStore:
             seen_names.add(name_key)
         return projects
 
-    def _save(self, projects: list[Project]) -> None:
-        atomic_write_json(self.path, {"projects": [item.to_dict() for item in projects]})
+    def _save(self, projects: list[Project], orphans: list[dict[str, str]] | None = None) -> None:
+        """Projects and orphaned VMs in one atomic write; None keeps the orphans."""
+
+        if orphans is None:
+            orphans = self.orphaned_vms()
+        document: dict[str, Any] = {"projects": [item.to_dict() for item in projects]}
+        if orphans:
+            document["orphaned_vms"] = orphans
+        atomic_write_json(self.path, document)
+
+    def claim_orphan(self, instance: str) -> str:
+        """Start deleting an orphan, once: `orphaned` -> `deleting` with a claim.
+
+        The caller holds the registry lock, and finishes with `finish_orphan`.
+        """
+
+        projects = self._load()
+        owner = next((item for item in projects if lima_instance_name(item.id) == instance), None)
+        if owner is not None:
+            raise ConflictError(f"This VM belongs to project {owner.name}")
+        orphans = self.orphaned_vms()
+        entry = next((item for item in orphans if item["instance"] == instance), None)
+        if entry is None:
+            raise NotFoundError("This VM is not listed as orphaned")
+        if entry["state"] == "deleting":
+            raise ConflictError("This VM is already being deleted")
+        claim = secrets.token_hex(8)
+        entry.update(state="deleting", claim=claim)
+        self._save(projects, orphans)
+        return claim
+
+    def finish_orphan(self, instance: str, claim: str, *, deleted: bool) -> None:
+        """Only the claimant ends a deletion: the entry goes, or is orphaned again."""
+
+        projects, orphans = self._load(), self.orphaned_vms()
+        entry = next(
+            (item for item in orphans if item["instance"] == instance and item.get("claim") == claim), None
+        )
+        if entry is None:
+            return
+        if deleted:
+            orphans.remove(entry)
+        else:
+            entry.pop("claim")
+            entry["state"] = "orphaned"
+        self._save(projects, orphans)
+
+    def recover_orphans(self) -> None:
+        """At startup: a deletion that was running is orphaned again."""
+
+        orphans = self.orphaned_vms()
+        if not any(item["state"] == "deleting" for item in orphans):
+            return
+        for item in orphans:
+            item.pop("claim", None)
+            item["state"] = "orphaned"
+        self._save(self._load(), orphans)
 
     def migrate_project_names(self) -> bool:
         projects = self._load_raw_projects()
@@ -1715,6 +1815,11 @@ class RegistryStore:
 
         if any(item.id == project_id for item in projects):
             raise ConflictError(f"project identity is already registered: {project_id}")
+        # P4: the project's old VM, if an unregister left it orphaned.
+        orphans = self.orphaned_vms()
+        old_vm = next((item for item in orphans if item["instance"] == lima_instance_name(project_id)), None)
+        if old_vm is not None and old_vm["state"] == "deleting":
+            raise ConflictError("Its old Docker VM is being deleted; try again in a minute")
         project = Project(
             id=project_id,
             name=selected_name,
@@ -1725,15 +1830,28 @@ class RegistryStore:
         if before_save is not None:
             before_save(project)
         projects.append(project)
-        self._save(projects)
+        # The VM belongs to the project again: never an orphan Delete's target.
+        self._save(projects, [item for item in orphans if item is not old_vm])
         return project
 
-    def unregister(self, project_id: str) -> Project:
+    def unregister(self, project_id: str, *, vm_claim: str | None = None) -> Project:
+        """`vm_claim`: the project's VM is about to be deleted. It is reserved
+        as `deleting` in the same write, so no registration can reclaim it
+        until `finish_orphan`."""
+
         projects = self._load()
+        orphans = self.orphaned_vms()
         for index, project in enumerate(projects):
             if project.id == project_id:
                 removed = projects.pop(index)
-                self._save(projects)
+                if vm_claim is not None:
+                    instance = lima_instance_name(project_id)
+                    orphans = [item for item in orphans if item["instance"] != instance]
+                    orphans.append(_orphan_entry({
+                        "instance": instance, "state": "deleting",
+                        "project_name": removed.name, "claim": vm_claim,
+                    }))
+                self._save(projects, orphans)
                 return removed
         raise NotFoundError(f"project not found: {project_id}")
 
@@ -2092,8 +2210,16 @@ class ProjectStore:
         return self._save_coding(policy)
 
     def set_coding_docker(self, state: DockerPolicy) -> CodingPolicy:
+        """Save the Docker backend state. The idle time is the user's setting
+        (set_docker_idle_minutes); preparation and deletion never reset it."""
+
         policy = self.coding_policy()
-        policy.docker = state
+        policy.docker = replace(state, idle_minutes=policy.docker.idle_minutes)
+        return self.replace_coding_policy(policy)
+
+    def set_docker_idle_minutes(self, minutes: int) -> CodingPolicy:
+        policy = self.coding_policy()
+        policy.docker = replace(policy.docker, idle_minutes=DockerPolicy.checked_idle_minutes(minutes))
         return self.replace_coding_policy(policy)
 
     def session_writable_roots(self, session_id: str) -> list[str]:
@@ -2160,7 +2286,9 @@ class ProjectStore:
             for key in ("format", "id", "created_at", "name")
             if key in manifest
         }
-        reset["coding"] = CodingPolicy(env=policy.env, docker=policy.docker).to_dict()
+        reset["coding"] = CodingPolicy(
+            env=policy.env, docker=replace(policy.docker, idle_minutes=DOCKER_IDLE_MINUTES_DEFAULT)
+        ).to_dict()
         # Recovery pair: the old backup would restore the settings just reset.
         atomic_write_json_recovery_pair(self.manifest_path, reset)
 

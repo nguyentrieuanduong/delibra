@@ -323,8 +323,8 @@ def _optional_strict_float(data: dict[str, Any], key: str) -> float | None:
 
 
 @dataclass(frozen=True)
-class AutoBuildDocker:
-    """The Docker backend a build run uses, and whether it is isolated (design §8)."""
+class DockerBackendState:
+    """The Docker backend a turn uses, and whether it is isolated (design §8)."""
 
     backend: str
     instance: str | None
@@ -349,7 +349,7 @@ class AutoBuildDocker:
         return "containers can reach this machine's 127.0.0.1, including Delibra"
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "AutoBuildDocker":
+    def from_dict(cls, data: dict[str, Any]) -> "DockerBackendState":
         backend = _strict_str(data, "backend")
         if backend not in {"lima", "local"}:
             raise ValueError("Auto Docker backend is invalid")
@@ -1496,7 +1496,7 @@ class AutoRunRecord:
     skills: AutoArtifact | None = None
     skills_digest: str | None = None
     # Docker build runs only: the backend and its probed isolation (design §4).
-    docker: AutoBuildDocker | None = None
+    docker: DockerBackendState | None = None
     # Absent means on: every run that never turned it off keeps its shape.
     pause_on_blocking_questions: bool = True
     # Access requests (P2): paused for the same speaker, the round its next turn
@@ -1642,7 +1642,7 @@ class AutoRunRecord:
                 else True
             ),
             docker=(
-                AutoBuildDocker.from_dict(data["docker"])
+                DockerBackendState.from_dict(data["docker"])
                 if data.get("docker") is not None
                 else None
             ),

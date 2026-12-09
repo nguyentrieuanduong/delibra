@@ -34,15 +34,15 @@ from app.agents.base import (
 )
 from app.security import CODE_EXECUTION_HERE
 from app.agents.errors import CODEX_AUTH_MARKERS, classify_text, fold_categories
-from app.auto import parse_auto_verdict
+from app.auto import docker_note, parse_auto_verdict
 from app.coding_env import checked_grants, developer_tools_dir
 from app.nested_private import PrivateWatch
-from app.docker_backend import write_cli_config
+from app.docker_backend import DockerUnavailable, TurnLease, setup_owner, shown_reason, write_cli_config
 from app.global_instruction import read_global_instruction
 from app.config import Settings
 from app.pass_prompts import PassPromptTemplateError, render_pass_prompt
 from app.prompts import PromptError, Prompts, load_prompts
-from app.coding import CodingPolicyError, DownloadPolicy, build_capable, read_guidance_files
+from app.coding import CodingPolicyError, DownloadPolicy, build_capable, docker_capable, read_guidance_files
 from app.access_requests import (
     CLEARED_CONTEXT,
     AccessTurn,
@@ -95,7 +95,7 @@ from app.code_execution import (
 )
 from app.health import probe_build_version
 from app.platform_support import (
-    admission_needed, private_folders_unguarded, research_admission, turn_download_policy,
+    admission_needed, docker_refusal, private_folders_unguarded, research_admission, turn_download_policy,
 )
 from app.storage import (
     CodexRolloutState,
@@ -200,6 +200,8 @@ class ActiveRun:
     # The nested .git/.delibra entries below the turn's writable places before it
     # started; new ones are renamed aside when it ends (R3-S2-4).
     private_watch: PrivateWatch | None = None
+    # P4: the Docker lease this turn releases when it ends.
+    docker_lease: TurnLease | None = None
     task: asyncio.Task[None] | None = None
     captured: bytearray = field(default_factory=bytearray)
     stderr_tail: bytearray = field(default_factory=bytearray)
@@ -248,6 +250,9 @@ class RunRequest:
     expected_source_sha256: str | None = None
     auto: AutoRunRequest | None = None
     compact: bool = False
+    # P4: a chat reply's Docker lease (taken before the locks), or why it has none.
+    docker_lease: TurnLease | None = None
+    docker_warning: str | None = None
     # False when a network client asked: checked again under the session lock
     # against the agent's current flag (R1-R7; the route's check may be stale).
     local: bool = True
@@ -266,7 +271,8 @@ class AutoRunRequest:
     initial_timeout_seconds: int
     preserve_native_session: bool
     ignore_returned_session: bool
-    docker: DockerAccess | None = None
+    # P4: the turn's Docker lease, taken by AutoManager before the locks.
+    docker_lease: TurnLease | None = None
     # Discussion turns of a participant whose code execution is in effect; the
     # scope is the one the turn's Code execution note names.
     code_execution: bool = False
@@ -308,6 +314,9 @@ class RunManager:
         self._developer_tools_cache: tuple[Path | None, float] | None = None
         # Set by the app; chat replies get Delibra downloads only when present.
         self.downloads: DownloadManager | None = None
+        # Set by the app (P4): code-execution chat replies lease the project's
+        # Docker VM through it, and every turn holding a lease releases it here.
+        self.docker: Any | None = None
         # One commit at a time per project (P2 commit requests).
         self._commit_locks: dict[str, asyncio.Lock] = {}
 
@@ -350,13 +359,67 @@ class RunManager:
             ):
                 raise StorageError("pass source descriptor is invalid")
             session_ids.append(source.from_session)
-        async with self.locks.registry_project_sessions(project_id, session_ids):
-            return await self._start_locked(
-                project_id,
-                session_id,
-                RunRequest(prompt=prompt, source=source, local=local, force_stateless=force_stateless,
-                           continues_round=continues_round),
-            )
+        lease, warning = await self._chat_docker_lease(project_id, session_id, local=local)
+        try:
+            async with self.locks.registry_project_sessions(project_id, session_ids):
+                return await self._start_locked(
+                    project_id,
+                    session_id,
+                    RunRequest(prompt=prompt, source=source, local=local, force_stateless=force_stateless,
+                               continues_round=continues_round, docker_lease=lease, docker_warning=warning),
+                )
+        finally:
+            await self.release_setup_lease(lease)
+
+    async def release_setup_lease(self, lease: TurnLease | None) -> None:
+        """The turn setup's release: only while no registered turn owns the lease."""
+
+        if lease is not None and not lease.transferred:
+            await lease.release()
+
+    async def _chat_docker_lease(
+        self, project_id: str, session_id: str, *, local: bool
+    ) -> tuple[TurnLease | None, str | None]:
+        """Docker for a code-execution chat reply, leased before the locks (a cold
+        start may take minutes). A failure runs the reply without Docker."""
+
+        if self.docker is None:
+            return None, None
+        store = ProjectStore(self.registry.get(project_id))
+        config = store.load_session(session_id)
+        policy = store.coding_policy().docker
+        if not (local and config.code_execution and policy.enabled and code_execution_in_effect(store, config)):
+            return None, None
+        version = await self._cli_version(config.agent)
+        if not docker_capable(config.agent, version):
+            found = version if version is not None else "(version probe failed)"
+            return None, f"Docker unavailable: {config.agent} CLI {found} is not verified for Docker"
+        refusal = docker_refusal() or await self.docker.backend_refusal(policy)
+        if refusal is not None:
+            return None, f"Docker unavailable: {refusal}"
+        # A send that will be refused under the locks must not wait on a
+        # cold start first (review round 1, LM2); the locked checks repeat these.
+        self._require_chat_turn_possible(store, project_id, session_id, config)
+        owner = setup_owner(project_id, session_id)
+        try:
+            access, state = await self.docker.lease(project_id, store.project_path, policy, owner=owner)
+        except DockerUnavailable as exc:
+            return None, f"Docker unavailable: {shown_reason(exc)}"
+        except Exception as exc:  # the reply still runs, without Docker
+            LOGGER.exception("Docker lease failed for %s/%s", project_id, session_id)
+            return None, f"Docker unavailable: {type(exc).__name__}"
+        return TurnLease(owner, access, state, controller=self.docker, project_root=store.project_path), None
+
+    def _require_chat_turn_possible(
+        self, store: ProjectStore, project_id: str, session_id: str, config: SessionConfig
+    ) -> None:
+        """Lock-free: the refusals `_start_locked` would give a manual turn."""
+
+        store.require_auto_inactive()
+        if config.status == "running" or any(
+            key.project_id == project_id and key.session_id == session_id for key in self._active
+        ):
+            raise SessionBusy("session already has a running agent")
 
     async def clear_context(self, project_id: str, session_id: str) -> SessionConfig:
         """Retire every round and the native session in one write.
@@ -566,35 +629,41 @@ class RunManager:
         session_ids = [session_id]
         if source_session_id is not None:
             session_ids.append(source_session_id)
-        async with self.locks.registry_project_sessions(project_id, session_ids):
-            project = self.registry.get(project_id)
-            store = ProjectStore(project)
-            record = self._retry_record(
-                store.load_session(session_id),
-                round_n,
-            )
-            current_source = (record.source.type, record.source.from_session)
-            if current_source != discovered_source:
-                raise ConflictError("retry source changed during validation")
-            if record.source.type == "pass":
-                retry_source = record.source
-                expected_source_sha256 = record.source.source_sha256
-            else:
-                retry_source = None
-                expected_source_sha256 = None
-            prompt = self._retry_prompt(store, session_id, round_n)
-            return await self._start_locked(
-                project_id,
-                session_id,
-                RunRequest(
-                    prompt=prompt,
-                    source=retry_source,
-                    retry_of=round_n,
-                    force_stateless=True,
-                    expected_source_sha256=expected_source_sha256,
-                    local=local,
-                ),
-            )
+        lease, warning = await self._chat_docker_lease(project_id, session_id, local=local)
+        try:
+            async with self.locks.registry_project_sessions(project_id, session_ids):
+                project = self.registry.get(project_id)
+                store = ProjectStore(project)
+                record = self._retry_record(
+                    store.load_session(session_id),
+                    round_n,
+                )
+                current_source = (record.source.type, record.source.from_session)
+                if current_source != discovered_source:
+                    raise ConflictError("retry source changed during validation")
+                if record.source.type == "pass":
+                    retry_source = record.source
+                    expected_source_sha256 = record.source.source_sha256
+                else:
+                    retry_source = None
+                    expected_source_sha256 = None
+                prompt = self._retry_prompt(store, session_id, round_n)
+                return await self._start_locked(
+                    project_id,
+                    session_id,
+                    RunRequest(
+                        prompt=prompt,
+                        source=retry_source,
+                        retry_of=round_n,
+                        force_stateless=True,
+                        expected_source_sha256=expected_source_sha256,
+                        local=local,
+                        docker_lease=lease,
+                        docker_warning=warning,
+                    ),
+                )
+        finally:
+            await self.release_setup_lease(lease)
 
     @staticmethod
     def _retry_record(config: SessionConfig, round_n: int) -> RoundRecord:
@@ -798,6 +867,16 @@ class RunManager:
                 )
             )
         spools = turn_spool_paths(store.workspace_dir(session_id)) if code_paths is not None else None
+        # P4: the lease the setup took; used only by a turn whose code execution
+        # is still in effect under the lock (otherwise the setup releases it).
+        lease = auto_request.docker_lease if auto_request is not None else request.docker_lease
+        docker_lease = lease if code_paths is not None else None
+        docker_warnings = [request.docker_warning] if request.docker_warning and code_paths is not None else []
+        if docker_lease is not None and docker_lease.project_root != store.project_path:
+            # Rebound during the setup: that VM shares the old path. The
+            # setup releases the lease; the next turn's lease re-shares.
+            docker_lease = None
+            docker_warnings.append("Docker unavailable: the project moved while its Docker VM was starting")
         if chat_turn:
             if code_paths is None:
                 skills_note = await self._chat_skills_note(store, project_id, session_id, prompts)
@@ -812,7 +891,7 @@ class RunManager:
                         hosts=effective_hosts(policy, config),
                         request_spool=spools.requests, requests_view=RequestStore(store).view_path,
                         commit_spool=spools.commits, commit_results=spools.commit_results,
-                    ),
+                    ) + (docker_note(docker_lease.state.backend, prompts=prompts) if docker_lease else ""),
                 ) if part)
             notes = chat_note_store(store, session_id)
             # Settles an earlier reply's credit before building this view.
@@ -1014,7 +1093,7 @@ class RunManager:
         if code_paths is not None:
             coding_context = await self._build_coding_context(
                 store, session_id,
-                auto_request.docker if auto_request is not None else None,
+                docker_lease.access if docker_lease is not None else None,
                 scope_paths=code_paths, config=config,
             )
         private_watch = None
@@ -1097,7 +1176,8 @@ class RunManager:
                 + list(code_paths.warnings)
                 if code_paths is not None
                 else []
-            ) + (list(coding_context.warnings) if coding_context is not None else []),
+            ) + (list(coding_context.warnings) if coding_context is not None else [])
+            + docker_warnings,
             agent=config.agent,
             model=config.model,
             effort=config.effort,
@@ -1179,6 +1259,40 @@ class RunManager:
             changes_before=changes_before,
         )
         self._active[key] = active
+        if docker_lease is not None:
+            # From here the turn's finalize releases the lease (P4, Codex #4).
+            active.docker_lease = docker_lease
+            docker_lease.transferred = True
+        try:
+            await self._spawn_and_supervise(
+                active, command, config, workspace, context,
+                spools=spools, code_paths=code_paths, auto_record=auto_record,
+                download_policy=download_policy,
+            )
+        except BaseException:
+            # The setup owns the turn until its supervisor task exists: no
+            # process, watch or lease may outlive a failure or a cancel here.
+            await self._abort_setup(active)
+            raise
+        return key
+
+    async def _spawn_and_supervise(
+        self,
+        active: ActiveRun,
+        command: Command,
+        config: SessionConfig,
+        workspace: Path,
+        context: RunContext,
+        *,
+        spools,
+        code_paths: CodeScope | None,
+        auto_record: AutoRunRecord | None,
+        download_policy: DownloadPolicy | None,
+    ) -> None:
+        """Spawn the CLI and hand the turn to its supervisor task (`_run_active`)."""
+
+        key, store, auto_request = active.key, active.store, active.auto_request
+        project_id, session_id, round_n = key.project_id, key.session_id, key.round_n
         try:
             environment = self._subprocess_environment(config, workspace, coding=context.coding)
             active.process = await asyncio.create_subprocess_exec(
@@ -1198,7 +1312,7 @@ class RunManager:
             )
             active.errors.append(message)
             await self._finalize_safely_locked(active, None)
-            return key
+            return
 
         if spools is not None:
             active.access_turn = AccessTurn(
@@ -1234,7 +1348,31 @@ class RunManager:
             self._run_active(active, command.stdin),
             name=f"delibra-run-{session_id}-{round_n}",
         )
-        return key
+
+    async def _abort_setup(self, active: ActiveRun) -> None:
+        """Under the caller's locks: end a turn whose setup failed after it was
+        registered, as its supervisor would (kill, stop watches, finalize)."""
+
+        if active.task is not None or active.finalized:
+            return
+        process = active.process
+        try:
+            if process is not None:
+                await self._terminate(active)
+                if active.shell:
+                    self._kill_leftovers(process.pid)
+            for watch in (active.access_watch, active.commit_watch):
+                if watch is not None:
+                    # Cancelled, not drained: a harvest waits for the project
+                    # lock this setup holds.
+                    stop, task = watch
+                    stop.set()
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            active.access_watch = active.commit_watch = None
+            active.errors.append("the turn could not be started")
+        finally:
+            await self._finalize_safely_locked(active, process.returncode if process is not None else None)
 
     @staticmethod
     def _pass_source(
@@ -2288,6 +2426,19 @@ class RunManager:
             self._active.pop(active.key, None)
             if not active.completion.done():
                 active.completion.set_exception(exc)
+        finally:
+            await self._release_docker(active)
+
+    async def _release_docker(self, active: ActiveRun) -> None:
+        """P4: the turn has ended; its Docker lease starts the VM's idle time."""
+
+        lease, active.docker_lease = active.docker_lease, None
+        if lease is None:
+            return
+        try:
+            await lease.release()
+        except Exception:
+            LOGGER.exception("Could not release the Docker lease of %s", active.key)
 
     @staticmethod
     def _effective_roots(store: ProjectStore, config: SessionConfig) -> tuple[str, ...] | None:

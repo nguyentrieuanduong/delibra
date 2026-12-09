@@ -65,7 +65,8 @@ from app.security import (
     normalize_allowed_client,
     normalize_allowed_host,
 )
-from app.storage import ProjectStore, RegistryStore, StorageError
+from app.docker_backend import DockerUnavailable
+from app.storage import ConflictError, NotFoundError, ProjectStore, RegistryStore, StorageError
 from app.urls import project_url
 
 router = APIRouter()
@@ -315,6 +316,7 @@ def _settings_page(
                                   request.app.state.converter_models_lock.locked()) if tab == "converter" else {}),
             **(prompts_view or {}),
             **(_code_roots_context(request.app.state.settings.home, code_roots_typed) if tab == "agents" else {}),
+            "docker_orphans": _docker_orphans(request) if tab == "agents" else [],
             "lan_code_execution": (
                 lan_code_typed
                 if lan_code_typed is not None
@@ -736,6 +738,50 @@ async def save_code_roots(request: Request, code_roots: str = Form(""), action: 
                 error=f"Nothing was saved: {_sentence(str(exc))}", status_code=422,
                 code_roots_typed=code_roots,
             )
+    return RedirectResponse("/settings/agents", status_code=303)
+
+
+def _docker_orphans(request: Request) -> list[dict[str, str]]:
+    try:
+        return request.app.state.registry.orphaned_vms()
+    except StorageError:
+        LOGGER.exception("Orphaned Docker VMs could not be read")
+        return []
+
+
+@router.post("/settings/docker-orphans/delete")
+async def delete_docker_orphan(request: Request, instance: str = Form("")):
+    """Delete a VM whose project was unregistered while its deletion failed.
+
+    Claimed once under the registry lock (`orphaned` -> `deleting`), deleted
+    outside it, and only the claimant records the end (P4).
+    """
+
+    _require_local(request)
+    registry = request.app.state.registry
+    settings = request.app.state.settings
+
+    def refusal(message: str, status_code: int):
+        return _settings_page(
+            request, "agents", None, settings.allowed_clients, settings.allowed_hosts,
+            error=message, status_code=status_code,
+        )
+
+    try:
+        async with request.app.state.locks.registry_lock:
+            claim = registry.claim_orphan(instance)
+    except StorageError as exc:
+        status = 409 if isinstance(exc, ConflictError) else 404 if isinstance(exc, NotFoundError) else 422
+        return refusal(f"Nothing was deleted: {_sentence(str(exc))}", status)
+    try:
+        await request.app.state.docker_controller.delete(instance)
+        failure = None
+    except DockerUnavailable as exc:
+        failure = str(exc)
+    async with request.app.state.locks.registry_lock:
+        registry.finish_orphan(instance, claim, deleted=failure is None)
+    if failure is not None:
+        return refusal(f"Docker VM deletion failed: {_sentence(failure)}", 500)
     return RedirectResponse("/settings/agents", status_code=303)
 
 

@@ -1,8 +1,9 @@
 from spike.spike_docker import (
     judge_container_loopback,
-    judge_container_survival,
+    judge_cold_start_cleanup,
     judge_container_write,
     judge_home_listing,
+    judge_idle_window,
     judge_refused,
     judge_unlisted_host,
 )
@@ -52,9 +53,18 @@ def test_codex_stopping_the_command_on_a_blocked_domain_is_evidence() -> None:
     assert judge_unlisted_host(22, []) == "PASS"
 
 
-def test_container_survival_needs_a_clean_release_and_a_listing() -> None:
-    assert judge_container_survival(started=False, released=False, left_rc=None, left="").startswith("INCONCLUSIVE")
-    assert judge_container_survival(started=True, released=False, left_rc=None, left="") == "FAIL (release did not stop the VM)"
-    assert judge_container_survival(started=True, released=True, left_rc=1, left="").startswith("INCONCLUSIVE")
-    assert judge_container_survival(started=True, released=True, left_rc=0, left="abc\n") == "FAIL (left 'abc')"
-    assert judge_container_survival(started=True, released=True, left_rc=0, left="") == "PASS"
+def test_idle_window_needs_a_running_vm_and_a_listing() -> None:
+    assert judge_idle_window(started=False, statuses=[], kept_rc=None, kept="").startswith("INCONCLUSIVE")
+    assert judge_idle_window(started=True, statuses=["Running", "Stopped"], kept_rc=0, kept="abc").startswith("FAIL")
+    assert judge_idle_window(started=True, statuses=["Running", "Running"], kept_rc=1, kept="").startswith("INCONCLUSIVE")
+    assert judge_idle_window(started=True, statuses=["Running", "Running"], kept_rc=0, kept="") == (
+        "FAIL (the container was gone after the idle window)"
+    )
+    assert judge_idle_window(started=True, statuses=["Running", "Running"], kept_rc=0, kept="abc\n") == "PASS"
+
+
+def test_cold_start_cleanup_needs_a_stop_and_a_listing() -> None:
+    assert judge_cold_start_cleanup(stopped=False, left_rc=0, left="").startswith("INCONCLUSIVE")
+    assert judge_cold_start_cleanup(stopped=True, left_rc=1, left="").startswith("INCONCLUSIVE")
+    assert judge_cold_start_cleanup(stopped=True, left_rc=0, left="abc\n") == "FAIL (left 'abc')"
+    assert judge_cold_start_cleanup(stopped=True, left_rc=0, left="") == "PASS"

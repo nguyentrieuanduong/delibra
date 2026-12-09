@@ -28,3 +28,24 @@
     <button type="submit" name="action" value="reset">Reset to built-in</button>
   </section>
 </form>
+{% if docker_orphans %}
+<section aria-labelledby="docker-orphans-heading" class="global-settings">
+  <h2 id="docker-orphans-heading">Docker VMs left by unregistered projects</h2>
+  <p class="hint">Their deletion failed when the project was unregistered. Each one still uses disk space. Registering the project's folder again gives it back its VM.</p>
+  <ul class="docker-orphans">
+    {% for orphan in docker_orphans %}
+      <li>
+        <code>{{ orphan.instance }}</code> · project {{ orphan.project_name }}
+        {% if orphan.state == "deleting" %}
+          · being deleted
+        {% else %}
+          <form method="post" action="/settings/docker-orphans/delete" class="inline-form" onsubmit="return confirm({{ ('Delete Docker VM ' ~ orphan.instance ~ ' of project ' ~ orphan.project_name ~ '? Its disk and everything in it are removed.')|tojson|forceescape }})">
+            <input type="hidden" name="instance" value="{{ orphan.instance }}">
+            <button type="submit">Delete</button>
+          </form>
+        {% endif %}
+      </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}

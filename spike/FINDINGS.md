@@ -661,11 +661,15 @@ build turn per provider, Delibra's pinned argv; the Claude build argv adds
 | container_host_loopback | PASS |
 | container_lan | RECORDED (not reached 192.168.1.1:80) |
 | published_port_not_on_host | PASS |
-| no_container_survives_a_run | PASS |
+| container_survives_idle_window | PASS |
+| idle_stop_happens | PASS |
+| cold_start_removes_containers | PASS |
 
-- prepare took 200 s
-- second boot (acquire) took 14 s
-- guest mounts: ~/.dlb-docker-spike-sm1p9fcy/project virtiofs ro,relatime
+- prepare took 81 s
+- second boot (lease) took 17 s
+- guest mounts: /Users/apollo/.dlb-docker-spike-tywh_8uw/project virtiofs ro,relatime
+- idle stop: limactl shows 'Stopped' after 330 s
+- cold start (lease after the idle stop) took 14 s
 <!-- DOCKER-SPIKE-LIMA:END -->
 
 ### S5 on Lima 2.3.1 (2026-12-08)

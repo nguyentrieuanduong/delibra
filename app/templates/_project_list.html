@@ -29,7 +29,7 @@
             {% if is_loopback_client(request) %}{{ browse_button("/browse?mode=folder&fallback=" ~ (project.path|string|urlencode), "rebind-path-" ~ loop.index0) }}{% endif %}
             <button type="submit">Rebind location</button>
           </form>
-          <form method="post" action="{{ project_url(project.name, '/unregister') }}">
+          <form method="post" action="{{ project_url(project.name, '/unregister') }}"{% if card.vm_disk %} onsubmit="return confirm({{ ('Unregister ' ~ project.name ~ '? Delibra forgets the project; its folder stays, and its Docker VM (' ~ card.vm_disk ~ ') is deleted with it.')|tojson|forceescape }})"{% endif %}>
             <button type="submit"{% if card.auto_active %} disabled{% endif %}>Unregister</button>
           </form>
         </article>
