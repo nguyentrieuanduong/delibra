@@ -256,10 +256,16 @@ write these (in testing Codex still wrote a nested `.delibra` when the message a
 to). And after every Codex turn on Linux it compares the writable directories and the
 workspace with what was there before, and renames any nested `.git` or `.delibra` that
 appeared or replaced one to `.git.quarantined-<time>` (or `.delibra.…`), with a warning on
-the reply. This runs after the turn, so for the turn's duration the folder is live, and it
-does not see a file added inside an existing `.git`. Before running Git in a writable
-directory after Codex turns, check the reply warnings and any hooks you did not add:
-`find <dir> -path '*/.git/hooks/*' -mtime -1` lists hooks changed in the last day. Claude is not affected: its file tools refuse these paths.
+the reply. This runs after the turn, so for the turn's duration the folder is live. It
+does not see a file added inside an existing `.git` (a hook, a `config`, or a `commondir`
+that points Git at a config the turn wrote). And it gives up on a whole writable directory
+when part of it cannot be read or it is too large or deep (a turn can cause that with one
+`chmod 000`): the reply then warns "not checked …; nothing there was renamed", and until
+you fix that folder every later turn checks nothing there either. Before running Git in
+a writable directory after Codex turns, read the reply warnings, then list every file
+under any nested `.git` that changed in the last day, by change time, which a program
+cannot set back: `find <dir> -path '*/.git/*' -cmin -1440`. Anything there you did not
+do, remove before running Git. Claude is not affected: its file tools refuse these paths.
 
 Each Codex shell command on Linux also walks the writable directories (up to 64 levels)
 to protect the files that exist; a very large writable directory makes every command

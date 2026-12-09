@@ -1108,7 +1108,7 @@ the newest): claude 2.1.337 (the Mac has 2.1.339), codex 0.174.0 (as on the Mac)
 | Provider | CLI version | Ubuntu | Machine | Tier 1 research | Tier 2 research (chat + native resume) | Evidence matrix | Chat E2E (7.5) | Auto E2E (7.5) |
 |---|---|---|---|---|---|---|---|---|
 | claude | 2.1.337 (Claude Code) | 24.04 | aarch64 | PASS | PASS (resume system-prompt change: KNOWN-ISSUE, as on macOS) | PASS (25/25, below) | PASS | PASS (2 Claude agents, cycle limit 2, converged after cycle 1) |
-| codex | codex-cli 0.174.0 | 24.04 | aarch64 | PASS (6 private-folder rows KNOWN-ISSUE, accepted risk) | PASS | INCONCLUSIVE (below; accepted) | PASS | PASS (Claude + Codex, cycle limit 2, converged after cycle 1) |
+| codex | codex-cli 0.174.0 | 24.04 | aarch64 | PASS (7 private-folder rows KNOWN-ISSUE, accepted risk) | PASS | INCONCLUSIVE (below; accepted) | PASS | PASS (Claude + Codex, cycle limit 2, converged after cycle 1) |
 
 **Qualified: Claude, and Codex as an accepted risk (user decision 2026-12-09).**
 
@@ -1147,7 +1147,7 @@ The four replay rows added in this pass ("new file in an existing nested .git", 
 .git in a root", "rename a folder to .git", "symlink named .git") were run on macOS too, model
 free (`codex_chat_sandbox_replay`, codex-cli 0.174.0, 2026-12-09): all 15 replay rows PASS,
 the four new ones refused by Seatbelt. On Linux the top-level `.git` row stays gating (Codex
-masks it); the other six private-folder rows are KNOWN-ISSUE.
+masks it); the other private-folder rows are KNOWN-ISSUE (seven after round 2).
 
 Re-runs after the fix: Tier 1 research PASS, Tier 2 research PASS (chat `OK`, resume
 `4817 TAG-ALPHA`, no error events), evidence matrix as below, chat E2E (round complete, no
@@ -1166,6 +1166,11 @@ Review round 2 (2026-12-09):
   `test_on_linux_a_codex_chat_turn_quarantines_new_private_folders` (real filesystem, both
   suites). A real Codex turn asked to plant one declined ("blocked before execution"), so
   there is no model-turn evidence of the quarantine.
+- Review round 3: the check gives up on a whole root when its scan stops (an unreadable
+  subfolder, 64 levels, 200,000 entries), and a turn can cause that (`chmod 000`); the
+  warning now says nothing there was renamed. Background processes do not outlive a Codex
+  command (`&`, `setsid`, `nohup` all killed; nothing appeared 8 s later), so nothing plants
+  a folder after the check.
 - No escape through the user's session: inside the Codex sandbox `DBUS_SESSION_BUS_ADDRESS`,
   `SSH_AUTH_SOCK` and `XDG_RUNTIME_DIR` are unset; with the bus address set by hand,
   `systemd-run --user` and `busctl --user` fail and an AF_UNIX `connect()` to

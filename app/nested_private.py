@@ -279,7 +279,8 @@ def quarantine_new_entries(
             incomplete = incomplete or "root changed since scan"
         if incomplete:
             warnings.append(
-                f"Nested .git/.delibra check: {_label(root, project_root)} not checked ({incomplete})"
+                f"Nested .git/.delibra check: {_label(root, project_root)} not checked ({incomplete}); "
+                "nothing there was renamed, so a new .git or .delibra there may be live"
             )
         else:
             eligible.update(scan.found)
