@@ -37,7 +37,7 @@ from app.agents.errors import CODEX_AUTH_MARKERS, classify_text, fold_categories
 from app.auto import docker_note, parse_auto_verdict
 from app.coding_env import checked_grants, developer_tools_dir
 from app.nested_private import PrivateWatch
-from app.docker_backend import DockerUnavailable, TurnLease, setup_owner, write_cli_config
+from app.docker_backend import DockerUnavailable, TurnLease, setup_owner, shown_reason, write_cli_config
 from app.global_instruction import read_global_instruction
 from app.config import Settings
 from app.pass_prompts import PassPromptTemplateError, render_pass_prompt
@@ -201,7 +201,7 @@ class ActiveRun:
     # started; new ones are renamed aside when it ends (R3-S2-4).
     private_watch: PrivateWatch | None = None
     # P4: the Docker lease this turn releases when it ends.
-    docker_owner: str | None = None
+    docker_lease: TurnLease | None = None
     task: asyncio.Task[None] | None = None
     captured: bytearray = field(default_factory=bytearray)
     stderr_tail: bytearray = field(default_factory=bytearray)
@@ -374,8 +374,8 @@ class RunManager:
     async def release_setup_lease(self, lease: TurnLease | None) -> None:
         """The turn setup's release: only while no registered turn owns the lease."""
 
-        if lease is not None and not lease.transferred and self.docker is not None:
-            await self.docker.release(lease.owner)
+        if lease is not None and not lease.transferred:
+            await lease.release()
 
     async def _chat_docker_lease(
         self, project_id: str, session_id: str, *, local: bool
@@ -397,12 +397,29 @@ class RunManager:
         refusal = docker_refusal() or await self.docker.backend_refusal(policy)
         if refusal is not None:
             return None, f"Docker unavailable: {refusal}"
+        # A send that will be refused under the locks must not wait on a
+        # cold start first (review round 1, LM2); the locked checks repeat these.
+        self._require_chat_turn_possible(store, project_id, session_id, config)
         owner = setup_owner(project_id, session_id)
         try:
             access, state = await self.docker.lease(project_id, store.project_path, policy, owner=owner)
         except DockerUnavailable as exc:
-            return None, f"Docker unavailable: {exc}"
-        return TurnLease(owner, access, state), None
+            return None, f"Docker unavailable: {shown_reason(exc)}"
+        except Exception as exc:  # the reply still runs, without Docker
+            LOGGER.exception("Docker lease failed for %s/%s", project_id, session_id)
+            return None, f"Docker unavailable: {type(exc).__name__}"
+        return TurnLease(owner, access, state, controller=self.docker, project_root=store.project_path), None
+
+    def _require_chat_turn_possible(
+        self, store: ProjectStore, project_id: str, session_id: str, config: SessionConfig
+    ) -> None:
+        """Lock-free: the refusals `_start_locked` would give a manual turn."""
+
+        store.require_auto_inactive()
+        if config.status == "running" or any(
+            key.project_id == project_id and key.session_id == session_id for key in self._active
+        ):
+            raise SessionBusy("session already has a running agent")
 
     async def clear_context(self, project_id: str, session_id: str) -> SessionConfig:
         """Retire every round and the native session in one write.
@@ -855,6 +872,11 @@ class RunManager:
         lease = auto_request.docker_lease if auto_request is not None else request.docker_lease
         docker_lease = lease if code_paths is not None else None
         docker_warnings = [request.docker_warning] if request.docker_warning and code_paths is not None else []
+        if docker_lease is not None and docker_lease.project_root != store.project_path:
+            # Rebound during the setup: that VM shares the old path. The
+            # setup releases the lease; the next turn's lease re-shares.
+            docker_lease = None
+            docker_warnings.append("Docker unavailable: the project moved while its Docker VM was starting")
         if chat_turn:
             if code_paths is None:
                 skills_note = await self._chat_skills_note(store, project_id, session_id, prompts)
@@ -901,8 +923,6 @@ class RunManager:
             prepare_turn_spools(store.workspace_dir(session_id))
         round_n = store.allocate_round(session_id)
         key = RunKey(project_id, session_id, round_n)
-        if docker_lease is not None and self.docker is not None:
-            self.docker.label(docker_lease.owner, round_n)
         workspace = store.workspace_dir(session_id)
         if auto_request is not None:
             strategy = "stateless"
@@ -1241,7 +1261,7 @@ class RunManager:
         self._active[key] = active
         if docker_lease is not None:
             # From here the turn's finalize releases the lease (P4, Codex #4).
-            active.docker_owner = docker_lease.owner
+            active.docker_lease = docker_lease
             docker_lease.transferred = True
         try:
             await self._spawn_and_supervise(
@@ -2412,11 +2432,11 @@ class RunManager:
     async def _release_docker(self, active: ActiveRun) -> None:
         """P4: the turn has ended; its Docker lease starts the VM's idle time."""
 
-        owner, active.docker_owner = active.docker_owner, None
-        if owner is None or self.docker is None:
+        lease, active.docker_lease = active.docker_lease, None
+        if lease is None:
             return
         try:
-            await self.docker.release(owner)
+            await lease.release()
         except Exception:
             LOGGER.exception("Could not release the Docker lease of %s", active.key)
 

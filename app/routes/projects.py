@@ -36,6 +36,7 @@ from app.coding import (
 from app.converter_models import models_state
 from app.image_view import human_size
 from app.project_git import default_git_exclude, ensure_local_excludes
+from app.project_list import DEFAULT_SORT, SORTS, list_projects
 from app.code_execution import (
     folder_conflict,
     global_code_roots,
@@ -46,7 +47,9 @@ from app.code_execution import (
 )
 from app.routes.guards import code_local_only, require_local_for_project
 from app.coding_env import ENV_TOOL_CHOICES, EnvTool, prepare_env, server_environment
-from app.docker_backend import LIMA_HOST_LOOPBACK_VERSION, DockerUnavailable, dotted, instance_name
+from app.docker_backend import (
+    LIMA_HOST_LOOPBACK_VERSION, DockerInUse, DockerUnavailable, dotted, instance_name, shown_reason,
+)
 from app.download_store import written_folders
 from app.global_instruction import GlobalInstructionError, read_global_instruction
 from app.models import DockerBackendState, Project, holds_native_chat
@@ -75,6 +78,7 @@ from app.storage import (
     utc_now,
 )
 from app.urls import project_url
+from app.views import project_card
 
 
 router = APIRouter()
@@ -89,10 +93,25 @@ PROJECT_TABS = (
 PROJECT_TAB_NAMES = frozenset(key for key, _label in PROJECT_TABS)
 
 
+def sentence(text: str) -> str:
+    """Pop-up text starts with a capital (user standard); messages start lower-case."""
+
+    return text[:1].upper() + text[1:]
+
+
 def nothing_saved(reason: str) -> str:
     """The page alert for a refused settings form (user standard: capitalised)."""
 
-    return f"Nothing was saved: {reason[:1].upper()}{reason[1:]}"
+    return f"Nothing was saved: {sentence(reason)}"
+
+
+def refusal_reason(exc: HTTPException | StorageError) -> tuple[str, int]:
+    """A refusal's text and status: a conflict (an Auto run, a busy agent or
+    VM) answers 409, a validation refusal 422."""
+
+    if isinstance(exc, HTTPException):
+        return str(exc.detail), exc.status_code
+    return str(exc), 409 if isinstance(exc, ConflictError) else 422
 
 
 def settings_tab_url(project_name: str, tab: str) -> str:
@@ -280,7 +299,11 @@ def _reconcile_docker(store: ProjectStore, controller) -> None:
 
     recover_interrupted_docker(store, controller)
     docker = store.coding_policy().docker
-    if docker.lima_instance is not None and controller.existing_instance(store.project.id) is None:
+    if docker.lima_instance is not None and (
+        # A manifest can be edited: only the project's own VM is kept (review S-L1).
+        docker.lima_instance != instance_name(store.project.id)
+        or controller.existing_instance(store.project.id) is None
+    ):
         store.set_coding_docker(_docker_without_vm(docker))
 
 
@@ -296,6 +319,16 @@ def _require_no_docker_preparation(app, project_id: str, docker: DockerPolicy | 
         raise ConflictError("Docker is preparing; wait for it to finish")
     if docker is not None and docker.status == "deleting":
         raise ConflictError("Docker is deleting; wait for it to finish")
+
+
+VM_BUSY = "the Docker VM is busy: a turn is using it, or it is starting or stopping; try again shortly"
+
+
+def _require_vm_unused(controller, instance: str) -> None:
+    """Before any write: a turn holds the VM, or is cold-starting it (review M1)."""
+
+    if controller.busy(instance):
+        raise ConflictError(VM_BUSY)
 
 
 def _log_other_vm(project_id: str, stored: str | None, canonical: str) -> None:
@@ -356,6 +389,9 @@ async def rebind_project(
         session_ids,
     ):
         _reject_in_memory_work(request, resolved_project_id)
+        # A chat lease taken before the locks shares the old path (review LL5).
+        if request.app.state.docker_controller.busy(instance_name(resolved_project_id)):
+            raise ConflictError(VM_BUSY)
         candidate = registry.preview_rebind(resolved_project_id, candidate_path)
         candidate_store = ProjectStore(candidate)
         candidate_store.clear_native_session_ids_for_relocation()
@@ -377,11 +413,75 @@ async def rebind_project(
     )
 
 
+async def render_index(
+    request: Request,
+    *,
+    q: str = "",
+    sort: str = DEFAULT_SORT,
+    page: str = "1",
+    error: str | None = None,
+    status_code: int = 200,
+) -> HTMLResponse:
+    """The project list; a refused form (unregister) passes its error back."""
+
+    registry = request.app.state.registry
+    try:
+        number = int(page)
+    except ValueError:
+        number = 1
+    # stat calls per project: off the event loop.
+    listing = await asyncio.to_thread(list_projects, registry.list_projects(), q, sort, number)
+    controller = request.app.state.docker_controller
+
+    def vm_disk(project_id: str) -> str | None:
+        # The unregister confirmation names what goes with the project (P4).
+        instance = controller.existing_instance(project_id)
+        return None if instance is None else human_size(controller.disk_usage(instance))
+
+    disks = await asyncio.to_thread(lambda: [vm_disk(item.project.id) for item in listing.projects])
+    cards = [
+        {**project_card(item.project), "registered": item.registered, "activity": item.activity,
+         "vm_disk": disk}
+        for item, disk in zip(listing.projects, disks, strict=True)
+    ]
+    # A history-cache miss asks for the whole page even though it is an htmx request.
+    partial = (
+        error is None
+        and request.headers.get("HX-Request") == "true"
+        and request.headers.get("HX-History-Restore-Request") != "true"
+    )
+    response = request.app.state.templates.TemplateResponse(
+        request=request,
+        name="_project_list.html" if partial else "index.html",
+        context={
+            "listing": listing,
+            "sorts": SORTS,
+            "project_cards": cards,
+            "health": request.app.state.health,
+            "error": error,
+        },
+        status_code=status_code,
+    )
+    response.headers["Vary"] = "HX-Request"
+    return response
+
+
 @router.post("/projects/{project_id}/unregister")
 async def unregister_project(request: Request, project_id: str):
     """The project's VM goes with it (P4): reserved in the registry write that
-    unregisters, deleted outside the lock, and listed as an orphan if that fails."""
+    unregisters, deleted outside the lock, and listed as an orphan if that fails.
+    A refusal pops up over the project list (review round 1, M2)."""
 
+    try:
+        return await _unregister_project(request, project_id)
+    except NotFoundError:
+        raise
+    except (StorageError, HTTPException) as exc:
+        reason, status = refusal_reason(exc)
+        return await render_index(request, error=f"Could not unregister: {sentence(reason)}", status_code=status)
+
+
+async def _unregister_project(request: Request, project_id: str):
     project = request_project(request, project_id)
     resolved_project_id = project.id
     controller = request.app.state.docker_controller
@@ -411,12 +511,12 @@ async def unregister_project(request: Request, project_id: str):
         vm = controller.existing_instance(resolved_project_id)
         if vm is not None:
             require_loopback_client(request, "Only this machine can delete a project's Docker VM")
-            if controller.leased(vm):
-                raise ConflictError("the VM is in use by an agent")
+            _require_vm_unused(controller, vm)
         claim = secrets.token_hex(8) if vm is not None else None
         request.app.state.registry.unregister(resolved_project_id, vm_claim=claim)
     if vm is not None:
         _log_other_vm(resolved_project_id, docker.lima_instance if docker else None, vm)
+        deleted = False
         try:
             await controller.delete(vm)
             deleted = True
@@ -424,16 +524,17 @@ async def unregister_project(request: Request, project_id: str):
             # The project is unregistered either way; the global settings list the VM.
             LOGGER.warning("Docker VM %s of unregistered project %s was not deleted: %s",
                            vm, resolved_project_id, exc)
-            deleted = False
-        async with request.app.state.locks.registry_lock:
-            if deleted and store is not None:
-                # Re-registering the folder then shows no VM. The deleting
-                # entry keeps any registration out until finish_orphan.
-                try:
-                    store.set_coding_docker(_docker_without_vm(store.coding_policy().docker))
-                except StorageError as exc:
-                    LOGGER.warning("Project %s's Docker record was not cleared: %s", resolved_project_id, exc)
-            request.app.state.registry.finish_orphan(vm, claim, deleted=deleted)
+        finally:
+            # Any other failure, or a cancel, must not leave it "deleting" (review L2).
+            async with request.app.state.locks.registry_lock:
+                if deleted and store is not None:
+                    # Re-registering the folder then shows no VM. The deleting
+                    # entry keeps any registration out until finish_orphan.
+                    try:
+                        store.set_coding_docker(_docker_without_vm(store.coding_policy().docker))
+                    except StorageError as exc:
+                        LOGGER.warning("Project %s's Docker record was not cleared: %s", resolved_project_id, exc)
+                request.app.state.registry.finish_orphan(vm, claim, deleted=deleted)
     return RedirectResponse("/", status_code=303)
 
 
@@ -475,7 +576,7 @@ async def reset_project(request: Request, project_id: str, scope: str = Form(...
     resolved_project_id = project.id
     session_ids = [session.id for session in ProjectStore(project).list_sessions()]
     controller = request.app.state.docker_controller
-    vm = deleting = None
+    vm = deleting = local = None
     try:
         async with request.app.state.locks.registry_project_sessions(
             resolved_project_id, session_ids
@@ -493,6 +594,8 @@ async def reset_project(request: Request, project_id: str, scope: str = Form(...
                 vm = controller.existing_instance(resolved_project_id)
                 if vm is not None:
                     require_loopback_client(request, "Only this machine can delete a project's Docker VM")
+                    # Before anything is cleared (review M1).
+                    _require_vm_unused(controller, vm)
                     _log_other_vm(resolved_project_id, docker.lima_instance, vm)
             if scope in CLEAR_SCOPES:
                 # In-memory checks stay on the event loop; zipping goes off it.
@@ -507,7 +610,15 @@ async def reset_project(request: Request, project_id: str, scope: str = Form(...
                 )
                 if vm is not None:
                     deleting = utc_now()
-                    store.set_coding_docker(DockerPolicy(status="deleting", lima_instance=vm, updated_at=deleting))
+                    # Read after the reset: its idle time is the default again.
+                    docker = store.coding_policy().docker
+                    # A local backend outlives the leftover VM, as Delete Docker VM keeps it (review L7).
+                    local = docker if docker.backend == "local" and docker.status == "ready" else None
+                    store.set_coding_docker(
+                        replace(local, status="deleting", updated_at=deleting)
+                        if local is not None
+                        else DockerPolicy(status="deleting", lima_instance=vm, updated_at=deleting)
+                    )
             else:
                 # Context first: it has the strictest checks (every agent idle), so a
                 # refusal happens before any store is written.
@@ -534,35 +645,42 @@ async def reset_project(request: Request, project_id: str, scope: str = Form(...
             request,
             project,
             tab="reset",
-            error=f"{lead}: {message[:1].upper()}{message[1:]}",
+            error=f"{lead}: {sentence(message)}",
             status_code=409 if isinstance(exc, ConflictError) else 422,
         )
     if deleting is not None:
-        failure = await _finish_docker_delete(request.app, resolved_project_id, vm, deleting, None)
+        failure = await _finish_docker_delete(request.app, resolved_project_id, vm, deleting, local, docker)
         if failure is not None:
             return await render_project_settings(
-                request, project, tab="reset", error=f"Docker VM deletion failed: {failure}", status_code=500
+                request, project, tab="reset", error=f"Docker VM deletion failed: {sentence(str(failure))}",
+                status_code=409 if isinstance(failure, DockerInUse) else 500,
             )
     return RedirectResponse(settings_tab_url(project.name, "reset"), status_code=303)
 
 
 async def _finish_docker_delete(
-    app, project_id: str, instance: str, token: str, local: DockerPolicy | None
-) -> str | None:
+    app, project_id: str, instance: str, token: str, local: DockerPolicy | None, previous: DockerPolicy
+) -> DockerUnavailable | None:
     """Delete the VM outside the locks, then record the end state if the
-    "deleting" state is still this request's. Returns the failure, if any."""
+    "deleting" state is still this request's. Returns the failure, if any.
+
+    `previous` is the record before "deleting": a turn that took the VM in
+    the meantime leaves it as it was (review M1)."""
 
     try:
         await app.state.docker_controller.delete(instance)
         result = _docker_without_vm(local) if local is not None else DockerPolicy(updated_at=utc_now())
         failure = None
+    except DockerInUse as exc:
+        failure = exc
+        result = previous
     except DockerUnavailable as exc:
-        failure = str(exc)
+        failure = exc
         result = (
             replace(local, updated_at=utc_now())
             if local is not None
             # Kept deletable: Delete Docker VM retries.
-            else DockerPolicy.failed(f"Docker VM deletion failed: {exc}",
+            else DockerPolicy.failed(f"Docker VM deletion failed: {shown_reason(exc)}",
                                      instance=instance, updated_at=utc_now(), enabled=False)
         )
     async with app.state.locks.registry_project_sessions(project_id):
@@ -1113,7 +1231,10 @@ async def record_docker_backend(app, project_id: str, state: DockerBackendState)
     """Lima 2.3 amendment: the stored policy follows the Lima that started the VM."""
 
     async with app.state.locks.registry_project_sessions(project_id):
-        store = ProjectStore(app.state.registry.get(project_id))
+        try:
+            store = ProjectStore(app.state.registry.get(project_id))
+        except NotFoundError:
+            return  # unregistered since the turn started (review L8)
         current = store.coding_policy().docker
         if current.backend != "lima" or current.status != "ready" or current.lima_instance != state.instance:
             return
@@ -1269,16 +1390,23 @@ async def save_docker_idle_minutes(request: Request, project_id: str, idle_minut
         minutes = int(idle_minutes.strip())
     except ValueError:
         minutes = None
+    refusal = None
     async with request.app.state.locks.registry_project_sessions(resolved):
         store = ProjectStore(request.app.state.registry.get(resolved))
         try:
             store.set_docker_idle_minutes(minutes)
         except CodingPolicyError as exc:
-            return await render_refusal(
-                request, store.project, "coding", StorageError(str(exc)), {"idle_minutes": idle_minutes}
+            refusal = exc
+        else:
+            # A turn already holding the VM ends with the new time (review L5).
+            request.app.state.docker_controller.set_idle_minutes(
+                instance_name(resolved), store.coding_policy().docker.idle_minutes
             )
-        name = store.project.name
-    return RedirectResponse(settings_tab_url(name, "coding"), status_code=303)
+    if refusal is not None:  # rendered outside the locks (review L3)
+        return await render_refusal(
+            request, store.project, "coding", StorageError(str(refusal)), {"idle_minutes": idle_minutes}
+        )
+    return RedirectResponse(settings_tab_url(store.project.name, "coding"), status_code=303)
 
 
 @router.post("/projects/{project_id}/coding/docker/stop")
@@ -1303,6 +1431,22 @@ async def delete_docker_vm(request: Request, project_id: str):
     """
 
     resolved = _docker_mutation(request, project_id)
+    try:
+        return await _delete_docker_vm(request, resolved)
+    except NotFoundError:
+        raise
+    except StorageError as exc:  # pops up over the tab (review round 1, M2)
+        reason, status = refusal_reason(exc)
+        try:
+            return await render_project_settings(
+                request, request.app.state.registry.get(resolved), tab="coding",
+                error=f"Could not delete the Docker VM: {sentence(reason)}", status_code=status,
+            )
+        except StorageError:
+            raise exc from None  # the tab cannot be read (the folder moved)
+
+
+async def _delete_docker_vm(request: Request, resolved: str):
     controller = request.app.state.docker_controller
     # Only the project's own VM, whatever the manifest names (P4).
     instance = instance_name(resolved)
@@ -1315,9 +1459,9 @@ async def delete_docker_vm(request: Request, project_id: str):
         _require_no_docker_preparation(request.app, resolved, docker)
         if docker.lima_instance is None and controller.existing_instance(resolved) is None:
             raise StorageError("This project has no Docker VM")
-        # Turns without code execution never use the VM: only a lease refuses.
-        if controller.leased(instance):
-            raise ConflictError("the VM is in use by an agent")
+        # Turns without code execution never use the VM: only a lease, or
+        # one being taken, refuses.
+        _require_vm_unused(controller, instance)
         _log_other_vm(resolved, docker.lima_instance, instance)
         token = utc_now()
         # A local backend outlives its leftover VM, which no run uses. It is
@@ -1329,9 +1473,14 @@ async def delete_docker_vm(request: Request, project_id: str):
             else DockerPolicy(status="deleting", lima_instance=instance, updated_at=token)
         )
         name = store.project.name
-    failure = await _finish_docker_delete(request.app, resolved, instance, token, local)
+    failure = await _finish_docker_delete(request.app, resolved, instance, token, local, docker)
+    if isinstance(failure, DockerInUse):
+        raise ConflictError(str(failure))
     if failure is not None:
-        raise StorageError(failure)
+        return await render_project_settings(
+            request, request.app.state.registry.get(resolved), tab="coding",
+            error=f"Docker VM deletion failed: {sentence(str(failure))}", status_code=500,
+        )
     return RedirectResponse(settings_tab_url(name, "coding"), status_code=303)
 
 
@@ -1386,13 +1535,17 @@ async def save_global_instruction_use(
     return RedirectResponse(settings_tab_url(project.name, "general"), status_code=303)
 
 
-async def _docker_vm_view(controller, docker: DockerPolicy) -> dict[str, object] | None:
-    """The Lima VM's state, disk use and upgrade hint for the Code execution tab."""
+async def _docker_vm_view(controller, project_id: str, docker: DockerPolicy) -> dict[str, object] | None:
+    """The Lima VM's state, disk use and upgrade hint for the Code execution tab.
 
-    if docker.lima_instance is None:
+    Only the project's own VM, named by the record or found on disk (review
+    S-L1, L4): Delete Docker VM deletes that one whatever the record says."""
+
+    instance = instance_name(project_id)
+    if docker.lima_instance != instance and controller.existing_instance(project_id) is None:
         return None
-    state = controller.state(docker.lima_instance)
-    disk = await asyncio.to_thread(controller.disk_usage, docker.lima_instance)
+    state = controller.state(instance)
+    disk = await asyncio.to_thread(controller.disk_usage, instance)
     upgrade = (
         docker.backend == "lima" and docker.status == "ready" and docker.lima_version is not None
         and not version_at_least(dotted(LIMA_HOST_LOOPBACK_VERSION), docker.lima_version)
@@ -1437,7 +1590,7 @@ async def render_project_settings(
         if coding.docker.enabled
         else None
     )
-    docker_vm = await _docker_vm_view(request.app.state.docker_controller, coding.docker)
+    docker_vm = await _docker_vm_view(request.app.state.docker_controller, project.id, coding.docker)
     effective_turn_timeout = store.effective_turn_timeout_seconds(
         request.app.state.settings.run_timeout,
         maximum=request.app.state.settings.max_run_timeout,
@@ -1543,10 +1696,7 @@ async def render_refusal(
     A conflict (an Auto run or busy agent) answers 409, a validation refusal 422.
     """
 
-    if isinstance(exc, HTTPException):
-        reason, status = str(exc.detail), exc.status_code
-    else:
-        reason, status = str(exc), 409 if isinstance(exc, ConflictError) else 422
+    reason, status = refusal_reason(exc)
     return await render_project_settings(
         request, project, tab=tab, error=nothing_saved(reason), typed=typed, status_code=status
     )

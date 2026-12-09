@@ -2,6 +2,8 @@
 {% block title %}Projects · Delibra{% endblock %}
 {% block content %}
   {% from "_path_picker_macros.html" import browse_button %}
+  {# app.js shows this as a browser alert, like the confirm before Start new phase. #}
+  {% if error %}<div hidden data-page-alert>{{ error }}</div>{% endif %}
   <h1>Projects</h1>
   <details>
     <summary>Register project</summary>

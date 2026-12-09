@@ -16,6 +16,7 @@ from app.config import Settings
 from app.docker_backend import (
     CLOSED_LOOPBACK_CURL_EXITS,
     DockerController,
+    DockerInUse,
     DockerStopFailed,
     DockerUnavailable,
     VmState,
@@ -212,6 +213,9 @@ class FakeLima:
         self.guest_docker = "29.9.2"
         self.removed: list[str] = []
         self.order: list[str] = []
+        # Set to hold `limactl start`/`stop` until a test releases it.
+        self.start_gate: asyncio.Event | None = None
+        self.stop_gate: asyncio.Event | None = None
 
     async def __call__(self, argv, environ, timeout):
         self.calls.append(list(argv))
@@ -241,6 +245,8 @@ class FakeLima:
         if command == "edit":
             return 0, "", ""
         if command == "start":
+            if self.start_gate is not None:
+                await self.start_gate.wait()
             if self.start_code:
                 self.instances[argv[-1]] = "Running"
                 return self.start_code, "", "boot failed"
@@ -248,6 +254,8 @@ class FakeLima:
             self.instances[argv[-1]] = "Running"
             return 0, "", ""
         if command == "stop":
+            if self.stop_gate is not None:
+                await self.stop_gate.wait()
             if self.stop_code:
                 return self.stop_code, "", "stop timed out"
             self.instances[argv[-1]] = "Stopped"
@@ -1033,3 +1041,140 @@ async def test_a_failed_cold_start_is_shown_until_the_next_start_succeeds(short_
     fake.start_code = 0
     await controller.lease("a" * 32, project, policy, owner="p:s1:2")
     assert controller.state(name) == VmState("running", leases=1)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_cold_start_whose_vm_will_not_stop_shows_stop_failed(short_home) -> None:
+    # Review round 1, LM1: the tab must say the VM may run, and offer the command.
+    controller, fake, project, _clock = leased_controller(short_home)
+    policy = await prepared(controller, project)
+    name = instance_name("a" * 32)
+    fake.forwarded = True  # a probe fails after the start
+    fake.stop_code = 1  # and the VM will not stop
+
+    with pytest.raises(DockerStopFailed):
+        await controller.lease("a" * 32, project, policy, owner="p:s1:1")
+
+    state = controller.state(name)
+    assert state.status == "stop_failed" and "limactl stop --force" in (state.command or "")
+    fake.stop_code = 0
+    await controller.stop_all(include_held=True)
+    stopped = controller.state(name)
+    assert stopped.status == "stopped" and stopped.start_error
+    assert "LIMA_HOME" not in stopped.start_error  # the command never reaches the start error
+
+
+@pytest.mark.asyncio
+async def test_a_running_vm_that_will_not_stop_before_a_reshare_shows_stop_failed(short_home) -> None:
+    controller, fake, project, _clock = leased_controller(short_home)
+    policy = await prepared(controller, project)
+    name = instance_name("a" * 32)
+    fake.instances[name] = "Running"  # left running, not warm
+    fake.stop_code = 1
+
+    with pytest.raises(DockerUnavailable, match="did not stop"):
+        await controller.lease("a" * 32, project, policy, owner="p:s1:1")
+
+    assert controller.state(name).status == "stop_failed"
+    assert "LIMA_HOME" not in (controller._start_errors.get(name) or "")
+
+
+@pytest.mark.asyncio
+async def test_a_delete_whose_stop_fails_forgets_the_warm_vm(short_home) -> None:
+    # LL4: a later lease must verify the VM again, not reuse it as warm.
+    controller, fake, project, _clock = leased_controller(short_home)
+    policy = await prepared(controller, project)
+    name = instance_name("a" * 32)
+    await controller.lease("a" * 32, project, policy, owner="p:s1:1")
+    await controller.release("p:s1:1")
+    fake.stop_code = 1
+
+    with pytest.raises(DockerUnavailable, match="did not stop"):
+        await controller.delete(name)
+
+    assert controller.state(name).status == "stop_failed"
+    fake.stop_code = 0
+    fake.calls.clear()
+    await controller.lease("a" * 32, project, policy, owner="p:s1:2")
+    assert count(fake, "start") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_vm_being_stopped_reads_stopping(short_home) -> None:
+    # LL3/L6: never "stops in None min".
+    controller, fake, project, _clock = leased_controller(short_home)
+    policy = await prepared(controller, project)
+    name = instance_name("a" * 32)
+    await controller.lease("a" * 32, project, policy, owner="p:s1:1")
+    await controller.release("p:s1:1")
+    fake.stop_gate = asyncio.Event()
+
+    stopping = asyncio.create_task(controller.stop_now(name))
+    await settle()
+    assert controller.state(name) == VmState("stopping")
+    fake.stop_gate.set()
+    await stopping
+    assert controller.state(name) == VmState("stopped")
+
+
+@pytest.mark.asyncio
+async def test_a_lease_refuses_a_vm_that_is_not_the_projects_own(short_home) -> None:
+    # S-L1: a manifest can be edited; only the canonical VM is ever leased.
+    controller, fake, project, _clock = leased_controller(short_home)
+    policy = await prepared(controller, project)
+    other = replace(policy, lima_instance=instance_name("b" * 32))
+
+    with pytest.raises(DockerUnavailable, match="not this project's"):
+        await controller.lease("a" * 32, project, other, owner="p:s1:1")
+
+    assert controller.leased(instance_name("b" * 32)) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_cold_start_in_progress_makes_the_vm_busy(short_home) -> None:
+    # M1: the instance lock is held before the owner is added.
+    controller, fake, project, _clock = leased_controller(short_home)
+    policy = await prepared(controller, project)
+    name = instance_name("a" * 32)
+    assert not controller.busy(name)
+    fake.start_gate = asyncio.Event()
+
+    leasing = asyncio.create_task(controller.lease("a" * 32, project, policy, owner="p:s1:1"))
+    await settle()
+    assert controller.leased(name) == 0 and controller.busy(name)
+    deleting = asyncio.create_task(controller.delete(name))
+    fake.start_gate.set()
+    await leasing
+    with pytest.raises(DockerInUse):
+        await deleting
+    assert controller.busy(name)
+    await controller.release("p:s1:1")
+    assert not controller.busy(name)
+    assert (short_home / "lima" / name).is_dir()
+
+
+@pytest.mark.asyncio
+async def test_a_saved_idle_time_reaches_a_turn_already_running(short_home) -> None:
+    # L5: the lease captured 10 minutes; the save during the turn wins.
+    controller, fake, project, _clock = leased_controller(short_home)
+    policy = await prepared(controller, project)
+    name = instance_name("a" * 32)
+    await controller.lease("a" * 32, project, policy, owner="p:s1:1")
+
+    controller.set_idle_minutes(name, 5)
+    await controller.release("p:s1:1")
+
+    assert controller.state(name) == VmState("running", seconds_left=300)
+
+
+@pytest.mark.asyncio
+async def test_a_preparation_whose_vm_will_not_stop_stores_no_stop_command(short_home) -> None:
+    # Review round 2: the stored error reaches LAN viewers; the command stays on the VM line.
+    controller, fake, project, _clock = leased_controller(short_home)
+    fake.stop_code = 1
+
+    policy = await controller.prepare_lima("a" * 32, project)
+
+    assert policy.status == "error" and "LIMA_HOME" not in (policy.error or "")
+    assert "did not stop" in (policy.error or "")
+    assert controller.state(instance_name("a" * 32)).status == "stop_failed"

@@ -5473,9 +5473,6 @@ class FakeDocker:
         self.events.append("release")
         self.held.discard(owner)
 
-    def label(self, owner, round_n):
-        pass
-
     async def stop_all(self, *, include_held: bool = False):
         self.events.append("stop_all")
 
@@ -6153,6 +6150,29 @@ async def test_docker_is_leased_for_a_discussion_with_code_and_offered_only_to_c
     alpha, beta = factory.calls
     assert alpha["docker"] is not None and beta["docker"] is None
     assert "Docker is available" in alpha["prompt"] and "Docker is available" not in beta["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_an_auto_turns_lease_is_released_to_the_controller_that_granted_it(
+    tmp_path, monkeypatch
+) -> None:
+    # Review round 1, LL6b: Auto leased through its controller, the runner's
+    # finalize released through its own.
+    docker = FakeDocker()
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "agree"), PlannedOutput("B", "agree")], docker=docker
+    )
+    manager.runner.docker = FakeDocker()
+    enable_docker(store, monkeypatch)
+    enable_code(store, monkeypatch, session_ids[0])
+
+    created = await start_discussion(manager, project_id, session_ids)
+    driver = manager._tasks[(project_id, created.id)]
+    await wait_for_auto_terminal(manager, project_id, created.id)
+    await asyncio.wait_for(asyncio.shield(driver), timeout=5)
+
+    assert docker.events == ["lease", "release"] and not docker.held
+    assert manager.runner.docker.events == []
 
 
 @pytest.mark.asyncio

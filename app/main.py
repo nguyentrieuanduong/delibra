@@ -27,16 +27,16 @@ from app.config import Settings
 from app.docker_backend import DockerController
 from app.platform_support import capabilities
 from app.health import checking_health, probe_all
-from app.image_view import ImageService, human_size
+from app.image_view import ImageService
 from app.log_setup import LOG_DIRNAME, LOG_FILENAME, install_logging
 from app.markdown import render_markdown
-from app.project_list import DEFAULT_SORT, SORTS, list_projects
+from app.project_list import DEFAULT_SORT
 from app.remove_build_runs import remove_build_runs_locked
 from app.project_routing import CanonicalProjectMiddleware, request_project
 from app.routes.auto import router as auto_router
 from app.routes.chat import router as chat_router
 from app.routes.files import router as files_router
-from app.routes.projects import record_docker_backend, recover_interrupted_docker
+from app.routes.projects import record_docker_backend, recover_interrupted_docker, render_index
 from app.routes.projects import router as projects_router
 from app.routes.notes import router as notes_router
 from app.routes.picker import router as picker_router
@@ -69,7 +69,6 @@ from app.storage import (
 from app.timefmt import clock_duration, utc_stamp, utc_stamp_range
 from app.urls import project_url, static_url
 from app.usage import UsageMonitor
-from app.views import project_card
 
 
 LOGGER = logging.getLogger(__name__)
@@ -399,45 +398,7 @@ def create_app(
 
     @app.get("/", response_class=HTMLResponse)
     async def index(request: Request, q: str = "", sort: str = DEFAULT_SORT, page: str = "1"):
-        registry = request.app.state.registry
-        try:
-            number = int(page)
-        except ValueError:
-            number = 1
-        # stat calls per project: off the event loop.
-        listing = await asyncio.to_thread(
-            list_projects, registry.list_projects(), q, sort, number
-        )
-        controller = request.app.state.docker_controller
-
-        def vm_disk(project_id: str) -> str | None:
-            # The unregister confirmation names what goes with the project (P4).
-            instance = controller.existing_instance(project_id)
-            return None if instance is None else human_size(controller.disk_usage(instance))
-
-        disks = await asyncio.to_thread(lambda: [vm_disk(item.project.id) for item in listing.projects])
-        cards = [
-            {**project_card(item.project), "registered": item.registered, "activity": item.activity,
-             "vm_disk": disk}
-            for item, disk in zip(listing.projects, disks, strict=True)
-        ]
-        # A history-cache miss asks for the whole page even though it is an htmx request.
-        partial = (
-            request.headers.get("HX-Request") == "true"
-            and request.headers.get("HX-History-Restore-Request") != "true"
-        )
-        response = templates.TemplateResponse(
-            request=request,
-            name="_project_list.html" if partial else "index.html",
-            context={
-                "listing": listing,
-                "sorts": SORTS,
-                "project_cards": cards,
-                "health": request.app.state.health,
-            },
-        )
-        response.headers["Vary"] = "HX-Request"
-        return response
+        return await render_index(request, q=q, sort=sort, page=page)
 
     @app.get("/projects/{project_id}")
     async def project_primary(request: Request, project_id: str):

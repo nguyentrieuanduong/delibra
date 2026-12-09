@@ -94,7 +94,7 @@
   {% endif %}
   {% if docker_vm %}
     {% set vm = docker_vm.state %}
-    <p class="coding-docker-vm">Docker VM: {% if vm.status == 'running' and vm.leases %}running (used by {{ vm.leases }} turn{{ '' if vm.leases == 1 else 's' }}){% elif vm.status == 'running' %}running, stops in {{ docker_vm.minutes_left }} min{% elif vm.status == 'stop_failed' %}stop failed{% if coding_local %} — run <code>{{ vm.command }}</code>{% endif %}{% else %}stopped{% if vm.start_error %} · last start failed: {{ vm.start_error }}{% endif %}{% endif %} · Disk used: {{ docker_vm.disk }}</p>
+    <p class="coding-docker-vm">Docker VM: {% if vm.status == 'running' and vm.leases %}running (used by {{ vm.leases }} turn{{ '' if vm.leases == 1 else 's' }}){% elif vm.status == 'running' %}running, stops in {{ docker_vm.minutes_left }} min{% elif vm.status == 'stopping' %}stopping{% elif vm.status == 'stop_failed' %}stop failed{% if coding_local %} — run <code>{{ vm.command }}</code>{% endif %}{% else %}stopped{% if vm.start_error %} · last start failed{% if coding_local %}: {{ vm.start_error }}{% endif %}{% endif %}{% endif %} · Disk used: {{ docker_vm.disk }}</p>
     {% if docker_vm.upgrade_hint %}
       <p class="hint">Lima {{ docker.lima_version }} cannot close this machine's loopback to the VM. Upgrade to Lima 2.3 or later{% if coding_local %} (<code>brew upgrade lima</code>){% endif %}; the next VM start applies it.</p>
     {% endif %}
@@ -104,7 +104,7 @@
       </form>
     {% endif %}
   {% endif %}
-  {% if docker.lima_instance %}
+  {% if docker.lima_instance or docker_vm %}
     <form method="post" action="{{ project_url(project.name, '/coding/docker/delete') }}" onsubmit="return confirm('Delete this project\'s Docker VM? Its images, volumes and caches are lost.')">
       <button type="submit" data-disable-during-auto{% if coding_disabled %} disabled{% endif %}{% if auto_active %} data-auto-disabled="true"{% endif %}>Delete Docker VM</button>
     </form>

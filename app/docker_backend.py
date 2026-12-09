@@ -19,7 +19,7 @@ import socket
 import stat
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -111,7 +111,16 @@ class TurnLease:
     owner: str
     access: DockerAccess
     state: DockerBackendState
+    # The controller that granted it: every release goes back to it, whoever
+    # releases (review round 1, LL6b).
+    controller: DockerController = field(repr=False)
+    # The project path the VM shares: a rebind during the setup moves the
+    # project away from it (review round 2).
+    project_root: Path
     transferred: bool = False
+
+    async def release(self) -> None:
+        await self.controller.release(self.owner)
 
 
 class DockerUnavailable(Exception):
@@ -119,7 +128,25 @@ class DockerUnavailable(Exception):
 
 
 class DockerStopFailed(DockerUnavailable):
-    """The backend failed, and its VM then did not stop (design §7)."""
+    """The backend failed, and its VM then did not stop (design §7).
+
+    `reason` is the failure without the stop command, for display to anyone.
+    """
+
+    def __init__(self, message: str, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def shown_reason(exc: DockerUnavailable) -> str:
+    """The failure for any viewer: a stop command (with Delibra's LIMA_HOME)
+    is shown only on this machine's Code execution tab (review S-L2)."""
+
+    return exc.reason if isinstance(exc, DockerStopFailed) else str(exc)
+
+
+class DockerInUse(DockerUnavailable):
+    """A turn uses the VM, or is starting it (P4 review round 1, M1)."""
 
 
 def tail(text: str) -> str:
@@ -369,7 +396,7 @@ def _unescape_findmnt(value: str) -> str:
 class VmState:
     """What the Code execution tab shows about a project's VM."""
 
-    status: Literal["running", "stopped", "stop_failed"]
+    status: Literal["running", "stopping", "stopped", "stop_failed"]
     leases: int = 0
     # Running with no lease: seconds until the idle stop.
     seconds_left: float | None = None
@@ -406,7 +433,6 @@ class DockerController:
         # lease maps to None (nothing to start or stop).
         self._leases: dict[str, set[str]] = {}
         self._owner_instance: dict[str, str | None] = {}
-        self._labels: dict[str, int] = {}
         # A VM whose cold start passed its probes, until it stops: the state a
         # warm lease returns.
         self._warm: dict[str, DockerBackendState] = {}
@@ -526,7 +552,9 @@ class DockerController:
 
         if await self._instance_state(status, instance) in ("Running", "Unknown"):
             if not await self._stop(status, instance):
-                raise DockerUnavailable(self._stop_failed(instance))
+                raise DockerStopFailed(
+                    self._stop_failed(instance), "the VM did not stop before its share was updated"
+                )
         args = ["edit", "--tty=false", "--mount-only", project_root.as_posix()]
         if status.closes_host_loopback:
             args += ["--set", ".networkOpts.hostLoopback = false"]
@@ -563,6 +591,8 @@ class DockerController:
             )
         if await self._instance_state(status, instance) in ("Running", "Unknown"):
             self._running.add(instance)
+            # The Code execution tab offers this command, on this machine only.
+            self._stop_failures[instance] = self._stop_command(instance)
             LOGGER.error("Lima instance %s did not stop: %s", instance, tail(err))
             return False
         self._running.discard(instance)
@@ -761,9 +791,10 @@ class DockerController:
                 finally:
                     stopped = await self._stop(status, instance)
                 if not stopped:
-                    raise DockerUnavailable(self._stop_failed(instance))
+                    raise DockerStopFailed(self._stop_failed(instance), "the VM did not stop after preparation")
         except DockerUnavailable as exc:
-            return _failed(str(exc), instance=instance if (self.lima_home / instance).is_dir() else None)
+            # The stored error is shown to every viewer (review round 2).
+            return _failed(shown_reason(exc), instance=instance if (self.lima_home / instance).is_dir() else None)
         return DockerPolicy(
             enabled=True, backend="lima", status="ready", lima_instance=instance,
             lima_version=status.version_text, host_loopback_closed=closed,
@@ -791,6 +822,9 @@ class DockerController:
         if policy.backend != "lima" or policy.lima_instance is None:
             raise DockerUnavailable("Docker is not prepared for this project")
         instance = policy.lima_instance
+        if instance != instance_name(project_id):
+            # A manifest can be edited: only the project's own VM (review S-L1).
+            raise DockerUnavailable("the stored Docker VM is not this project's; press Retry Docker in Settings")
         endpoint = socket_path(self.lima_home, instance)
         async with self._instance_lock(instance):
             warm = self._warm.get(instance)
@@ -801,14 +835,17 @@ class DockerController:
                     )
                 self._cancel_idle(instance)
                 if not await self._stop_unused(instance):
-                    raise DockerUnavailable(self._stop_failed(instance))
+                    raise DockerStopFailed(
+                        self._stop_failed(instance), "the VM did not stop before it moved to the project's new path"
+                    )
                 warm = None
             cold = warm is None
             if warm is None:
                 try:
                     warm = await self._cold_start(cli, instance, project_root)
                 except DockerUnavailable as exc:
-                    self._start_errors[instance] = str(exc)
+                    # The stop command is shown only where `state` allows it.
+                    self._start_errors[instance] = shown_reason(exc)
                     raise
                 self._start_errors.pop(instance, None)
             self._cancel_idle(instance)
@@ -835,8 +872,9 @@ class DockerController:
             await self._remove_containers(cli, endpoint)
             closed = await self._isolation_probes(status, instance, project_root)
         except BaseException as exc:
-            if not await self._stop(status, instance) and isinstance(exc, DockerUnavailable):
-                raise DockerStopFailed(f"{exc}; {self._stop_failed(instance)}") from exc
+            if not await self._stop(status, instance):
+                if isinstance(exc, DockerUnavailable):
+                    raise DockerStopFailed(f"{exc}; {self._stop_failed(instance)}", str(exc)) from exc
             raise
         self._stop_failures.pop(instance, None)
         state = DockerBackendState(
@@ -851,7 +889,6 @@ class DockerController:
         """End one turn's use. The last release starts the idle timer. Never raises."""
 
         instance = self._owner_instance.pop(owner, None)
-        self._labels.pop(owner, None)
         if instance is None:
             return
         owners = self._leases.get(instance, set())
@@ -866,14 +903,20 @@ class DockerController:
             self._idle_stop(instance, deadline), name=f"delibra-docker-idle-{instance}"
         )
 
-    def label(self, owner: str, round_n: int) -> None:
-        """Attach the turn's round number to its lease, for display only."""
-
-        if owner in self._owner_instance:
-            self._labels[owner] = round_n
-
     def leased(self, instance: str) -> int:
         return len(self._leases.get(instance, ()))
+
+    def busy(self, instance: str) -> bool:
+        """Leased, or locked: a cold start holds the lock before its owner is
+        added (review round 1, M1); a stop or delete holds it too."""
+
+        return bool(self.leased(instance)) or self._instance_lock(instance).locked()
+
+    def set_idle_minutes(self, instance: str, minutes: int) -> None:
+        """A saved idle time reaches turns already holding the VM (review L5)."""
+
+        if instance in self._idle_minutes:
+            self._idle_minutes[instance] = minutes
 
     def state(self, instance: str) -> VmState:
         if instance in self._stop_failures:
@@ -884,7 +927,11 @@ class DockerController:
         if leases:
             return VmState("running", leases=leases)
         deadline = self._idle_deadline.get(instance)
-        return VmState("running", seconds_left=None if deadline is None else max(0.0, deadline - self._clock()))
+        if deadline is None:
+            # Warm, unused and no idle timer: an idle stop, Stop now, or a
+            # rebind's stop is under way.
+            return VmState("stopping")
+        return VmState("running", seconds_left=max(0.0, deadline - self._clock()))
 
     async def stop_now(self, instance: str) -> None:
         """Stop now: the user's Stop button, for a VM no turn uses."""
@@ -894,7 +941,7 @@ class DockerController:
                 raise DockerUnavailable("the VM is in use by an agent")
             self._cancel_idle(instance)
             if not await self._stop_unused(instance):
-                raise DockerUnavailable(self._stop_failed(instance))
+                raise DockerStopFailed(self._stop_failed(instance), "the VM did not stop")
 
     def disk_usage(self, instance: str) -> int:
         """Bytes the VM's folder holds on disk: allocated blocks, so a sparse
@@ -1008,15 +1055,15 @@ class DockerController:
             raise DockerUnavailable("limactl is not on PATH; the VM cannot be deleted")
         async with self._instance_lock(instance):
             if self.leased(instance):
-                raise DockerUnavailable("the VM is in use by an agent")
+                raise DockerInUse("the VM is in use by an agent")
             # Inside the idle window: the timer must never fire on a deleted VM
             # (Codex review round 2, B2).
             idle = self._cancel_idle(instance)
             if idle is not None:
                 await asyncio.gather(idle, return_exceptions=True)
             if instance in self._running and not await self._stop(status, instance):
-                self._stop_failures[instance] = self._stop_command(instance)
-                raise DockerUnavailable(self._stop_failed(instance))
+                self._forget_warm(instance)  # a later lease verifies it again
+                raise DockerStopFailed(self._stop_failed(instance), "the VM did not stop, so it was not deleted")
             code, _out, err = await self._limactl(
                 status, ["delete", "--tty=false", "--force", instance], STOP_TIMEOUT_SECONDS
             )

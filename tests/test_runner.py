@@ -3491,7 +3491,6 @@ class FakeLeases:
         self.error = error
         self.owners: set[str] = set()
         self.events: list[tuple[str, str]] = []
-        self.labels: dict[str, int] = {}
         # Awaited right after a lease is granted, with the owner (event-controlled tests).
         self.after_lease: Callable[[str], Awaitable[None]] | None = None
 
@@ -3517,9 +3516,6 @@ class FakeLeases:
     async def release(self, owner: str) -> None:
         self.owners.discard(owner)
         self.events.append(("release", owner))
-
-    def label(self, owner: str, round_n: int) -> None:
-        self.labels[owner] = round_n
 
 
 def docker_project(tmp_path, monkeypatch, *, mode: str = "success", error: str | None = None):
@@ -3557,7 +3553,6 @@ async def test_a_code_execution_chat_reply_leases_docker_for_its_turn(tmp_path, 
     assert "Docker is available" in contexts[0].system_note
     [(_kind, owner)] = [event for event in leases.events if event[0] == "lease"]
     assert owner.startswith(f"{project_id}:{session_id}:setup-")
-    assert leases.labels[owner] == key.round_n
     assert leases.events[-1] == ("release", owner)
     assert_turn_cleaned_up(manager, store, session_id, leases)
 
@@ -3715,4 +3710,129 @@ async def test_two_simultaneous_starts_keep_their_own_leases(tmp_path, monkeypat
     assert [record.n for record in store.load_session(session_id).rounds] == [key.round_n]
     await manager.cancel(key)
     await manager.wait(key)
+    assert leases.owners == set()
+
+
+@pytest.mark.asyncio
+async def test_a_send_to_a_busy_session_never_leases_docker(tmp_path, monkeypatch) -> None:
+    # Review round 1, LM2: a refused send must not wait on a cold start first.
+    manager, project_id, session_id, store, _contexts, leases = docker_project(tmp_path, monkeypatch, mode="sleep")
+    key = await manager.start(project_id, session_id, "A")
+    leases.events.clear()
+
+    with pytest.raises(SessionBusy):
+        await manager.start(project_id, session_id, "B")
+
+    assert leases.events == []
+    await manager.cancel(key)
+    await manager.wait(key)
+
+
+@pytest.mark.asyncio
+async def test_a_send_during_auto_never_leases_docker(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store, _contexts, leases = docker_project(tmp_path, monkeypatch)
+    monkeypatch.setattr(ProjectStore, "require_auto_inactive", lambda self: (_ for _ in ()).throw(
+        ConflictError("Auto is running")
+    ))
+
+    with pytest.raises(ConflictError, match="Auto is running"):
+        await manager.start(project_id, session_id, "Chart it")
+
+    assert leases.events == []
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_lease_error_runs_the_reply_without_docker(tmp_path, monkeypatch) -> None:
+    # LL6e: only DockerUnavailable was caught; anything else failed the send.
+    manager, project_id, session_id, store, contexts, leases = docker_project(tmp_path, monkeypatch)
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("limactl answered nonsense")
+
+    leases.lease = broken
+    record = await manager.wait(await manager.start(project_id, session_id, "Chart it"))
+
+    assert record.status == "complete"
+    assert contexts[0].coding is not None and contexts[0].coding.docker is None
+    assert "Docker unavailable: RuntimeError" in record.warnings
+
+
+@pytest.mark.asyncio
+async def test_a_lease_goes_back_to_the_controller_that_granted_it(tmp_path, monkeypatch) -> None:
+    # LL6b: whoever releases (setup or finalize), the granting controller gets it.
+    manager, project_id, session_id, store, _contexts, leases = docker_project(tmp_path, monkeypatch, mode="sleep")
+    key = await manager.start(project_id, session_id, "Chart it")
+    manager.docker = FakeLeases()
+
+    await manager.cancel(key)
+    await manager.wait(key)
+
+    assert leases.owners == set() and leases.events[-1][0] == "release"
+
+
+@pytest.mark.asyncio
+async def test_a_real_turns_finalize_starts_the_real_controllers_idle_timer(monkeypatch) -> None:
+    # Review round 1 test gap: the runner and DockerController together.
+    import tempfile
+
+    from app.docker_backend import VmState, instance_name
+    from tests.test_docker_backend import leased_controller
+
+    home = Path(tempfile.mkdtemp(prefix="dlb-", dir="/tmp")).resolve()
+    try:
+        (home / "t").mkdir()
+        manager, project_id, session_id, store, _contexts, _leases = docker_project(home / "t", monkeypatch)
+        controller, fake, _project, clock = leased_controller(home)
+        fake.findmnt = f"{store.project_path} virtiofs ro,relatime\n"
+        policy = await controller.prepare_lima(project_id, store.project_path)
+        assert policy.status == "ready", policy.error
+        store.set_coding_docker(policy)
+        store.set_docker_idle_minutes(7)
+        manager.docker = controller
+
+        record = await manager.wait(await manager.start(project_id, session_id, "Chart it"))
+
+        assert record.status == "complete", record.warnings
+        assert controller.state(instance_name(project_id)) == VmState("running", seconds_left=7 * 60)
+        await clock.advance(minutes=7)
+        assert controller.state(instance_name(project_id)) == VmState("stopped")
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_a_stop_failure_warning_never_shows_the_stop_command(tmp_path, monkeypatch) -> None:
+    # Review round 2: chat warnings reach LAN viewers.
+    from app.docker_backend import DockerStopFailed
+
+    manager, project_id, session_id, store, contexts, leases = docker_project(tmp_path, monkeypatch)
+
+    async def stuck(*args, **kwargs):
+        raise DockerStopFailed("boot failed; stop it with `LIMA_HOME=/h/lima limactl stop --force x`", "boot failed")
+
+    leases.lease = stuck
+    record = await manager.wait(await manager.start(project_id, session_id, "Chart it"))
+
+    assert "Docker unavailable: boot failed" in record.warnings
+    assert not any("LIMA_HOME" in warning for warning in record.warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_project_rebound_during_the_lease_runs_without_that_vm(tmp_path, monkeypatch) -> None:
+    # Review round 2 (LL5 residual): the VM shares the old path; never offer it.
+    manager, project_id, session_id, store, contexts, leases = docker_project(tmp_path, monkeypatch)
+    real_lease = leases.lease
+
+    async def moved(project_id, project_root, policy, *, owner):
+        result = await real_lease(project_id, project_root, policy, owner=owner)
+        moved_to = project_root.parent / "moved"
+        shutil.copytree(project_root, moved_to)
+        manager.registry.rebind(project_id, moved_to)
+        return result
+
+    leases.lease = moved
+    record = await manager.wait(await manager.start(project_id, session_id, "Chart it"))
+
+    assert contexts[0].coding is not None and contexts[0].coding.docker is None
+    assert "Docker unavailable: the project moved while its Docker VM was starting" in record.warnings
     assert leases.owners == set()

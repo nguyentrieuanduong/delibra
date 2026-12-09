@@ -1605,7 +1605,15 @@ class RegistryStore:
     def orphaned_vms(self) -> list[dict[str, str]]:
         """VMs whose project was unregistered while their deletion failed or ran."""
 
-        return [_orphan_entry(item) for item in self._load_document().get("orphaned_vms", [])]
+        entries = []
+        for item in self._load_document().get("orphaned_vms", []):
+            try:
+                entries.append(_orphan_entry(item))
+            except StorageError as exc:
+                # One bad entry must not block every registry write (review
+                # L1); the next write drops it, and its VM stays on disk.
+                logging.getLogger(__name__).warning("Skipping %s: %.200r", exc, item)
+        return entries
 
     def _load(self) -> list[Project]:
         projects = self._load_raw_projects()

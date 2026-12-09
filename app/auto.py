@@ -38,7 +38,7 @@ from app.code_execution import (
 )
 from app.config import Settings
 from app.download_manager import DownloadManager, DownloadTurn, turn_spool_notes
-from app.docker_backend import DockerController, DockerUnavailable, TurnLease, setup_owner
+from app.docker_backend import DockerController, DockerUnavailable, TurnLease, setup_owner, shown_reason
 from app.health import probe_build_version
 from app.platform_support import admission_needed, research_admission, turn_download_policy
 from app.security import CODE_EXECUTION_HERE
@@ -2053,10 +2053,10 @@ class AutoManager:
             access, state = await self.docker.lease(record.project_id, store.project_path, policy, owner=owner)
         except DockerUnavailable as exc:
             await self._transition_terminal(
-                record.project_id, record.id, "stopped", f"paused: Docker is unavailable: {exc}",
+                record.project_id, record.id, "stopped", f"paused: Docker is unavailable: {shown_reason(exc)}",
             )
             return None
-        return TurnLease(owner, access, state)
+        return TurnLease(owner, access, state, controller=self.docker, project_root=store.project_path)
 
     async def _discussion_turn(
         self,
