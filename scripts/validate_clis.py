@@ -365,6 +365,12 @@ def argv_variants(provider: str, executable: str, root: Path) -> dict[str, list[
     return variants
 
 
+def research_variants(variants: dict[str, list[str]]) -> dict[str, list[str]]:
+    """Ubuntu U1: the research paths only (chat, resume, stateless, model check)."""
+
+    return {name: argv for name, argv in variants.items() if not name.startswith("code execution")}
+
+
 # ------------------------------------------------------------------- Tier 1
 
 
@@ -443,10 +449,13 @@ def prune_runs(scratch: Path, keep: int = 3) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
-def tier1_claude(executable: str, root: Path) -> list[Check]:
+def tier1_claude(executable: str, root: Path, *, validation_scope: str = "all") -> list[Check]:
     help_text = _run([executable, "--help"]).stdout
     scopes = {"claude": parse_help(help_text)}
-    checks = flag_checks("claude", argv_variants("claude", executable, root), scopes)
+    variants = argv_variants("claude", executable, root)
+    if validation_scope == "research":
+        variants = research_variants(variants)
+    checks = flag_checks("claude", variants, scopes)
     levels = listed_levels(scopes["claude"].get("--effort", OptionSpec(("--effort",), "one")))
     missing = [level for level in ClaudeAdapter.EFFORT_LEVELS if level not in levels]
     checks.append(Check("claude", "effort levels (--effort help)", "FAIL" if missing else "PASS",
@@ -461,16 +470,20 @@ def tier1_claude(executable: str, root: Path) -> list[Check]:
     return checks
 
 
-def tier1_codex(executable: str, root: Path) -> list[Check]:
+def tier1_codex(executable: str, root: Path, *, validation_scope: str = "all") -> list[Check]:
     env = _empty_codex_env(root / "empty-codex-home")
     help_texts = {scope: _run([executable, *scope.split()[1:], "--help"], env=env).stdout
                   for scope in ("codex", "codex exec", "codex exec resume")}
     scopes = {scope: parse_help(text) for scope, text in help_texts.items()}
     variants = argv_variants("codex", executable, root)
+    if validation_scope == "research":
+        # Before the flag and dry-parse checks: a code-only setting cannot block research.
+        variants = research_variants(variants)
     checks = flag_checks("codex", variants, scopes)
-    for scope, needed in (("codex", ("exec", "sandbox", "app-server", "features", "debug")), ("codex exec", ("resume",))):
-        missing = [name for name in needed if name not in parse_subcommands(help_texts[scope])]
-        checks.append(Check("codex", f"`{scope}` subcommands", "FAIL" if missing else "PASS",
+    # Never `scope`: the parameter used to share that name, and this loop overwrote it.
+    for help_scope, needed in (("codex", ("exec", "sandbox", "app-server", "features", "debug")), ("codex exec", ("resume",))):
+        missing = [name for name in needed if name not in parse_subcommands(help_texts[help_scope])]
+        checks.append(Check("codex", f"`{help_scope}` subcommands", "FAIL" if missing else "PASS",
                             f"missing: {', '.join(missing)}" if missing else ", ".join(needed)))
     features = parse_features(_run([executable, "features", "list"], env=env).stdout)
     names = [name for argv in variants.values() for name in disabled_features(argv)]
@@ -497,8 +510,9 @@ def tier1_codex(executable: str, root: Path) -> list[Check]:
         checks.append(Check("codex", "effort levels (model catalog)", "WARN", "`codex debug models` gave no JSON"))
     checks.append(Check("codex", "permissions profile fields", "UNCHECKED",
                         "strict config does not check them; the sandbox replay checks their effect"))
-    checks += codex_sandbox_replay(executable, root)
-    checks += codex_chat_sandbox_replay(executable, root)
+    if validation_scope == "all":
+        checks += codex_sandbox_replay(executable, root)
+    checks += codex_chat_sandbox_replay(executable, root)  # needs no project environment
     return checks
 
 
@@ -797,8 +811,8 @@ FIRST_PROMPT = "Remember the number 4817. Reply with only the word OK."
 SECOND_PROMPT = "Reply with only the number I asked you to remember, then the tag, separated by a space."
 
 
-def tier2_claude(executable: str, root: Path) -> list[Check]:
-    checks = claude_sandbox_turn(executable, root)
+def tier2_claude(executable: str, root: Path, *, validation_scope: str = "all") -> list[Check]:
+    checks = claude_sandbox_turn(executable, root) if validation_scope == "all" else []
     workspace = root / "claude-chat"
     workspace.mkdir(parents=True, exist_ok=True)
     adapter = ClaudeAdapter(executable)
@@ -856,7 +870,7 @@ CODEX_EXEC_PROBES = ("write_workspace", "write_ungranted_project", "write_outsid
                      "read_claude_config", "git_status", "env_python")
 
 
-def tier2_codex(executable: str, root: Path, model: str) -> list[Check]:
+def tier2_codex(executable: str, root: Path, model: str, *, validation_scope: str = "all") -> list[Check]:
     from app.codex_quota import read_codex_account_rate_limits
     from app.config import Settings
     from app.storage import read_codex_rollout_state
@@ -866,7 +880,8 @@ def tier2_codex(executable: str, root: Path, model: str) -> list[Check]:
     if not (home / "auth.json").is_file():
         return [Check("codex", "Tier 2", "INCONCLUSIVE", "Delibra's Codex home has no auth.json")]
     checks = [Check("codex", "Tier 2 model", "RECORDED", model)]
-    checks += codex_sandbox_turn(executable, root, home, model)
+    if validation_scope == "all":
+        checks += codex_sandbox_turn(executable, root, home, model)
     workspace = root / "codex-chat"
     workspace.mkdir(parents=True, exist_ok=True)
     context = replace(_chat(root, prompt=FIRST_PROMPT), workspace=workspace, writable_roots=(), project_root=None)
@@ -933,6 +948,8 @@ def main() -> int:
     parser.add_argument("--provider", choices=("claude", "codex", "all"), default="all")
     parser.add_argument("--codex-model", default=None,
                         help="model for Codex Tier 2 turns; default: the cheapest the CLI lists (see cheapest_codex_model)")
+    parser.add_argument("--scope", choices=("all", "research"), default="all",
+                        help="research: chat and resume paths only (Ubuntu U1); all: also the code-execution replays and turns")
     args = parser.parse_args()
     providers = ("claude", "codex") if args.provider == "all" else (args.provider,)
     root = SCRATCH / f"tier{args.tier}-{datetime.now(UTC):%Y%m%dT%H%M%S}"
@@ -950,18 +967,18 @@ def main() -> int:
         (root / provider).mkdir()
         if args.tier == "1":
             runner = tier1_claude if provider == "claude" else tier1_codex
-            checks += runner(executable, root / provider)
+            checks += runner(executable, root / provider, validation_scope=args.scope)
         elif provider == "claude":
-            checks += tier2_claude(executable, root / provider)
+            checks += tier2_claude(executable, root / provider, validation_scope=args.scope)
         else:
             try:
                 model = resolve_codex_model(args.codex_model, lambda: codex_catalog(executable, root))
             except ModelChoiceError as exc:
                 checks.append(Check("codex", "Tier 2 model", "INCONCLUSIVE", f"not run: {exc}"))
                 continue
-            checks += tier2_codex(executable, root / provider, model)
+            checks += tier2_codex(executable, root / provider, model, validation_scope=args.scope)
     summary = ", ".join(f"{p} {versions.get(p, '?')}: {verdict(checks, p)}" for p in providers)
-    output = f"Tier {args.tier} ({summary})\n\n{render_table(checks)}\n"
+    output = f"Tier {args.tier}, scope {args.scope} ({summary})\n\n{render_table(checks)}\n"
     (root / "table.md").write_text(output, encoding="utf-8")
     sys.stdout.write(output)
     return 0 if all(verdict(checks, p) == "PASS" for p in providers) else 1
