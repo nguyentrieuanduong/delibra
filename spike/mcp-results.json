@@ -4,11 +4,6 @@
     "status": "RECORDED",
     "time": "2026-12-09T06:24:39Z"
   },
-  "Ubuntu 24.04.5 LTS | aarch64 | claude | 2.1.337 (Claude Code) | default | S8": {
-    "detail": "project 'Đồ án nghiên cứu', agent 'Người duyệt' percent-encoded",
-    "status": "INCONCLUSIVE",
-    "time": "2026-12-09T06:18:44Z"
-  },
   "Ubuntu 24.04.5 LTS | aarch64 | claude | 2.1.337 (Claude Code) | no-safe-mode | S1b": {
     "detail": "leaks=none; server returned Q1; stream result matches; candidate skills=[] (9 controls; user and project levels not yet separated, review F5)",
     "status": "PASS",

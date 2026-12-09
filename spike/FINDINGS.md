@@ -1269,7 +1269,6 @@ file tools follow Delibra's permission rules; the evidence below shows the denia
 | Configuration | Case | Status | Detail | Time |
 |---|---|---|---|---|
 | default | S1 | RECORDED | server calls=[] init=False | 2026-12-09T06:24:39Z |
-| default | S8 | INCONCLUSIVE | project 'Đồ án nghiên cứu', agent 'Người duyệt' percent-encoded | 2026-12-09T06:18:44Z |
 | no-safe-mode | S1b | PASS | leaks=none; server returned Q1; stream result matches; candidate skills=[] (9 controls; user and project levels not yet separated, review F5) | 2026-12-09T06:24:39Z |
 | no-safe-mode | S1|S1b | PASS | without --safe-mode, controls excluded | 2026-12-09T06:24:39Z |
 | no-safe-mode | S8 | PASS | project 'Đồ án nghiên cứu', agent 'Người duyệt' percent-encoded | 2026-12-09T06:24:39Z |

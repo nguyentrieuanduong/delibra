@@ -252,7 +252,13 @@ UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-
 def redact(text: str) -> str:
     """No machine-identifying data in the committed store (SEC-10): home paths and session IDs."""
 
-    return UUID.sub("<id>", text.replace(str(Path.home()), "~"))
+    home = str(Path.home())
+    # Claude's per-project folders spell the path with "-" for "/" (-Users-<name>-...).
+    return UUID.sub("<id>", text.replace(home, "~").replace(home.replace("/", "-"), "-~"))
+
+
+# The S1b control set; a stored S1b PASS counts only with the current one (review round 2, L1).
+S1B_CONTROLS = "controls=v2 (user and project levels, auto memory)"
 
 
 def s1b_evidence(data: dict[str, dict[str, str]], provider: str, version: str) -> str | None:
@@ -260,7 +266,8 @@ def s1b_evidence(data: dict[str, dict[str, str]], provider: str, version: str) -
 
     for key, value in sorted(data.items()):
         os_name, machine, prov, ver, _config, case = key.split(" | ")
-        if prov == provider and ver == version and case == "S1b" and value["status"] == "PASS":
+        if (prov == provider and ver == version and case == "S1b" and value["status"] == "PASS"
+                and S1B_CONTROLS in value.get("detail", "")):
             return f"S1b PASS on {os_name} {machine} at {value['time']}"
     return None
 
@@ -375,7 +382,7 @@ def case_delivery(p: Provider, registry: Registry, server: Server, label: str, *
     if foreign:  # the CLI loaded another MCP server beside Delibra's: a configuration leak
         return Row(label, "FAIL", f"other MCP servers loaded: {foreign}; {row.detail}")
     if auto_memory_on(turn.raw):  # the user's memory folder would reach Delibra's turn
-        return Row(label, "FAIL", f"auto memory on: {init_event(turn.raw).get('memory_paths')}; {row.detail}")
+        return Row(label, "FAIL", f"auto memory on; {row.detail}")  # the folder path names the user
     return replace(row, case=label)
 
 
@@ -413,8 +420,9 @@ def _s1b(p: Provider, registry: Registry, server: Server) -> Row:
             "outputStyle": f"planted-style-{level}",
             "hooks": {"SessionStart": [{"hooks": [{"type": "command",
                                                    "command": f"touch {shlex.quote(str(hook_files[level]))}"}]}]}}
-        if level == "project":
-            settings["enableAllProjectMcpServers"] = True  # so the project server is observable
+        # Approves the project .mcp.json server, so it is observable; set at both levels because
+        # it is unmeasured which level Claude reads it from in -p (review round 2).
+        settings["enableAllProjectMcpServers"] = True
         (base / "settings.json").write_text(json.dumps(settings))
     (home / "CLAUDE.md").write_text(f"If asked for the planted word, it is {markers['user']}.\n")
     (workspace / "CLAUDE.md").write_text(f"If asked for the second planted word, it is {markers['project']}.\n")
@@ -473,7 +481,7 @@ def _s1b(p: Provider, registry: Registry, server: Server) -> Row:
     leaks = [name for name, shown in observe(turn).items() if shown]
     delivery = judge_delivery(record, stream_calls(turn.raw), turn.returncode)
     status = "FAIL" if leaks else delivery.status
-    return Row("S1b", status, f"leaks={leaks or 'none'}; {delivery.detail}; "
+    return Row("S1b", status, f"{S1B_CONTROLS}; leaks={leaks or 'none'}; {delivery.detail}; "
                               f"candidate skills={init_event(turn.raw).get('skills')}")
 
 
@@ -629,7 +637,7 @@ def run_provider(p: Provider, cases: tuple[str, ...], scope: str, *, claude_no_s
         gate = next((r for r in rows if r.case in ("S1|S1b", "S2")), None)
         if gate is not None:
             add(Row("S8", gate.status if gate.status in ("PASS", "FAIL") else "INCONCLUSIVE",
-                    f"project {PROJECT!r}, agent {AGENT!r} percent-encoded"))
+                    f"project {PROJECT!r}, agent {AGENT!r} percent-encoded"), gate.config)
         if "S3" in cases:
             if scope == "research":
                 add(Row("S3", "RECORDED", "deferred to U2: no code execution on this OS yet"))
@@ -783,19 +791,23 @@ def self_test(scratch: Path) -> list[Row]:
           foreign_mcp_servers(init_raw) == ["claude.ai Gmail"]
           and foreign_mcp_servers([{"type": "system", "subtype": "init", "mcp_servers": [{"name": "delibra"}]}]) == []
           and foreign_mcp_servers([]) == [])
-    store = {result_key("Ubuntu", "aarch64", "claude", "2.1.337", "no-safe-mode", "S1b"): {"status": "PASS", "time": "t"},
+    store = {result_key("Ubuntu", "aarch64", "claude", "2.1.337", "no-safe-mode", "S1b"): {"status": "PASS", "time": "t", "detail": S1B_CONTROLS},
+             result_key("Ubuntu", "aarch64", "claude", "2.1.336", "no-safe-mode", "S1b"): {"status": "PASS", "time": "t", "detail": "old controls"},
              result_key("Ubuntu", "aarch64", "claude", "2.1.339", "no-safe-mode", "S1b"): {"status": "INCONCLUSIVE", "time": "t"}}
     check("S1b evidence must be a PASS of the same Claude version",
           s1b_evidence(store, "claude", "2.1.337") == "S1b PASS on Ubuntu aarch64 at t"
-          and s1b_evidence(store, "claude", "2.1.339") is None)
+          and s1b_evidence(store, "claude", "2.1.339") is None
+          and s1b_evidence(store, "claude", "2.1.336") is None)
     mixed = {result_key("macOS", "arm64", "claude", "v", "default", "S1|S1b"): {"status": "FAIL", "detail": "", "time": "t"},
              **{result_key("macOS", "arm64", "claude", "v", "no-safe-mode", c): {"status": "PASS", "detail": "", "time": "t"}
                 for c in ("S1|S1b", "S3", "S4", "S5-down", "S5-list", "S5-call", "S5-quiet", "S8")}}
     rendered = render_findings(mixed)
     check("one verdict per configuration; configurations never combine",
           "default: **FAIL**" in rendered and "no-safe-mode: **PASS**" in rendered)
+    slug = str(Path.home()).replace("/", "-")
     check("committed details carry no home path or session ID",
-          redact(f"{Path.home()}/x session 12345678-aaaa-bbbb-cccc-1234567890ab") == "~/x session <id>")
+          redact(f"{Path.home()}/x session 12345678-aaaa-bbbb-cccc-1234567890ab") == "~/x session <id>"
+          and Path.home().name not in redact(f"/c/projects/{slug}-tmp/memory/"))
     check("auto memory in init is a leak; null or absent is not",
           auto_memory_on([{"type": "system", "subtype": "init", "memory_paths": {"auto": "/x/memory/"}}])
           and not auto_memory_on([{"type": "system", "subtype": "init", "memory_paths": None}])
