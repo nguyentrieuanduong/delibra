@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import replace
 import logging
+import math
 from pathlib import Path
 import shutil
 
@@ -29,8 +30,10 @@ from app.coding import (
     normalize_skill_paths,
     preset_guidance_lists,
     private_resolution_warnings,
+    version_at_least,
 )
 from app.converter_models import models_state
+from app.image_view import human_size
 from app.project_git import default_git_exclude, ensure_local_excludes
 from app.code_execution import (
     folder_conflict,
@@ -42,7 +45,7 @@ from app.code_execution import (
 )
 from app.routes.guards import code_local_only, require_local_for_project
 from app.coding_env import ENV_TOOL_CHOICES, EnvTool, prepare_env, server_environment
-from app.docker_backend import DockerUnavailable
+from app.docker_backend import LIMA_HOST_LOOPBACK_VERSION, DockerUnavailable, dotted, instance_name
 from app.download_store import written_folders
 from app.global_instruction import GlobalInstructionError, read_global_instruction
 from app.models import DockerBackendState, Project, holds_native_chat
@@ -1104,6 +1107,38 @@ async def use_local_docker(request: Request, project_id: str, acknowledge: bool 
     return RedirectResponse(settings_tab_url(name, "coding"), status_code=303)
 
 
+@router.post("/projects/{project_id}/coding/docker/idle")
+async def save_docker_idle_minutes(request: Request, project_id: str, idle_minutes: str = Form("")):
+    resolved = _docker_mutation(request, project_id)
+    try:
+        minutes = int(idle_minutes.strip())
+    except ValueError:
+        minutes = None
+    async with request.app.state.locks.registry_project_sessions(resolved):
+        store = ProjectStore(request.app.state.registry.get(resolved))
+        try:
+            store.set_docker_idle_minutes(minutes)
+        except CodingPolicyError as exc:
+            return await render_refusal(
+                request, store.project, "coding", StorageError(str(exc)), {"idle_minutes": idle_minutes}
+            )
+        name = store.project.name
+    return RedirectResponse(settings_tab_url(name, "coding"), status_code=303)
+
+
+@router.post("/projects/{project_id}/coding/docker/stop")
+async def stop_docker_vm(request: Request, project_id: str):
+    """Stop now: the project's VM, when no turn uses it (P4)."""
+
+    resolved = _docker_mutation(request, project_id)
+    project = request.app.state.registry.get(resolved)
+    try:
+        await request.app.state.docker_controller.stop_now(instance_name(project.id))
+    except DockerUnavailable as exc:
+        return await render_refusal(request, project, "coding", ConflictError(str(exc)))
+    return RedirectResponse(settings_tab_url(project.name, "coding"), status_code=303)
+
+
 @router.post("/projects/{project_id}/coding/docker/delete")
 async def delete_docker_vm(request: Request, project_id: str):
     """Mark "deleting" under the lock, run limactl outside it, then finish.
@@ -1209,6 +1244,25 @@ async def save_global_instruction_use(
     return RedirectResponse(settings_tab_url(project.name, "general"), status_code=303)
 
 
+async def _docker_vm_view(controller, docker: DockerPolicy) -> dict[str, object] | None:
+    """The Lima VM's state, disk use and upgrade hint for the Code execution tab."""
+
+    if docker.lima_instance is None:
+        return None
+    state = controller.state(docker.lima_instance)
+    disk = await asyncio.to_thread(controller.disk_usage, docker.lima_instance)
+    upgrade = (
+        docker.backend == "lima" and docker.status == "ready" and docker.lima_version is not None
+        and not version_at_least(dotted(LIMA_HOST_LOOPBACK_VERSION), docker.lima_version)
+    )
+    return {
+        "state": state,
+        "minutes_left": None if state.seconds_left is None else math.ceil(state.seconds_left / 60),
+        "disk": human_size(disk),
+        "upgrade_hint": upgrade,
+    }
+
+
 async def render_project_settings(
     request: Request,
     project: Project,
@@ -1241,6 +1295,7 @@ async def render_project_settings(
         if coding.docker.enabled
         else None
     )
+    docker_vm = await _docker_vm_view(request.app.state.docker_controller, coding.docker)
     effective_turn_timeout = store.effective_turn_timeout_seconds(
         request.app.state.settings.run_timeout,
         maximum=request.app.state.settings.max_run_timeout,
@@ -1302,6 +1357,7 @@ async def render_project_settings(
             "converter_models": models_state(request.app.state.settings.home),
             "guidance_presets": request.app.state.settings.guidance_presets,
             "docker_lima": docker_lima,
+            "docker_vm": docker_vm,
             "turn_timeout_seconds": effective_turn_timeout,
             "configured_turn_timeout_seconds": configured_turn_timeout,
             "turn_timeout_inherited": configured_turn_timeout is None,

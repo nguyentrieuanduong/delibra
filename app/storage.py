@@ -2092,8 +2092,16 @@ class ProjectStore:
         return self._save_coding(policy)
 
     def set_coding_docker(self, state: DockerPolicy) -> CodingPolicy:
+        """Save the Docker backend state. The idle time is the user's setting
+        (set_docker_idle_minutes); preparation and deletion never reset it."""
+
         policy = self.coding_policy()
-        policy.docker = state
+        policy.docker = replace(state, idle_minutes=policy.docker.idle_minutes)
+        return self.replace_coding_policy(policy)
+
+    def set_docker_idle_minutes(self, minutes: int) -> CodingPolicy:
+        policy = self.coding_policy()
+        policy.docker = replace(policy.docker, idle_minutes=DockerPolicy.checked_idle_minutes(minutes))
         return self.replace_coding_policy(policy)
 
     def session_writable_roots(self, session_id: str) -> list[str]:

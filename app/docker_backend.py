@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Literal
 
 from app.agents.base import DockerAccess
-from app.coding import DockerPolicy, version_at_least
+from app.coding import DOCKER_IDLE_MINUTES_DEFAULT, DockerPolicy, version_at_least
 from app.coding_env import server_environment
 from app.config import Settings
 from app.models import DockerBackendState
@@ -59,9 +59,6 @@ STOP_TIMEOUT_SECONDS = 60
 COMMAND_TIMEOUT_SECONDS = 30
 SOCKET_WAIT_SECONDS = 30
 FORWARD_SETTLE_SECONDS = 6.0
-# A VM no turn uses stops after this long (P4 design; the project setting
-# replaces it in Task 2).
-IDLE_MINUTES_DEFAULT = 10
 LOGGER = logging.getLogger(__name__)
 
 Run = Callable[[list[str], dict[str, str], float], Awaitable[tuple[int, str, str]]]
@@ -785,7 +782,7 @@ class DockerController:
             self._cancel_idle(instance)
             self._leases.setdefault(instance, set()).add(owner)
             self._owner_instance[owner] = instance
-            self._idle_minutes[instance] = IDLE_MINUTES_DEFAULT
+            self._idle_minutes[instance] = policy.idle_minutes
         if cold:
             self._report_cold_start(project_id, warm)
         return cli.access(endpoint), warm
@@ -829,7 +826,7 @@ class DockerController:
         owners.discard(owner)
         if owners or instance not in self._warm:
             return
-        minutes = self._idle_minutes.get(instance, IDLE_MINUTES_DEFAULT)
+        minutes = self._idle_minutes.get(instance, DOCKER_IDLE_MINUTES_DEFAULT)
         self._cancel_idle(instance)
         deadline = self._clock() + minutes * 60
         self._idle_deadline[instance] = deadline
@@ -856,6 +853,32 @@ class DockerController:
             return VmState("running", leases=leases)
         deadline = self._idle_deadline.get(instance)
         return VmState("running", seconds_left=None if deadline is None else max(0.0, deadline - self._clock()))
+
+    async def stop_now(self, instance: str) -> None:
+        """Stop now: the user's Stop button, for a VM no turn uses."""
+
+        async with self._instance_lock(instance):
+            if self.leased(instance):
+                raise DockerUnavailable("the VM is in use by an agent")
+            self._cancel_idle(instance)
+            if not await self._stop_unused(instance):
+                raise DockerUnavailable(self._stop_failed(instance))
+
+    def disk_usage(self, instance: str) -> int:
+        """Bytes the VM's folder holds on disk: allocated blocks, so a sparse
+        disk counts what it uses. Links are never followed. Blocking: call it
+        off the event loop."""
+
+        total = 0
+        for folder, _dirs, files in os.walk(self.lima_home / instance):
+            for name in files:
+                try:
+                    info = os.lstat(os.path.join(folder, name))
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    total += info.st_blocks * 512
+        return total
 
     def _forget_warm(self, instance: str) -> None:
         self._warm.pop(instance, None)

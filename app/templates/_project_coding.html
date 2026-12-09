@@ -80,8 +80,29 @@
       <button type="submit" data-disable-during-auto{% if coding_disabled %} disabled{% endif %}{% if auto_active %} data-auto-disabled="true"{% endif %}>Switch to a Lima VM</button>
     </form>
   {% endif %}
+  {% if platform().docker_lima and docker.backend != 'local' %}
+    <form method="post" action="{{ project_url(project.name, '/coding/docker/idle') }}" class="coding-docker-idle">
+      <label>Stop the VM after this many minutes without use
+        <input type="number" name="idle_minutes" min="5" max="60" step="1" required value="{{ typed.get('idle_minutes', docker.idle_minutes) }}">
+      </label>
+      <p class="hint">5 to 60. The VM is stopped, never deleted: the next turn that needs Docker starts it again. Applies from the next time a turn ends.</p>
+      <button type="submit"{% if not coding_local %} disabled{% endif %}>Save idle time</button>
+    </form>
+  {% endif %}
   {% else %}
   {{ unavailable_here("Docker") }}
+  {% endif %}
+  {% if docker_vm %}
+    {% set vm = docker_vm.state %}
+    <p class="coding-docker-vm">Docker VM: {% if vm.status == 'running' and vm.leases %}running (used by {{ vm.leases }} turn{{ '' if vm.leases == 1 else 's' }}){% elif vm.status == 'running' %}running, stops in {{ docker_vm.minutes_left }} min{% elif vm.status == 'stop_failed' %}stop failed{% if coding_local %} — run <code>{{ vm.command }}</code>{% endif %}{% else %}stopped{% endif %} · Disk used: {{ docker_vm.disk }}</p>
+    {% if docker_vm.upgrade_hint %}
+      <p class="hint">Lima {{ docker.lima_version }} cannot close this machine's loopback to the VM. Upgrade to Lima 2.3 or later{% if coding_local %} (<code>brew upgrade lima</code>){% endif %}; the next VM start applies it.</p>
+    {% endif %}
+    {% if vm.status == 'running' and not vm.leases %}
+      <form method="post" action="{{ project_url(project.name, '/coding/docker/stop') }}">
+        <button type="submit"{% if not coding_local %} disabled{% endif %}>Stop now</button>
+      </form>
+    {% endif %}
   {% endif %}
   {% if docker.lima_instance %}
     <form method="post" action="{{ project_url(project.name, '/coding/docker/delete') }}" onsubmit="return confirm('Delete this project\'s Docker VM? Its images, volumes and caches are lost.')">

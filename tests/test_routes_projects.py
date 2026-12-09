@@ -20,7 +20,7 @@ from app.agents.base import AgentEvent, Command, RunContext
 from app.coding import DEFAULT_NETWORK_ALLOWLIST, CodingEnvState, DockerPolicy, DownloadPolicy
 from app.config import GuidancePreset, Settings
 from app.main import create_app
-from app.docker_backend import instance_name
+from app.docker_backend import VmState, instance_name
 from app.models import DockerBackendState, RoundRecord, SessionConfig, SourceDescriptor
 from app.routes.projects import record_docker_backend
 from app.notes import NoteStore
@@ -1888,6 +1888,10 @@ class FakeDockerController:
         self.on_delete = None  # async callable run inside delete
         self.prepare_gate: asyncio.Event | None = None
         self.instance: str | None = None
+        self.vm_state = VmState("stopped")
+        self.disk_bytes = 0
+        self.leases = 0
+        self.stopped_now: list[str] = []
 
     async def stop_all(self, *, include_held: bool = False) -> None:
         self.stopped += 1
@@ -1924,6 +1928,21 @@ class FakeDockerController:
 
     def existing_instance(self, project_id: str) -> str | None:
         return self.instance
+
+    def state(self, instance: str) -> VmState:
+        return self.vm_state
+
+    def disk_usage(self, instance: str) -> int:
+        return self.disk_bytes
+
+    def leased(self, instance: str) -> int:
+        return self.leases
+
+    async def stop_now(self, instance: str) -> None:
+        from app.docker_backend import DockerUnavailable
+        if self.leases:
+            raise DockerUnavailable("the VM is in use by an agent")
+        self.stopped_now.append(instance)
 
 
 def test_startup_marks_interrupted_docker_preparation_and_stops_stale_vms(tmp_path) -> None:
@@ -1985,7 +2004,7 @@ def test_docker_needs_coding_enabled(tmp_path, monkeypatch) -> None:
     assert ProjectStore(project).coding_policy().docker.enabled is False
 
 
-@pytest.mark.parametrize("route", ["", "/retry", "/local", "/lima", "/delete"])
+@pytest.mark.parametrize("route", ["", "/retry", "/local", "/lima", "/delete", "/idle", "/stop"])
 def test_lan_client_cannot_change_docker(tmp_path, monkeypatch, route) -> None:
     app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, FakeDockerController())
     with TestClient(app, base_url="http://localhost", client=LAN) as client:
@@ -4056,3 +4075,106 @@ def test_a_report_for_another_instance_or_a_non_ready_policy_changes_nothing(tmp
         client.portal.call(_record_after_startup, app, project.id, state)
 
     assert ProjectStore(project).coding_policy().docker == policy
+
+
+def ready_lima(project, *, version: str = "2.3.1", closed: bool = True, idle: int = 10) -> str:
+    instance = instance_name(project.id)
+    store = ProjectStore(project)
+    store.set_coding_enabled(True)
+    store.set_coding_docker(DockerPolicy(
+        enabled=True, backend="lima", status="ready", lima_instance=instance,
+        lima_version=version, host_loopback_closed=closed, docker_version="29.10.1", updated_at="t",
+    ))
+    store.set_docker_idle_minutes(idle)
+    return instance
+
+
+def test_the_docker_idle_time_is_saved_from_this_machine(tmp_path, monkeypatch) -> None:
+    app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, FakeDockerController())
+    ready_lima(project)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        saved = client.post(f"{prefix}/coding/docker/idle", data={"idle_minutes": "60"}, follow_redirects=False)
+        page = client.get(f"{prefix}/settings/coding").text
+
+    assert saved.status_code == 303
+    assert ProjectStore(project).coding_policy().docker.idle_minutes == 60
+    assert re.search(r'name="idle_minutes"[^>]*value="60"', page)
+
+
+@pytest.mark.parametrize("typed", ["4", "61", "ten"])
+def test_an_idle_time_out_of_range_is_refused_with_the_pop_up(tmp_path, monkeypatch, typed) -> None:
+    app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, FakeDockerController())
+    ready_lima(project, idle=15)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        refused = client.post(f"{prefix}/coding/docker/idle", data={"idle_minutes": typed})
+
+    assert refused.status_code == 422
+    assert "Nothing was saved: Idle minutes must be from 5 to 60" in refused.text
+    assert "data-page-alert" in refused.text
+    assert re.search(rf'name="idle_minutes"[^>]*value="{typed}"', refused.text)  # the input is kept
+    assert ProjectStore(project).coding_policy().docker.idle_minutes == 15
+
+
+def test_stop_now_stops_an_unused_vm_and_refuses_a_leased_one(tmp_path, monkeypatch) -> None:
+    controller = FakeDockerController()
+    app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, controller)
+    instance = ready_lima(project)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        stopped = client.post(f"{prefix}/coding/docker/stop", follow_redirects=False)
+        controller.leases = 1
+        refused = client.post(f"{prefix}/coding/docker/stop")
+
+    assert stopped.status_code == 303
+    assert controller.stopped_now == [instance]
+    assert refused.status_code == 409
+    assert "in use by an agent" in refused.text and "data-page-alert" in refused.text
+
+
+@pytest.mark.parametrize(
+    ("vm_state", "line"),
+    [
+        (VmState("running", leases=2), "Docker VM: running (used by 2 turns)"),
+        (VmState("running", leases=1), "Docker VM: running (used by 1 turn)"),
+        (VmState("running", seconds_left=400), "Docker VM: running, stops in 7 min"),
+        (VmState("stopped"), "Docker VM: stopped"),
+    ],
+)
+def test_the_coding_tab_shows_the_vm_state_and_disk_use(tmp_path, monkeypatch, vm_state, line) -> None:
+    controller = FakeDockerController()
+    controller.vm_state = vm_state
+    controller.disk_bytes = 6_200_000_000
+    app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, controller)
+    ready_lima(project)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get(f"{prefix}/settings/coding").text
+
+    assert line in page
+    assert "Disk used: 6.2 GB" in page
+    assert ("coding/docker/stop" in page) is (vm_state.status == "running" and not vm_state.leases)
+
+
+@pytest.mark.parametrize(("client_address", "shows_command"), [(LOCAL, True), (LAN, False)])
+def test_a_failed_stop_shows_its_command_on_this_machine_only(tmp_path, monkeypatch, client_address, shows_command) -> None:
+    controller = FakeDockerController()
+    controller.vm_state = VmState("stop_failed", command="LIMA_HOME=/h/lima limactl stop --force delibra-0123456789")
+    app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, controller)
+    ready_lima(project)
+    with TestClient(app, base_url="http://localhost", client=client_address) as client:
+        page = client.get(f"{prefix}/settings/coding").text
+
+    assert "Docker VM: stop failed" in page
+    assert ("limactl stop --force delibra-0123456789" in page) is shows_command
+
+
+@pytest.mark.parametrize(
+    ("version", "client_address", "hint", "command"),
+    [("2.2.1", LOCAL, True, True), ("2.3.0", LOCAL, False, False), ("2.2.1", LAN, True, False)],
+)
+def test_lima_before_2_3_shows_the_upgrade_hint(tmp_path, monkeypatch, version, client_address, hint, command) -> None:
+    app, project, _dir, prefix = docker_project(tmp_path, monkeypatch, FakeDockerController())
+    ready_lima(project, version=version, closed=version != "2.2.1")
+    with TestClient(app, base_url="http://localhost", client=client_address) as client:
+        page = client.get(f"{prefix}/settings/coding").text
+
+    assert (f"Lima {version} cannot close this machine's loopback to the VM." in page) is hint
+    assert ("brew upgrade lima" in page) is command

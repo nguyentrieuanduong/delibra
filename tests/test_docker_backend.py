@@ -6,6 +6,7 @@ import re
 import shutil
 import socket
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -965,3 +966,53 @@ async def test_a_root_change_while_another_turn_holds_the_vm_is_refused(short_ho
 
     assert controller.leased(instance_name("a" * 32)) == 1
     assert count(fake, "stop") == 0
+
+
+def test_disk_usage_counts_allocated_blocks_without_following_links(short_home) -> None:
+    controller, _fake, _project = controller_for(short_home)
+    vm = short_home / "lima" / "delibra-0123456789"
+    vm.mkdir(parents=True)
+    with (vm / "diffdisk").open("wb") as disk:
+        disk.truncate(10**9)  # a sparse 1 GB disk
+        disk.write(b"x" * 4096)
+    outside = short_home / "outside"
+    outside.write_bytes(b"y" * 2_000_000)
+    (vm / "link").symlink_to(outside)
+    (vm / "dirlink").symlink_to(short_home, target_is_directory=True)
+
+    used = controller.disk_usage("delibra-0123456789")
+
+    assert 0 < used < 10**6
+    assert controller.disk_usage("delibra-ffffffffff") == 0  # no VM folder
+
+
+@pytest.mark.asyncio
+async def test_stop_now_stops_an_unused_vm_and_refuses_a_leased_one(short_home) -> None:
+    controller, fake, project, clock = leased_controller(short_home)
+    policy = await prepared(controller, project)
+    name = instance_name("a" * 32)
+    await controller.lease("a" * 32, project, policy, owner="p:s1:1")
+
+    with pytest.raises(DockerUnavailable, match="in use"):
+        await controller.stop_now(name)
+    await controller.release("p:s1:1")
+    await controller.stop_now(name)
+
+    assert fake.instances[name] == "Stopped"
+    assert controller.state(name) == VmState("stopped")
+    fake.calls.clear()
+    await clock.advance(minutes=30)
+    assert count(fake, "stop") == 0  # the idle timer was cancelled
+
+
+@pytest.mark.asyncio
+async def test_the_idle_stop_follows_the_projects_setting(short_home) -> None:
+    controller, fake, project, clock = leased_controller(short_home)
+    policy = replace(await prepared(controller, project), idle_minutes=5)
+    name = instance_name("a" * 32)
+    await controller.lease("a" * 32, project, policy, owner="p:s1:1")
+    await controller.release("p:s1:1")
+
+    assert controller.state(name) == VmState("running", seconds_left=300)
+    await clock.advance(minutes=5)
+    assert fake.instances[name] == "Stopped"
