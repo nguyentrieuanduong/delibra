@@ -5466,7 +5466,7 @@ class FakeDocker:
             host_loopback_closed=False, local_endpoint=None,
         )
 
-    async def release(self, docker, *, owner):
+    async def release_run(self, docker, *, owner):
         self.events.append("release")
         self.owners.append(owner)
         return self.stop_ok
