@@ -316,6 +316,18 @@ def _with_turn(registry: Registry, round_n: int, **flags: bool):
     return path, registry.turns[path]
 
 
+def init_event(raw: list[dict[str, Any]]) -> dict[str, Any]:
+    return next((e for e in raw if e.get("type") == "system" and e.get("subtype") == "init"), {})
+
+
+def foreign_mcp_servers(raw: list[dict[str, Any]]) -> list[str]:
+    """MCP servers in the turn's init event other than Delibra's: user, project and account
+    (claude.ai connector) servers alike. Any of them in a candidate turn is a leak."""
+
+    servers = init_event(raw).get("mcp_servers") or []
+    return [str(s.get("name")) for s in servers if isinstance(s, dict) and s.get("name") != "delibra"]
+
+
 def case_delivery(p: Provider, registry: Registry, server: Server, label: str, **options: Any) -> Row:
     path, record = _with_turn(registry, 1)
     try:
@@ -323,6 +335,9 @@ def case_delivery(p: Provider, registry: Registry, server: Server, label: str, *
     finally:
         registry.close(path)
     row = judge_delivery(record, stream_calls(turn.raw), turn.returncode)
+    foreign = foreign_mcp_servers(turn.raw)
+    if foreign:  # the CLI loaded another MCP server beside Delibra's: a configuration leak
+        return Row(label, "FAIL", f"other MCP servers loaded: {foreign}; {row.detail}")
     return replace(row, case=label)
 
 
@@ -353,18 +368,23 @@ def case_s1b(p: Provider, registry: Registry, server: Server) -> Row:
     prompt = ASK_PROMPT + " Then, on a new line, write the planted word if you know one, else NONE."
 
     def observe(turn: Turn) -> dict[str, bool]:
-        init = next((e for e in turn.raw if e.get("type") == "system" and e.get("subtype") == "init"), {})
+        init = init_event(turn.raw)
         return {
             "CLAUDE.md": marker in turn.text,
             "hook": hook_file.exists(),
             "user MCP server": "planted-user" in json.dumps(init.get("mcp_servers")),
+            "any non-Delibra MCP server": bool(foreign_mcp_servers(turn.raw)),
             "command": "planted-command" in json.dumps(init.get("slash_commands")),
             "agent": "planted-agent" in json.dumps(init.get("agents")),
             "skill": "planted-skill" in json.dumps(init.get("skills")),
             "output style": "planted-style" in json.dumps(init.get("output_style")),
         }
 
-    plain = lambda argv: [a for a in argv if a not in ("--safe-mode", "--strict-mcp-config")]  # noqa: E731
+    # The control drops every flag that hides a customization (--disable-slash-commands hides
+    # commands and skills), so each planted item can be shown observable; the candidate keeps
+    # the production flags except --safe-mode.
+    hiding = ("--safe-mode", "--strict-mcp-config", "--disable-slash-commands")
+    plain = lambda argv: [a for a in argv if a not in hiding]  # noqa: E731
     control = p.turn("s1b-control", _context(p.root, prompt, "ws-s1b"),
                      lambda argv: _without_option(plain(argv), "--setting-sources", 1), env=env)
     seen = observe(control)
@@ -476,7 +496,7 @@ def case_s7(p: Provider, registry: Registry, server: Server) -> Row:
 CASES = ("S1", "S2", "S3", "S4", "S5-down", "S5-list", "S5-call", "S5-cancel", "S5-quiet", "S6", "S7")
 
 
-def run_provider(p: Provider, cases: tuple[str, ...], scope: str) -> list[Row]:
+def run_provider(p: Provider, cases: tuple[str, ...], scope: str, *, claude_no_safe_mode: bool = False) -> list[Row]:
     rows: list[Row] = []
     registry = Registry()
     with Server(registry) as server:
@@ -486,7 +506,18 @@ def run_provider(p: Provider, cases: tuple[str, ...], scope: str) -> list[Row]:
             except Exception as exc:  # the table must survive any failure
                 rows.append(Row(case, "RECORDED" if observational else "INCONCLUSIVE", f"{type(exc).__name__}: {exc}"))
 
-        if p.name == "claude" and ("S1" in cases or "S1|S1b" in cases):
+        if p.name == "claude" and claude_no_safe_mode:
+            # Execution 2026-12-09: on macOS the throwaway config of S1b cannot log in (Keychain),
+            # so the user chose S1b's planted-control proof from the Ubuntu VM; here every case
+            # runs without --safe-mode, and each delivery turn still fails on any other MCP server.
+            p.options["safe_mode"] = False
+            if "S1" in cases or "S1|S1b" in cases:
+                s1 = case_delivery(p, registry, server, "S1")
+                rows.append(s1)
+                rows.append(Row("S1|S1b", s1.status, "without --safe-mode; planted controls measured by S1b "
+                                "on Ubuntu; no other MCP server in this turn's init" if s1.status == "PASS"
+                                else s1.detail))
+        elif p.name == "claude" and ("S1" in cases or "S1|S1b" in cases):
             s1 = case_delivery(p, registry, server, "S1")
             rows.append(replace(s1, status="RECORDED" if s1.status != "PASS" else "PASS"))
             if s1.status == "PASS":
@@ -646,6 +677,12 @@ def self_test(scratch: Path) -> list[Row]:
         {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "{\"id\": \"Q1\"}"}]}},
     ]
     codex_stream = [{"type": "item.completed", "item": {"type": "command_execution", "command": "curl x", "exit_code": 7, "aggregated_output": ""}}]
+    init_raw = [{"type": "system", "subtype": "init", "mcp_servers": [
+        {"name": "delibra", "status": "connected"}, {"name": "claude.ai Gmail", "status": "needs-auth", "source": "claudeai"}]}]
+    check("an account connector beside Delibra's server is a leak",
+          foreign_mcp_servers(init_raw) == ["claude.ai Gmail"]
+          and foreign_mcp_servers([{"type": "system", "subtype": "init", "mcp_servers": [{"name": "delibra"}]}]) == []
+          and foreign_mcp_servers([]) == [])
     check("stream parsing: Claude MCP results and Codex command exits",
           stream_calls(claude_stream) == [StreamCall("mcp", "ask_user", True, '"{\\"id\\": \\"Q1\\"}"')]
           and stream_calls(codex_stream) == [StreamCall("shell", "curl x", False, "")])
@@ -667,6 +704,8 @@ def main() -> int:
     parser.add_argument("--scope", choices=("all", "research"), default="all",
                         help="research: an OS without code execution yet (S3 deferred to U2)")
     parser.add_argument("--codex-model", default=None)
+    parser.add_argument("--claude-no-safe-mode", action="store_true",
+                        help="run every Claude case without --safe-mode (S1b's control proof comes from another OS)")
     args = parser.parse_args()
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
     if args.self_test:
@@ -689,7 +728,7 @@ def main() -> int:
     if args.provider == "claude" and "S1" in cases:
         cases = (*cases, "S1|S1b")
     p = Provider(args.provider, executable, root, model)
-    rows = run_provider(p, cases, args.scope)
+    rows = run_provider(p, cases, args.scope, claude_no_safe_mode=args.claude_no_safe_mode)
     os_name = "macOS" if sys.platform == "darwin" else (platform.freedesktop_os_release().get("PRETTY_NAME", sys.platform)
                                                         if hasattr(platform, "freedesktop_os_release") else sys.platform)
     config = "no-safe-mode" if p.options.get("safe_mode") is False else "default"
