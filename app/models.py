@@ -653,8 +653,8 @@ class AutoTurn:
 
 
 # No real token count comes near this, and every count below it is exact as a
-# float. json.loads stops at 4300 digits, but a count just under that, or a sum
-# of such counts, can be neither printed nor saved.
+# float. json.loads stops at 4300 digits, but a sum of such counts, or a count
+# times 100, can be neither printed nor saved.
 TOKEN_COUNT_LIMIT = 2**53
 
 
