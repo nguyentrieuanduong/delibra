@@ -13,12 +13,14 @@ from types import SimpleNamespace
 
 import pytest
 
+import app.converter_models as cm
 from app.converter import hub
 from app.converter_models import (
     MANIFEST_NAME, MODEL_REPOS, READY_NAME, check_updates, download_models, installed_models,
     load_check, mark_interrupted, models_dir, models_state, ready_models_dir, remove_models,
     resolve_revision,
 )
+from tests.ocr_fixtures import SHIPPED_OCR_FILES, known_ocr_files, ocr_bytes, write_ocr_files  # noqa: F401
 from tests.platform_marks import MAC
 
 SHA = "a" * 40
@@ -40,13 +42,22 @@ def fake_hub(tmp_path: Path, *, fail: str = "", body: str = "") -> Path:
         " 'commits': [{'commit': 'b' * 40, 'title': 't', 'date': None}, {'commit': 'c' * 40, 'title': 'u', 'date': None}]}"
         " for r in sys.argv[2:]}}))\n"
         "else:\n"
-        "    dest, models = pathlib.Path(sys.argv[2]), []\n"
-        "    for pair in sys.argv[3:]:\n"
+        "    dest, models, rest, pairs, files = pathlib.Path(sys.argv[2]), [], sys.argv[3:], [], []\n"
+        "    while rest:\n"
+        "        item = rest.pop(0)\n"
+        "        if item == '--file':\n"
+        "            files.append(rest.pop(0).split('=', 1)[0])\n"
+        "        else:\n"
+        "            pairs.append(item)\n"
+        "    for pair in pairs:\n"
         "        repo, rev = pair.split('=', 1)\n"
         "        folder = dest / repo.replace('/', '--'); folder.mkdir(parents=True)\n"
         "        (folder / 'weights.bin').write_bytes(b'model')\n"
         "        models.append({'repo_id': repo, 'revision': rev, 'commit': 'b' * 40})\n"
-        "    print(json.dumps({'models': models}))\n",
+        "    for name in files:\n"
+        "        (dest / 'RapidOcr').mkdir(parents=True, exist_ok=True)\n"
+        "        (dest / 'RapidOcr' / name).write_bytes(b'ocr ' + name.encode())\n"
+        "    print(json.dumps({'models': models, 'files': [{'name': name} for name in files]}))\n",
         encoding="utf-8",
     )
     return script
@@ -56,11 +67,18 @@ async def passes(home: Path, staged: Path) -> str | None:
     return None
 
 
-def old_install(home: Path) -> Path:
+def marker_only_install(home: Path) -> Path:
+    """A set with the ready marker and no OCR files (as copied from macOS)."""
     target = models_dir(home)
     target.mkdir(parents=True)
     (target / "old.bin").write_text("old models")
     (target / READY_NAME).write_text("x")
+    return target
+
+
+def old_install(home: Path) -> Path:
+    target = marker_only_install(home)
+    write_ocr_files(target)
     return target
 
 
@@ -122,8 +140,9 @@ async def test_a_download_lands_in_place_with_a_manifest(tmp_path) -> None:
     assert ready_models_dir(home) == models_dir(home)
     assert models_state(home).status == "ready"
     manifest = json.loads((models_dir(home) / MANIFEST_NAME).read_text())
-    assert [m["repo_id"] for m in manifest["models"]] == [repo for repo, _rev in MODEL_REPOS]
-    assert all(m["default"] and m["commit"] == "b" * 40 and m["downloaded_at"] for m in manifest["models"])
+    hf = [m for m in manifest["models"] if m["repo_id"] != cm.OCR_SOURCE]  # Linux adds RapidOCR's entry
+    assert [m["repo_id"] for m in hf] == [repo for repo, _rev in MODEL_REPOS]
+    assert all(m["default"] and m["commit"] == "b" * 40 and m["downloaded_at"] for m in hf)
     rows = installed_models(home)
     assert [(r.repo_id, r.revision, r.commit, r.size_bytes) for r in rows][0] == (MODEL_REPOS[0][0], "main", "b" * 40, 5)
     calls = (tmp_path / "hub-calls.txt").read_text().split("|")
@@ -418,6 +437,8 @@ async def test_the_self_test_verdict(tmp_path, monkeypatch, result, verdict) -> 
     from app.converter_models import run_self_test
 
     async def fake_convert(staged, **kwargs):
+        if staged.name == "selftest-ocr.pdf":  # Linux only: the OCR page reads
+            return dc.ConvertResult("converted", None, b"Delibra OCR self-test page quick brown fox", "pdf")
         return dc.ConvertResult(result[0], result[1], result[2], "pdf")
 
     monkeypatch.setattr(dc, "convert_file", fake_convert)
@@ -534,4 +555,195 @@ def test_every_redirect_must_stay_https(target, allowed) -> None:
 def test_download_arguments_split_repos_and_files() -> None:
     pairs, files = hub.parse_download(["org/a=main", "--file", f"x.onnx={OCR_URL}={'a' * 64}"])
     assert pairs == [("org/a", "main")] and files == [("x.onnx", OCR_URL, "a" * 64)]
+
+
+# Ubuntu U3: the Linux models set (RapidOCR files, readiness, manifest, OCR self-test).
+def test_the_ocr_files_are_what_the_installed_docling_resolves(tmp_path) -> None:
+    """A lock bump that changes RapidOCR's files fails here (Docling private API, design Risks).
+    In a child process with HOME in tmp: importing Docling writes caches under HOME."""
+    probe = (
+        "from pathlib import Path\n"
+        "import docling.models.stages.ocr.rapid_ocr_model as rapid\n"
+        "spec = rapid._resolve_rapidocr('ch', 'onnxruntime')\n"
+        "artifacts = rapid._rapidocr_artifacts(Path('/x') / rapid.RapidOcrModel._model_repo_folder,\n"
+        "    rapid._backend_to_engine_type('onnxruntime'), spec.ppocr_version, spec.rapidocr_code,\n"
+        "    model_size=rapid._RAPIDOCR_MODEL_TYPE)\n"
+        "print(repr({str(dest): url for a in artifacts.values() for dest, url in a.files.items()}))\n"
+    )
+    found = subprocess.run([sys.executable, "-I", "-c", probe], capture_output=True, text=True,
+                           env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "HF_HUB_OFFLINE": "1"})
+    assert found.returncode == 0, found.stderr[-2000:]
+    resolved = eval(found.stdout.strip().splitlines()[-1])
+    assert {f"/x/{cm.OCR_FOLDER}/{name}": url for name, url, _digest in SHIPPED_OCR_FILES} == resolved
+
+
+def test_the_ocr_hashes_match_the_locked_rapidocr() -> None:
+    import importlib.util
+
+    import yaml
+
+    package = Path(importlib.util.find_spec("rapidocr").submodule_search_locations[0])
+    table = yaml.safe_load((package / "default_models.yaml").read_text(encoding="utf-8"))
+    pinned = {}
+    for versions in table["onnxruntime"].values():
+        for kinds in versions.values():
+            if isinstance(kinds, dict):
+                pinned.update({entry["model_dir"]: entry["SHA256"] for entry in kinds.values()
+                               if isinstance(entry, dict) and "model_dir" in entry})
+    for _name, url, digest in SHIPPED_OCR_FILES:
+        assert url.startswith("https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/")
+        assert pinned[url] == digest
+
+
+@pytest.mark.asyncio
+async def test_on_linux_the_download_asks_for_the_ocr_files_and_records_them(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(cm, "_ocr_needed", lambda: True)
+    home = tmp_path / "home"
+    await download_models(home, hub=fake_hub(tmp_path), self_test=passes)
+    calls = (tmp_path / "hub-calls.txt").read_text()
+    for name, url, digest in cm.OCR_FILES:
+        assert f"--file {name}={url}={digest}" in calls
+    manifest = json.loads((models_dir(home) / cm.MANIFEST_NAME).read_text())
+    assert {"repo_id": "RapidAI/RapidOCR", "revision": "v3.10.0"}.items() <= manifest["models"][-1].items()
+    assert ready_models_dir(home) == models_dir(home)
+    rows = {row.repo_id: row for row in installed_models(home)}
+    assert (rows[cm.OCR_SOURCE].revision, rows[cm.OCR_SOURCE].default) == (cm.OCR_REVISION, True)
+    assert rows[cm.OCR_SOURCE].size_bytes == sum(len(ocr_bytes(name)) for name, _u, _d in cm.OCR_FILES)
+
+
+@pytest.mark.asyncio
+async def test_on_macos_the_download_asks_for_no_ocr_file(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(cm, "_ocr_needed", lambda: False)
+    home = tmp_path / "home"
+    await download_models(home, hub=fake_hub(tmp_path), self_test=passes)
+    assert "--file" not in (tmp_path / "hub-calls.txt").read_text()
+    manifest = json.loads((models_dir(home) / cm.MANIFEST_NAME).read_text())
+    assert cm.OCR_SOURCE not in [m["repo_id"] for m in manifest["models"]]
+    assert cm.OCR_SOURCE not in [row.repo_id for row in installed_models(home)]
+
+
+def test_on_linux_a_set_without_good_ocr_files_is_not_ready(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(cm, "_ocr_needed", lambda: True)
+    home = tmp_path / "home"
+    target = marker_only_install(home)
+    assert ready_models_dir(home) is None  # copied from macOS: no RapidOcr folder
+    (target / "RapidOcr").mkdir()
+    for name, _url, _digest in cm.OCR_FILES:
+        (target / "RapidOcr" / name).write_bytes(b"tampered")
+    assert ready_models_dir(home) is None
+    monkeypatch.setattr(cm, "OCR_FILES", tuple((name, url, hashlib.sha256(b"tampered").hexdigest())
+                                               for name, url, _ in cm.OCR_FILES))
+    assert ready_models_dir(home) == target  # no cache clear: the digest is part of the check
+
+
+def test_on_linux_an_ocr_file_that_is_a_link_is_not_ready(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(cm, "_ocr_needed", lambda: True)
+    home = tmp_path / "home"
+    target = old_install(home)
+    victim = target / cm.OCR_FOLDER / cm.OCR_FILES[0][0]
+    good = tmp_path / "elsewhere.onnx"
+    good.write_bytes(victim.read_bytes())
+    victim.unlink()
+    victim.symlink_to(good)
+    assert ready_models_dir(home) is None
+
+
+def test_on_linux_an_in_place_change_is_rehashed_without_a_restart(tmp_path, monkeypatch) -> None:
+    """Codex review #3: an in-place write keeps the folder's mtime; the cache is per file."""
+    monkeypatch.setattr(cm, "_ocr_needed", lambda: True)
+    home = tmp_path / "home"
+    target = old_install(home)
+    assert ready_models_dir(home) == target
+    victim = target / cm.OCR_FOLDER / cm.OCR_FILES[-1][0]
+    good = victim.read_bytes()
+    with victim.open("r+b") as handle:  # same size, one byte flipped, folder mtime unchanged
+        handle.seek(0)
+        handle.write(bytes([good[0] ^ 0xFF]))
+    assert ready_models_dir(home) is None
+    victim.write_bytes(good)
+    assert ready_models_dir(home) == target
+
+
+def test_on_macos_readiness_is_unchanged(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(cm, "_ocr_needed", lambda: False)
+    assert ready_models_dir(tmp_path / "h") is None
+    target = marker_only_install(tmp_path / "h")
+    assert ready_models_dir(tmp_path / "h") == target
+
+
+@pytest.mark.asyncio
+async def test_on_linux_a_rejected_ocr_download_keeps_the_verified_set(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(cm, "_ocr_needed", lambda: True)
+    home = tmp_path / "home"
+    target = old_install(home)
+    rejecting = fake_hub(tmp_path, body=(
+        "if '--file' in sys.argv:\n"
+        "    print(json.dumps({'error': 'ValueError: PP-OCRv6_rec_small.onnx: SHA-256 mismatch'}))\n"
+        "    raise SystemExit(1)\n"
+    ))
+    await download_models(home, hub=rejecting, self_test=passes)
+    assert ready_models_dir(home) == target and (target / "old.bin").exists()
+    assert "SHA-256 mismatch" in models_state(home).notice
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ocr, verdict", [
+    (("converted", None, b"Delibra OCR self-test page The quick brown fox"), None),
+    (("converted", None, b"Delibra OCR self-test page"), "self-test failed: the OCR test page was not read"),
+    (("converted", "no text found; the file may be scanned images", b"Delibra quick brown fox"),
+     "self-test failed: the OCR test page was not read"),
+    (("failed", "converter error: RuntimeError", None), "self-test failed: the OCR test page was not read"),
+])
+async def test_on_linux_the_self_test_needs_the_ocr_page_read(tmp_path, monkeypatch, ocr, verdict) -> None:
+    import app.doc_convert as dc
+
+    monkeypatch.setattr(cm, "_ocr_needed", lambda: True)
+    seen: list[str] = []
+
+    async def fake_convert(staged, **kwargs):
+        seen.append(staged.name)
+        if staged.name == "selftest-ocr.pdf":
+            return dc.ConvertResult(ocr[0], ocr[1], ocr[2], "pdf")
+        return dc.ConvertResult("converted", None, b"checks that the PDF models load | Alpha |", "pdf")
+
+    monkeypatch.setattr(dc, "convert_file", fake_convert)
+    assert await cm.run_self_test(tmp_path, tmp_path / "models") == verdict
+    assert seen == ["selftest.pdf", "selftest-ocr.pdf"]
+
+
+def test_a_cached_ocr_verdict_still_sees_a_later_write(tmp_path, monkeypatch) -> None:
+    """Once a file is older than the racy window its verdict is cached (no rehash per page
+    load), and a later in-place write gives it a new key."""
+    monkeypatch.setattr(cm, "_ocr_needed", lambda: True)
+    home = tmp_path / "home"
+    target = old_install(home)
+    victim = target / cm.OCR_FOLDER / cm.OCR_FILES[-1][0]
+    old = victim.stat().st_mtime_ns - 3_600 * 10**9
+    os.utime(victim, ns=(old, old))  # last written an hour ago
+    real_now = cm.time.time_ns
+    monkeypatch.setattr(cm.time, "time_ns", lambda: real_now() + 10 * 10**9)  # ctime too is old by then
+    hashed: list[Path] = []
+    real_hash = cm._file_sha256
+    monkeypatch.setattr(cm, "_file_sha256", lambda path: hashed.append(path) or real_hash(path))
+    assert ready_models_dir(home) == target and ready_models_dir(home) == target
+    assert hashed.count(victim) == 1  # cached after the first check
+    good = victim.read_bytes()
+    with victim.open("r+b") as handle:  # its mtime moves from an hour ago to now
+        handle.write(bytes([good[0] ^ 0xFF]))
+    assert ready_models_dir(home) is None
+
+
+def test_a_just_written_ocr_file_is_hashed_on_every_check(tmp_path, monkeypatch) -> None:
+    """Linux file times move per kernel tick: a write in the same tick as the last change
+    keeps (size, mtime, ctime), so a verdict on a file changed in the last seconds is not
+    cached (git's racy-entry rule)."""
+    monkeypatch.setattr(cm, "_ocr_needed", lambda: True)
+    home = tmp_path / "home"
+    target = old_install(home)
+    hashed: list[Path] = []
+    real_hash = cm._file_sha256
+    monkeypatch.setattr(cm, "_file_sha256", lambda path: hashed.append(path) or real_hash(path))
+    assert ready_models_dir(home) == target and ready_models_dir(home) == target
+    assert hashed.count(target / cm.OCR_FOLDER / cm.OCR_FILES[-1][0]) == 2
+    assert cm._OCR_VERIFIED == {}
 

@@ -22,7 +22,9 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
+import time
 import uuid
 
 from app.converter import hub as hub_module
@@ -45,6 +47,30 @@ MODEL_REPOS: tuple[tuple[str, str], ...] = (
     ("docling-project/docling-layout-heron-onnx", "main"),
     ("docling-project/docling-models", "v2.3.0"),  # TableFormer
 )
+OCR_FOLDER = "RapidOcr"
+OCR_SOURCE = "RapidAI/RapidOCR"
+OCR_REVISION = "v3.10.0"
+_OCR_BASE = f"https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/{OCR_REVISION}/onnx/"
+# RapidOCR's ONNX "small" set as Docling 2.150.1 resolves RapidOcrOptions(backend="onnxruntime");
+# SHA-256 from rapidocr 3.10.0's default_models.yaml (tests check both). Linux only (U3-D1/D2).
+OCR_FILES: tuple[tuple[str, str, str], ...] = (
+    ("PP-OCRv6_det_small.onnx", _OCR_BASE + "PP-OCRv6/det/PP-OCRv6_det_small.onnx",
+     "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f"),
+    ("ch_ppocr_mobile_v2.0_cls_mobile.onnx", _OCR_BASE + "PP-OCRv4/cls/ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+     "e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c"),
+    ("PP-OCRv6_rec_small.onnx", _OCR_BASE + "PP-OCRv6/rec/PP-OCRv6_rec_small.onnx",
+     "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884"),
+)
+SELF_TEST_OCR_PDF = HUB.with_name("selftest-ocr.pdf")
+SELF_TEST_OCR_MARKS = (b"Delibra", b"quick brown fox")
+# Each OCR file's verdict, keyed by (path, digest, dev, ino, size, mtime_ns, ctime_ns): any
+# write, in place too (ctime moves), makes a new key, so the file is hashed again.
+_OCR_VERIFIED: dict[tuple[str, str, int, int, int, int, int], bool] = {}
+# Linux file times move per kernel tick (measured in ubuntu-dev 2026-12-10: 194 of 200
+# in-place writes kept both times), so a second write in the same tick as the last change
+# keeps the key. A verdict on a file changed within this window is not cached (git's
+# "racy entry" rule): it is hashed again until its times can tell writes apart.
+_RACY_NS = 2 * 10**9
 LOGGER = logging.getLogger(__name__)
 _COMMIT = re.compile(r"[0-9a-f]{7,40}")
 SelfTest = Callable[[Path, Path], Awaitable[str | None]]
@@ -115,9 +141,55 @@ def _size(directory: Path) -> int:
     )
 
 
+def _ocr_needed() -> bool:
+    from app.doc_convert import sandbox_backend  # the real OS: Linux converts with RapidOCR
+
+    return sandbox_backend() == "bwrap"
+
+
+def _file_sha256(path: Path) -> str | None:
+    digest = sha256()
+    try:
+        with path.open("rb") as handle:
+            while chunk := handle.read(1024 * 1024):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def _ocr_file_ok(path: Path, digest: str) -> bool:
+    """A regular file with the pinned hash. Cached per file identity, size and change time,
+    so any write (in place too: ctime moves) is rehashed (Codex review #3); a file changed
+    in the last _RACY_NS is hashed on every check."""
+
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    key = (str(path), digest, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    if key in _OCR_VERIFIED:
+        return _OCR_VERIFIED[key]
+    verdict = _file_sha256(path) == digest
+    if time.time_ns() - max(st.st_mtime_ns, st.st_ctime_ns) >= _RACY_NS:
+        _OCR_VERIFIED[key] = verdict
+    return verdict
+
+
+def _ocr_files_ok(target: Path) -> bool:
+    folder = target / OCR_FOLDER
+    return all(_ocr_file_ok(folder / name, digest) for name, _url, digest in OCR_FILES)
+
+
 def ready_models_dir(home: Path) -> Path | None:
+    """The installed set, when marked ready (and on Linux, with RapidOCR's files intact)."""
+
     target = models_dir(home)
-    return target if (target / READY_NAME).is_file() else None
+    if not (target / READY_NAME).is_file() or (_ocr_needed() and not _ocr_files_ok(target)):
+        return None
+    return target
 
 
 def models_state(home: Path) -> ModelsState:
@@ -153,6 +225,10 @@ def installed_models(home: Path) -> list[InstalledModel]:
             size_bytes=_size(folder) if folder.is_dir() else 0,
             default=item.get("default", revision == default_revision) if revision else None,
         ))
+    if _ocr_needed():
+        item = manifest.get(OCR_SOURCE, {})
+        rows.append(InstalledModel(OCR_SOURCE, OCR_REVISION, None, item.get("downloaded_at"),
+                                   _size(target / OCR_FOLDER), True))
     return rows
 
 
@@ -274,11 +350,23 @@ async def run_self_test(home: Path, staged: Path) -> str | None:
             source, display_path="selftest.pdf", source_sha256=sha256(source.read_bytes()).hexdigest(),
             scratch_root=work / "scratch", models_dir=staged,
         )
+        ocr = None
+        if _ocr_needed():  # Linux: RapidOCR must load and read the image-only page
+            ocr_source = work / SELF_TEST_OCR_PDF.name
+            shutil.copyfile(SELF_TEST_OCR_PDF, ocr_source)
+            ocr = await convert_file(
+                ocr_source, display_path=ocr_source.name,
+                source_sha256=sha256(ocr_source.read_bytes()).hexdigest(),
+                scratch_root=work / "scratch", models_dir=staged,
+            )
     finally:
         shutil.rmtree(work, ignore_errors=True)
     markdown = result.markdown or b""
     if result.state != "converted" or result.reason is not None or not all(m in markdown for m in SELF_TEST_MARKS):
         return f"self-test failed: {result.reason or 'the test PDF did not convert with tables'}"
+    if ocr is not None and (ocr.state != "converted" or ocr.reason is not None
+                            or not all(m in (ocr.markdown or b"") for m in SELF_TEST_OCR_MARKS)):
+        return "self-test failed: the OCR test page was not read"
     return None
 
 
@@ -293,7 +381,9 @@ async def download_models(
     staging = target.with_name(_stamped("staging"))
     _write_status(home, "downloading")
     try:
-        found = await _hub(home, "download", str(staging), *(f"{repo}={rev}" for repo, rev in pairs),
+        ocr = _ocr_needed()
+        files = (arg for name, url, digest in OCR_FILES for arg in ("--file", f"{name}={url}={digest}")) if ocr else ()
+        found = await _hub(home, "download", str(staging), *(f"{repo}={rev}" for repo, rev in pairs), *files,
                            hub=hub, python=python, timeout=DOWNLOAD_SECONDS, expect="models")
         commits = {item.get("repo_id"): item.get("commit") for item in found["models"] if isinstance(item, dict)}
         check = load_check(home)
@@ -303,6 +393,10 @@ async def download_models(
              "default": _is_default(repo, rev, commits.get(repo), check)}
             for repo, rev in pairs
         ]}
+        if ocr:
+            manifest["models"].append({"repo_id": OCR_SOURCE, "revision": OCR_REVISION,
+                                       "files": {name: digest for name, _url, digest in OCR_FILES},
+                                       "downloaded_at": now, "default": True})
         atomic_write_bytes(staging / MANIFEST_NAME, json.dumps(manifest, indent=1).encode("utf-8"))
         (staging / READY_NAME).write_text(now, encoding="utf-8")
         async with (slot() if slot is not None else nullcontext()):

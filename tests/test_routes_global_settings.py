@@ -11,6 +11,7 @@ import pytest
 
 from app.config import GuidancePreset, Settings
 from app.main import create_app
+from tests.ocr_fixtures import known_ocr_files, write_ocr_files  # noqa: F401  (Linux: a ready set has OCR files)
 
 LOCAL = ("127.0.0.1", 5000)
 LAN = ("192.168.1.20", 5000)
@@ -729,6 +730,7 @@ def test_the_models_download_is_not_restarted_needlessly(tmp_path, monkeypatch) 
         target = models_dir(app.state.settings.home)
         target.mkdir(parents=True)
         (target / READY_NAME).write_text("x")
+        write_ocr_files(target)
         ready = client.post("/settings/converter-models", follow_redirects=False)
         target.joinpath(READY_NAME).unlink()
         app.state.download_manager._convert_slot = asyncio.Semaphore(0)  # a conversion holds the slot
@@ -786,6 +788,7 @@ def _converter_home(app, *, ready: bool = True, revision: str = "main", check: d
     if ready:
         target.mkdir(parents=True)
         (target / READY_NAME).write_text("x")
+        write_ocr_files(target)
         (target / MANIFEST_NAME).write_text(json.dumps({"models": [
             {"repo_id": repo, "revision": revision if n == 0 else default, "commit": ("b" if n == 0 else "c") * 40,
              "downloaded_at": "2026-11-19T00:00:00Z", "default": (revision if n == 0 else default) == default}
