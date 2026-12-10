@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from fractions import Fraction
 from typing import Any
 
 from app.agent_defaults import EFFORT_LEVELS
@@ -279,7 +280,8 @@ def context_occupancy(config: SessionConfig) -> dict[str, Any] | None:
         "used_tokens": observation.used_tokens,
         "context_window": window,
         "percent": (
-            round(observation.used_tokens * 100 / window)
+            # Exact: a huge reported count must not overflow a float division.
+            round(Fraction(observation.used_tokens * 100, window))
             if window is not None and window > 0
             else None
         ),

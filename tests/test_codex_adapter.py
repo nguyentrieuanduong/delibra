@@ -803,3 +803,12 @@ def test_on_linux_the_chat_profile_caps_its_glob_scan_and_macos_is_unchanged(mon
     on_linux = profile()
     assert "glob_scan_max_depth" not in on_mac
     assert on_linux == on_mac.replace("filesystem={", "filesystem={glob_scan_max_depth=64, ", 1)
+
+
+def test_an_integer_past_pythons_digit_limit_is_malformed_jsonl_not_a_crash() -> None:
+    # json.loads raises a plain ValueError (not JSONDecodeError) past 4300 digits.
+    line = '{"type": "turn.completed", "usage": {"input_tokens": ' + "9" * 5000 + "}}"
+
+    events = CodexAdapter().parse_line(line)
+
+    assert [event.kind for event in events] == ["error"]

@@ -141,7 +141,7 @@ async def _await_reply(process: asyncio.subprocess.Process, request_id: int) -> 
             raise RuntimeError("codex app-server sent an oversized line")
         try:
             message = json.loads(line)
-        except json.JSONDecodeError:
+        except ValueError:  # also an integer past Python's 4300-digit limit
             # A notification Delibra does not model is not a protocol failure.
             continue
         if not isinstance(message, dict) or message.get("id") != request_id:

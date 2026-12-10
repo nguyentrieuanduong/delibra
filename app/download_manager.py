@@ -22,7 +22,6 @@ from app.conversion_queue import ConversionCancelled, ConversionQueue, JobKey, J
 from app.converter_models import ready_models_dir
 from app.doc_convert import ConvertResult, convert_file, stage_source
 from app.download_fetch import FetchError, Fetcher
-from app.events import EventHub
 from app.download_model_check import (
     BATCH_MAX, BATCH_WINDOW_SECONDS, CheckError, run_model_check,
 )
@@ -32,6 +31,7 @@ from app.download_rules import (
     STATUS_NAME, TURN_MAX_CONVERSIONS, TURN_MAX_REQUESTS, RequestError, convert_prompt, converted_output,
     downloads_prompt, parse_convert_request, parse_request, url_flags,
 )
+from app.events import EventHub
 from app.health import probe_build_version
 from app.platform_support import admission_needed, research_admission
 from app.download_store import (

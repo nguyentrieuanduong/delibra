@@ -312,16 +312,6 @@ def _optional_str_list(data: dict[str, Any], key: str) -> list[str] | None:
     return list(value)
 
 
-def _optional_strict_float(data: dict[str, Any], key: str) -> float | None:
-    value = data.get(key)
-    if value is None:
-        return None
-    # ``type(...)`` and not ``isinstance``: ``True`` is an ``int``.
-    if type(value) not in (int, float):
-        raise TypeError(f"{key} must be a number")
-    return float(value)
-
-
 @dataclass(frozen=True)
 class DockerBackendState:
     """The Docker backend a turn uses, and whether it is isolated (design §8)."""

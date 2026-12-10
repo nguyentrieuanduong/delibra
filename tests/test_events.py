@@ -112,3 +112,13 @@ async def test_a_closed_page_is_forgotten() -> None:
 
     assert hub.subscriber_count == 0
     hub.publish("usage")  # nothing left to wake, and nothing raises
+
+
+@pytest.mark.asyncio
+async def test_the_first_wake_is_not_held_for_coalescing() -> None:
+    # It catches the page up with what it just rendered; nothing to fold yet.
+    hub = EventHub(coalesce_seconds=5)
+    page = hub.subscribe("p1")
+
+    assert await next_kinds(page, timeout=1) == {"transfers", "usage"}
+    await page.aclose()

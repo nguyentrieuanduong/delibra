@@ -390,7 +390,9 @@ class CodexAdapter:
             return []
         try:
             event = json.loads(line)
-        except json.JSONDecodeError:
+        except ValueError:
+            # JSONDecodeError, and the plain ValueError an integer past
+            # Python's 4300-digit limit raises.
             return [AgentEvent("error", "Codex emitted malformed JSONL")]
         if not isinstance(event, dict):
             return [AgentEvent("error", "Codex emitted malformed JSONL")]

@@ -69,8 +69,8 @@ from app.storage import (
 )
 from app.timefmt import clock_duration, utc_stamp, utc_stamp_range
 from app.urls import project_url, static_url
-from app.usage import UsageMonitor
 from app.events import EventHub
+from app.usage import UsageMonitor
 
 
 LOGGER = logging.getLogger(__name__)

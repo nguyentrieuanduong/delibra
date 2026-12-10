@@ -71,11 +71,14 @@ class EventHub:
         page.pending.update(page.accepts)
         page.wake.set()
         self._pages.add(page)
+        first = True
         try:
             while True:
                 await page.wake.wait()
-                if "usage" in page.pending and self._coalesce_seconds > 0:
+                # The first wake only catches up with what the page rendered.
+                if not first and "usage" in page.pending and self._coalesce_seconds > 0:
                     await asyncio.sleep(self._coalesce_seconds)
+                first = False
                 page.wake.clear()
                 kinds, page.pending = page.pending, set()
                 yield kinds

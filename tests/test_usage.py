@@ -57,7 +57,6 @@ def monitor(settings: Settings | None = None, now: datetime = NOW) -> UsageMonit
         {"used_percent": float("inf")},
         # A valid JSON integer too large for a float must not overflow.
         {"used_percent": 10**400},
-        {"used_percent": float("inf")},
         {"used_percent": True},
         {"window": "monthly"},
         {"status": "throttled"},

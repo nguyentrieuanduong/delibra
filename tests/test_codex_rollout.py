@@ -324,3 +324,11 @@ def test_the_measured_resumed_turn_is_billed_as_one_round(tmp_path: Path) -> Non
     assert read.turn_usage.cache_read_tokens == last["cached_input_tokens"]
     assert read.turn_usage.output_tokens == last["output_tokens"]
     assert read.last_tokens == last["total_tokens"]
+
+
+def test_a_rollout_line_past_pythons_digit_limit_is_skipped_not_raised() -> None:
+    from app.storage import _rollout_record
+
+    line = '{"type": "event_msg", "payload": {"n": ' + "9" * 5000 + "}}"
+
+    assert _rollout_record(line) is None
