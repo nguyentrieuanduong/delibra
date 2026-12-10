@@ -1,4 +1,5 @@
-"""Convert one document to Markdown. Run only by app.doc_convert, inside sandbox-exec.
+"""Convert one document to Markdown. Run only by app.doc_convert, inside sandbox-exec (macOS)
+or bubblewrap (Linux).
 
 Lives in its own directory so app/ modules (markdown.py, models.py, ...) are not on
 sys.path when Python puts this script's folder first. Usage: worker.py <in> <out> <step>.
@@ -7,7 +8,8 @@ for PDFs). A conversion step also writes stats.json {"text_chars"}: the document
 text, without the Markdown this script adds (page markers, table rules, headings), so
 the parent can tell an empty scan from a real document. The parent sets a hard
 RLIMIT_FSIZE before this process starts.
-The models directory comes from DELIBRA_DOCLING_MODELS. Exit codes: 0 done, 2 bad
+The models directory comes from DELIBRA_DOCLING_MODELS, the OCR engine from DELIBRA_OCR_ENGINE
+(ocrmac or rapidocr). Exit codes: 0 done, 2 bad
 arguments, 3 conversion error (reason in error.txt beside the output).
 """
 
@@ -21,6 +23,24 @@ import sys
 
 OUTPUT_MAX_BYTES = 20 * 1024**2  # same as app.doc_convert; the parent marks the cut
 KINDS = frozenset({"identify", "pdf", "docx", "xlsx", "pptx", "xls", "pdf-text"})  # .doc: textutil step first
+OCR_ENGINES = frozenset({"ocrmac", "rapidocr"})  # set by app.doc_convert per OS
+
+
+def ocr_engine() -> str:
+    return os.environ.get("DELIBRA_OCR_ENGINE", "ocrmac")
+
+
+def ocr_options():
+    """macOS Vision (unchanged), or RapidOCR on ONNX Runtime on Linux (U3-D1). With
+    artifacts_path set, Docling reads RapidOCR's files offline from <models>/RapidOcr/."""
+
+    if ocr_engine() == "rapidocr":
+        from docling.datamodel.pipeline_options import RapidOcrOptions
+
+        return RapidOcrOptions(backend="onnxruntime")
+    from docling.datamodel.pipeline_options import OcrMacOptions
+
+    return OcrMacOptions()
 
 
 def identify(source: Path) -> str:
@@ -63,14 +83,14 @@ def docling_text_chars(document) -> int:
 
 def docling_markdown(source: Path, extension: str) -> tuple[str, int]:
     from docling.datamodel.base_models import DocumentStream, InputFormat
-    from docling.datamodel.pipeline_options import OcrMacOptions, PdfPipelineOptions
+    from docling.datamodel.pipeline_options import PdfPipelineOptions
     from docling.document_converter import DocumentConverter, PdfFormatOption
 
-    # OCR always on, macOS Vision, Docling's default thresholds (user decision 2026-11-16).
+    # OCR always on, Docling's default thresholds (user decision 2026-11-16).
     options = PdfPipelineOptions(
         artifacts_path=os.environ.get("DELIBRA_DOCLING_MODELS") or None,
         do_ocr=True,
-        ocr_options=OcrMacOptions(),
+        ocr_options=ocr_options(),
     )
     converter = DocumentConverter(
         format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)}
@@ -126,7 +146,7 @@ def convert(source: Path, kind: str, work: Path) -> tuple[str, int | None]:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 4 or argv[3] not in KINDS:
+    if len(argv) != 4 or argv[3] not in KINDS or ocr_engine() not in OCR_ENGINES:
         return 2
     source, output, kind = Path(argv[1]), Path(argv[2]), argv[3]
     try:

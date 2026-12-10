@@ -1156,3 +1156,18 @@ def test_the_ocr_engine_follows_the_sandbox(monkeypatch) -> None:
     assert doc_convert.ocr_engine() == "rapidocr"
     monkeypatch.setattr(doc_convert, "sandbox_backend", lambda: "seatbelt")
     assert doc_convert.ocr_engine() == "ocrmac"
+
+
+def test_the_worker_refuses_an_unknown_ocr_engine(tmp_path, monkeypatch) -> None:
+    from app.converter import worker
+    monkeypatch.setenv("DELIBRA_OCR_ENGINE", "tesseract")
+    source = tmp_path / "in.pdf"
+    source.write_bytes(b"%PDF-1.7")
+    assert worker.main(["worker.py", str(source), str(tmp_path / "out.md"), "pdf"]) == 2
+
+
+def test_the_worker_names_each_ocr_engine(monkeypatch) -> None:
+    from app.converter import worker
+    for engine in ("ocrmac", "rapidocr"):
+        monkeypatch.setenv("DELIBRA_OCR_ENGINE", engine)
+        assert worker.ocr_engine() == engine
