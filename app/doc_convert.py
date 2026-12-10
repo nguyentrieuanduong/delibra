@@ -234,7 +234,7 @@ def default_sandbox() -> str:
 
 
 def ocr_engine() -> str:
-    return "rapidocr" if sandbox_backend() == "bwrap" else "ocrmac"
+    return "tesseract" if sandbox_backend() == "bwrap" else "ocrmac"
 
 
 def profile_for(kind: str) -> str:
@@ -334,6 +334,7 @@ class _Run:
     file_limit: int
     scratch_limit: int
     poll: float
+    ocr: str = "ocrmac"  # DELIBRA_OCR_ENGINE for the worker: ocrmac, tesseract or none
 
 
 def _mib(size: int) -> str:
@@ -442,7 +443,7 @@ async def _step_bytes(
         output = scratch / output_name
         env = {"PATH": "/usr/bin:/bin", "HOME": str(scratch), "TMPDIR": str(scratch),
                "PYTHONDONTWRITEBYTECODE": "1", "HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "4",
-               "DELIBRA_OCR_ENGINE": "rapidocr" if run.backend == "bwrap" else "ocrmac"}
+               "DELIBRA_OCR_ENGINE": run.ocr}
         if run.models_dir is not None:
             env["DELIBRA_DOCLING_MODELS"] = str(run.models_dir)
         program, argv = _command(run, staged, output, kind, args)
@@ -746,7 +747,7 @@ async def convert_file(
     if backend == "bwrap" and (problem := await platform_support.sandbox_problem()) is not None:
         return ConvertResult("unsupported", problem)
     run = _Run(backend, sandbox, python, worker, scratch_root, models_dir,
-               private_root or Path.home(), file_limit, scratch_limit, poll)
+               private_root or Path.home(), file_limit, scratch_limit, poll, ocr_engine())
     identify = await _step(run, staged, "identify", IDENTIFY_SECONDS)
     if identify.text is None:
         return ConvertResult("failed", f"could not identify the file type: {identify.reason}")

@@ -9,7 +9,7 @@ text, without the Markdown this script adds (page markers, table rules, headings
 the parent can tell an empty scan from a real document. The parent sets a hard
 RLIMIT_FSIZE before this process starts.
 The models directory comes from DELIBRA_DOCLING_MODELS, the OCR engine from DELIBRA_OCR_ENGINE
-(ocrmac or rapidocr). Exit codes: 0 done, 2 bad
+(ocrmac, tesseract, or none: Docling without OCR). Exit codes: 0 done, 2 bad
 arguments, 3 conversion error (reason in error.txt beside the output).
 """
 
@@ -23,7 +23,7 @@ import sys
 
 OUTPUT_MAX_BYTES = 20 * 1024**2  # same as app.doc_convert; the parent marks the cut
 KINDS = frozenset({"identify", "pdf", "docx", "xlsx", "pptx", "xls", "pdf-text"})  # .doc: textutil step first
-OCR_ENGINES = frozenset({"ocrmac", "rapidocr"})  # set by app.doc_convert per OS
+OCR_ENGINES = frozenset({"ocrmac", "tesseract", "none"})  # set by app.doc_convert per OS
 
 
 def ocr_engine() -> str:
@@ -31,13 +31,13 @@ def ocr_engine() -> str:
 
 
 def ocr_options():
-    """macOS Vision (unchanged), or RapidOCR on ONNX Runtime on Linux (U3-D1). With
-    artifacts_path set, Docling reads RapidOCR's files offline from <models>/RapidOcr/."""
+    """macOS Vision (unchanged), or on Linux the system Tesseract with Vietnamese and English
+    (U3 Amendment A1: RapidOCR's models cannot write Vietnamese letters such as ứ or ộ)."""
 
-    if ocr_engine() == "rapidocr":
-        from docling.datamodel.pipeline_options import RapidOcrOptions
+    if ocr_engine() == "tesseract":
+        from docling.datamodel.pipeline_options import TesseractCliOcrOptions
 
-        return RapidOcrOptions(backend="onnxruntime")
+        return TesseractCliOcrOptions(lang=["vie", "eng"], tesseract_cmd="/usr/bin/tesseract")
     from docling.datamodel.pipeline_options import OcrMacOptions
 
     return OcrMacOptions()
@@ -86,10 +86,12 @@ def docling_markdown(source: Path, extension: str) -> tuple[str, int]:
     from docling.datamodel.pipeline_options import PdfPipelineOptions
     from docling.document_converter import DocumentConverter, PdfFormatOption
 
-    # OCR always on, Docling's default thresholds (user decision 2026-11-16).
+    # OCR always on, Docling's default thresholds (user decision 2026-11-16); off only on
+    # Linux without Tesseract, where the parent notes that scanned pages were not read.
+    ocr = ocr_engine() != "none"
     options = PdfPipelineOptions(
         artifacts_path=os.environ.get("DELIBRA_DOCLING_MODELS") or None,
-        do_ocr=True,
+        do_ocr=ocr,
         ocr_options=ocr_options(),
     )
     converter = DocumentConverter(
