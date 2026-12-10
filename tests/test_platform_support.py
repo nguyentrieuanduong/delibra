@@ -233,3 +233,39 @@ def test_a_bubblewrap_profile_that_lets_sandboxed_programs_escape_is_refused(
     else:
         assert problem == ps.BWRAP_WEAK
         assert "/etc/apparmor.d/bwrap" in problem and "bwrap-userns-restrict" in problem
+
+
+# Ubuntu U3 Amendment A1.4: the Tesseract probe (a fake binary; runs on every OS).
+def _fake_tesseract(tmp_path, monkeypatch, languages: list[str] | None, code: int = 0) -> None:
+    script = tmp_path / "tesseract"
+    listing = "".join(f"{lang}\\n" for lang in languages or [])
+    script.write_text(f"#!/bin/sh\nprintf 'List of available languages in \"/usr/share\" ({len(languages or [])}):\\n{listing}'\nexit {code}\n")
+    script.chmod(0o755)
+    monkeypatch.setattr(ps, "TESSERACT", str(script) if languages is not None else str(tmp_path / "missing"))
+    monkeypatch.setattr(ps, "_ocr_state", None)
+
+
+@pytest.mark.parametrize("languages, code, ready", [
+    (["eng", "osd", "vie"], 0, True),
+    (["eng", "osd"], 0, False),        # no Vietnamese data
+    (["vie"], 0, False),               # no English data
+    (["eng", "vie"], 1, False),        # the binary failed
+    (None, 0, False),                  # not installed
+])
+def test_ocr_needs_tesseract_with_vietnamese_and_english(tmp_path, monkeypatch, languages, code, ready) -> None:
+    _fake_tesseract(tmp_path, monkeypatch, languages, code)
+    assert ps.ocr_warning() is None  # not probed yet: no warning shown
+    problem = asyncio.run(ps.ocr_problem())
+    assert (problem is None) is ready
+    if not ready:
+        assert problem == ps.TESSERACT_MISSING and "sudo apt-get install tesseract-ocr tesseract-ocr-vie" in problem
+        assert ps.ocr_warning() == ps.TESSERACT_MISSING
+    else:
+        assert ps.ocr_warning() is None
+
+
+def test_the_tesseract_probe_runs_once(tmp_path, monkeypatch) -> None:
+    _fake_tesseract(tmp_path, monkeypatch, ["eng", "vie"])
+    assert asyncio.run(ps.ocr_problem()) is None
+    (tmp_path / "tesseract").unlink()
+    assert asyncio.run(ps.ocr_problem()) is None  # cached for the process, like the bwrap probe

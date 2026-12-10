@@ -1171,3 +1171,43 @@ def test_the_worker_names_each_ocr_engine(monkeypatch) -> None:
     for engine in ("ocrmac", "tesseract", "none"):
         monkeypatch.setenv("DELIBRA_OCR_ENGINE", engine)
         assert worker.ocr_engine() == engine
+
+
+@LINUX
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label, noted", [("pdf", True), ("docx", False)])
+async def test_without_tesseract_pdfs_convert_without_ocr_and_say_so(tmp_path, monkeypatch, label, noted) -> None:
+    """A1.4 (user decision): the converter stays on; Docling runs with OCR off and each PDF
+    says scanned pages were not read. Office files need no OCR and carry no note."""
+    import app.platform_support as ps
+
+    async def missing() -> str:
+        return ps.TESSERACT_MISSING
+
+    monkeypatch.setattr(ps, "ocr_problem", missing)
+    worker = stub_worker(tmp_path, (
+        "import os\nopen(output, 'w').write('engine=' + os.environ['DELIBRA_OCR_ENGINE'] + ' and enough words here')\n"
+    ), label=label)
+    staged = tmp_path / "in.bin"
+    staged.write_bytes(b"%PDF-1.7" if label == "pdf" else b"PK\x03\x04")
+    result = await convert_file(staged, display_path=f"a.{label}", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", models_dir=tmp_path, worker=worker)
+    assert result.state == "converted" and b"engine=none" in result.markdown
+    assert (result.reason == doc_convert.OCR_OFF) is noted
+
+
+@LINUX
+@pytest.mark.asyncio
+async def test_with_tesseract_the_worker_is_told_to_use_it(tmp_path, monkeypatch) -> None:
+    import app.platform_support as ps
+
+    async def ready() -> None:
+        return None
+
+    monkeypatch.setattr(ps, "ocr_problem", ready)
+    worker = stub_worker(tmp_path, (
+        "import os\nopen(output, 'w').write('engine=' + os.environ['DELIBRA_OCR_ENGINE'] + ' and enough words here')\n"
+    ))
+    result = await convert_file(staged_pdf(tmp_path), display_path="a.pdf", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", models_dir=tmp_path, worker=worker)
+    assert (result.state, result.reason) == ("converted", None) and b"engine=tesseract" in result.markdown

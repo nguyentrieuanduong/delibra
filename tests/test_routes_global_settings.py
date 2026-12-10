@@ -1100,6 +1100,24 @@ def test_a_qualified_linux_host_whose_bwrap_probe_failed_offers_no_models_downlo
     assert download == []  # no Download models form
 
 
+@pytest.mark.parametrize("problem", [None, "tesseract-missing"])
+def test_the_converter_tab_warns_on_linux_when_tesseract_is_missing(tmp_path, monkeypatch, problem) -> None:
+    """A1.4: the converter stays on without Tesseract; Settings says scans are not read and how to fix it."""
+    import app.platform_support as ps
+
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    monkeypatch.setattr(ps, "_cached_host", lambda: ps.Host("ubuntu", "24.04", "aarch64"))
+    monkeypatch.setattr(ps, "LINUX_CONVERTER_QUALIFIED", frozenset({("24.04", "aarch64")}))
+    monkeypatch.setattr(ps, "_sandbox_state", "ok")
+    monkeypatch.setattr(ps, "_ocr_state", ps.TESSERACT_MISSING if problem else "ok")
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get("/settings/converter").text
+    warnings = re.findall(r'<p class="warning">(.*?)</p>', page, re.S)
+    assert (str(escape(ps.TESSERACT_MISSING)) in warnings) is bool(problem)
+    assert 'action="/settings/converter-models"' in page  # the download stays offered either way
+
+
 def test_on_macos_downloading_converter_models_is_not_refused_by_the_platform(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr("app.platform_support.current_system", lambda: "darwin")
     app = make_app(tmp_path)
@@ -1122,3 +1140,34 @@ def test_the_models_download_button_shows_only_where_the_converter_runs(tmp_path
     assert ("Download models (about 0.7 GB)" in page) is (system == "darwin")
     assert ("The document converter: not available on Linux yet." in page) is (system == "linux")
     assert "/settings/converter-models/check" in page  # checking stays available
+
+
+# U3 Amendment A1.5: "Longest conversion (minutes)" on Settings → Converter, both OSes.
+def test_the_converter_tab_shows_and_saves_the_longest_conversion(tmp_path) -> None:
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get("/settings/converter").text
+        assert re.search(r'<input type="number" name="minutes" min="5" max="480" step="1" required value="30">', page)
+        response = client.post("/settings/converter-limit", data={"minutes": " 90 "}, follow_redirects=False)
+        assert (response.status_code, response.headers["location"]) == (303, "/settings/converter")
+        assert config(tmp_path)["longest_conversion_minutes"] == 90
+        assert 'value="90"' in client.get("/settings/converter").text
+
+
+@pytest.mark.parametrize("typed", ["4", "481", "abc", "", "30.5"])
+def test_a_refused_longest_conversion_pops_up_and_keeps_what_was_typed(tmp_path, typed) -> None:
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        response = client.post("/settings/converter-limit", data={"minutes": typed})
+    assert response.status_code == 422
+    assert ("<div hidden data-page-alert>Nothing was saved: "
+            "Longest conversion must be a whole number of minutes from 5 to 480</div>") in response.text
+    assert f'name="minutes" min="5" max="480" step="1" required value="{escape(typed)}"' in response.text
+    assert not (tmp_path / "home" / "config.json").exists()
+
+
+def test_only_this_machine_may_change_the_longest_conversion(tmp_path) -> None:
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LAN) as client:
+        assert client.post("/settings/converter-limit", data={"minutes": "60"}).status_code == 403
+    assert not (tmp_path / "home" / "config.json").exists()

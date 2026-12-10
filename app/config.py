@@ -170,6 +170,46 @@ def write_config_file(home: Path, data: dict) -> None:
     atomic_write_bytes(home / CONFIG_FILENAME, encoded)
 
 
+# The document converter's Docling PDF step may take at most this long (U3 A1.5; both OSes).
+CONVERSION_MINUTES_KEY = "longest_conversion_minutes"
+CONVERSION_MINUTES_DEFAULT = 30  # the fixed cap before U3 (doc_convert.MAX_SECONDS)
+CONVERSION_MINUTES_MIN = 5
+CONVERSION_MINUTES_MAX = 480
+CONVERSION_MINUTES_REFUSED = (
+    f"longest conversion must be a whole number of minutes from {CONVERSION_MINUTES_MIN} to {CONVERSION_MINUTES_MAX}"
+)
+
+
+def _conversion_minutes_ok(value: object) -> bool:
+    return (type(value) is int  # not bool, not float
+            and CONVERSION_MINUTES_MIN <= value <= CONVERSION_MINUTES_MAX)
+
+
+def read_longest_conversion_minutes(home: Path) -> int:
+    """The saved limit; the default when absent, out of range or config.json is unreadable
+    (a conversion never fails on this; the Settings page shows what applies)."""
+
+    try:
+        value = read_config_file(home).get(CONVERSION_MINUTES_KEY)
+    except ValueError:
+        return CONVERSION_MINUTES_DEFAULT
+    return value if _conversion_minutes_ok(value) else CONVERSION_MINUTES_DEFAULT
+
+
+def longest_conversion_seconds(home: Path) -> int:
+    return read_longest_conversion_minutes(home) * 60
+
+
+def save_longest_conversion_minutes(home: Path, minutes: object) -> None:
+    """Validate, then replace the config.json entry atomically (other keys kept)."""
+
+    if not _conversion_minutes_ok(minutes):
+        raise ValueError(CONVERSION_MINUTES_REFUSED[:1].upper() + CONVERSION_MINUTES_REFUSED[1:])
+    data = read_config_file(home)
+    data[CONVERSION_MINUTES_KEY] = minutes
+    write_config_file(home, data)
+
+
 def _config_file_list(home: Path, key: str) -> list[str]:
     """Read one string list from ``<home>/config.json``, if that file exists."""
 

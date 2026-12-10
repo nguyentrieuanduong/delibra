@@ -274,30 +274,37 @@ def resolve_revision(repo_id: str, selected: str, sha: str, check: Mapping | Non
 async def run_self_test(home: Path, staged: Path) -> str | None:
     """Convert the bundled table PDF with the staged models in the real sandbox."""
 
-    from app.doc_convert import convert_file  # the converter, not needed to show state
+    from app import platform_support
+    from app.config import longest_conversion_seconds
+    from app.doc_convert import OCR_OFF, convert_file  # the converter, not needed to show state
 
     work = home / "models" / f"docling.selftest-{uuid.uuid4().hex}"
     work.mkdir(mode=0o700, parents=True)
+    max_seconds = longest_conversion_seconds(home)  # the Settings limit, like any PDF (U3 A1.5)
     try:
         source = work / "selftest.pdf"
         shutil.copyfile(SELF_TEST_PDF, source)
         result = await convert_file(
             source, display_path="selftest.pdf", source_sha256=sha256(source.read_bytes()).hexdigest(),
-            scratch_root=work / "scratch", models_dir=staged,
+            scratch_root=work / "scratch", models_dir=staged, max_seconds=max_seconds,
         )
         ocr = None
-        if _ocr_needed():  # Linux: Tesseract must load and read the image-only page
+        # Linux: Tesseract must load and read the image-only page. Without Tesseract the
+        # converter still runs with OCR off (U3 A1.4): the table page then carries OCR_OFF.
+        ocr_off = _ocr_needed() and await platform_support.ocr_problem() is not None
+        if _ocr_needed() and not ocr_off:
             ocr_source = work / SELF_TEST_OCR_PDF.name
             shutil.copyfile(SELF_TEST_OCR_PDF, ocr_source)
             ocr = await convert_file(
                 ocr_source, display_path=ocr_source.name,
                 source_sha256=sha256(ocr_source.read_bytes()).hexdigest(),
-                scratch_root=work / "scratch", models_dir=staged,
+                scratch_root=work / "scratch", models_dir=staged, max_seconds=max_seconds,
             )
     finally:
         shutil.rmtree(work, ignore_errors=True)
     markdown = result.markdown or b""
-    if result.state != "converted" or result.reason is not None or not all(m in markdown for m in SELF_TEST_MARKS):
+    allowed = (None, OCR_OFF) if ocr_off else (None,)
+    if result.state != "converted" or result.reason not in allowed or not all(m in markdown for m in SELF_TEST_MARKS):
         return f"self-test failed: {result.reason or 'the test PDF did not convert with tables'}"
     if ocr is not None and (ocr.state != "converted" or ocr.reason is not None
                             or not all(m in (ocr.markdown or b"") for m in SELF_TEST_OCR_MARKS)):

@@ -54,6 +54,16 @@ BWRAP_WEAK = (
 )
 
 
+# Linux OCR (U3 Amendment A1): the system Tesseract with Vietnamese and English data. Without
+# it the converter still runs: PDFs go through Docling with OCR off (user decision 2026-12-10).
+TESSERACT = "/usr/bin/tesseract"
+OCR_LANGUAGES = frozenset({"vie", "eng"})
+TESSERACT_MISSING = (
+    "Tesseract with Vietnamese and English is not installed, so scanned PDF pages are not read. "
+    "Install it: sudo apt-get install tesseract-ocr tesseract-ocr-vie (README, Platforms), then restart Delibra"
+)
+
+
 @dataclass(frozen=True)
 class Capabilities:
     os_name: str
@@ -194,6 +204,49 @@ async def sandbox_problem() -> str | None:
         else:
             _sandbox_state = "ok"
     return None if _sandbox_state == "ok" else _sandbox_state
+
+
+_ocr_state: str | None = None  # "ok" or TESSERACT_MISSING; None until probed
+
+
+async def _tesseract_languages() -> frozenset[str]:
+    """The languages `tesseract --list-langs` names; empty when it is missing or fails.
+    A hung or cancelled probe never outlives it (its process group is killed)."""
+
+    process: asyncio.subprocess.Process | None = None
+    try:
+        process = await asyncio.create_subprocess_exec(
+            TESSERACT, "--list-langs", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
+        stdout, _ = await asyncio.wait_for(process.communicate(), PROBE_SECONDS)
+    except asyncio.CancelledError:
+        if process is not None:
+            await terminate_process_group(process)
+        raise
+    except (OSError, TimeoutError):
+        if process is not None:
+            await terminate_process_group(process)
+        return frozenset()
+    if process.returncode != 0:
+        return frozenset()
+    lines = stdout.decode("utf-8", "replace").splitlines()[1:]  # the first line is a heading
+    return frozenset(line.strip() for line in lines)
+
+
+async def ocr_problem() -> str | None:
+    """None when Tesseract can read Vietnamese and English here, else TESSERACT_MISSING.
+    Cached for the process; a cancelled probe is not cached."""
+
+    global _ocr_state
+    if _ocr_state is None:
+        _ocr_state = "ok" if OCR_LANGUAGES <= await _tesseract_languages() else TESSERACT_MISSING
+    return None if _ocr_state == "ok" else _ocr_state
+
+
+def ocr_warning() -> str | None:
+    """The probe's refusal for pages to show (sync; nothing before the probe has run)."""
+
+    return None if _ocr_state in (None, "ok") else _ocr_state
 
 
 def private_folders_unguarded(provider: str) -> bool:

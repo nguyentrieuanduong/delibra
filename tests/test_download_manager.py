@@ -376,6 +376,25 @@ async def test_a_downloaded_pdf_is_converted_beside_itself(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_conversion_gets_the_saved_longest_conversion(tmp_path) -> None:
+    """U3 A1.5: the Settings value caps the PDF step; read per conversion, no restart."""
+    from app.config import save_longest_conversion_minutes
+
+    limits = []
+
+    async def fake_convert(staged, **kwargs):
+        limits.append(kwargs["max_seconds"])
+        return ConvertResult("converted", None, b"# converted\n", "pdf")
+
+    settings = settings_for(tmp_path)
+    settings.home.mkdir(parents=True)
+    save_longest_conversion_minutes(settings.home, 45)
+    manager = DownloadManager(settings, {}, fetcher=pdf_fetcher(), converter=fake_convert)
+    await download_one(manager, tmp_path, convert=True)
+    assert limits == [45 * 60]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_conversion_keeps_the_download(tmp_path) -> None:
     async def failing(staged, **kwargs):
         return ConvertResult("failed", "converter exited with 3")

@@ -50,7 +50,7 @@ SCRATCH_MAX_BYTES = 512 * 1024**2  # everything one worker step writes
 SCRATCH_POLL_SECONDS = 2.0
 PDF_BASE_SECONDS = 120
 PDF_SECONDS_PER_PAGE = 2
-MAX_SECONDS = 30 * 60
+MAX_SECONDS = 30 * 60  # the default cap; Settings → Converter "Longest conversion" (U3 A1.5)
 OFFICE_SECONDS = 300
 IDENTIFY_SECONDS = 60
 FALLBACK_SECONDS = 300
@@ -58,7 +58,8 @@ SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 NO_SANDBOX = {"seatbelt": "conversion needs macOS sandbox-exec",
               "bwrap": "conversion needs bubblewrap (README, Platforms)"}
 DOC_ON_LINUX = "Converting .doc needs macOS; save it as .docx"
-PDF_SECONDS_PER_PAGE_LINUX = PDF_SECONDS_PER_PAGE  # Task 9.4 of the U3 plan sets it from measurements
+OCR_OFF = "scanned pages were not read: install tesseract-ocr tesseract-ocr-vie"  # Linux without Tesseract
+PDF_SECONDS_PER_PAGE_LINUX = 12  # ceil(7.9 s/page, Tesseract OCR in bwrap, x 1.5): U3 A1.5
 TEXTUTIL = "/usr/bin/textutil"
 SIPS = "/usr/bin/sips"
 SIPS_KINDS = frozenset({"sips-info", "sips"})
@@ -676,21 +677,21 @@ def _result(step: _Text, display_path: str, source_sha256: str, kind: str) -> Co
     return ConvertResult("converted", reason, markdown.encode("utf-8"), kind)
 
 
-def _step_limit(kind: str, pages: int, timeout: float | None) -> float:
-    """The main conversion step's time limit."""
+def _step_limit(kind: str, pages: int, timeout: float | None, cap: float = MAX_SECONDS) -> float:
+    """The main conversion step's time limit; `cap` is the longest a PDF may take."""
 
     if timeout:
         return timeout
     if kind != "pdf":
         return OFFICE_SECONDS
     per_page = PDF_SECONDS_PER_PAGE_LINUX if sandbox_backend() == "bwrap" else PDF_SECONDS_PER_PAGE
-    return min(PDF_BASE_SECONDS + per_page * pages, MAX_SECONDS)
+    return min(PDF_BASE_SECONDS + per_page * pages, cap)
 
 
-def total_limit(kind: str, pages: int, timeout: float | None, models: bool) -> float:
+def total_limit(kind: str, pages: int, timeout: float | None, models: bool, cap: float = MAX_SECONDS) -> float:
     """The longest the whole conversion can take: identify, then every step it may run."""
 
-    step = _step_limit(kind, pages, timeout)
+    step = _step_limit(kind, pages, timeout, cap)
     if kind == "doc":
         return IDENTIFY_SECONDS + 2 * step  # textutil, then Docling
     if kind != "pdf":
@@ -700,9 +701,9 @@ def total_limit(kind: str, pages: int, timeout: float | None, models: bool) -> f
 
 async def _convert(
     run: _Run, staged: Path, kind: str, pages: int, display_path: str, source_sha256: str,
-    timeout: float | None,
+    timeout: float | None, cap: float,
 ) -> ConvertResult:
-    limit = _step_limit(kind, pages, timeout)
+    limit = _step_limit(kind, pages, timeout, cap)
     if kind != "pdf":
         step = await (_doc_step(run, staged, limit) if kind == "doc" else _step(run, staged, kind, limit))
         if step.text is None:
@@ -739,6 +740,7 @@ async def convert_file(
     scratch_limit: int = SCRATCH_MAX_BYTES,
     poll: float = SCRATCH_POLL_SECONDS,
     on_limit: Callable[[float], None] | None = None,
+    max_seconds: float = MAX_SECONDS,
 ) -> ConvertResult:
     backend = sandbox_backend()
     sandbox = default_sandbox() if sandbox is None else sandbox
@@ -746,8 +748,11 @@ async def convert_file(
         return ConvertResult("unsupported", NO_SANDBOX[backend])  # design Non-goals: skipped
     if backend == "bwrap" and (problem := await platform_support.sandbox_problem()) is not None:
         return ConvertResult("unsupported", problem)
+    ocr = ocr_engine()
+    if backend == "bwrap" and await platform_support.ocr_problem() is not None:
+        ocr = "none"  # the converter still runs: Docling without OCR (U3 A1.4, user decision)
     run = _Run(backend, sandbox, python, worker, scratch_root, models_dir,
-               private_root or Path.home(), file_limit, scratch_limit, poll, ocr_engine())
+               private_root or Path.home(), file_limit, scratch_limit, poll, ocr)
     identify = await _step(run, staged, "identify", IDENTIFY_SECONDS)
     if identify.text is None:
         return ConvertResult("failed", f"could not identify the file type: {identify.reason}")
@@ -765,6 +770,8 @@ async def convert_file(
     if kind == "doc" and backend == "bwrap":
         return ConvertResult("unsupported", DOC_ON_LINUX, kind=kind)
     if on_limit is not None:
-        on_limit(total_limit(kind, pages, timeout, run.models_dir is not None))
-    result = await _convert(run, staged, kind, pages, display_path, source_sha256, timeout)
+        on_limit(total_limit(kind, pages, timeout, run.models_dir is not None, max_seconds))
+    result = await _convert(run, staged, kind, pages, display_path, source_sha256, timeout, max_seconds)
+    if kind == "pdf" and run.ocr == "none" and result.state == "converted":
+        result = _with_note(result, OCR_OFF)
     return _with_note(result, _name_note(display_path, kind))

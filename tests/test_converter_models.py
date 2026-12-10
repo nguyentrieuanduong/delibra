@@ -489,8 +489,14 @@ async def test_a_status_write_after_the_swap_keeps_the_new_models(tmp_path, monk
 ])
 async def test_on_linux_the_self_test_needs_the_ocr_page_read(tmp_path, monkeypatch, ocr, verdict) -> None:
     import app.doc_convert as dc
+    import app.platform_support as ps
 
     monkeypatch.setattr(cm, "_ocr_needed", lambda: True)
+
+    async def present() -> None:
+        return None
+
+    monkeypatch.setattr(ps, "ocr_problem", present)  # Tesseract with vie + eng installed
     seen: list[str] = []
 
     async def fake_convert(staged, **kwargs):
@@ -519,3 +525,44 @@ async def test_on_macos_the_self_test_converts_only_the_table_page(tmp_path, mon
     assert await cm.run_self_test(tmp_path, tmp_path / "models") is None
     assert seen == ["selftest.pdf"]
 
+
+@pytest.mark.asyncio
+async def test_on_linux_without_tesseract_the_self_test_accepts_the_ocr_off_note(tmp_path, monkeypatch) -> None:
+    """A1.4: the converter stays on without Tesseract, so the models download must still work."""
+    import app.doc_convert as dc
+    import app.platform_support as ps
+
+    monkeypatch.setattr(cm, "_ocr_needed", lambda: True)
+
+    async def missing() -> str:
+        return ps.TESSERACT_MISSING
+
+    monkeypatch.setattr(ps, "ocr_problem", missing)
+    seen: list[str] = []
+
+    async def fake_convert(staged, **kwargs):
+        seen.append(staged.name)
+        return dc.ConvertResult("converted", dc.OCR_OFF, b"checks that the PDF models load | Alpha |", "pdf")
+
+    monkeypatch.setattr(dc, "convert_file", fake_convert)
+    assert await cm.run_self_test(tmp_path, tmp_path / "models") is None
+    assert seen == ["selftest.pdf"]  # no OCR page while OCR is off
+
+
+@pytest.mark.asyncio
+async def test_the_self_test_uses_the_saved_longest_conversion(tmp_path, monkeypatch) -> None:
+    """U3 A1.5: the models self-test converts under the same Settings limit as any PDF."""
+    import app.doc_convert as dc
+    from app.config import save_longest_conversion_minutes
+
+    monkeypatch.setattr(cm, "_ocr_needed", lambda: False)
+    save_longest_conversion_minutes(tmp_path, 15)
+    limits = []
+
+    async def fake_convert(staged, **kwargs):
+        limits.append(kwargs["max_seconds"])
+        return dc.ConvertResult("converted", None, b"checks that the PDF models load | Alpha |", "pdf")
+
+    monkeypatch.setattr(dc, "convert_file", fake_convert)
+    assert await cm.run_self_test(tmp_path, tmp_path / "models") is None
+    assert limits == [15 * 60]
