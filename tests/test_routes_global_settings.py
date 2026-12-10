@@ -819,6 +819,27 @@ def test_the_converter_tab_lists_installed_models_and_a_checked_update(tmp_path)
     assert 'name="sha_0"' in page and "Download chosen versions" in page and "Remove models" in page
 
 
+@pytest.mark.parametrize("ocr", [True, False])
+def test_the_pinned_rapidocr_models_are_listed_only_where_ocr_needs_them(tmp_path, monkeypatch, ocr) -> None:
+    """Ubuntu U3: Linux lists RapidOCR's pinned files as a row of the installed set."""
+    import app.converter_models as cm
+
+    monkeypatch.setattr(cm, "_ocr_needed", lambda: ocr)
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        _converter_home(app)
+        page = client.get("/settings/converter").text
+    table = page[page.index('<table class="converter-installed">'):]
+    table = table[:table.index("</table>")]
+    rows = [re.findall(r"<td>(.*?)</td>", row, re.S) for row in re.findall(r"<tr>(.*?)</tr>", table, re.S)]
+    pinned = [cells for cells in rows if cells and cells[0] == "<code>RapidAI/RapidOCR</code>"]
+    if ocr:
+        assert len(pinned) == 1 and pinned[0][1].startswith("v3.10.0")
+    else:
+        assert pinned == []
+    assert len([cells for cells in rows if cells]) == 3 + ocr  # the Hugging Face rows stay
+
+
 def test_a_non_default_version_carries_the_warning(tmp_path) -> None:
     app = make_app(tmp_path)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:

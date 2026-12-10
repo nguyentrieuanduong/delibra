@@ -33,6 +33,14 @@
           <td>{{ (row.size_bytes / 1048576)|round|int }} MB</td>
         </tr>
       {% endfor %}
+      {% for row in converter_pinned %}
+        <tr>
+          <td><code>{{ row.repo_id }}</code></td>
+          <td>{{ row.revision }} · pinned by rapidocr (SHA-256 checked)</td>
+          <td>{{ row.downloaded_at[:10] if row.downloaded_at else "unknown" }}</td>
+          <td>{{ (row.size_bytes / 1048576)|round|int }} MB</td>
+        </tr>
+      {% endfor %}
       </tbody>
     </table>
   {% endif %}
