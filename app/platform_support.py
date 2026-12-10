@@ -33,8 +33,8 @@ LINUX_RESEARCH_QUALIFIED: dict[tuple[str, str, str], str] = {
     ("codex", "24.04", "aarch64"): "codex-cli 0.174.0",
 }
 # (Ubuntu VERSION_ID, machine) where the converter's bubblewrap sandbox passed the U3 evidence
-# (spike/FINDINGS.md "Ubuntu U3 converter"). Empty until then: the converter stays off.
-LINUX_CONVERTER_QUALIFIED: frozenset[tuple[str, str]] = frozenset()
+# (spike/FINDINGS.md "Ubuntu U3 converter (2026-12-10)", verdict PASS). Elsewhere it stays off.
+LINUX_CONVERTER_QUALIFIED: frozenset[tuple[str, str]] = frozenset({("24.04", "aarch64")})
 BWRAP_PROBE = ("bwrap", "--ro-bind", "/", "/", "--unshare-user", "--unshare-net", "--", "/bin/true")
 # Must fail where Ubuntu restricts user namespaces: a program bubblewrap runs creating its own.
 # A fresh /proc as Codex's sandbox has: through the read-only host /proc the uid_map write

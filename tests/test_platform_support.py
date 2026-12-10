@@ -67,7 +67,13 @@ def test_the_converter_stays_off_on_an_unqualified_linux_host(monkeypatch, host)
     assert ps.linux_converter_qualified(host) is False
 
 
-def test_linux_starts_with_no_platform_bound_feature_and_only_qualified_providers() -> None:
+def test_the_u3_evidence_qualifies_the_converter_on_ubuntu_24_04_arm64_only() -> None:
+    assert ps.LINUX_CONVERTER_QUALIFIED == frozenset({("24.04", "aarch64")})
+
+
+def test_linux_starts_with_no_platform_bound_feature_and_only_qualified_providers(monkeypatch) -> None:
+    # A host the U3 evidence does not cover: the converter stays off there.
+    monkeypatch.setattr(ps, "_cached_host", lambda: ps.Host("debian", "12", "aarch64"))
     caps = ps.capabilities("linux")
     assert caps.os_name == "Linux"
     assert not (caps.code_execution or caps.document_converter or caps.image_conversion
