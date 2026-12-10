@@ -652,14 +652,20 @@ class AutoTurn:
         return result
 
 
+# No real token count comes near this, and every number below it stays exact
+# as a float, renders as text and saves as JSON. A provider's integer can be any
+# length (an integer past 4300 digits can be neither printed nor saved).
+TOKEN_COUNT_LIMIT = 2**53
+
+
 def _checked_tokens(value: Any, name: str) -> int | None:
     """Accept an absent count, reject anything that is not a real token count."""
 
     if value is None:
         return None
     # ``type(...) is not int`` and not ``isinstance``: ``True`` is an ``int``.
-    if type(value) is not int or value < 0:
-        raise ValueError(f"{name} must be a non-negative integer or None")
+    if type(value) is not int or not 0 <= value <= TOKEN_COUNT_LIMIT:
+        raise ValueError(f"{name} must be an integer in 0..{TOKEN_COUNT_LIMIT} or None")
     return value
 
 

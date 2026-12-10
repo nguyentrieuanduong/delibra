@@ -967,3 +967,16 @@ def test_an_integer_past_pythons_digit_limit_is_malformed_jsonl_not_a_crash() ->
     events = ClaudeAdapter().parse_line(line)
 
     assert [event.kind for event in events] == ["error"]
+
+
+def test_a_token_count_past_any_real_one_is_unknown() -> None:
+    # Near 4300 digits a count can no longer render as text or be saved as JSON.
+    from app.models import TOKEN_COUNT_LIMIT
+
+    billing, _ = mutate_result(
+        "claude_c_small_resume.jsonl",
+        lambda payload: payload["usage"].update({"input_tokens": TOKEN_COUNT_LIMIT + 1}),
+    )
+
+    # Occupancy reads the same counters through the same `_tokens`.
+    assert billing[0].usage.input_tokens is None

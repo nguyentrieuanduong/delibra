@@ -513,3 +513,12 @@ def test_a_failing_listener_never_fails_the_recording_run() -> None:
 
     assert usage.record(observation()) is None
     assert usage.report("codex", "five_hour") is not None
+
+
+@pytest.mark.parametrize("name", ["input_tokens", "output_tokens"])
+def test_a_token_count_past_the_limit_is_rejected(name: str) -> None:
+    from app.models import TOKEN_COUNT_LIMIT, TurnUsage
+
+    counts = {"input_tokens": 1, "output_tokens": 1, name: TOKEN_COUNT_LIMIT + 1}
+    with pytest.raises(ValueError):
+        TurnUsage(**counts)

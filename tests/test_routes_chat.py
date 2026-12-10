@@ -1740,15 +1740,17 @@ def test_session_view_prompt_carries_no_out_of_band_usage_badge(
 
 
 def test_a_huge_provider_token_count_never_breaks_the_chat_page(tmp_path: Path) -> None:
-    # A valid JSON integer far past a float's range, stored as a provider reported
-    # it: the percentage is computed exactly instead of overflowing on render.
+    # The percentage is computed exactly instead of overflowing a float.
+    from app.models import TOKEN_COUNT_LIMIT
+
     alpha = session("a" * 32, "Alpha", rounds=[record(1, "2026-01-01T00:00:01Z")])
     app, project, store = setup_project(tmp_path, [alpha])
 
     with TestClient(app, base_url="http://localhost") as client:
         config = store.load_session(alpha.id)
         config.context_observation = ContextObservation(
-            used_tokens=10**400,
+            # The largest count a provider reading may carry, against a 1-token window.
+            used_tokens=TOKEN_COUNT_LIMIT,
             context_window=1,
             numerator_source="claude_final_assistant",
             resolved_model="claude-sonnet-5",

@@ -812,3 +812,18 @@ def test_an_integer_past_pythons_digit_limit_is_malformed_jsonl_not_a_crash() ->
     events = CodexAdapter().parse_line(line)
 
     assert [event.kind for event in events] == ["error"]
+
+
+def test_a_token_count_past_any_real_one_is_unknown() -> None:
+    from app.models import TOKEN_COUNT_LIMIT
+
+    line = json.dumps(
+        {"type": "turn.completed", "usage": {"input_tokens": TOKEN_COUNT_LIMIT + 1, "output_tokens": 3}}
+    )
+
+    events = CodexAdapter().parse_line(line)
+
+    [billing] = [event.usage for event in events if event.kind == "turn_usage"]
+    assert billing.input_tokens is None
+    # A partial sum is not occupancy.
+    assert [event for event in events if event.kind == "context_usage"] == []

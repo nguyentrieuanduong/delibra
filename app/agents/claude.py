@@ -19,7 +19,7 @@ from app.agents.errors import (
     classify_status_code,
     classify_text,
 )
-from app.models import ContextReading, RateLimitReading, SessionConfig, TurnUsage
+from app.models import TOKEN_COUNT_LIMIT, ContextReading, RateLimitReading, SessionConfig, TurnUsage
 from app.download_rules import CONVERT_DIR, CONVERT_SPOOL, DOWNLOAD_SPOOL, DOWNLOADS_DIR
 from app.questions import QUESTIONS_DIR, outbox_rule_expressible
 from app.storage import epoch_instant
@@ -74,7 +74,7 @@ def _tokens(container: Any, key: str) -> int | None:
         return None
     value = container.get(key)
     # ``type(...) is not int`` and not ``isinstance``: ``True`` is an ``int``.
-    if type(value) is not int or value < 0:
+    if type(value) is not int or not 0 <= value <= TOKEN_COUNT_LIMIT:
         return None
     return value
 
