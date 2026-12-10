@@ -55,4 +55,9 @@ repository:
 ### System components
 
 macOS Vision (text recognition) and `/usr/bin/textutil` (turns `.doc` into `.docx`) are
-part of macOS. Delibra calls them; it does not redistribute them.
+part of macOS. Delibra calls them; it does not redistribute them. On Linux, **bubblewrap**
+(`/usr/bin/bwrap`, LGPL-2.0-or-later) sandboxes the converter, and **Tesseract OCR**
+(`/usr/bin/tesseract`, Apache-2.0, https://github.com/tesseract-ocr/tesseract; with
+Leptonica, BSD-2-Clause) reads scanned pages using the Vietnamese and English language data
+(`tesseract-ocr-vie`, `tesseract-ocr-eng`, Apache-2.0). The user installs them from Ubuntu's
+packages; Delibra calls them and does not redistribute them.
