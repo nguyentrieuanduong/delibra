@@ -158,3 +158,13 @@ def test_a_session_saved_with_a_huge_count_still_loads_and_renders(
         prefix = f"/projects/{quote(project.name, safe='')}"
         assert client.get(f"{prefix}/chat").status_code == 200
         assert client.get(prefix).status_code == 200
+
+
+def test_an_auto_cost_total_past_a_float_is_unknown() -> None:
+    # Each 1.7e308 is a finite cost a provider may report; their sum is not.
+    total = total_turn_usage(
+        [TurnUsage(input_tokens=1, total_cost_usd=1.7e308)] * 2
+        + [TurnUsage(input_tokens=1, total_cost_usd=0.5)]
+    )
+
+    assert (total.input_tokens, total.total_cost_usd) == (3, None)

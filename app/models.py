@@ -653,8 +653,8 @@ class AutoTurn:
 
 
 # No real token count comes near this, and every count below it is exact as a
-# float. A provider's JSON integer can be any length: past 4300 digits Python can
-# neither print nor save it, and sums of counts just under that cross it.
+# float. json.loads stops at 4300 digits, but a count just under that, or a sum
+# of such counts, can be neither printed nor saved.
 TOKEN_COUNT_LIMIT = 2**53
 
 
@@ -775,6 +775,10 @@ def total_turn_usage(usages: Iterable["TurnUsage | None"]) -> TurnUsage:
             if value is None:
                 continue
             totals[name] = (totals[name] or 0) + value
+    cost = totals["total_cost_usd"]
+    if cost is not None and not math.isfinite(cost):
+        # Finite costs can still sum past a float: unknown, never a failed page.
+        totals["total_cost_usd"] = None
     return TurnUsage(**totals)  # type: ignore[arg-type]
 
 

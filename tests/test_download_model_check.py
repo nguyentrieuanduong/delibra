@@ -80,3 +80,8 @@ def test_a_reason_that_cannot_be_utf8_is_made_safe() -> None:
     text = '{"verdicts": [{"id": "D1", "verdict": "flag", "reason": "x\\ud800y"}]}'
     verdict, reason = parse_verdicts(text, ["D1"])["D1"]
     assert verdict == "flag" and reason.encode("utf-8") and reason.startswith("x") and reason.endswith("y")
+
+
+def test_an_integer_past_the_digit_limit_is_not_json_not_an_unexpected_error() -> None:
+    with pytest.raises(CheckError, match="answer was not JSON"):
+        parse_verdicts('{"verdicts": ' + "9" * 5000 + "}", ["D1"])
