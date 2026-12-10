@@ -51,3 +51,12 @@ def test_the_home_is_never_bound(tmp_path) -> None:
     argv = cb.argv("/usr/bin/bwrap", binds(tmp_path), ["python"], root=fake_root(tmp_path))
     assert str(Path.home()) not in argv  # tmp_path is never under the home (pytest's base temp)
     assert "/" not in [argv[i + 1] for i, a in enumerate(argv) if a in ("--bind", "--ro-bind")]
+
+
+def test_nothing_outside_usr_and_the_steps_own_paths_is_bound(tmp_path) -> None:
+    """Task 9.4 rule: a system entry stays only if a smoke sample fails without it. The
+    smoke set (Office, text PDF, Tesseract OCR, .doc) converted without /etc/ld.so.cache
+    (U3 A2.4, ubuntu-dev 2026-12-10), so nothing under /etc is visible in the sandbox."""
+    argv = cb.argv("/usr/bin/bwrap", binds(tmp_path), ["python"], root=fake_root(tmp_path))
+    assert (cb.SYSTEM_FILES, cb.SYSTEM_DIRS) == ((), ())
+    assert "--ro-bind-try" not in argv and not any(arg.startswith("/etc") for arg in argv)

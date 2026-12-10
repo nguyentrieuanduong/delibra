@@ -16,9 +16,10 @@ BWRAP = "/usr/bin/bwrap"
 FLAGS = ("--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session")
 MERGED_USR_LINKS = ("/bin", "/lib", "/lib64", "/sbin")
 # Measured with scripts/measure_converter_sandbox_linux.py; each entry says why it is needed.
-SYSTEM_FILES: tuple[str, ...] = (
-    "/etc/ld.so.cache",  # the dynamic loader's library index
-)
+# Empty: the smoke set (Office, text PDF, Tesseract scan, .doc) converted without
+# /etc/ld.so.cache, the only candidate (U3 A2.4, ubuntu-dev 2026-12-10); the loader then
+# searches /usr/lib itself.
+SYSTEM_FILES: tuple[str, ...] = ()
 SYSTEM_DIRS: tuple[str, ...] = ()
 
 
