@@ -738,20 +738,25 @@ The chat header polls account quota from Delibra's shared monitor every
 `DELIBRA_USAGE_POLL_SECONDS` seconds (default 1800), dropping to
 `DELIBRA_USAGE_LOW_QUOTA_POLL_SECONDS` (default 300) while any observed window is
 below the warning threshold. Polling never calls a provider, so a window that
-reports no percentage at all — every Claude window — keeps the slower interval:
-a faster poll could not learn anything about it.
+reports no percentage keeps the slower interval: a faster poll could not learn
+anything about it. A running turn does not wait for the poll: when it records a
+quota reading, its live stream tells the chat page, which redraws the table from
+memory at once.
 
-**The 20 % / 8 % / 3 % thresholds are Codex-only, because only Codex reports a
-percentage.** Claude's `-p` mode carries no five-hour or weekly figure: its
-`rate_limit_event` reports a status and a reset time, `utilization` is absent
-unless the account is already warned or refused, and `claude -p "/usage"` returns
-prose with no percentage. Delibra therefore runs Claude on status alone —
-`allowed_warning` warns, `rejected` pauses — and the table keeps its row label terse as **Claude**. An observed status and
-reset time remain visible in the applicable window cell; `unknown` remains
-reserved for a window not yet observed. A per-model weekly refusal
-(`seven_day_opus`, `seven_day_sonnet`) counts as a weekly refusal; `overageStatus`
-never reaches the policy, because it reports whether pay-as-you-go is available
-and reads `rejected` on perfectly healthy accounts.
+**The 20 % / 8 % / 3 % thresholds apply to both providers.** Every Claude `-p`
+turn emits one `rate_limit_event` whose `unifiedWindows` carries the five-hour and
+weekly windows, each with `utilization`, the fraction of the limit used (0.93 is
+93 %). Delibra reads it at no extra cost. The event arrives once per turn, after
+the turn's first model call — mid-turn when the turn uses tools — never per
+streamed chunk. The field is undocumented: a value outside 0–1, or an event
+without it, falls back to the status alone — `allowed_warning` warns, `rejected`
+pauses — and the cell then shows that status and its reset time. The figure moves
+only when Delibra runs a Claude turn, so use elsewhere (your terminal, claude.ai)
+shows up on the next one. A per-model weekly refusal (`seven_day_opus`,
+`seven_day_sonnet`) counts as a weekly refusal; `overageStatus` never reaches the
+policy, because it reports whether pay-as-you-go is available and reads `rejected`
+on perfectly healthy accounts. Claude's status-line `rate_limits` field never
+reaches Delibra: the status line does not run under `-p`.
 
 Codex quota comes from the account, not from Delibra's own files. Delibra
 isolates Codex into its own `CODEX_HOME`, so a `codex` run in your terminal
@@ -767,7 +772,9 @@ figure. The two moments that act on the answer — Auto's pre-dispatch check and
 hand-sent Codex prompt — do wait for it.
 
 Live observations are stored in `~/.delibra/usage.json` with expiry and staleness
-checks, so a restart cannot turn an old window into a pause. Claude has no
+checks, so a restart cannot turn an old window into a pause. The file is written at
+most once every 10 seconds (a reading inside that gap is written with the next one,
+and at shutdown), so a crash can lose at most the last 10 seconds of readings. Claude has no
 cold-start source at all: on a machine with no persisted observation, the
 first-ever Claude turn runs with quota unknown. A
 threshold reported during a running turn takes effect before the following turn;
