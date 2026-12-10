@@ -22,6 +22,13 @@ def test_back_from_manage_shows_the_auto_run_started_before_leaving(
     expect(page.locator(PROMPT)).to_be_enabled(timeout=10_000)
 
     page.click("[data-auto-open]")
+    # htmx 1.9.12 binds swapped content (the form's hx-post) in a settle step about 20 ms after
+    # the swap; a submit before then posts the form natively and the page becomes the bare
+    # fragment (failed 1 of 9 full-suite matrix runs under load).
+    page.wait_for_function(
+        "() => document.querySelector('#auto-setup-host form') && !document.querySelector("
+        "'#auto-setup-host.htmx-settling, #auto-setup-host .htmx-added, #auto-setup-host .htmx-settling')"
+    )
     page.fill("#auto-setup-host textarea[name=topic]", "Back navigation")
     page.click("#auto-setup-host button[type=submit]:has-text('Start Auto')")
     expect(page.locator("#auto-panel")).to_contain_text("Stop Auto", timeout=10_000)
