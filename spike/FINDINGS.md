@@ -1382,3 +1382,9 @@ other product checks unchanged), serving `selftest.pdf`: **PASS** — downloaded
 Docling, Markdown with the header line.
 
 **Verdict: PASS** for Ubuntu 24.04 aarch64 → `LINUX_CONVERTER_QUALIFIED = {("24.04", "aarch64")}`.
+
+**At the qualifying code** (97aad733 sets the set; 9fe650dd fixes 8 tests that simulated an
+unqualified Linux from the suite's own host, and makes the memory-cap stubs keep their pages
+resident): VM at 9fe650dd with no working-tree edit — Ubuntu suite **exit 0**, 3752 passed, 82
+skipped (`macOS sandbox-exec`, and the known case-sensitive-volume skip); a plain Delibra start
+shows Settings → Converter available, "Ready · 669 MB", the device field CPU only (disabled).
