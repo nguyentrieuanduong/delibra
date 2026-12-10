@@ -1980,14 +1980,10 @@ class RunManager:
                 self._signal_process(active, signal.SIGTERM)
                 await self._drain_stdout(process.stdout)
                 return
-            events = active.adapter.parse_line(decoded.rstrip("\r\n"))
-            for event in events:
+            for event in active.adapter.parse_line(decoded.rstrip("\r\n")):
                 if not await self._handle_agent_event(active, event):
                     await self._drain_stdout(process.stdout)
                     return
-            # Claude names both windows on one line: one badge refresh for both.
-            if any(event.kind == "rate_limit" for event in events):
-                self._publish_usage(active)
 
     @staticmethod
     async def _drain_stdout(stream: asyncio.StreamReader) -> None:
@@ -2084,18 +2080,6 @@ class RunManager:
         if warning is not None:
             active.warnings.append(warning)
 
-    def _publish_usage(self, active: ActiveRun) -> None:
-        """Tell the round stream that quota readings were recorded.
-
-        The chat page's badge redraws on this from memory, so a reading shows
-        the moment it arrives -- mid-turn for Claude, whose one event per turn
-        follows the first API call -- instead of at the badge's next poll.
-        Callers publish once per batch: htmx 1.9 ignores `delay:` on an `sse:`
-        trigger, so each event costs the browser one fetch.
-        """
-
-        self._publish(active, "usage")
-
     def _seed_codex_rollout_state(self, active: ActiveRun) -> None:
         """Read what Codex wrote to Delibra's own CODEX_HOME after a round.
 
@@ -2124,8 +2108,6 @@ class RunManager:
         )
         for reading in state.rate_limits:
             self._record_rate_limit(active, reading)
-        if state.rate_limits:
-            self._publish_usage(active)
         if state.turn_usage is not None and state.turn_usage.reported:
             active.usage = state.turn_usage
         elif active.resumed:
@@ -2317,7 +2299,7 @@ class RunManager:
             if added:
                 await self._note_host_warnings(project_id, turn.store, added)
             if added and self.downloads is not None:
-                self.downloads.publish(project_id)  # the page's transfer stream carries access too
+                self.downloads.publish(project_id)  # the page channel (`GET /events`) carries access too
 
         return stop, asyncio.create_task(watch_spool(
             turn.spool_dir, harvest, stop,

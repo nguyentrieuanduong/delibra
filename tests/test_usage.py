@@ -482,3 +482,35 @@ async def test_shutdown_writes_a_reading_the_gap_held_back(tmp_path: Path) -> No
         assert _written(settings.home) == [93.0]
 
     assert _written(settings.home) == [93.0, 52.0]
+
+
+def test_the_monitor_signals_only_a_change_the_badge_can_show() -> None:
+    usage = monitor()
+    signals: list[None] = []
+    usage.on_change = lambda: signals.append(None)
+
+    usage.record(observation(used_percent=40.0))
+    # Same figure, observed later: nothing on the badge moves.
+    usage.record(observation(used_percent=40.0, observed_at=NOW + timedelta(seconds=5)))
+    # An older reading the merge discards.
+    usage.record(observation(used_percent=90.0, observed_at=NOW - timedelta(seconds=5)))
+    assert len(signals) == 1
+
+    usage.record(observation(used_percent=41.0, observed_at=NOW + timedelta(seconds=6)))
+    usage.record(
+        observation(used_percent=41.0, status="warning", observed_at=NOW + timedelta(seconds=7))
+    )
+    usage.record(observation(window="seven_day", used_percent=10.0))
+    assert len(signals) == 4
+
+
+def test_a_failing_listener_never_fails_the_recording_run() -> None:
+    usage = monitor()
+
+    def broken() -> None:
+        raise RuntimeError("listener bug")
+
+    usage.on_change = broken
+
+    assert usage.record(observation()) is None
+    assert usage.report("codex", "five_hour") is not None

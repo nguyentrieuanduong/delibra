@@ -1,9 +1,18 @@
-{# Downloads and Conversions are independent panels sharing one stream: a second stream per tab would crowd the browser's six connections per host. Each event names its list ("downloads" or "conversions") and carries that list's revision; app.js re-fetches a list only when it is newer than the one shown (plan review S1). #}
-<div id="transfer-panels" class="transfer-panels" hx-ext="sse" sse-connect="{{ project_url(project.name, '/downloads/stream') }}">
+{# The page channel (GET /events, app/events.py): the one stream a chat page keeps open, since a second one per tab would crowd the browser's six connections per host. Downloads and Conversions are independent panels on it: each event names its list ("downloads" or "conversions") and carries that list's revision; app.js re-fetches a list only when it is newer than the one shown (plan review S1). Account-wide quota rides it too. #}
+<div id="transfer-panels" class="transfer-panels" hx-ext="sse" sse-connect="/events?project={{ project.id|urlencode }}">
   {% with downloads=downloads_panel.downloads, awaiting_count=downloads_panel.awaiting_count, downloads_enabled=downloads_panel.downloads_enabled, revision=downloads_panel.revision, epoch=downloads_panel.epoch, unreadable=downloads_panel.unreadable %}
     {% include "_downloads_panel.html" %}
   {% endwith %}
   {% include "_conversions_panel.html" %}
   {# Access requests ride the same stream (P2); the sse extension only hands over named events. #}
   <span hidden sse-swap="access"></span>
+  {# Quota is account-wide: any run, in any project, redraws this page's badge
+     from memory. The hub folds a burst from parallel turns into one event. #}
+  <span
+    hidden
+    hx-get="/usage/badge"
+    hx-trigger="sse:usage"
+    hx-target="#usage-badge"
+    hx-swap="outerHTML"
+  ></span>
 </div>

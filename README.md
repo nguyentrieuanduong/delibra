@@ -739,9 +739,11 @@ The chat header polls account quota from Delibra's shared monitor every
 `DELIBRA_USAGE_LOW_QUOTA_POLL_SECONDS` (default 300) while any observed window is
 below the warning threshold. Polling never calls a provider, so a window that
 reports no percentage keeps the slower interval: a faster poll could not learn
-anything about it. A running turn does not wait for the poll: when it records a
-quota reading, its live stream tells the chat page, which redraws the table from
-memory at once.
+anything about it. Quota changes do not wait for the poll: every chat page keeps
+one event stream open (`GET /events`, which also carries that project's downloads,
+conversions and access requests), and a change from any run, in any project,
+redraws every open page's table from memory. Readings that arrive together, such
+as parallel turns, are folded into one redraw per half second.
 
 **The 20 % / 8 % / 3 % thresholds apply to both providers.** Every Claude `-p`
 turn emits one `rate_limit_event` whose `unifiedWindows` carries the five-hour and

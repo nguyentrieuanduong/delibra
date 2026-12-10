@@ -28,18 +28,6 @@
   <pre class="live-text" sse-swap="text_delta,snapshot" hx-swap="beforeend"></pre>
   <div class="live-progress" sse-swap="progress" hx-swap="beforeend"></div>
   <span class="live-reset" sse-swap="reset" hx-swap="none" hidden></span>
-  {% if chat_view %}
-    {#- Only the chat page carries #usage-badge. htmx 1.9 ignores modifiers
-        such as `delay:` on an `sse:` trigger, so the runner sends one `usage`
-        event per batch of readings. #}
-    <span
-      hidden
-      hx-get="/usage/badge"
-      hx-trigger="sse:usage"
-      hx-target="#usage-badge"
-      hx-swap="outerHTML"
-    ></span>
-  {% endif %}
   <button
     type="button"
     data-disable-during-auto
