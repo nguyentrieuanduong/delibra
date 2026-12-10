@@ -81,19 +81,36 @@ def docling_text_chars(document) -> int:
     return count
 
 
-def docling_markdown(source: Path, extension: str) -> tuple[str, int]:
-    from docling.datamodel.base_models import DocumentStream, InputFormat
+# Docling's PDF stages take pages one at a time and queue at most two between stages, on both
+# OSes (U3 A2.1, user decision M1). Its default (batches of 4, 100 pages queued) filled with
+# page images when OCR is slow: a 546-page scan passed 7 GiB in 8 s and was killed. Measured
+# with these values: 20 text pages 1.80 -> 1.36 GiB on Linux, 3.35 -> 2.18 GB on macOS (MPS),
+# at the same speed; a long scan levels off near 3 GiB (ubuntu-dev, 2026-12-10).
+PIPELINE_BATCH_PAGES = 1
+PIPELINE_QUEUE_PAGES = 2
+
+
+def pdf_pipeline_options():
     from docling.datamodel.pipeline_options import PdfPipelineOptions
-    from docling.document_converter import DocumentConverter, PdfFormatOption
 
     # OCR always on, Docling's default thresholds (user decision 2026-11-16); off only on
     # Linux without Tesseract, where the parent notes that scanned pages were not read.
-    ocr = ocr_engine() != "none"
-    options = PdfPipelineOptions(
+    return PdfPipelineOptions(
         artifacts_path=os.environ.get("DELIBRA_DOCLING_MODELS") or None,
-        do_ocr=ocr,
+        do_ocr=ocr_engine() != "none",
         ocr_options=ocr_options(),
+        layout_batch_size=PIPELINE_BATCH_PAGES,
+        table_batch_size=PIPELINE_BATCH_PAGES,
+        ocr_batch_size=PIPELINE_BATCH_PAGES,
+        queue_max_size=PIPELINE_QUEUE_PAGES,
     )
+
+
+def docling_markdown(source: Path, extension: str) -> tuple[str, int]:
+    from docling.datamodel.base_models import DocumentStream, InputFormat
+    from docling.document_converter import DocumentConverter, PdfFormatOption
+
+    options = pdf_pipeline_options()
     converter = DocumentConverter(
         format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)}
     )

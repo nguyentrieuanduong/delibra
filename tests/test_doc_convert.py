@@ -1173,6 +1173,42 @@ def test_the_worker_names_each_ocr_engine(monkeypatch) -> None:
         assert worker.ocr_engine() == engine
 
 
+@pytest.mark.parametrize("engine", ["tesseract", "ocrmac", "none"])
+def test_docling_runs_pdf_pages_one_at_a_time_with_a_short_queue(monkeypatch, tmp_path, engine) -> None:
+    """U3 A2.1 (M1): Docling's default (batches of 4, 100 pages queued between stages) filled
+    with page images: a 546-page scan passed 7 GiB and was killed; batches of 1 with a queue
+    of 2 took user-a's 20 pages from 1.80 to 1.36 GiB at the same speed (macOS 3.35 to 2.18 GB
+    on MPS). Checked on the stages Docling 2.150.1's StandardPdfPipeline builds from the
+    options, not only on the options: revisit on a Docling upgrade."""
+    pytest.importorskip("docling")
+    import threading
+
+    from docling.document_converter import PdfFormatOption
+    from docling.pipeline.standard_pdf_pipeline import StandardPdfPipeline
+
+    from app.converter import worker
+    monkeypatch.setenv("DELIBRA_OCR_ENGINE", engine)
+    monkeypatch.setenv("DELIBRA_DOCLING_MODELS", str(tmp_path))
+    option = PdfFormatOption(pipeline_options=worker.pdf_pipeline_options())
+    assert option.pipeline_cls is StandardPdfPipeline
+    pipeline = object.__new__(StandardPdfPipeline)  # no model loading: only the stage wiring
+    pipeline.pipeline_options = option.pipeline_options
+    pipeline._idle_model_threads, pipeline._model_threads_lock = [], threading.Lock()
+    for name in ("preprocessing_model", "ocr_model", "layout_model", "layout_postprocessing_model",
+                 "table_model", "assemble_model", "form_field_model"):
+        setattr(pipeline, name, None)
+    context = pipeline._create_run_ctx()
+    try:
+        stages = {stage.name: stage for stage in context.stages}
+        assert {name: stages[name].batch_size for name in ("ocr", "layout", "table")} == {
+            "ocr": 1, "layout": 1, "table": 1}
+        assert {stage.input_queue._max for stage in context.stages} == {2}
+        assert context.output_queue._max == 2
+    finally:
+        for executor in (context.model_threads or {}).values():
+            executor.shutdown(wait=False)
+
+
 @LINUX
 @pytest.mark.asyncio
 @pytest.mark.parametrize("label, noted", [("pdf", True), ("docx", False)])
