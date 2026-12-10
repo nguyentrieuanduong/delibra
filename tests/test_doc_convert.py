@@ -343,6 +343,40 @@ async def test_a_worker_over_the_scratch_budget_is_killed(tmp_path) -> None:
     assert list((tmp_path / "scratch").iterdir()) == []
 
 
+@CONVERTER
+@pytest.mark.asyncio
+async def test_scratch_is_still_checked_when_the_memory_watch_polls_faster(tmp_path) -> None:
+    # A poll slower than the memory check (production: 2 s scratch, 0.5 s memory) runs both.
+    worker = stub_worker(tmp_path, (
+        "import pathlib, time\n"
+        "(pathlib.Path(output).parent / 'big').write_bytes(b'x' * (2 * 1024 * 1024))\n"
+        "time.sleep(30)\n"
+    ), label="docx")
+    staged = tmp_path / "in.bin"
+    staged.write_bytes(b"PK\x03\x04")
+    result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", worker=worker,
+                                scratch_limit=1024 * 1024, poll=1.0, memory_limit=1024**3)
+    assert (result.state, result.reason) == ("failed", "scratch use over 1 MiB")
+
+
+@CONVERTER
+@pytest.mark.asyncio
+async def test_memory_is_checked_every_half_second_whatever_the_scratch_poll(tmp_path, monkeypatch) -> None:
+    calls = []
+    real = doc_convert.process_tree_rss
+    monkeypatch.setattr(doc_convert, "process_tree_rss", lambda pid: calls.append(pid) or real(pid))
+    worker = stub_worker(tmp_path, "import time\ntime.sleep(2.2)\nopen(output, 'w').write('# Hi\\n')\n",
+                         label="docx")
+    staged = tmp_path / "in.bin"
+    staged.write_bytes(b"PK\x03\x04")
+    result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", worker=worker,
+                                poll=10.0, memory_limit=1024**3)
+    assert result.state == "converted"
+    assert len(calls) >= 3  # ~4 checks in 2.2 s at 0.5 s; a 10 s poll alone would give none
+
+
 # 300 MiB the stub keeps using, as a converting worker does. Bytes written once and left idle
 # were swapped or compressed out of RSS under the full parallel suite's memory pressure (the
 # Mac swapped ~1.3 GB during a run), so the cap never saw them: random bytes (incompressible),

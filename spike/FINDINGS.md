@@ -1365,7 +1365,9 @@ RLIMIT_DATA ~2× RSS; cgroup `systemd-run --user --scope -p MemoryMax=` works (6
 1G passed) but needs a user systemd manager (pending row U3c).
 
 **Probes** (9.5, `tests/test_doc_convert.py tests/test_converter_bwrap.py -n 0`): 63 passed, 28
-skipped (all `MAC`); host and external network refused, writes outside scratch refused (`/`,
+skipped (all `MAC`); a host listener on 127.0.0.1 unreachable (the sandbox has its own
+loopback; non-loopback and external addresses were not probed separately: review S1-2,
+same private network namespace), writes outside scratch refused (`/`,
 `/dev`, `/dev/shm`), home not present, host PIDs hidden, nested user namespace refused
 (host control exit 0), file limit, scratch budget, kill on timeout and cancel. Ubuntu suite at
 d28d642c: 3743 passed; the 8 failures are the `on_linux_…` tests that expect the converter off,

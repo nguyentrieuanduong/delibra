@@ -11,7 +11,7 @@ import pytest
 
 from app.config import GuidancePreset, Settings
 from app.main import create_app
-from tests.platform_marks import converter_not_qualified
+from tests.platform_marks import converter_not_qualified, qualified_linux
 
 LOCAL = ("127.0.0.1", 5000)
 LAN = ("192.168.1.20", 5000)
@@ -1089,9 +1089,7 @@ def test_a_qualified_linux_host_whose_bwrap_probe_failed_offers_no_models_downlo
     import app.platform_support as ps
 
     monkeypatch.setattr(ps, "current_system", lambda: "linux")
-    monkeypatch.setattr(ps, "_cached_host", lambda: ps.Host("ubuntu", "24.04", "aarch64"))
-    monkeypatch.setattr(ps, "LINUX_CONVERTER_QUALIFIED", frozenset({("24.04", "aarch64")}))
-    monkeypatch.setattr(ps, "_sandbox_state", ps.BWRAP_BLOCKED)
+    qualified_linux(monkeypatch, state=ps.BWRAP_BLOCKED)
     app = make_app(tmp_path)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
         page = client.get("/settings/converter").text
@@ -1108,9 +1106,7 @@ def test_the_converter_tab_warns_on_linux_when_tesseract_is_missing(tmp_path, mo
     import app.platform_support as ps
 
     monkeypatch.setattr(ps, "current_system", lambda: "linux")
-    monkeypatch.setattr(ps, "_cached_host", lambda: ps.Host("ubuntu", "24.04", "aarch64"))
-    monkeypatch.setattr(ps, "LINUX_CONVERTER_QUALIFIED", frozenset({("24.04", "aarch64")}))
-    monkeypatch.setattr(ps, "_sandbox_state", "ok")
+    qualified_linux(monkeypatch)
     monkeypatch.setattr(ps, "_ocr_state", ps.TESSERACT_MISSING if problem else "ok")
     app = make_app(tmp_path)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:

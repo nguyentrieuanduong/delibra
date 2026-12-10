@@ -340,8 +340,10 @@ Ubuntu 24.04 arm64 only (evidence in `spike/FINDINGS.md`, "Ubuntu U3 converter")
 Linux hosts, or a bubblewrap that cannot create its sandbox, keep it off. One difference
 from macOS is an accepted risk: macOS forbids the worker to start other programs, while on
 Linux it can start the programs under `/usr` (Tesseract is one). They run inside the same
-sandbox: no network, no home folder, writes only to scratch. A system-call filter that
-narrows this is planned.
+sandbox: no network, no home folder, writes only to scratch. Nothing caps how many
+processes they start, so a malicious document could briefly use up your account's process
+limit (other programs cannot start new ones) until the memory cap or the time limit ends the
+step. A system-call filter and a process limit that narrow this are planned.
 
 **x86_64** is refused until it is verified ("no evidence for Ubuntu 24.04 on x86_64").
 **Windows** is not supported yet (WSL2 is planned first).

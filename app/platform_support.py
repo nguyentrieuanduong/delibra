@@ -18,6 +18,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from app.coding import DownloadPolicy, cli_version_compatible
+from app.converter_bwrap import BWRAP
 from app.health import terminate_process_group
 
 # (provider, Ubuntu VERSION_ID, machine) -> the CLI version the U1 evidence ran on. Accepted:
@@ -90,9 +91,16 @@ def capabilities(system: str | None = None) -> Capabilities:
         return MACOS
     if system.startswith("linux"):
         providers = frozenset(provider for provider, _release, _machine in LINUX_RESEARCH_QUALIFIED)
-        return Capabilities("Linux", False, linux_converter_qualified() and sandbox_ready(),
+        return Capabilities("Linux", False, linux_converter_qualified() and sandbox_ready() and converter_bwrap_present(),
                             False, False, False, providers)
     return Capabilities(platform.system() or system, False, False, False, False, False, frozenset())
+
+
+def converter_bwrap_present() -> bool:
+    """The converter runs converter_bwrap.BWRAP only, while the shared probe (as Codex does)
+    runs `bwrap` from PATH: a host with only another bwrap keeps the converter off (review S1-1)."""
+
+    return Path(BWRAP).is_file()
 
 
 def _refusal(flag: bool, feature: str) -> str | None:
@@ -136,7 +144,7 @@ def read_host(os_release: Path = Path("/etc/os-release")) -> Host:
             key, sep, value = line.partition("=")
             if sep:
                 values[key.strip()] = value.strip().strip('"')
-    except OSError:
+    except (OSError, ValueError):  # UnicodeDecodeError too: names no host, never raises
         pass
     return Host(values.get("ID", ""), values.get("VERSION_ID", ""), platform.machine())
 
