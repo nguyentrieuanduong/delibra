@@ -24,7 +24,7 @@ from app.storage import atomic_write_owned_json, read_owned_bytes
 
 # `rejected > warning > healthy > unknown`, the strength order the merge and the
 # status-only providers both rank by.
-_STATUS_STRENGTH = {"unknown": 0, "healthy": 1, "warning": 2, "rejected": 3}
+STATUS_STRENGTH = {"unknown": 0, "healthy": 1, "warning": 2, "rejected": 3}
 
 _VERDICT_STRENGTH = {"unknown": 0, "ok": 1, "warning": 2, "pause": 3}
 
@@ -71,7 +71,7 @@ def merge_rate_limit(
         if value is not None
     ]
     strongest = max(
-        (stored.status, incoming.status), key=lambda status: _STATUS_STRENGTH[status]
+        (stored.status, incoming.status), key=lambda status: STATUS_STRENGTH[status]
     )
     return RateLimitObservation(
         provider=incoming.provider,

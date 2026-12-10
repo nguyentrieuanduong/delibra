@@ -22,6 +22,7 @@ from app.models import ContextReading, RateLimitReading, SessionConfig, TurnUsag
 from app.download_rules import CONVERT_DIR, CONVERT_SPOOL, DOWNLOAD_SPOOL, DOWNLOADS_DIR
 from app.questions import QUESTIONS_DIR, outbox_rule_expressible
 from app.storage import epoch_instant
+from app.usage import STATUS_STRENGTH
 
 # Never visible to a sandboxed shell command (build and code-execution turns).
 CREDENTIAL_VARS = (
@@ -48,11 +49,6 @@ _RATE_LIMIT_STATUSES = {
     "allowed_warning": "warning",
     "rejected": "rejected",
 }
-
-# Picks one reading when two name the same Delibra window: the merge's order
-# in app/usage.py, so the adapter never hides what the monitor would keep.
-_STATUS_SEVERITY = {"unknown": 0, "healthy": 1, "warning": 2, "rejected": 3}
-
 
 _TOOL_PROGRESS = {
     "WebSearch": "Searching the web",
@@ -145,7 +141,8 @@ def _window_reading(
 
 def _severity(reading: RateLimitReading) -> tuple[int, float]:
     percent = reading.used_percent
-    return (_STATUS_SEVERITY[reading.status], -1.0 if percent is None else percent)
+    # The merge's own order, so the adapter never hides what the monitor keeps.
+    return (STATUS_STRENGTH[reading.status], -1.0 if percent is None else percent)
 
 
 def _rate_limit_events(info: Any) -> list[AgentEvent]:
@@ -177,7 +174,8 @@ def _rate_limit_events(info: Any) -> list[AgentEvent]:
             window = _RATE_LIMIT_WINDOWS.get(_optional_str(key))
             if window is None or not isinstance(entry, dict):
                 continue
-            if "status" in entry:
+            # A null or empty status names none, like an absent one.
+            if _optional_str(entry.get("status")) is not None:
                 status = entry.get("status")
             elif key == named:
                 status = info.get("status")

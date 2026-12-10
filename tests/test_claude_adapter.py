@@ -564,6 +564,22 @@ def test_a_model_scoped_weekly_refusal_outranks_a_healthy_weekly_window() -> Non
     assert by_window["five_hour"].status == "unknown"
 
 
+def test_a_null_entry_status_leaves_the_top_level_status_to_its_window() -> None:
+    events = rate_limit_from(
+        {
+            "rateLimitType": "five_hour",
+            "status": "allowed_warning",
+            "resetsAt": 1788750000,
+            "unifiedWindows": {
+                "five_hour": {"utilization": 0.85, "resetsAt": 1788750000, "status": None}
+            },
+        }
+    )
+
+    assert events[0].rate_limit.status == "warning"
+    assert events[0].rate_limit.used_percent == 85.0
+
+
 def test_without_unified_windows_the_top_level_reading_takes_a_fraction() -> None:
     events = rate_limit_from(
         {
