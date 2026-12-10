@@ -652,14 +652,27 @@ class AutoTurn:
         return result
 
 
+# No real token count comes near this, and every count below it is exact as a
+# float. A provider's JSON integer can be any length: past 4300 digits Python can
+# neither print nor save it, and sums of counts just under that cross it.
+TOKEN_COUNT_LIMIT = 2**53
+
+
 def _checked_tokens(value: Any, name: str) -> int | None:
-    """Accept an absent count, reject anything that is not a real token count."""
+    """Accept an absent count, reject anything that is not a token count.
+
+    A count past ``TOKEN_COUNT_LIMIT`` is a count, just not a believable one:
+    it reads as unknown rather than raising, so a sum, an Auto total or a
+    session saved before the limit can never fail a turn or a page.
+    """
 
     if value is None:
         return None
     # ``type(...) is not int`` and not ``isinstance``: ``True`` is an ``int``.
     if type(value) is not int or value < 0:
         raise ValueError(f"{name} must be a non-negative integer or None")
+    if value > TOKEN_COUNT_LIMIT:
+        return None
     return value
 
 
