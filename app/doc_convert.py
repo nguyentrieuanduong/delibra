@@ -28,6 +28,7 @@ import threading
 import time
 from typing import Literal
 
+from app import converter_bwrap, platform_support
 from app.storage import (
     RESERVED_SHARED_ROOTS,
     ProjectFileSecurityError,
@@ -54,6 +55,10 @@ OFFICE_SECONDS = 300
 IDENTIFY_SECONDS = 60
 FALLBACK_SECONDS = 300
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+NO_SANDBOX = {"seatbelt": "conversion needs macOS sandbox-exec",
+              "bwrap": "conversion needs bubblewrap (README, Platforms)"}
+DOC_ON_LINUX = "Converting .doc needs macOS; save it as .docx"
+PDF_SECONDS_PER_PAGE_LINUX = PDF_SECONDS_PER_PAGE  # Task 9.4 of the U3 plan sets it from measurements
 TEXTUTIL = "/usr/bin/textutil"
 SIPS = "/usr/bin/sips"
 SIPS_KINDS = frozenset({"sips-info", "sips"})
@@ -218,6 +223,20 @@ class _SipsRuns:
 _SIPS_RUNS = _SipsRuns()
 
 
+def sandbox_backend() -> str:
+    """The real OS's sandbox, never the simulated policy seam (tests run "as macOS")."""
+
+    return "bwrap" if sys.platform.startswith("linux") else "seatbelt"
+
+
+def default_sandbox() -> str:
+    return converter_bwrap.BWRAP if sandbox_backend() == "bwrap" else SANDBOX_EXEC
+
+
+def ocr_engine() -> str:
+    return "rapidocr" if sandbox_backend() == "bwrap" else "ocrmac"
+
+
 def profile_for(kind: str) -> str:
     """The sandbox profile for one step: the shared rules plus its own mach services."""
 
@@ -305,6 +324,7 @@ class ConvertResult:
 
 @dataclass(frozen=True)
 class _Run:
+    backend: str  # "seatbelt" (macOS) or "bwrap" (Linux): which sandbox `sandbox` is
     sandbox: str
     python: str
     worker: Path
@@ -338,7 +358,8 @@ def _kill_group(process: asyncio.subprocess.Process) -> None:
 
     Once reaped, its id may name another process group (EPERM, or worse, a
     stranger's group). The sandbox denies process-fork, so after an exit there
-    is nothing left in the group to kill.
+    is nothing left in the group to kill. On Linux the group is bwrap's:
+    --die-with-parent and the PID namespace take the worker and its children with it.
     """
 
     if process.returncode is not None:
@@ -420,7 +441,8 @@ async def _step_bytes(
     try:
         output = scratch / output_name
         env = {"PATH": "/usr/bin:/bin", "HOME": str(scratch), "TMPDIR": str(scratch),
-               "PYTHONDONTWRITEBYTECODE": "1", "HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "4"}
+               "PYTHONDONTWRITEBYTECODE": "1", "HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "4",
+               "DELIBRA_OCR_ENGINE": "rapidocr" if run.backend == "bwrap" else "ocrmac"}
         if run.models_dir is not None:
             env["DELIBRA_DOCLING_MODELS"] = str(run.models_dir)
         program, argv = _command(run, staged, output, kind, args)
@@ -436,13 +458,19 @@ async def _step_bytes(
             "WORKER_DIR": run.worker.parent.resolve(),
             "MODELS": (run.models_dir or scratch).resolve(),
         }
-        defines = [arg for name, value in params.items() for arg in ("-D", f"{name}={value}")]
         # textutil and sips -g write to stdout (textutil's own save is denied, Task 1)
         if kind in ("textutil", "sips-info"):
             stdout = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        if run.backend == "bwrap":
+            binds = converter_bwrap.Binds(
+                out=scratch, source=params["SOURCE"], prefix=params["PREFIX"],
+                base_prefix=params["BASE_PREFIX"], worker_dir=params["WORKER_DIR"], models=params["MODELS"])
+            sandboxed = converter_bwrap.argv(run.sandbox, binds, argv)
+        else:
+            defines = [arg for name, value in params.items() for arg in ("-D", f"{name}={value}")]
+            sandboxed = [run.sandbox, *defines, "-p", profile_for(kind), *argv]
         process = await asyncio.create_subprocess_exec(
-            run.python, "-I", "-B", "-c", LIMIT_SHIM, str(run.file_limit),
-            run.sandbox, *defines, "-p", profile_for(kind), *argv,
+            run.python, "-I", "-B", "-c", LIMIT_SHIM, str(run.file_limit), *sandboxed,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=stdout if stdout is not None else asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL, start_new_session=True, env=env,
@@ -500,7 +528,7 @@ async def run_sips(
         raise ValueError(f"not a sips step: {kind}")
     if not Path(sandbox).is_file():
         return None, "conversion needs macOS sandbox-exec"
-    run = _Run(sandbox, python, WORKER, scratch_root, None, private_root,
+    run = _Run("seatbelt", sandbox, python, WORKER, scratch_root, None, private_root,
                IMAGE_FILE_MAX_BYTES, IMAGE_SCRATCH_MAX_BYTES, SCRATCH_POLL_SECONDS)
     temp = _sips_temp_dir()
     if temp is not None:
@@ -654,7 +682,8 @@ def _step_limit(kind: str, pages: int, timeout: float | None) -> float:
         return timeout
     if kind != "pdf":
         return OFFICE_SECONDS
-    return min(PDF_BASE_SECONDS + PDF_SECONDS_PER_PAGE * pages, MAX_SECONDS)
+    per_page = PDF_SECONDS_PER_PAGE_LINUX if sandbox_backend() == "bwrap" else PDF_SECONDS_PER_PAGE
+    return min(PDF_BASE_SECONDS + per_page * pages, MAX_SECONDS)
 
 
 def total_limit(kind: str, pages: int, timeout: float | None, models: bool) -> float:
@@ -702,7 +731,7 @@ async def convert_file(
     models_dir: Path | None = None,
     python: str = sys.executable,
     worker: Path = WORKER,
-    sandbox: str = SANDBOX_EXEC,
+    sandbox: str | None = None,
     timeout: float | None = None,
     private_root: Path | None = None,
     file_limit: int = FILE_MAX_BYTES,
@@ -710,9 +739,13 @@ async def convert_file(
     poll: float = SCRATCH_POLL_SECONDS,
     on_limit: Callable[[float], None] | None = None,
 ) -> ConvertResult:
+    backend = sandbox_backend()
+    sandbox = default_sandbox() if sandbox is None else sandbox
     if not Path(sandbox).is_file():
-        return ConvertResult("unsupported", "conversion needs macOS sandbox-exec")  # design Non-goals: skipped
-    run = _Run(sandbox, python, worker, scratch_root, models_dir,
+        return ConvertResult("unsupported", NO_SANDBOX[backend])  # design Non-goals: skipped
+    if backend == "bwrap" and (problem := await platform_support.sandbox_problem()) is not None:
+        return ConvertResult("unsupported", problem)
+    run = _Run(backend, sandbox, python, worker, scratch_root, models_dir,
                private_root or Path.home(), file_limit, scratch_limit, poll)
     identify = await _step(run, staged, "identify", IDENTIFY_SECONDS)
     if identify.text is None:
@@ -728,6 +761,8 @@ async def convert_file(
         return ConvertResult(
             "failed", f"file type checks disagree (Magika: {kind}, bytes: {found})", kind=kind
         )
+    if kind == "doc" and backend == "bwrap":
+        return ConvertResult("unsupported", DOC_ON_LINUX, kind=kind)
     if on_limit is not None:
         on_limit(total_limit(kind, pages, timeout, run.models_dir is not None))
     result = await _convert(run, staged, kind, pages, display_path, source_sha256, timeout)

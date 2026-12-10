@@ -9,3 +9,8 @@ import pytest
 
 MAC = pytest.mark.skipif(not Path("/usr/bin/sandbox-exec").exists(), reason="macOS sandbox-exec")
 LINUX = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux only")
+CONVERTER = pytest.mark.skipif(
+    not (Path("/usr/bin/sandbox-exec").exists()
+         or (sys.platform.startswith("linux") and Path("/usr/bin/bwrap").exists())),
+    reason="a converter sandbox: sandbox-exec (macOS) or bubblewrap (Linux)",
+)
