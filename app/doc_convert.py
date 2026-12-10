@@ -28,7 +28,10 @@ import threading
 import time
 from typing import Literal
 
+import psutil
+
 from app import converter_bwrap, platform_support
+from app.config import CONVERTER_MEMORY_DEFAULT_GIB
 from app.storage import (
     RESERVED_SHARED_ROOTS,
     ProjectFileSecurityError,
@@ -48,6 +51,11 @@ OUTPUT_MAX_BYTES = 20 * 1024**2
 FILE_MAX_BYTES = 64 * 1024**2  # any one file the worker writes (RLIMIT_FSIZE)
 SCRATCH_MAX_BYTES = 512 * 1024**2  # everything one worker step writes
 SCRATCH_POLL_SECONDS = 2.0
+# The step's process tree is killed over this RSS (U3 A2.2, M4; config.json may change it).
+# Polled, so growth between two checks is not caught: a trigger, not a hard bound.
+MEMORY_LIMIT_BYTES = CONVERTER_MEMORY_DEFAULT_GIB * 1024**3
+MEMORY_POLL_SECONDS = 0.5
+MEMORY_CHECK_FAILED = "memory check failed"
 PDF_BASE_SECONDS = 120
 PDF_SECONDS_PER_PAGE = 2
 MAX_SECONDS = 30 * 60  # the default cap; Settings → Converter "Longest conversion" (U3 A1.5)
@@ -336,10 +344,34 @@ class _Run:
     scratch_limit: int
     poll: float
     ocr: str = "ocrmac"  # DELIBRA_OCR_ENGINE for the worker: ocrmac, tesseract or none
+    memory_limit: int | None = None  # bytes; None: no memory watch (image viewer steps)
 
 
 def _mib(size: int) -> str:
     return f"{size / 1024**2:g} MiB"
+
+
+def memory_cap_reason(limit: int) -> str:
+    size = f"{limit // 1024**3} GiB" if limit % 1024**3 == 0 else _mib(limit)
+    return f"memory use over {size} (converter memory cap)"
+
+
+def process_tree_rss(pid: int) -> int:
+    """RSS of `pid` and all its descendants (sandbox launcher, worker, Tesseract).
+
+    A descendant that exits during the walk is skipped. Raises psutil.NoSuchProcess when
+    `pid` itself is gone, and any other psutil.Error when a live process cannot be read:
+    the caller then stops the step rather than convert unwatched (U3 A2.2).
+    """
+
+    root = psutil.Process(pid)
+    total = root.memory_info().rss
+    for child in root.children(recursive=True):
+        try:
+            total += child.memory_info().rss
+        except psutil.NoSuchProcess:  # incl. ZombieProcess: exited, nothing left to count
+            continue
+    return total
 
 
 def _tree_size(root: Path) -> int:
@@ -372,22 +404,42 @@ def _kill_group(process: asyncio.subprocess.Process) -> None:
         pass
 
 
+async def _memory_problem(process: asyncio.subprocess.Process, limit: int) -> str | None:
+    """Why the step must stop for memory, or None (also when it has just exited)."""
+
+    try:
+        used = await asyncio.to_thread(process_tree_rss, process.pid)
+    except psutil.NoSuchProcess:
+        return None  # exited: the next wait() returns
+    except psutil.Error:
+        return MEMORY_CHECK_FAILED if process.returncode is None else None
+    if used > limit and process.returncode is None:  # an exited, reaped pid may be reused
+        return memory_cap_reason(limit)
+    return None
+
+
 async def _watch(process: asyncio.subprocess.Process, scratch: Path, run: _Run, limit: float) -> str | None:
     """Wait for the worker; returns why it must be killed, or None when it exited."""
 
     loop = asyncio.get_running_loop()
     deadline = loop.time() + limit
+    interval = run.poll if run.memory_limit is None else min(run.poll, MEMORY_POLL_SECONDS)
+    next_scratch = loop.time() + run.poll
     while True:
         remaining = deadline - loop.time()
         if remaining <= 0:
             return f"timed out after {limit:g} s"
         try:
-            await asyncio.wait_for(process.wait(), min(run.poll, remaining))
+            await asyncio.wait_for(process.wait(), min(interval, remaining))
             return None
         except TimeoutError:
             pass
-        if await asyncio.to_thread(_tree_size, scratch) > run.scratch_limit:
-            return f"scratch use over {_mib(run.scratch_limit)}"
+        if run.memory_limit is not None and (problem := await _memory_problem(process, run.memory_limit)):
+            return problem
+        if loop.time() >= next_scratch:
+            next_scratch = loop.time() + run.poll
+            if await asyncio.to_thread(_tree_size, scratch) > run.scratch_limit:
+                return f"scratch use over {_mib(run.scratch_limit)}"
 
 
 def _command(run: _Run, staged: Path, output: Path, kind: str, args: tuple[str, ...] = ()) -> tuple[Path, list[str]]:
@@ -741,6 +793,7 @@ async def convert_file(
     poll: float = SCRATCH_POLL_SECONDS,
     on_limit: Callable[[float], None] | None = None,
     max_seconds: float = MAX_SECONDS,
+    memory_limit: int = MEMORY_LIMIT_BYTES,
 ) -> ConvertResult:
     backend = sandbox_backend()
     sandbox = default_sandbox() if sandbox is None else sandbox
@@ -752,7 +805,7 @@ async def convert_file(
     if backend == "bwrap" and await platform_support.ocr_problem() is not None:
         ocr = "none"  # the converter still runs: Docling without OCR (U3 A1.4, user decision)
     run = _Run(backend, sandbox, python, worker, scratch_root, models_dir,
-               private_root or Path.home(), file_limit, scratch_limit, poll, ocr)
+               private_root or Path.home(), file_limit, scratch_limit, poll, ocr, memory_limit)
     identify = await _step(run, staged, "identify", IDENTIFY_SECONDS)
     if identify.text is None:
         return ConvertResult("failed", f"could not identify the file type: {identify.reason}")

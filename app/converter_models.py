@@ -275,18 +275,20 @@ async def run_self_test(home: Path, staged: Path) -> str | None:
     """Convert the bundled table PDF with the staged models in the real sandbox."""
 
     from app import platform_support
-    from app.config import longest_conversion_seconds
+    from app.config import longest_conversion_seconds, read_converter_memory_limit_bytes
     from app.doc_convert import OCR_OFF, convert_file  # the converter, not needed to show state
 
     work = home / "models" / f"docling.selftest-{uuid.uuid4().hex}"
     work.mkdir(mode=0o700, parents=True)
-    max_seconds = longest_conversion_seconds(home)  # the Settings limit, like any PDF (U3 A1.5)
+    # The same limits as any document: Settings time (U3 A1.5), config.json memory cap (A2.2).
+    limits = {"max_seconds": longest_conversion_seconds(home),
+              "memory_limit": read_converter_memory_limit_bytes(home)}
     try:
         source = work / "selftest.pdf"
         shutil.copyfile(SELF_TEST_PDF, source)
         result = await convert_file(
             source, display_path="selftest.pdf", source_sha256=sha256(source.read_bytes()).hexdigest(),
-            scratch_root=work / "scratch", models_dir=staged, max_seconds=max_seconds,
+            scratch_root=work / "scratch", models_dir=staged, **limits,
         )
         ocr = None
         # Linux: Tesseract must load and read the image-only page. Without Tesseract the
@@ -298,7 +300,7 @@ async def run_self_test(home: Path, staged: Path) -> str | None:
             ocr = await convert_file(
                 ocr_source, display_path=ocr_source.name,
                 source_sha256=sha256(ocr_source.read_bytes()).hexdigest(),
-                scratch_root=work / "scratch", models_dir=staged, max_seconds=max_seconds,
+                scratch_root=work / "scratch", models_dir=staged, **limits,
             )
     finally:
         shutil.rmtree(work, ignore_errors=True)

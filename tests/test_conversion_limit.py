@@ -108,3 +108,43 @@ async def test_convert_file_applies_the_chosen_limit_to_the_docling_step(tmp_pat
     assert result.state == "converted"
     assert limits["pdf"] == 600
     assert shown == [dc.IDENTIFY_SECONDS + 600 + dc.FALLBACK_SECONDS]
+
+
+# U3 A2.2 (M4): the converter's memory cap, in config.json only (no Settings field).
+def test_the_memory_cap_defaults_to_4_gib(tmp_path) -> None:
+    from app.config import read_converter_memory_limit_bytes
+    assert read_converter_memory_limit_bytes(tmp_path / "home") == 4 * 1024**3  # no config.json
+    assert dc.MEMORY_LIMIT_BYTES == 4 * 1024**3
+
+
+def test_a_saved_memory_cap_is_read_in_whole_gib(tmp_path) -> None:
+    from app.config import read_converter_memory_limit_bytes
+    home = tmp_path / "home"
+    for gib in (2, 8, 256):
+        write_config(home, {"converter_memory_limit_gib": gib})
+        assert read_converter_memory_limit_bytes(home) == gib * 1024**3
+
+
+@pytest.mark.parametrize("stored", [0, 1, 257, -4, "4", 4.5, True, None, [4]])
+def test_a_bad_memory_cap_falls_back_to_4_gib(tmp_path, stored) -> None:
+    from app.config import read_converter_memory_limit_bytes
+    home = tmp_path / "home"
+    write_config(home, {"converter_memory_limit_gib": stored})
+    assert read_converter_memory_limit_bytes(home) == 4 * 1024**3
+
+
+def test_an_unreadable_config_keeps_the_4_gib_cap(tmp_path) -> None:
+    from app.config import read_converter_memory_limit_bytes
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "config.json").write_text("{not json", encoding="utf-8")
+    assert read_converter_memory_limit_bytes(home) == 4 * 1024**3
+
+
+@pytest.mark.parametrize("limit, text", [
+    (4 * 1024**3, "memory use over 4 GiB (converter memory cap)"),
+    (2 * 1024**3, "memory use over 2 GiB (converter memory cap)"),
+    (128 * 1024**2, "memory use over 128 MiB (converter memory cap)"),
+])
+def test_the_memory_reason_names_the_effective_cap(limit, text) -> None:
+    assert dc.memory_cap_reason(limit) == text

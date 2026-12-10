@@ -3,7 +3,7 @@
 Run from the repository root with your own sample documents (none ship with Delibra):
 
     envs/bin/python -I scripts/measure_converter_sandbox.py [--models DIR] [--repeat N]
-        [--without SERVICE ...] FILE [FILE ...]
+        [--without SERVICE ...] [--memory-gib N [--expect-memory-stop]] FILE [FILE ...]
 
 Each file goes through the real converter (app.doc_convert.convert_file), and a HEIC
 sample the script makes itself goes through the image viewer's sips steps
@@ -11,7 +11,12 @@ sample the script makes itself goes through the image viewer's sips steps
 sandbox reports with `/usr/bin/log show` (no sudo needed; in zsh a bare `log` is a
 shell builtin) and prints, per step program, the services that were looked up and any
 mach-lookup the profile denied. `--without` drops a service from both allow-lists, to
-check whether conversions still pass without it. stdout is this CLI's interface; nothing is written.
+check whether conversions still pass without it. Per file it also prints the peak summed RSS
+of the step's process tree (what the memory cap compares; with the GPU device, Metal memory is
+not in it) and the average time of one memory check. With --models a PDF passes only when
+Docling finished it; `--memory-gib` is config.json's converter memory cap (default 4), and with
+`--expect-memory-stop` a file passes only when that cap stopped Docling and pypdf converted it.
+stdout is this CLI's interface; nothing is written.
 Use it to update app.doc_convert.MACH_SERVICES if a macOS update breaks conversion.
 """
 
@@ -34,6 +39,8 @@ import zlib
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 import app.doc_convert as converter  # noqa: E402
+from app.config import CONVERTER_MEMORY_DEFAULT_GIB, CONVERTER_MEMORY_MAX_GIB, CONVERTER_MEMORY_MIN_GIB  # noqa: E402
+from scripts.converter_measure import converted_as_expected, sample_while  # noqa: E402
 
 REPORT = re.compile(r"Sandbox: (python3[.\d]*|textutil|sips)\(\d+\) (allow|deny)\(?\d?\)? mach-lookup (\S+)")
 
@@ -49,20 +56,27 @@ def patch_profiles(without: set[str]) -> None:
     converter.profile_for = reported
 
 
-async def convert_all(files: list[Path], models: Path | None, repeat: int, work: Path) -> bool:
+async def convert_all(files: list[Path], models: Path | None, repeat: int, work: Path,
+                      memory_limit: int, memory_stop: bool) -> bool:
     passed = True
     for round_number in range(1, repeat + 1):
         for index, source in enumerate(files):
             staged = work / f"in-{round_number}-{index}{source.suffix.lower()}"
             shutil.copyfile(source, staged)
             started = time.monotonic()
-            result = await converter.convert_file(
+            task = asyncio.create_task(converter.convert_file(
                 staged, display_path=f"sample{index}{source.suffix.lower()}", source_sha256="0" * 64,
-                scratch_root=work / "scratch", models_dir=models,
-            )
-            passed = passed and result.state == "converted"
+                scratch_root=work / "scratch", models_dir=models, memory_limit=memory_limit,
+            ))
+            tree = await sample_while(task)
+            result = task.result()
+            ok = converted_as_expected(result, models=models is not None,
+                                       memory_stop=memory_limit if memory_stop else None)
+            passed = passed and ok
             print(f"round {round_number} sample{index}{source.suffix.lower()}: {result.state} "
-                  f"{time.monotonic() - started:.1f}s {result.reason or ''}", flush=True)
+                  f"{time.monotonic() - started:.1f}s tree peak {tree.tree_bytes / 1024**2:.0f} MiB "
+                  f"check {1000 * tree.poll_seconds / max(tree.polls, 1):.1f} ms {result.reason or ''} "
+                  f"{'as expected' if ok else 'NOT AS EXPECTED'}", flush=True)
     return passed
 
 
@@ -118,18 +132,22 @@ def main() -> int:
     parser.add_argument("--models", type=Path)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--without", action="append", default=[])
+    parser.add_argument("--memory-gib", type=int, default=CONVERTER_MEMORY_DEFAULT_GIB)
+    parser.add_argument("--expect-memory-stop", action="store_true")
     args = parser.parse_args()
+    if not CONVERTER_MEMORY_MIN_GIB <= args.memory_gib <= CONVERTER_MEMORY_MAX_GIB:
+        parser.error(f"--memory-gib must be from {CONVERTER_MEMORY_MIN_GIB} to {CONVERTER_MEMORY_MAX_GIB}")
     patch_profiles(set(args.without))
     since = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with tempfile.TemporaryDirectory(prefix="delibra-measure-") as work:
         passed = asyncio.run(convert_all(
             [path.resolve() for path in args.files], args.models.resolve() if args.models else None,
-            args.repeat, Path(work),
+            args.repeat, Path(work), args.memory_gib * 1024**3, args.expect_memory_stop,
         ))
         passed = asyncio.run(convert_sips_sample(Path(work))) and passed
     for (program, verdict), services in sorted(reports(since).items()):
         print(f"{program} {verdict}: {', '.join(sorted(services))}")
-    print("all converted" if passed else "SOME CONVERSIONS FAILED")
+    print("all as expected" if passed else "SOME SAMPLES NOT AS EXPECTED")
     return 0 if passed else 1
 
 

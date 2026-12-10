@@ -210,6 +210,26 @@ def save_longest_conversion_minutes(home: Path, minutes: object) -> None:
     write_config_file(home, data)
 
 
+# The converter's memory cap (U3 A2.2, user decision M4): config.json only, no Settings field.
+# Measured peaks with batches of 1 stay under the default (AGENTS.md "Known figures").
+CONVERTER_MEMORY_KEY = "converter_memory_limit_gib"
+CONVERTER_MEMORY_DEFAULT_GIB = 4
+CONVERTER_MEMORY_MIN_GIB = 2  # one PDF page alone peaks near 1.2 GiB
+CONVERTER_MEMORY_MAX_GIB = 256
+
+
+def read_converter_memory_limit_bytes(home: Path) -> int:
+    """The saved cap in bytes; the default when absent, not a whole number of GiB in range,
+    or config.json is unreadable (a conversion never fails on this)."""
+
+    try:
+        value = read_config_file(home).get(CONVERTER_MEMORY_KEY)
+    except ValueError:
+        value = None
+    in_range = type(value) is int and CONVERTER_MEMORY_MIN_GIB <= value <= CONVERTER_MEMORY_MAX_GIB
+    return (value if in_range else CONVERTER_MEMORY_DEFAULT_GIB) * 1024**3
+
+
 def _config_file_list(home: Path, key: str) -> list[str]:
     """Read one string list from ``<home>/config.json``, if that file exists."""
 

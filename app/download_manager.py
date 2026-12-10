@@ -17,7 +17,7 @@ from typing import Any, TypeVar
 from watchfiles import awatch
 
 from app.coding import DownloadPolicy
-from app.config import Settings, longest_conversion_seconds
+from app.config import Settings, longest_conversion_seconds, read_converter_memory_limit_bytes
 from app.conversion_queue import ConversionCancelled, ConversionQueue, JobKey, JobView, QueueJob
 from app.converter_models import ready_models_dir
 from app.doc_convert import ConvertResult, convert_file, stage_source
@@ -54,6 +54,7 @@ UNREADABLE_WARNING = "download records are unreadable; download requests were no
 NOT_CONVERTIBLE = "not a convertible project file"
 CANCELLED = "cancelled by the user"
 UNEXPECTED = "unexpected error"
+REUSED = "reused"
 # A Cancel waits this long for the record to say so; the panel's stream shows a later end.
 CANCEL_WAIT_SECONDS = 10
 T = TypeVar("T")
@@ -80,13 +81,22 @@ def turn_spool_notes(
     return tuple(notes)
 
 
+def _reused_reason(earlier: str | None) -> str:
+    """"reused", keeping the earlier conversion's warning ("structure lost …", "no text
+    found …"): it lives only in the record's reason (U3 A2.2, Codex review #5)."""
+
+    if earlier is None or earlier.startswith(REUSED):
+        return earlier or REUSED  # a reuse of a reuse already says it
+    return f"{REUSED}; {earlier}"
+
+
 @dataclass(frozen=True)
 class _Conversion:
     """What staging and converting one file gave: a refusal, a reuse, or a result."""
 
     refusal: str | None = None
     sha256: str | None = None
-    reused: bool = False
+    reused: ConversionRecord | None = None  # the earlier conversion whose Markdown is reused
     result: ConvertResult = field(default_factory=lambda: ConvertResult("failed", "not converted"))
 
 
@@ -383,7 +393,8 @@ class DownloadManager:
 
     async def _run_conversion(
         self, job: QueueJob, project_root: Path, store_root: Path, path: str,
-        started: Callable[[], None], reusable: Callable[[str], bool] = lambda _sha256: False,
+        started: Callable[[], None],
+        reusable: Callable[[str], ConversionRecord | None] = lambda _sha256: None,
     ) -> _Conversion:
         """Stage `path` and convert it, all inside the server's one conversion slot
         (review round 1: staging 100 MiB per request outside it multiplied the cost).
@@ -401,14 +412,15 @@ class DownloadManager:
                     return _Conversion(refusal=str(exc))
                 except (StorageError, OSError):  # StorageError covers every app.storage refusal
                     return _Conversion(refusal=NOT_CONVERTIBLE)
-                if reusable(source.sha256):
-                    return _Conversion(sha256=source.sha256, reused=True)
+                if (earlier := reusable(source.sha256)) is not None:
+                    return _Conversion(sha256=source.sha256, reused=earlier)
                 try:
                     result = await self.converter(
                         staged, display_path=path, source_sha256=source.sha256, scratch_root=scratch,
                         models_dir=ready_models_dir(self.settings.home),
                         on_limit=partial(self._queue.set_limit, job),
                         max_seconds=longest_conversion_seconds(self.settings.home),  # Settings, U3 A1.5
+                        memory_limit=read_converter_memory_limit_bytes(self.settings.home),  # config.json, U3 A2.2
                     )
                 except asyncio.CancelledError:
                     raise
@@ -446,9 +458,10 @@ class DownloadManager:
 
         output = converted_output(turn.policy.folder, record.path)
 
-        def reusable(sha256: str) -> bool:
+        def reusable(sha256: str) -> ConversionRecord | None:
             reused = conversions.latest_converted(record.path, sha256)
-            return reused is not None and reused.output == output and (turn.project_root / output).is_file()
+            usable = reused is not None and reused.output == output and (turn.project_root / output).is_file()
+            return reused if usable else None
 
         def started() -> None:
             conversions.update(record.id, state="converting")
@@ -458,9 +471,9 @@ class DownloadManager:
         if done.refusal is not None:
             return {"state": "refused", "reason": done.refusal}
         root = f"{turn.policy.folder}/converted"
-        if done.reused:
-            return {"state": "converted", "reason": "reused", "source_sha256": done.sha256, "output": output,
-                    "converted_root": root}
+        if done.reused is not None:
+            return {"state": "converted", "reason": _reused_reason(done.reused.reason), "source_sha256": done.sha256,
+                    "output": output, "converted_root": root}
         if done.result.state == "unsupported":
             return {"state": "refused", "reason": done.result.reason}
         if done.result.state != "converted" or done.result.markdown is None:

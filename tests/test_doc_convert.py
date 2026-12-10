@@ -10,6 +10,7 @@ import re
 import socket
 import subprocess
 import sys
+import time
 import uuid
 
 import pytest
@@ -340,6 +341,131 @@ async def test_a_worker_over_the_scratch_budget_is_killed(tmp_path) -> None:
                                 scratch_limit=1024 * 1024, poll=0.05)
     assert (result.state, result.reason) == ("failed", "scratch use over 1 MiB")
     assert list((tmp_path / "scratch").iterdir()) == []
+
+
+# Random bytes: resident (unlike bytearray(n)) and incompressible, so macOS cannot compress
+# them out of RSS under memory pressure (a full parallel suite once saw the cap not trip).
+HOG = "import os, time\nhog = os.urandom(300 * 1024**2)\n"
+
+
+@CONVERTER
+@pytest.mark.asyncio
+async def test_a_worker_over_the_memory_cap_is_killed(tmp_path) -> None:
+    """U3 A2.2 (M4): the parent sums the step's process-tree RSS and kills it over the cap."""
+    worker = stub_worker(tmp_path, HOG + "time.sleep(30)\n", label="docx")
+    staged = tmp_path / "in.bin"
+    staged.write_bytes(b"PK\x03\x04")
+    result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", worker=worker, memory_limit=128 * 1024**2)
+    assert (result.state, result.reason) == ("failed", "memory use over 128 MiB (converter memory cap)")
+    assert list((tmp_path / "scratch").iterdir()) == []
+
+
+@CONVERTER
+@pytest.mark.asyncio
+async def test_a_worker_under_the_memory_cap_converts(tmp_path) -> None:
+    worker = stub_worker(tmp_path, HOG + "time.sleep(1.2)\nopen(output, 'w').write('A heading and enough words.')\n",
+                         label="docx")
+    staged = tmp_path / "in.bin"
+    staged.write_bytes(b"PK\x03\x04")
+    result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", worker=worker, memory_limit=1024**3)
+    assert (result.state, result.reason) == ("converted", None)
+
+
+@CONVERTER
+@pytest.mark.asyncio
+async def test_a_pdf_over_the_memory_cap_falls_back_and_says_why(tmp_path) -> None:
+    """Never a silent loss of structure: the pypdf note names the cap."""
+    worker = stub_worker(tmp_path, (
+        "if kind == 'pdf':\n    " + HOG.replace("\n", "\n    ") + "time.sleep(30)\n"
+        "open(output, 'w').write('Plain text from pypdf with enough words.')\n"
+    ))
+    (tmp_path / "models").mkdir()
+    result = await convert_file(staged_pdf(tmp_path), display_path="a.pdf", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", worker=worker, models_dir=tmp_path / "models",
+                                memory_limit=128 * 1024**2)
+    assert (result.state, result.reason) == (
+        "converted", "structure lost; converted with pypdf (Docling: memory use over 128 MiB (converter memory cap))")
+
+
+@LINUX
+@pytest.mark.asyncio
+async def test_a_child_of_the_worker_counts_toward_the_memory_cap(tmp_path) -> None:
+    """Tesseract runs as the worker's child inside the sandbox: its memory counts too."""
+    worker = stub_worker(tmp_path, (
+        "import subprocess, time\n"
+        "subprocess.Popen([sys.executable, '-c', \"import os, time; hog = os.urandom(300 * 1024**2); time.sleep(30)\"])\n"
+        "time.sleep(30)\n"
+    ), label="docx")
+    staged = tmp_path / "in.bin"
+    staged.write_bytes(b"PK\x03\x04")
+    result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", worker=worker, memory_limit=128 * 1024**2)
+    assert (result.state, result.reason) == ("failed", "memory use over 128 MiB (converter memory cap)")
+
+
+@CONVERTER
+@pytest.mark.asyncio
+async def test_a_live_worker_that_cannot_be_measured_is_stopped(tmp_path, monkeypatch) -> None:
+    """Fail closed (Codex review #1): never keep converting unwatched."""
+    import psutil
+
+    def denied(pid: int) -> int:
+        raise psutil.AccessDenied(pid)
+
+    monkeypatch.setattr(doc_convert, "process_tree_rss", denied)
+    worker = stub_worker(tmp_path, "import time\ntime.sleep(30)\n", label="docx")
+    staged = tmp_path / "in.bin"
+    staged.write_bytes(b"PK\x03\x04")
+    result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", worker=worker)
+    assert (result.state, result.reason) == ("failed", "memory check failed")
+    assert list((tmp_path / "scratch").iterdir()) == []
+
+
+class _FakeProcess:
+    def __init__(self, rss: int | None = None, error: Exception | None = None, children=()) -> None:
+        self.rss, self.error, self._children = rss, error, list(children)
+
+    def memory_info(self):
+        if self.error is not None:
+            raise self.error
+        return type("Mem", (), {"rss": self.rss})()
+
+    def children(self, recursive: bool = False):
+        assert recursive
+        return self._children
+
+
+def test_a_child_that_exits_during_the_walk_is_skipped(monkeypatch) -> None:
+    import psutil
+    root = _FakeProcess(100, children=[_FakeProcess(error=psutil.NoSuchProcess(7)),
+                                       _FakeProcess(error=psutil.ZombieProcess(8)), _FakeProcess(5)])
+    monkeypatch.setattr(psutil, "Process", lambda pid: root)
+    assert doc_convert.process_tree_rss(1) == 105
+
+
+def test_a_live_child_that_cannot_be_read_is_an_error(monkeypatch) -> None:
+    import psutil
+    root = _FakeProcess(100, children=[_FakeProcess(error=psutil.AccessDenied(7))])
+    monkeypatch.setattr(psutil, "Process", lambda pid: root)
+    with pytest.raises(psutil.AccessDenied):
+        doc_convert.process_tree_rss(1)
+
+
+def test_process_tree_rss_reads_a_real_process_tree() -> None:
+    child = subprocess.Popen([sys.executable, "-c", "import time; hog = b'x' * (64 * 1024**2); time.sleep(30)"])
+    try:
+        import psutil
+        for _ in range(100):  # until the child has written its bytes
+            if psutil.Process(child.pid).memory_info().rss > 64 * 1024**2:
+                break
+            time.sleep(0.05)
+        assert doc_convert.process_tree_rss(os.getpid()) > 64 * 1024**2 + psutil.Process().memory_info().rss
+    finally:
+        child.kill()
+        child.wait()
 
 
 @MAC
@@ -767,6 +893,21 @@ async def _sips(tmp_path: Path, staged: Path, kind: str, args: tuple[str, ...] =
         scratch_root=tmp_path / "scratch", private_root=Path.home(), output_name=name,
         max_bytes=64 * 1024**2, limit=60,
     )
+
+
+@MAC
+@pytest.mark.asyncio
+async def test_an_image_preview_runs_without_the_memory_watch(tmp_path, monkeypatch) -> None:
+    """U3 A2.2 (Codex review #7): the memory cap is the document converter's; sips steps
+    for the image viewer share the runner but keep today's behaviour."""
+
+    def never(pid: int) -> int:
+        raise AssertionError("an image step must not be memory-watched")
+
+    monkeypatch.setattr(doc_convert, "process_tree_rss", never)
+    staged = _png(tmp_path / "source.png", (640, 320))
+    body, reason = await _sips(tmp_path, staged, "sips-info", name="info.txt")
+    assert reason is None and b"pixelWidth: 640" in body
 
 
 @MAC

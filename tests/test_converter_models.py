@@ -566,3 +566,22 @@ async def test_the_self_test_uses_the_saved_longest_conversion(tmp_path, monkeyp
     monkeypatch.setattr(dc, "convert_file", fake_convert)
     assert await cm.run_self_test(tmp_path, tmp_path / "models") is None
     assert limits == [15 * 60]
+
+
+@pytest.mark.asyncio
+async def test_the_self_test_uses_the_saved_memory_cap(tmp_path, monkeypatch) -> None:
+    """U3 A2.2 (M4): the self-test converts under the same cap as any document."""
+    import app.doc_convert as dc
+    from app.config import write_config_file
+
+    monkeypatch.setattr(cm, "_ocr_needed", lambda: False)
+    write_config_file(tmp_path, {"converter_memory_limit_gib": 3})
+    limits = []
+
+    async def fake_convert(staged, **kwargs):
+        limits.append(kwargs["memory_limit"])
+        return dc.ConvertResult("converted", None, b"checks that the PDF models load | Alpha |", "pdf")
+
+    monkeypatch.setattr(dc, "convert_file", fake_convert)
+    assert await cm.run_self_test(tmp_path, tmp_path / "models") is None
+    assert limits == [3 * 1024**3]

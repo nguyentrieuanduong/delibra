@@ -15,3 +15,4 @@ magika==1.0.3
 docling[ocrmac]==2.150.1
 pypdf==7.1.0
 xlrd==2.0.2
+psutil==7.2.2
