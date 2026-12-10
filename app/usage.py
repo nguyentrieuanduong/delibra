@@ -8,12 +8,14 @@ so a closed window can never make Delibra believe it is still over limit.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
 from pathlib import Path
+import time
 
 from app.config import Settings
 from app.models import RateLimitObservation
@@ -22,13 +24,17 @@ from app.storage import atomic_write_owned_json, read_owned_bytes
 
 # `rejected > warning > healthy > unknown`, the strength order the merge and the
 # status-only providers both rank by.
-_STATUS_STRENGTH = {"unknown": 0, "healthy": 1, "warning": 2, "rejected": 3}
+STATUS_STRENGTH = {"unknown": 0, "healthy": 1, "warning": 2, "rejected": 3}
 
 _VERDICT_STRENGTH = {"unknown": 0, "ok": 1, "warning": 2, "pause": 3}
 
 LOGGER = logging.getLogger(__name__)
 USAGE_FORMAT = "delibra-usage/1"
 USAGE_FILE_LIMIT = 256 * 1024
+# ``usage.json`` is written at most this often (user, 2026-12-10: every 5-60 s,
+# not configurable). Memory is never throttled, so the badge and Auto always read
+# the newest state; a crash can lose at most this window of advisory readings.
+USAGE_PERSIST_MIN_SECONDS = 10.0
 USAGE_PERSISTENCE_WARNING = (
     "quota state could not be persisted; it will not survive a restart"
 )
@@ -65,7 +71,7 @@ def merge_rate_limit(
         if value is not None
     ]
     strongest = max(
-        (stored.status, incoming.status), key=lambda status: _STATUS_STRENGTH[status]
+        (stored.status, incoming.status), key=lambda status: STATUS_STRENGTH[status]
     )
     return RateLimitObservation(
         provider=incoming.provider,
@@ -130,20 +136,61 @@ class UsageMonitor:
         settings: Settings,
         clock: Callable[[], datetime] = _utc_now,
         persist: bool = True,
+        persist_min_seconds: float = USAGE_PERSIST_MIN_SECONDS,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._settings = settings
         self._clock = clock
         self._persist = persist
+        self._persist_min_seconds = persist_min_seconds
+        self._monotonic = monotonic
+        self._last_write: float | None = None
+        # The trailing write that covers every reading recorded inside the gap.
+        self._pending: asyncio.TimerHandle | None = None
         self._path = settings.home / "usage.json"
         self.durability_degraded = False
         self._entries = self._load() if persist else {}
 
     def record(self, observation: RateLimitObservation) -> str | None:
+        """Merge a reading at once; write the file at once or after the gap.
+
+        Only an immediate write can hand a failure back to the run recording
+        it. A deferred one sets ``durability_degraded``, which the badge shows.
+        """
+
         self._entries[observation.key] = merge_rate_limit(
             self._live(self._entries.get(observation.key)), observation
         )
-        if not self._persist:
+        if not self._persist or self._pending is not None:
             return None
+        if self._last_write is not None:
+            gap = self._persist_min_seconds - (self._monotonic() - self._last_write)
+            if gap > 0:
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    # No loop to defer on (a synchronous caller): write now.
+                    loop = None
+                if loop is not None:
+                    self._pending = loop.call_later(gap, self._write_pending)
+                    return None
+        return self._write()
+
+    def flush(self) -> str | None:
+        """Write what the gap held back; for shutdown, before the loop closes."""
+
+        if self._pending is None:
+            return None
+        self._pending.cancel()
+        self._pending = None
+        return self._write()
+
+    def _write_pending(self) -> None:
+        self._pending = None
+        self._write()
+
+    def _write(self) -> str | None:
+        self._last_write = self._monotonic()
         try:
             atomic_write_owned_json(
                 self._path,

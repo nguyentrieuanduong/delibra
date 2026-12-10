@@ -236,8 +236,8 @@ def test_badge_keeps_the_idle_interval_for_windows_without_a_percentage(
     tmp_path,
 ) -> None:
     # Polling never calls a provider, so a fast poll cannot discover anything
-    # about a window that reports no percentage -- and Claude reports none at
-    # all, so any other choice would pin the badge to the fast rate forever.
+    # about a window that reports no percentage -- a status-only Claude
+    # reading, for one -- so it keeps the idle interval.
     settings = Settings(
         home=tmp_path / "home",
         usage_poll_seconds=1800,
@@ -519,3 +519,30 @@ def test_a_claude_status_still_renders_its_window_and_reset(tmp_path) -> None:
     assert f'datetime="{reset.isoformat()}"' in response.text
     assert "status only" not in response.text
     assert "no percentage" not in response.text
+
+
+def test_a_claude_percentage_renders_as_remaining_and_speeds_the_poll(tmp_path) -> None:
+    settings = Settings(
+        home=tmp_path / "home",
+        usage_poll_seconds=1800,
+        usage_low_quota_poll_seconds=300,
+    )
+    app = create_app(
+        settings_override=settings,
+        provider_commands={"claude": "/missing/claude", "codex": "/missing/codex"},
+    )
+    now = datetime.now(timezone.utc)
+
+    with TestClient(app, base_url="http://localhost") as client:
+        app.state.usage_monitor.record(
+            _observation("claude", "five_hour", 93.0, status="warning", now=now)
+        )
+        app.state.usage_monitor.record(
+            _observation("claude", "seven_day", 52.0, status="healthy", now=now)
+        )
+        response = client.get("/usage/badge")
+
+    assert cell(response.text, "claude", "five_hour") == "7% remaining"
+    assert cell(response.text, "claude", "seven_day") == "48% remaining"
+    assert 'class="usage-badge paused"' in response.text
+    assert 'hx-trigger="every 300s"' in response.text

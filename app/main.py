@@ -323,10 +323,15 @@ def create_app(
                 # shutdown (and a finished turn records before Auto interrupts);
                 # Auto's cancelled turns then harvest the spool, and the second
                 # call stops whatever that started.
-                await download_manager.shutdown()
-                await auto_manager.shutdown()
-                await download_manager.shutdown()
-                await manager.shutdown()
+                try:
+                    await download_manager.shutdown()
+                    await auto_manager.shutdown()
+                    await download_manager.shutdown()
+                    await manager.shutdown()
+                finally:
+                    # Last, so every run has recorded its quota readings; and
+                    # even when a step above failed.
+                    usage_monitor.flush()
         finally:
             LOGGER.info("Delibra stopped")
             uninstall_logging()

@@ -177,11 +177,13 @@ def main() -> int:
             emit({"kind": "delta", "text": "0123456789"})
     time.sleep(args.delay)
     emit({"kind": "delta", "text": "lo"})
-    if mode == "rate-limit":
+    if mode in {"rate-limit", "rate-limit-both"}:
         emit(
             {
                 "kind": "rate_limit",
                 "window": "five_hour",
+                # One provider line naming both windows, as Claude's does.
+                **({"windows": ["five_hour", "seven_day"]} if mode == "rate-limit-both" else {}),
                 "status": "rejected",
                 # Relative, so the observation is live whenever the suite runs.
                 "resets_at": time.time() + 3600,
