@@ -11,7 +11,6 @@ import pytest
 
 from app.config import GuidancePreset, Settings
 from app.main import create_app
-from tests.ocr_fixtures import known_ocr_files, write_ocr_files  # noqa: F401  (Linux: a ready set has OCR files)
 
 LOCAL = ("127.0.0.1", 5000)
 LAN = ("192.168.1.20", 5000)
@@ -730,7 +729,6 @@ def test_the_models_download_is_not_restarted_needlessly(tmp_path, monkeypatch) 
         target = models_dir(app.state.settings.home)
         target.mkdir(parents=True)
         (target / READY_NAME).write_text("x")
-        write_ocr_files(target)
         ready = client.post("/settings/converter-models", follow_redirects=False)
         target.joinpath(READY_NAME).unlink()
         app.state.download_manager._convert_slot = asyncio.Semaphore(0)  # a conversion holds the slot
@@ -788,7 +786,6 @@ def _converter_home(app, *, ready: bool = True, revision: str = "main", check: d
     if ready:
         target.mkdir(parents=True)
         (target / READY_NAME).write_text("x")
-        write_ocr_files(target)
         (target / MANIFEST_NAME).write_text(json.dumps({"models": [
             {"repo_id": repo, "revision": revision if n == 0 else default, "commit": ("b" if n == 0 else "c") * 40,
              "downloaded_at": "2026-11-19T00:00:00Z", "default": (revision if n == 0 else default) == default}
@@ -817,27 +814,6 @@ def test_the_converter_tab_lists_installed_models_and_a_checked_update(tmp_path)
     assert "Update available" in page  # main now points to ddddddd
     assert '<select name="revision_0"' in page and '<option value="' + "d" * 40 + '"' in page
     assert 'name="sha_0"' in page and "Download chosen versions" in page and "Remove models" in page
-
-
-@pytest.mark.parametrize("ocr", [True, False])
-def test_the_pinned_rapidocr_models_are_listed_only_where_ocr_needs_them(tmp_path, monkeypatch, ocr) -> None:
-    """Ubuntu U3: Linux lists RapidOCR's pinned files as a row of the installed set."""
-    import app.converter_models as cm
-
-    monkeypatch.setattr(cm, "_ocr_needed", lambda: ocr)
-    app = make_app(tmp_path)
-    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
-        _converter_home(app)
-        page = client.get("/settings/converter").text
-    table = page[page.index('<table class="converter-installed">'):]
-    table = table[:table.index("</table>")]
-    rows = [re.findall(r"<td>(.*?)</td>", row, re.S) for row in re.findall(r"<tr>(.*?)</tr>", table, re.S)]
-    pinned = [cells for cells in rows if cells and cells[0] == "<code>RapidAI/RapidOCR</code>"]
-    if ocr:
-        assert len(pinned) == 1 and pinned[0][1].startswith("v3.10.0")
-    else:
-        assert pinned == []
-    assert len([cells for cells in rows if cells]) == 3 + ocr  # the Hugging Face rows stay
 
 
 def test_a_non_default_version_carries_the_warning(tmp_path) -> None:

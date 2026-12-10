@@ -21,7 +21,7 @@ from app.code_execution import (
 )
 from app.agent_defaults import EFFORT_LEVELS, AgentDefault, read_agent_defaults, save_agent_defaults, typed_model
 from app.converter_models import (
-    MODEL_REPOS, OCR_SOURCE, check_listing, check_updates, download_models, installed_models, load_check, models_state,
+    MODEL_REPOS, check_listing, check_updates, download_models, installed_models, load_check, models_state,
     ready_models_dir, remove_models, resolve_revision,
 )
 from app.coding import (
@@ -587,8 +587,6 @@ def _converter_context(home, typed: dict[str, str], busy: bool) -> dict[str, obj
     return {
         "converter_models": models_state(home), "converter_check": check, "converter_repos": repos,
         "converter_non_default": any(row.default is False for row in installed.values()),
-        # Linux: RapidOCR's files, pinned by the locked rapidocr (no version choice, Ubuntu U3).
-        "converter_pinned": [row for row in installed.values() if row.repo_id == OCR_SOURCE],
         "converter_busy": busy,
     }
 

@@ -6,26 +6,18 @@ huggingface_hub). It has network access, like the first models download; the
 converter sandbox never runs it. stdout carries one JSON object, the interface.
 
 Usage: hub.py check REPO...
-       hub.py download DEST REPO=REVISION... [--file NAME=URL=SHA256]...
-
-A --file is one of RapidOCR's ONNX models from ModelScope (Linux OCR, Ubuntu U3): streamed
-into DEST/RapidOcr/ and kept only when its SHA-256 matches the pinned value.
+       hub.py download DEST REPO=REVISION...
 """
 
 from __future__ import annotations
 
-from hashlib import sha256
 import itertools
 import json
 from pathlib import Path
 import sys
 from typing import Any, Callable
-from urllib.request import HTTPRedirectHandler
 
 COMMITS_SHOWN = 20
-FILE_MAX_BYTES = 64 * 1024**2
-FILE_PREFIX = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/"
-_CHUNK = 1024 * 1024
 
 
 def check(api: Any, repo_ids: list[str]) -> dict[str, Any]:
@@ -94,58 +86,6 @@ def download(snapshot: Callable[..., str], dest: Path, pairs: list[tuple[str, st
     return {"models": models}
 
 
-def fetch_file(opener: Callable[..., Any], folder: Path, name: str, url: str, digest: str) -> dict[str, Any]:
-    """One pinned file: streamed to NAME.part, hashed while written, renamed on a match."""
-
-    if not url.startswith(FILE_PREFIX) or not name or "/" in name or name.startswith("."):
-        raise ValueError(f"refused file {name!r} from {url!r}")
-    folder.mkdir(parents=True, exist_ok=True)
-    part = folder / f"{name}.part"
-    hasher, size = sha256(), 0
-    try:
-        with opener(url, timeout=60) as response, part.open("xb") as out:
-            while chunk := response.read(_CHUNK):
-                size += len(chunk)
-                if size > FILE_MAX_BYTES:
-                    raise ValueError(f"{name} is larger than {FILE_MAX_BYTES // 1024**2} MiB")
-                hasher.update(chunk)
-                out.write(chunk)
-        if hasher.hexdigest() != digest:
-            raise ValueError(f"{name}: SHA-256 mismatch")
-        part.rename(folder / name)
-    finally:
-        part.unlink(missing_ok=True)
-    return {"name": name, "sha256": digest, "size": size}
-
-
-class HttpsOnlyRedirects(HTTPRedirectHandler):
-    """Every hop stays HTTPS (Codex review #7). No host list: the pinned SHA-256 decides what
-    is installed, and ModelScope's CDN host may change."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not newurl.startswith("https://"):
-            raise ValueError(f"refused redirect to {newurl!r}")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-def parse_download(items: list[str]) -> tuple[list[tuple[str, str]], list[tuple[str, str, str]]]:
-    """`REPO=REVISION` pairs and `--file NAME=URL=SHA256` triples, as the parent passes them."""
-
-    pairs: list[tuple[str, str]] = []
-    files: list[tuple[str, str, str]] = []
-    rest = list(items)
-    while rest:
-        item = rest.pop(0)
-        if item == "--file":
-            name, tail = rest.pop(0).split("=", 1)
-            url, digest = tail.rsplit("=", 1)
-            files.append((name, url, digest))
-        else:
-            repo, revision = item.split("=", 1)
-            pairs.append((repo, revision))
-    return pairs, files
-
-
 def main(argv: list[str]) -> int:
     from huggingface_hub import snapshot_download
     from huggingface_hub.utils import disable_progress_bars
@@ -155,13 +95,8 @@ def main(argv: list[str]) -> int:
         if len(argv) >= 3 and argv[1] == "check":
             result = check(_Api(), argv[2:])
         elif len(argv) >= 4 and argv[1] == "download":
-            pairs, files = parse_download(argv[3:])
-            result = download(snapshot_download, Path(argv[2]), pairs)
-            if files:
-                from urllib.request import build_opener
-
-                opener = build_opener(HttpsOnlyRedirects()).open
-                result["files"] = [fetch_file(opener, Path(argv[2]) / "RapidOcr", *item) for item in files]
+            pairs = [tuple(item.split("=", 1)) for item in argv[3:]]
+            result = download(snapshot_download, Path(argv[2]), pairs)  # type: ignore[arg-type]
         else:
             result = {"error": "bad arguments"}
     except Exception as exc:  # the parent shows one line; no traceback reaches the page
