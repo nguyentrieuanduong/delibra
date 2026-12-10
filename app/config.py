@@ -230,6 +230,35 @@ def read_converter_memory_limit_bytes(home: Path) -> int:
     return (value if in_range else CONVERTER_MEMORY_DEFAULT_GIB) * 1024**3
 
 
+# Which device Docling's PDF layout and table models run on (U3 A2.3, user decision M2):
+# Settings → Converter, both OSes, default CPU (less memory). "gpu" is Docling's "auto" (MPS)
+# on macOS; Linux's torch wheels are CPU-only, so Linux always runs on the CPU.
+CONVERTER_DEVICE_KEY = "converter_device"
+CONVERTER_DEVICES = ("cpu", "gpu")
+CONVERTER_DEVICE_DEFAULT = "cpu"
+CONVERTER_DEVICE_REFUSED = "converter device must be CPU or GPU"
+
+
+def read_converter_device(home: Path) -> str:
+    """The saved device; the default when absent, unknown or config.json is unreadable."""
+
+    try:
+        value = read_config_file(home).get(CONVERTER_DEVICE_KEY)
+    except ValueError:
+        return CONVERTER_DEVICE_DEFAULT
+    return value if value in CONVERTER_DEVICES else CONVERTER_DEVICE_DEFAULT
+
+
+def save_converter_device(home: Path, device: object) -> None:
+    """Validate, then replace the config.json entry atomically (other keys kept)."""
+
+    if device not in CONVERTER_DEVICES:
+        raise ValueError(CONVERTER_DEVICE_REFUSED[:1].upper() + CONVERTER_DEVICE_REFUSED[1:])
+    data = read_config_file(home)
+    data[CONVERTER_DEVICE_KEY] = device
+    write_config_file(home, data)
+
+
 def _config_file_list(home: Path, key: str) -> list[str]:
     """Read one string list from ``<home>/config.json``, if that file exists."""
 

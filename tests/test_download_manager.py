@@ -414,6 +414,25 @@ async def test_a_conversion_gets_the_saved_memory_cap(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_conversion_gets_the_saved_device(tmp_path) -> None:
+    """U3 A2.3 (M2): Settings' device, read per conversion."""
+    from app.config import save_converter_device
+
+    devices = []
+
+    async def fake_convert(staged, **kwargs):
+        devices.append(kwargs["device"])
+        return ConvertResult("converted", None, b"# converted\n", "pdf")
+
+    settings = settings_for(tmp_path)
+    settings.home.mkdir(parents=True)
+    save_converter_device(settings.home, "gpu")
+    manager = DownloadManager(settings, {}, fetcher=pdf_fetcher(), converter=fake_convert)
+    await download_one(manager, tmp_path, convert=True)
+    assert devices == ["gpu"]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_conversion_keeps_the_download(tmp_path) -> None:
     async def failing(staged, **kwargs):
         return ConvertResult("failed", "converter exited with 3")

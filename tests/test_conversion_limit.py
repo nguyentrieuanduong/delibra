@@ -148,3 +148,44 @@ def test_an_unreadable_config_keeps_the_4_gib_cap(tmp_path) -> None:
 ])
 def test_the_memory_reason_names_the_effective_cap(limit, text) -> None:
     assert dc.memory_cap_reason(limit) == text
+
+
+# U3 A2.3 (M2): which device Docling's PDF models run on; config.json + Settings, default CPU.
+def test_the_converter_device_defaults_to_cpu(tmp_path) -> None:
+    from app.config import read_converter_device
+    assert read_converter_device(tmp_path / "home") == "cpu"
+
+
+def test_a_saved_converter_device_is_read_back_and_other_keys_stay(tmp_path) -> None:
+    from app.config import read_converter_device, save_converter_device
+    home = tmp_path / "home"
+    write_config(home, {"longest_conversion_minutes": 60})
+    save_converter_device(home, "gpu")
+    assert read_converter_device(home) == "gpu"
+    assert json.loads((home / "config.json").read_text(encoding="utf-8")) == {
+        "longest_conversion_minutes": 60, "converter_device": "gpu"}
+
+
+@pytest.mark.parametrize("value", ["GPU", "auto", "mps", "", None, 1, True])
+def test_saving_refuses_anything_but_cpu_or_gpu(tmp_path, value) -> None:
+    from app.config import save_converter_device
+    home = tmp_path / "home"
+    with pytest.raises(ValueError, match="^Converter device must be CPU or GPU$"):
+        save_converter_device(home, value)
+    assert not (home / "config.json").exists()
+
+
+@pytest.mark.parametrize("stored", ["auto", "mps", "GPU", 1, None, ["gpu"]])
+def test_a_bad_stored_device_falls_back_to_cpu(tmp_path, stored) -> None:
+    from app.config import read_converter_device
+    home = tmp_path / "home"
+    write_config(home, {"converter_device": stored})
+    assert read_converter_device(home) == "cpu"
+
+
+def test_an_unreadable_config_means_cpu(tmp_path) -> None:
+    from app.config import read_converter_device
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "config.json").write_text("{not json", encoding="utf-8")
+    assert read_converter_device(home) == "cpu"

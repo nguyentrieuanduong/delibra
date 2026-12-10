@@ -1314,6 +1314,47 @@ def test_the_worker_names_each_ocr_engine(monkeypatch) -> None:
         assert worker.ocr_engine() == engine
 
 
+def test_the_worker_refuses_an_unknown_device(tmp_path, monkeypatch) -> None:
+    from app.converter import worker
+    monkeypatch.setenv("DELIBRA_OCR_ENGINE", "ocrmac")
+    monkeypatch.setenv("DELIBRA_CONVERTER_DEVICE", "mps")  # only cpu or auto (U3 A2.3)
+    source = tmp_path / "in.pdf"
+    source.write_bytes(b"%PDF-1.7")
+    assert worker.main(["worker.py", str(source), str(tmp_path / "out.md"), "pdf"]) == 2
+
+
+@pytest.mark.parametrize("device", ["cpu", "auto"])
+def test_docling_s_pdf_models_run_on_the_device_the_parent_names(monkeypatch, tmp_path, device) -> None:
+    pytest.importorskip("docling")
+    from app.converter import worker
+    monkeypatch.setenv("DELIBRA_OCR_ENGINE", "ocrmac")
+    monkeypatch.setenv("DELIBRA_CONVERTER_DEVICE", device)
+    monkeypatch.setenv("DELIBRA_DOCLING_MODELS", str(tmp_path))
+    assert worker.pdf_pipeline_options().accelerator_options.device == device
+
+
+def test_without_a_device_the_worker_uses_the_cpu(monkeypatch) -> None:
+    from app.converter import worker
+    monkeypatch.delenv("DELIBRA_CONVERTER_DEVICE", raising=False)
+    assert worker.converter_device() == "cpu"
+
+
+@CONVERTER
+@pytest.mark.asyncio
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+async def test_the_worker_gets_the_chosen_device(tmp_path, device) -> None:
+    """GPU means Docling's "auto" (MPS) on macOS; Linux's torch is CPU-only, so always cpu."""
+    worker = stub_worker(tmp_path, (
+        "import os\nopen(output, 'w').write('device ' + os.environ['DELIBRA_CONVERTER_DEVICE'] + ' and words')\n"
+    ), label="docx")
+    staged = tmp_path / "in.bin"
+    staged.write_bytes(b"PK\x03\x04")
+    result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", worker=worker, device=device)
+    expected = "auto" if device == "gpu" and doc_convert.sandbox_backend() == "seatbelt" else "cpu"
+    assert f"device {expected} and words".encode() in result.markdown
+
+
 @pytest.mark.parametrize("engine", ["tesseract", "ocrmac", "none"])
 def test_docling_runs_pdf_pages_one_at_a_time_with_a_short_queue(monkeypatch, tmp_path, engine) -> None:
     """U3 A2.1 (M1): Docling's default (batches of 4, 100 pages queued between stages) filled

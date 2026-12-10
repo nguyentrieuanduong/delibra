@@ -585,3 +585,22 @@ async def test_the_self_test_uses_the_saved_memory_cap(tmp_path, monkeypatch) ->
     monkeypatch.setattr(dc, "convert_file", fake_convert)
     assert await cm.run_self_test(tmp_path, tmp_path / "models") is None
     assert limits == [3 * 1024**3]
+
+
+@pytest.mark.asyncio
+async def test_the_self_test_uses_the_saved_device(tmp_path, monkeypatch) -> None:
+    """U3 A2.3 (M2): new models are tested on the device conversions will use."""
+    import app.doc_convert as dc
+    from app.config import save_converter_device
+
+    monkeypatch.setattr(cm, "_ocr_needed", lambda: False)
+    save_converter_device(tmp_path, "gpu")
+    devices = []
+
+    async def fake_convert(staged, **kwargs):
+        devices.append(kwargs["device"])
+        return dc.ConvertResult("converted", None, b"checks that the PDF models load | Alpha |", "pdf")
+
+    monkeypatch.setattr(dc, "convert_file", fake_convert)
+    assert await cm.run_self_test(tmp_path, tmp_path / "models") is None
+    assert devices == ["gpu"]

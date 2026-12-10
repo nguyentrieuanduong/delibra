@@ -275,14 +275,14 @@ async def run_self_test(home: Path, staged: Path) -> str | None:
     """Convert the bundled table PDF with the staged models in the real sandbox."""
 
     from app import platform_support
-    from app.config import longest_conversion_seconds, read_converter_memory_limit_bytes
+    from app.config import longest_conversion_seconds, read_converter_device, read_converter_memory_limit_bytes
     from app.doc_convert import OCR_OFF, convert_file  # the converter, not needed to show state
 
     work = home / "models" / f"docling.selftest-{uuid.uuid4().hex}"
     work.mkdir(mode=0o700, parents=True)
-    # The same limits as any document: Settings time (U3 A1.5), config.json memory cap (A2.2).
+    # As any document: Settings time (U3 A1.5), config.json memory cap (A2.2), Settings device (A2.3).
     limits = {"max_seconds": longest_conversion_seconds(home),
-              "memory_limit": read_converter_memory_limit_bytes(home)}
+              "memory_limit": read_converter_memory_limit_bytes(home), "device": read_converter_device(home)}
     try:
         source = work / "selftest.pdf"
         shutil.copyfile(SELF_TEST_PDF, source)

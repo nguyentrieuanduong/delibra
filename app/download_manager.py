@@ -17,7 +17,12 @@ from typing import Any, TypeVar
 from watchfiles import awatch
 
 from app.coding import DownloadPolicy
-from app.config import Settings, longest_conversion_seconds, read_converter_memory_limit_bytes
+from app.config import (
+    Settings,
+    longest_conversion_seconds,
+    read_converter_device,
+    read_converter_memory_limit_bytes,
+)
 from app.conversion_queue import ConversionCancelled, ConversionQueue, JobKey, JobView, QueueJob
 from app.converter_models import ready_models_dir
 from app.doc_convert import ConvertResult, convert_file, stage_source
@@ -421,6 +426,7 @@ class DownloadManager:
                         on_limit=partial(self._queue.set_limit, job),
                         max_seconds=longest_conversion_seconds(self.settings.home),  # Settings, U3 A1.5
                         memory_limit=read_converter_memory_limit_bytes(self.settings.home),  # config.json, U3 A2.2
+                        device=read_converter_device(self.settings.home),  # Settings, U3 A2.3
                     )
                 except asyncio.CancelledError:
                     raise

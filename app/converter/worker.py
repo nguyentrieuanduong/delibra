@@ -9,7 +9,8 @@ text, without the Markdown this script adds (page markers, table rules, headings
 the parent can tell an empty scan from a real document. The parent sets a hard
 RLIMIT_FSIZE before this process starts.
 The models directory comes from DELIBRA_DOCLING_MODELS, the OCR engine from DELIBRA_OCR_ENGINE
-(ocrmac, tesseract, or none: Docling without OCR). Exit codes: 0 done, 2 bad
+(ocrmac, tesseract, or none: Docling without OCR), the PDF models' device from
+DELIBRA_CONVERTER_DEVICE (cpu, or auto: Docling picks the GPU when it can). Exit codes: 0 done, 2 bad
 arguments, 3 conversion error (reason in error.txt beside the output).
 """
 
@@ -24,10 +25,15 @@ import sys
 OUTPUT_MAX_BYTES = 20 * 1024**2  # same as app.doc_convert; the parent marks the cut
 KINDS = frozenset({"identify", "pdf", "docx", "xlsx", "pptx", "xls", "pdf-text"})  # .doc: textutil step first
 OCR_ENGINES = frozenset({"ocrmac", "tesseract", "none"})  # set by app.doc_convert per OS
+DEVICES = frozenset({"cpu", "auto"})  # Settings → Converter (U3 A2.3); app.doc_convert maps it
 
 
 def ocr_engine() -> str:
     return os.environ.get("DELIBRA_OCR_ENGINE", "ocrmac")
+
+
+def converter_device() -> str:
+    return os.environ.get("DELIBRA_CONVERTER_DEVICE", "cpu")
 
 
 def ocr_options():
@@ -91,6 +97,7 @@ PIPELINE_QUEUE_PAGES = 2
 
 
 def pdf_pipeline_options():
+    from docling.datamodel.accelerator_options import AcceleratorOptions
     from docling.datamodel.pipeline_options import PdfPipelineOptions
 
     # OCR always on, Docling's default thresholds (user decision 2026-11-16); off only on
@@ -103,6 +110,7 @@ def pdf_pipeline_options():
         table_batch_size=PIPELINE_BATCH_PAGES,
         ocr_batch_size=PIPELINE_BATCH_PAGES,
         queue_max_size=PIPELINE_QUEUE_PAGES,
+        accelerator_options=AcceleratorOptions(device=converter_device()),
     )
 
 
@@ -165,7 +173,8 @@ def convert(source: Path, kind: str, work: Path) -> tuple[str, int | None]:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 4 or argv[3] not in KINDS or ocr_engine() not in OCR_ENGINES:
+    if (len(argv) != 4 or argv[3] not in KINDS or ocr_engine() not in OCR_ENGINES
+            or converter_device() not in DEVICES):
         return 2
     source, output, kind = Path(argv[1]), Path(argv[2]), argv[3]
     try:

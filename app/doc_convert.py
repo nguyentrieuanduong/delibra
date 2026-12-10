@@ -238,6 +238,13 @@ def sandbox_backend() -> str:
     return "bwrap" if sys.platform.startswith("linux") else "seatbelt"
 
 
+def worker_device(backend: str, device: str) -> str:
+    """Settings' device as the worker's DELIBRA_CONVERTER_DEVICE: "gpu" lets Docling pick
+    the GPU (MPS) on macOS; Linux's torch is CPU-only (U3 A2.3)."""
+
+    return "auto" if device == "gpu" and backend == "seatbelt" else "cpu"
+
+
 def default_sandbox() -> str:
     return converter_bwrap.BWRAP if sandbox_backend() == "bwrap" else SANDBOX_EXEC
 
@@ -345,6 +352,7 @@ class _Run:
     poll: float
     ocr: str = "ocrmac"  # DELIBRA_OCR_ENGINE for the worker: ocrmac, tesseract or none
     memory_limit: int | None = None  # bytes; None: no memory watch (image viewer steps)
+    device: str = "cpu"  # DELIBRA_CONVERTER_DEVICE for the worker: cpu or auto
 
 
 def _mib(size: int) -> str:
@@ -496,7 +504,7 @@ async def _step_bytes(
         output = scratch / output_name
         env = {"PATH": "/usr/bin:/bin", "HOME": str(scratch), "TMPDIR": str(scratch),
                "PYTHONDONTWRITEBYTECODE": "1", "HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "4",
-               "DELIBRA_OCR_ENGINE": run.ocr}
+               "DELIBRA_OCR_ENGINE": run.ocr, "DELIBRA_CONVERTER_DEVICE": run.device}
         if run.models_dir is not None:
             env["DELIBRA_DOCLING_MODELS"] = str(run.models_dir)
         program, argv = _command(run, staged, output, kind, args)
@@ -794,6 +802,7 @@ async def convert_file(
     on_limit: Callable[[float], None] | None = None,
     max_seconds: float = MAX_SECONDS,
     memory_limit: int = MEMORY_LIMIT_BYTES,
+    device: str = "cpu",
 ) -> ConvertResult:
     backend = sandbox_backend()
     sandbox = default_sandbox() if sandbox is None else sandbox
@@ -805,7 +814,8 @@ async def convert_file(
     if backend == "bwrap" and await platform_support.ocr_problem() is not None:
         ocr = "none"  # the converter still runs: Docling without OCR (U3 A1.4, user decision)
     run = _Run(backend, sandbox, python, worker, scratch_root, models_dir,
-               private_root or Path.home(), file_limit, scratch_limit, poll, ocr, memory_limit)
+               private_root or Path.home(), file_limit, scratch_limit, poll, ocr, memory_limit,
+               worker_device(backend, device))
     identify = await _step(run, staged, "identify", IDENTIFY_SECONDS)
     if identify.text is None:
         return ConvertResult("failed", f"could not identify the file type: {identify.reason}")
