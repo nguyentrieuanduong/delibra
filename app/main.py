@@ -327,6 +327,8 @@ def create_app(
                 await auto_manager.shutdown()
                 await download_manager.shutdown()
                 await manager.shutdown()
+                # Last: every run has recorded its quota readings by now.
+                usage_monitor.flush()
         finally:
             LOGGER.info("Delibra stopped")
             uninstall_logging()

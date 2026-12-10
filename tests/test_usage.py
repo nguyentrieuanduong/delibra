@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -10,7 +11,7 @@ import pytest
 import app.usage as usage_module
 from app.config import Settings
 from app.models import RateLimitObservation, RateLimitReading
-from app.usage import USAGE_FORMAT, UsageMonitor, quota_verdict
+from app.usage import USAGE_FORMAT, USAGE_PERSIST_MIN_SECONDS, UsageMonitor, quota_verdict
 
 
 SETTINGS = Settings(home=Path("/tmp/delibra-usage-test"))
@@ -362,3 +363,111 @@ def test_restart_drops_a_persisted_observation_that_became_stale(
     )
 
     assert reloaded.report("codex", "five_hour") is None
+
+
+def _written(home: Path) -> list[float | None]:
+    """The percentages ``usage.json`` holds right now, read straight off disk."""
+
+    path = home / "usage.json"
+    if not path.exists():
+        return []
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    return [item["used_percent"] for item in raw["observations"]]
+
+
+@pytest.mark.asyncio
+async def test_a_reading_inside_the_write_gap_waits_for_one_trailing_write(
+    tmp_path: Path,
+) -> None:
+    # Claude records both windows within milliseconds of each other; the file
+    # takes the first at once and both together after the gap, never more often.
+    usage = UsageMonitor(
+        settings=Settings(home=tmp_path), clock=lambda: NOW, persist_min_seconds=0.05
+    )
+
+    assert usage.record(observation(window="five_hour", used_percent=93.0)) is None
+    assert usage.record(observation(window="seven_day", used_percent=52.0)) is None
+    assert usage.record(observation(window="seven_day", used_percent=53.0)) is None
+
+    assert _written(tmp_path) == [93.0]
+    # Memory is never throttled: the badge and Auto read the newest state.
+    assert usage.report("codex", "seven_day").used_percent == 53.0
+    await asyncio.sleep(0.2)
+    assert _written(tmp_path) == [93.0, 53.0]
+
+
+@pytest.mark.asyncio
+async def test_a_reading_after_the_write_gap_is_written_at_once(tmp_path: Path) -> None:
+    tick = [100.0]
+    usage = UsageMonitor(
+        settings=Settings(home=tmp_path), clock=lambda: NOW, monotonic=lambda: tick[0]
+    )
+
+    usage.record(observation(window="five_hour", used_percent=10.0))
+    tick[0] += USAGE_PERSIST_MIN_SECONDS
+    usage.record(observation(window="seven_day", used_percent=20.0))
+
+    assert _written(tmp_path) == [10.0, 20.0]
+
+
+@pytest.mark.asyncio
+async def test_flush_writes_what_the_gap_held_back(tmp_path: Path) -> None:
+    settings = Settings(home=tmp_path)
+    usage = UsageMonitor(settings=settings, clock=lambda: NOW)
+    usage.record(observation(window="five_hour", used_percent=93.0))
+    usage.record(observation(window="seven_day", used_percent=52.0))
+    assert _written(tmp_path) == [93.0]
+
+    assert usage.flush() is None
+    await asyncio.sleep(0)
+
+    reloaded = UsageMonitor(settings=settings, clock=lambda: NOW)
+    assert reloaded.report("codex", "seven_day").used_percent == 52.0
+    # Nothing is left pending, so a second flush writes nothing.
+    (tmp_path / "usage.json").unlink()
+    assert usage.flush() is None
+    assert not (tmp_path / "usage.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_trailing_write_marks_the_state_undurable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    usage = UsageMonitor(
+        settings=Settings(home=tmp_path), clock=lambda: NOW, persist_min_seconds=0.05
+    )
+    usage.record(observation(window="five_hour"))
+
+    def fail_usage_write(*_args, **_kwargs) -> None:
+        raise OSError("read-only quota store")
+
+    monkeypatch.setattr(usage_module, "atomic_write_owned_json", fail_usage_write)
+    # Deferred, so there is no run left to hand the warning to; the badge
+    # shows the durability notice instead.
+    assert usage.record(observation(window="seven_day")) is None
+    await asyncio.sleep(0.2)
+
+    assert usage.durability_degraded is True
+
+
+@pytest.mark.asyncio
+async def test_shutdown_writes_a_reading_the_gap_held_back(tmp_path: Path) -> None:
+    from app.main import create_app
+
+    settings = Settings(home=tmp_path / "home")
+    app = create_app(
+        settings_override=settings,
+        provider_commands={"claude": "/missing/claude", "codex": "/missing/codex"},
+    )
+
+    # The app's monitor runs on the real clock, so the readings must be live.
+    now = datetime.now(timezone.utc)
+    live = {"observed_at": now, "resets_at": now + timedelta(hours=2)}
+
+    async with app.router.lifespan_context(app):
+        app.state.usage_monitor.record(observation(window="five_hour", used_percent=93.0, **live))
+        app.state.usage_monitor.record(observation(window="seven_day", used_percent=52.0, **live))
+        assert _written(settings.home) == [93.0]
+
+    assert _written(settings.home) == [93.0, 52.0]
