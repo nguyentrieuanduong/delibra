@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 from typing import Any
 
 from app.agents.base import (
@@ -124,10 +123,10 @@ def _utilization_percent(value: Any) -> float | None:
     outside [0, 1] is not one Delibra can read, so the status decides alone.
     """
 
-    # ``type(...) not in`` and not ``isinstance``: ``True`` is an ``int``.
-    if type(value) not in (int, float) or not math.isfinite(value):
-        return None
-    if not 0 <= value <= 1:
+    # ``type(...) not in`` and not ``isinstance``: ``True`` is an ``int``. The
+    # range test rejects NaN and infinities too, and unlike ``math.isfinite``
+    # it compares a huge JSON integer exactly instead of overflowing a float.
+    if type(value) not in (int, float) or not 0 <= value <= 1:
         return None
     return round(float(value) * 100, 2)
 

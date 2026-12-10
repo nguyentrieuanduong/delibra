@@ -504,7 +504,11 @@ def test_claude_utilization_is_a_fraction_of_the_limit_used() -> None:
     assert by_window["seven_day"].status == "healthy"
 
 
-@pytest.mark.parametrize("utilization", [True, -0.1, 1.5, "0.5", None, float("nan")])
+@pytest.mark.parametrize(
+    "utilization",
+    # 10**400 is a valid JSON integer too large for a float.
+    [True, -0.1, 1.5, "0.5", None, float("nan"), float("inf"), 10**400],
+)
 def test_a_utilization_that_is_not_a_fraction_leaves_the_status_alone(utilization) -> None:
     events = rate_limit_from(
         {
