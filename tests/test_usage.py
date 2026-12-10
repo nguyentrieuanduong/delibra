@@ -252,7 +252,7 @@ def test_percentage_thresholds_fire_strictly_below_the_remaining_limit(
 def test_a_provider_without_percentages_is_judged_on_status_alone(
     status: str, expected: str
 ) -> None:
-    # Claude reports no percentage of any kind, so its policy is status-only.
+    # A reading with no percentage -- a status-only Claude event -- is judged on status alone.
     reported = observation(used_percent=None, status=status, provider="claude")
 
     assert quota_verdict(reported, settings=SETTINGS) == expected

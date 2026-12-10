@@ -37,7 +37,7 @@ def usage_badge_context(request: Request, *, oob: bool = False) -> dict[str, Any
     settings = request.app.state.settings
     providers: list[dict[str, Any]] = []
     strongest_verdict = "unknown"
-    # A window with no percentage -- Claude reports none at all -- cannot be
+    # A window with no percentage -- a status-only Claude reading -- cannot be
     # learned about by polling faster, so it keeps the idle interval.
     low_quota = False
     for provider in _PROVIDERS:

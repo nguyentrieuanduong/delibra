@@ -545,6 +545,32 @@ async def test_the_pause_check_leaves_other_providers_alone(
     assert await manager.quota_pause_observation("claude") is None
 
 
+@pytest.mark.asyncio
+async def test_the_pause_check_pauses_claude_on_its_percentage(tmp_path: Path) -> None:
+    """Claude's unifiedWindows percentages follow the same 8 % pause rule."""
+
+    from app.models import RateLimitObservation
+
+    manager = _manager(tmp_path)
+    # The manager's monitor runs on FIXTURE_WINDOW_INSTANT; observe at it.
+    now = FIXTURE_WINDOW_INSTANT
+    for used, expected in ((80.0, None), (93.0, 93.0)):
+        manager.usage.record(
+            RateLimitObservation(
+                provider="claude",
+                account_key="default",
+                window="five_hour",
+                used_percent=used,
+                status="unknown",
+                resets_at=datetime(2099, 1, 1, tzinfo=UTC),
+                observed_at=now,
+                source="claude_rate_limit_event",
+            )
+        )
+        observation = await manager.quota_pause_observation("claude")
+        assert (None if observation is None else observation.used_percent) == expected
+
+
 def test_fixture_window_instant_precedes_every_captured_reset() -> None:
     """The capture is dated; its test clock must precede every reset.
 
