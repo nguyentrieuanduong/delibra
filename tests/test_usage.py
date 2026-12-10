@@ -55,6 +55,9 @@ def monitor(settings: Settings | None = None, now: datetime = NOW) -> UsageMonit
         {"used_percent": 100.1},
         {"used_percent": float("nan")},
         {"used_percent": float("inf")},
+        # A valid JSON integer too large for a float must not overflow.
+        {"used_percent": 10**400},
+        {"used_percent": float("inf")},
         {"used_percent": True},
         {"window": "monthly"},
         {"status": "throttled"},
@@ -65,6 +68,14 @@ def monitor(settings: Settings | None = None, now: datetime = NOW) -> UsageMonit
 def test_malformed_observations_are_rejected(kwargs: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         observation(**kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("cost", [10**400, float("nan"), float("inf"), -0.01])
+def test_an_unusable_turn_cost_is_rejected_as_a_value_error(cost) -> None:
+    from app.models import TurnUsage
+
+    with pytest.raises(ValueError):
+        TurnUsage(input_tokens=1, output_tokens=1, total_cost_usd=cost)
 
 
 def test_remaining_percent_is_derived_and_never_stored() -> None:

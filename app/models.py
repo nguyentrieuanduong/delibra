@@ -678,9 +678,15 @@ def _checked_cost(value: Any) -> float | None:
         return None
     if type(value) not in (int, float):
         raise ValueError("total_cost_usd must be a number or None")
-    if not math.isfinite(value) or value < 0:
+    try:
+        # A huge JSON integer overflows the conversion; never let that escape
+        # as anything but the ValueError every caller already handles.
+        converted = float(value)
+    except OverflowError:
+        raise ValueError("total_cost_usd must be finite and non-negative") from None
+    if not math.isfinite(converted) or converted < 0:
         raise ValueError("total_cost_usd must be finite and non-negative")
-    return float(value)
+    return converted
 
 
 @dataclass(frozen=True)
@@ -930,7 +936,9 @@ def _checked_percent(value: Any) -> float | None:
     # ``type(...) not in`` and not ``isinstance``: ``True`` is an ``int``.
     if type(value) not in (int, float):
         raise ValueError("used_percent must be a number or None")
-    if not math.isfinite(value) or not 0 <= value <= 100:
+    # The range test alone rejects NaN and infinities, and unlike
+    # ``math.isfinite`` it compares a huge JSON integer without overflowing.
+    if not 0 <= value <= 100:
         raise ValueError("used_percent must be finite and within 0..100")
     return float(value)
 

@@ -409,6 +409,10 @@ def mutate_result(name: str, mutate) -> tuple[list, list]:
         lambda payload: payload.update({"usage": {"input_tokens": -3}}),
         lambda payload: payload.update({"usage": {"input_tokens": True}}),
         lambda payload: payload.update({"total_cost_usd": "free"}),
+        # A valid JSON integer too large for a float, and JSON's NaN literal.
+        lambda payload: payload.update({"total_cost_usd": 10**400}),
+        lambda payload: payload.update({"total_cost_usd": float("nan")}),
+        lambda payload: payload.update({"total_cost_usd": float("inf")}),
     ],
 )
 def test_claude_billing_degrades_to_unknown_rather_than_failing(mutate) -> None:

@@ -147,6 +147,8 @@ def test_several_limit_ids_reduce_to_the_highest_used_percent() -> None:
         {"resetsAt": 1788794060, "usedPercent": -1, "windowDurationMins": 300},
         {"resetsAt": 1788794060, "usedPercent": "20", "windowDurationMins": 300},
         {"resetsAt": 1788794060, "usedPercent": True, "windowDurationMins": 300},
+        # A valid JSON integer too large for a float (pre-existing OverflowError).
+        {"resetsAt": 1788794060, "usedPercent": 10**400, "windowDurationMins": 300},
         {"resetsAt": 1788794060, "windowDurationMins": 300},
         {"resetsAt": 0, "usedPercent": 20, "windowDurationMins": 300},
         {"usedPercent": 20, "windowDurationMins": 300},
