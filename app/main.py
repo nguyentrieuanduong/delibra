@@ -11,6 +11,7 @@ import logging
 from pathlib import Path
 import re
 import shlex
+import sys
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -25,7 +26,7 @@ from app.download_manager import DownloadManager
 from app.coding import CodingEnvState, build_capable, cli_newer_than_verified
 from app.config import Settings
 from app.docker_backend import DockerController
-from app.platform_support import capabilities
+from app.platform_support import capabilities, ocr_problem, sandbox_problem
 from app.health import checking_health, probe_all
 from app.image_view import ImageService
 from app.log_setup import LOG_DIRNAME, LOG_FILENAME, install_logging
@@ -193,6 +194,12 @@ def create_app(
                 "Delibra started: home %s, log %s",
                 app_settings.home, app_settings.home / LOG_DIRNAME / LOG_FILENAME,
             )
+            if sys.platform.startswith("linux"):
+                # Ubuntu U3: the converter capability reads this probe's cached result, so
+                # Settings, the models POST and the download policy see it from the first
+                # request (a cancelled probe stays uncached; the next conversion retries).
+                await sandbox_problem()
+                await ocr_problem()  # Settings warns when Tesseract is missing (U3 A1.4)
             locks = LockCoordinator()
             # One account-wide quota view: it can change because of a run in any
             # project, so every component reads the same instance.

@@ -28,6 +28,10 @@ import threading
 import time
 from typing import Literal
 
+import psutil
+
+from app import converter_bwrap, platform_support
+from app.config import CONVERTER_MEMORY_DEFAULT_GIB
 from app.storage import (
     RESERVED_SHARED_ROOTS,
     ProjectFileSecurityError,
@@ -47,13 +51,23 @@ OUTPUT_MAX_BYTES = 20 * 1024**2
 FILE_MAX_BYTES = 64 * 1024**2  # any one file the worker writes (RLIMIT_FSIZE)
 SCRATCH_MAX_BYTES = 512 * 1024**2  # everything one worker step writes
 SCRATCH_POLL_SECONDS = 2.0
+# The step's process tree is killed over this RSS (U3 A2.2, M4; config.json may change it).
+# Polled, so growth between two checks is not caught: a trigger, not a hard bound.
+MEMORY_LIMIT_BYTES = CONVERTER_MEMORY_DEFAULT_GIB * 1024**3
+MEMORY_POLL_SECONDS = 0.5
+MEMORY_CHECK_FAILED = "memory check failed"
 PDF_BASE_SECONDS = 120
 PDF_SECONDS_PER_PAGE = 2
-MAX_SECONDS = 30 * 60
+MAX_SECONDS = 30 * 60  # the default cap; Settings → Converter "Longest conversion" (U3 A1.5)
 OFFICE_SECONDS = 300
 IDENTIFY_SECONDS = 60
 FALLBACK_SECONDS = 300
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+NO_SANDBOX = {"seatbelt": "conversion needs macOS sandbox-exec",
+              "bwrap": "conversion needs bubblewrap (README, Platforms)"}
+DOC_ON_LINUX = "Converting .doc needs macOS; save it as .docx"
+OCR_OFF = "scanned pages were not read: install tesseract-ocr tesseract-ocr-vie"  # Linux without Tesseract
+PDF_SECONDS_PER_PAGE_LINUX = 12  # ceil(7.9 s/page, Tesseract OCR in bwrap, x 1.5): U3 A1.5
 TEXTUTIL = "/usr/bin/textutil"
 SIPS = "/usr/bin/sips"
 SIPS_KINDS = frozenset({"sips-info", "sips"})
@@ -218,6 +232,27 @@ class _SipsRuns:
 _SIPS_RUNS = _SipsRuns()
 
 
+def sandbox_backend() -> str:
+    """The real OS's sandbox, never the simulated policy seam (tests run "as macOS")."""
+
+    return "bwrap" if sys.platform.startswith("linux") else "seatbelt"
+
+
+def worker_device(backend: str, device: str) -> str:
+    """Settings' device as the worker's DELIBRA_CONVERTER_DEVICE: "gpu" lets Docling pick
+    the GPU (MPS) on macOS; Linux's torch is CPU-only (U3 A2.3)."""
+
+    return "auto" if device == "gpu" and backend == "seatbelt" else "cpu"
+
+
+def default_sandbox() -> str:
+    return converter_bwrap.BWRAP if sandbox_backend() == "bwrap" else SANDBOX_EXEC
+
+
+def ocr_engine() -> str:
+    return "tesseract" if sandbox_backend() == "bwrap" else "ocrmac"
+
+
 def profile_for(kind: str) -> str:
     """The sandbox profile for one step: the shared rules plus its own mach services."""
 
@@ -305,6 +340,7 @@ class ConvertResult:
 
 @dataclass(frozen=True)
 class _Run:
+    backend: str  # "seatbelt" (macOS) or "bwrap" (Linux): which sandbox `sandbox` is
     sandbox: str
     python: str
     worker: Path
@@ -314,10 +350,36 @@ class _Run:
     file_limit: int
     scratch_limit: int
     poll: float
+    ocr: str = "ocrmac"  # DELIBRA_OCR_ENGINE for the worker: ocrmac, tesseract or none
+    memory_limit: int | None = None  # bytes; None: no memory watch (image viewer steps)
+    device: str = "cpu"  # DELIBRA_CONVERTER_DEVICE for the worker: cpu or auto
 
 
 def _mib(size: int) -> str:
     return f"{size / 1024**2:g} MiB"
+
+
+def memory_cap_reason(limit: int) -> str:
+    size = f"{limit // 1024**3} GiB" if limit % 1024**3 == 0 else _mib(limit)
+    return f"memory use over {size} (converter memory cap)"
+
+
+def process_tree_rss(pid: int) -> int:
+    """RSS of `pid` and all its descendants (sandbox launcher, worker, Tesseract).
+
+    A descendant that exits during the walk is skipped. Raises psutil.NoSuchProcess when
+    `pid` itself is gone, and any other psutil.Error when a live process cannot be read:
+    the caller then stops the step rather than convert unwatched (U3 A2.2).
+    """
+
+    root = psutil.Process(pid)
+    total = root.memory_info().rss
+    for child in root.children(recursive=True):
+        try:
+            total += child.memory_info().rss
+        except psutil.NoSuchProcess:  # incl. ZombieProcess: exited, nothing left to count
+            continue
+    return total
 
 
 def _tree_size(root: Path) -> int:
@@ -338,7 +400,8 @@ def _kill_group(process: asyncio.subprocess.Process) -> None:
 
     Once reaped, its id may name another process group (EPERM, or worse, a
     stranger's group). The sandbox denies process-fork, so after an exit there
-    is nothing left in the group to kill.
+    is nothing left in the group to kill. On Linux the group is bwrap's:
+    --die-with-parent and the PID namespace take the worker and its children with it.
     """
 
     if process.returncode is not None:
@@ -349,22 +412,42 @@ def _kill_group(process: asyncio.subprocess.Process) -> None:
         pass
 
 
+async def _memory_problem(process: asyncio.subprocess.Process, limit: int) -> str | None:
+    """Why the step must stop for memory, or None (also when it has just exited)."""
+
+    try:
+        used = await asyncio.to_thread(process_tree_rss, process.pid)
+    except psutil.NoSuchProcess:
+        return None  # exited: the next wait() returns
+    except psutil.Error:
+        return MEMORY_CHECK_FAILED if process.returncode is None else None
+    if used > limit and process.returncode is None:  # an exited, reaped pid may be reused
+        return memory_cap_reason(limit)
+    return None
+
+
 async def _watch(process: asyncio.subprocess.Process, scratch: Path, run: _Run, limit: float) -> str | None:
     """Wait for the worker; returns why it must be killed, or None when it exited."""
 
     loop = asyncio.get_running_loop()
     deadline = loop.time() + limit
+    interval = run.poll if run.memory_limit is None else min(run.poll, MEMORY_POLL_SECONDS)
+    next_scratch = loop.time() + run.poll
     while True:
         remaining = deadline - loop.time()
         if remaining <= 0:
             return f"timed out after {limit:g} s"
         try:
-            await asyncio.wait_for(process.wait(), min(run.poll, remaining))
+            await asyncio.wait_for(process.wait(), min(interval, remaining))
             return None
         except TimeoutError:
             pass
-        if await asyncio.to_thread(_tree_size, scratch) > run.scratch_limit:
-            return f"scratch use over {_mib(run.scratch_limit)}"
+        if run.memory_limit is not None and (problem := await _memory_problem(process, run.memory_limit)):
+            return problem
+        if loop.time() >= next_scratch:
+            next_scratch = loop.time() + run.poll
+            if await asyncio.to_thread(_tree_size, scratch) > run.scratch_limit:
+                return f"scratch use over {_mib(run.scratch_limit)}"
 
 
 def _command(run: _Run, staged: Path, output: Path, kind: str, args: tuple[str, ...] = ()) -> tuple[Path, list[str]]:
@@ -420,7 +503,8 @@ async def _step_bytes(
     try:
         output = scratch / output_name
         env = {"PATH": "/usr/bin:/bin", "HOME": str(scratch), "TMPDIR": str(scratch),
-               "PYTHONDONTWRITEBYTECODE": "1", "HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "4"}
+               "PYTHONDONTWRITEBYTECODE": "1", "HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "4",
+               "DELIBRA_OCR_ENGINE": run.ocr, "DELIBRA_CONVERTER_DEVICE": run.device}
         if run.models_dir is not None:
             env["DELIBRA_DOCLING_MODELS"] = str(run.models_dir)
         program, argv = _command(run, staged, output, kind, args)
@@ -436,13 +520,19 @@ async def _step_bytes(
             "WORKER_DIR": run.worker.parent.resolve(),
             "MODELS": (run.models_dir or scratch).resolve(),
         }
-        defines = [arg for name, value in params.items() for arg in ("-D", f"{name}={value}")]
         # textutil and sips -g write to stdout (textutil's own save is denied, Task 1)
         if kind in ("textutil", "sips-info"):
             stdout = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        if run.backend == "bwrap":
+            binds = converter_bwrap.Binds(
+                out=scratch, source=params["SOURCE"], prefix=params["PREFIX"],
+                base_prefix=params["BASE_PREFIX"], worker_dir=params["WORKER_DIR"], models=params["MODELS"])
+            sandboxed = converter_bwrap.argv(run.sandbox, binds, argv)
+        else:
+            defines = [arg for name, value in params.items() for arg in ("-D", f"{name}={value}")]
+            sandboxed = [run.sandbox, *defines, "-p", profile_for(kind), *argv]
         process = await asyncio.create_subprocess_exec(
-            run.python, "-I", "-B", "-c", LIMIT_SHIM, str(run.file_limit),
-            run.sandbox, *defines, "-p", profile_for(kind), *argv,
+            run.python, "-I", "-B", "-c", LIMIT_SHIM, str(run.file_limit), *sandboxed,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=stdout if stdout is not None else asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL, start_new_session=True, env=env,
@@ -500,7 +590,7 @@ async def run_sips(
         raise ValueError(f"not a sips step: {kind}")
     if not Path(sandbox).is_file():
         return None, "conversion needs macOS sandbox-exec"
-    run = _Run(sandbox, python, WORKER, scratch_root, None, private_root,
+    run = _Run("seatbelt", sandbox, python, WORKER, scratch_root, None, private_root,
                IMAGE_FILE_MAX_BYTES, IMAGE_SCRATCH_MAX_BYTES, SCRATCH_POLL_SECONDS)
     temp = _sips_temp_dir()
     if temp is not None:
@@ -647,20 +737,21 @@ def _result(step: _Text, display_path: str, source_sha256: str, kind: str) -> Co
     return ConvertResult("converted", reason, markdown.encode("utf-8"), kind)
 
 
-def _step_limit(kind: str, pages: int, timeout: float | None) -> float:
-    """The main conversion step's time limit."""
+def _step_limit(kind: str, pages: int, timeout: float | None, cap: float = MAX_SECONDS) -> float:
+    """The main conversion step's time limit; `cap` is the longest a PDF may take."""
 
     if timeout:
         return timeout
     if kind != "pdf":
         return OFFICE_SECONDS
-    return min(PDF_BASE_SECONDS + PDF_SECONDS_PER_PAGE * pages, MAX_SECONDS)
+    per_page = PDF_SECONDS_PER_PAGE_LINUX if sandbox_backend() == "bwrap" else PDF_SECONDS_PER_PAGE
+    return min(PDF_BASE_SECONDS + per_page * pages, cap)
 
 
-def total_limit(kind: str, pages: int, timeout: float | None, models: bool) -> float:
+def total_limit(kind: str, pages: int, timeout: float | None, models: bool, cap: float = MAX_SECONDS) -> float:
     """The longest the whole conversion can take: identify, then every step it may run."""
 
-    step = _step_limit(kind, pages, timeout)
+    step = _step_limit(kind, pages, timeout, cap)
     if kind == "doc":
         return IDENTIFY_SECONDS + 2 * step  # textutil, then Docling
     if kind != "pdf":
@@ -670,9 +761,9 @@ def total_limit(kind: str, pages: int, timeout: float | None, models: bool) -> f
 
 async def _convert(
     run: _Run, staged: Path, kind: str, pages: int, display_path: str, source_sha256: str,
-    timeout: float | None,
+    timeout: float | None, cap: float,
 ) -> ConvertResult:
-    limit = _step_limit(kind, pages, timeout)
+    limit = _step_limit(kind, pages, timeout, cap)
     if kind != "pdf":
         step = await (_doc_step(run, staged, limit) if kind == "doc" else _step(run, staged, kind, limit))
         if step.text is None:
@@ -702,18 +793,29 @@ async def convert_file(
     models_dir: Path | None = None,
     python: str = sys.executable,
     worker: Path = WORKER,
-    sandbox: str = SANDBOX_EXEC,
+    sandbox: str | None = None,
     timeout: float | None = None,
     private_root: Path | None = None,
     file_limit: int = FILE_MAX_BYTES,
     scratch_limit: int = SCRATCH_MAX_BYTES,
     poll: float = SCRATCH_POLL_SECONDS,
     on_limit: Callable[[float], None] | None = None,
+    max_seconds: float = MAX_SECONDS,
+    memory_limit: int = MEMORY_LIMIT_BYTES,
+    device: str = "cpu",
 ) -> ConvertResult:
+    backend = sandbox_backend()
+    sandbox = default_sandbox() if sandbox is None else sandbox
     if not Path(sandbox).is_file():
-        return ConvertResult("unsupported", "conversion needs macOS sandbox-exec")  # design Non-goals: skipped
-    run = _Run(sandbox, python, worker, scratch_root, models_dir,
-               private_root or Path.home(), file_limit, scratch_limit, poll)
+        return ConvertResult("unsupported", NO_SANDBOX[backend])  # design Non-goals: skipped
+    if backend == "bwrap" and (problem := await platform_support.sandbox_problem()) is not None:
+        return ConvertResult("unsupported", problem)
+    ocr = ocr_engine()
+    if backend == "bwrap" and await platform_support.ocr_problem() is not None:
+        ocr = "none"  # the converter still runs: Docling without OCR (U3 A1.4, user decision)
+    run = _Run(backend, sandbox, python, worker, scratch_root, models_dir,
+               private_root or Path.home(), file_limit, scratch_limit, poll, ocr, memory_limit,
+               worker_device(backend, device))
     identify = await _step(run, staged, "identify", IDENTIFY_SECONDS)
     if identify.text is None:
         return ConvertResult("failed", f"could not identify the file type: {identify.reason}")
@@ -728,7 +830,11 @@ async def convert_file(
         return ConvertResult(
             "failed", f"file type checks disagree (Magika: {kind}, bytes: {found})", kind=kind
         )
+    if kind == "doc" and backend == "bwrap":
+        return ConvertResult("unsupported", DOC_ON_LINUX, kind=kind)
     if on_limit is not None:
-        on_limit(total_limit(kind, pages, timeout, run.models_dir is not None))
-    result = await _convert(run, staged, kind, pages, display_path, source_sha256, timeout)
+        on_limit(total_limit(kind, pages, timeout, run.models_dir is not None, max_seconds))
+    result = await _convert(run, staged, kind, pages, display_path, source_sha256, timeout, max_seconds)
+    if kind == "pdf" and run.ocr == "none" and result.state == "converted":
+        result = _with_note(result, OCR_OFF)
     return _with_note(result, _name_note(display_path, kind))

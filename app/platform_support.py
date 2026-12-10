@@ -10,6 +10,7 @@ working bubblewrap sandbox (Claude uses one only for code execution, not on Linu
 from __future__ import annotations
 
 import asyncio
+import functools
 import platform
 import shutil
 import sys
@@ -17,6 +18,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from app.coding import DownloadPolicy, cli_version_compatible
+from app.converter_bwrap import BWRAP
 from app.health import terminate_process_group
 
 # (provider, Ubuntu VERSION_ID, machine) -> the CLI version the U1 evidence ran on. Accepted:
@@ -31,6 +33,9 @@ LINUX_RESEARCH_QUALIFIED: dict[tuple[str, str, str], str] = {
     # replay, and its model turns skip writes they can see are refused (INCONCLUSIVE rows).
     ("codex", "24.04", "aarch64"): "codex-cli 0.174.0",
 }
+# (Ubuntu VERSION_ID, machine) where the converter's bubblewrap sandbox passed the U3 evidence
+# (spike/FINDINGS.md "Ubuntu U3 converter (2026-12-10)", verdict PASS). Elsewhere it stays off.
+LINUX_CONVERTER_QUALIFIED: frozenset[tuple[str, str]] = frozenset({("24.04", "aarch64")})
 BWRAP_PROBE = ("bwrap", "--ro-bind", "/", "/", "--unshare-user", "--unshare-net", "--", "/bin/true")
 # Must fail where Ubuntu restricts user namespaces: a program bubblewrap runs creating its own.
 # A fresh /proc as Codex's sandbox has: through the read-only host /proc the uid_map write
@@ -47,6 +52,16 @@ BWRAP_WEAK = (
     "bubblewrap's AppArmor profile lets the programs it sandboxes create user namespaces. Remove "
     "an unconfined profile such as /etc/apparmor.d/bwrap and enable Ubuntu's bwrap-userns-restrict "
     "instead (README, Platforms), then restart Delibra"
+)
+
+
+# Linux OCR (U3 Amendment A1): the system Tesseract with Vietnamese and English data. Without
+# it the converter still runs: PDFs go through Docling with OCR off (user decision 2026-12-10).
+TESSERACT = "/usr/bin/tesseract"
+OCR_LANGUAGES = frozenset({"vie", "eng"})
+TESSERACT_MISSING = (
+    "Tesseract with Vietnamese and English is not installed, so scanned PDF pages are not read. "
+    "Install it: sudo apt-get install tesseract-ocr tesseract-ocr-vie (README, Platforms), then restart Delibra"
 )
 
 
@@ -76,8 +91,16 @@ def capabilities(system: str | None = None) -> Capabilities:
         return MACOS
     if system.startswith("linux"):
         providers = frozenset(provider for provider, _release, _machine in LINUX_RESEARCH_QUALIFIED)
-        return Capabilities("Linux", False, False, False, False, False, providers)
+        return Capabilities("Linux", False, linux_converter_qualified() and sandbox_ready() and converter_bwrap_present(),
+                            False, False, False, providers)
     return Capabilities(platform.system() or system, False, False, False, False, False, frozenset())
+
+
+def converter_bwrap_present() -> bool:
+    """The converter runs converter_bwrap.BWRAP only, while the shared probe (as Codex does)
+    runs `bwrap` from PATH: a host with only another bwrap keeps the converter off (review S1-1)."""
+
+    return Path(BWRAP).is_file()
 
 
 def _refusal(flag: bool, feature: str) -> str | None:
@@ -121,12 +144,30 @@ def read_host(os_release: Path = Path("/etc/os-release")) -> Host:
             key, sep, value = line.partition("=")
             if sep:
                 values[key.strip()] = value.strip().strip('"')
-    except OSError:
+    except (OSError, ValueError):  # UnicodeDecodeError too: names no host, never raises
         pass
     return Host(values.get("ID", ""), values.get("VERSION_ID", ""), platform.machine())
 
 
+@functools.cache
+def _cached_host() -> Host:
+    """/etc/os-release and the machine do not change while Delibra runs."""
+
+    return read_host()
+
+
+def linux_converter_qualified(host: Host | None = None) -> bool:
+    host = _cached_host() if host is None else host
+    return host.os_id == "ubuntu" and (host.version_id, host.machine) in LINUX_CONVERTER_QUALIFIED
+
+
 _sandbox_state: str | None = None  # "ok" or the refusal; None until probed
+
+
+def sandbox_ready() -> bool:
+    """The cached bwrap probe passed (sync; a probe not run yet counts as not ready)."""
+
+    return _sandbox_state == "ok"
 
 
 async def _probe(argv: tuple[str, ...]) -> bool:
@@ -171,6 +212,49 @@ async def sandbox_problem() -> str | None:
         else:
             _sandbox_state = "ok"
     return None if _sandbox_state == "ok" else _sandbox_state
+
+
+_ocr_state: str | None = None  # "ok" or TESSERACT_MISSING; None until probed
+
+
+async def _tesseract_languages() -> frozenset[str]:
+    """The languages `tesseract --list-langs` names; empty when it is missing or fails.
+    A hung or cancelled probe never outlives it (its process group is killed)."""
+
+    process: asyncio.subprocess.Process | None = None
+    try:
+        process = await asyncio.create_subprocess_exec(
+            TESSERACT, "--list-langs", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
+        stdout, _ = await asyncio.wait_for(process.communicate(), PROBE_SECONDS)
+    except asyncio.CancelledError:
+        if process is not None:
+            await terminate_process_group(process)
+        raise
+    except (OSError, TimeoutError):
+        if process is not None:
+            await terminate_process_group(process)
+        return frozenset()
+    if process.returncode != 0:
+        return frozenset()
+    lines = stdout.decode("utf-8", "replace").splitlines()[1:]  # the first line is a heading
+    return frozenset(line.strip() for line in lines)
+
+
+async def ocr_problem() -> str | None:
+    """None when Tesseract can read Vietnamese and English here, else TESSERACT_MISSING.
+    Cached for the process; a cancelled probe is not cached."""
+
+    global _ocr_state
+    if _ocr_state is None:
+        _ocr_state = "ok" if OCR_LANGUAGES <= await _tesseract_languages() else TESSERACT_MISSING
+    return None if _ocr_state == "ok" else _ocr_state
+
+
+def ocr_warning() -> str | None:
+    """The probe's refusal for pages to show (sync; nothing before the probe has run)."""
+
+    return None if _ocr_state in (None, "ok") else _ocr_state
 
 
 def private_folders_unguarded(provider: str) -> bool:

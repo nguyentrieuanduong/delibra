@@ -376,6 +376,63 @@ async def test_a_downloaded_pdf_is_converted_beside_itself(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_conversion_gets_the_saved_longest_conversion(tmp_path) -> None:
+    """U3 A1.5: the Settings value caps the PDF step; read per conversion, no restart."""
+    from app.config import save_longest_conversion_minutes
+
+    limits = []
+
+    async def fake_convert(staged, **kwargs):
+        limits.append(kwargs["max_seconds"])
+        return ConvertResult("converted", None, b"# converted\n", "pdf")
+
+    settings = settings_for(tmp_path)
+    settings.home.mkdir(parents=True)
+    save_longest_conversion_minutes(settings.home, 45)
+    manager = DownloadManager(settings, {}, fetcher=pdf_fetcher(), converter=fake_convert)
+    await download_one(manager, tmp_path, convert=True)
+    assert limits == [45 * 60]
+
+
+@pytest.mark.asyncio
+async def test_a_conversion_gets_the_saved_memory_cap(tmp_path) -> None:
+    """U3 A2.2 (M4): config.json's cap, read per conversion like the time limit."""
+    from app.config import write_config_file
+
+    limits = []
+
+    async def fake_convert(staged, **kwargs):
+        limits.append(kwargs["memory_limit"])
+        return ConvertResult("converted", None, b"# converted\n", "pdf")
+
+    settings = settings_for(tmp_path)
+    settings.home.mkdir(parents=True)
+    write_config_file(settings.home, {"converter_memory_limit_gib": 6})
+    manager = DownloadManager(settings, {}, fetcher=pdf_fetcher(), converter=fake_convert)
+    await download_one(manager, tmp_path, convert=True)
+    assert limits == [6 * 1024**3]
+
+
+@pytest.mark.asyncio
+async def test_a_conversion_gets_the_saved_device(tmp_path) -> None:
+    """U3 A2.3 (M2): Settings' device, read per conversion."""
+    from app.config import save_converter_device
+
+    devices = []
+
+    async def fake_convert(staged, **kwargs):
+        devices.append(kwargs["device"])
+        return ConvertResult("converted", None, b"# converted\n", "pdf")
+
+    settings = settings_for(tmp_path)
+    settings.home.mkdir(parents=True)
+    save_converter_device(settings.home, "gpu")
+    manager = DownloadManager(settings, {}, fetcher=pdf_fetcher(), converter=fake_convert)
+    await download_one(manager, tmp_path, convert=True)
+    assert devices == ["gpu"]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_conversion_keeps_the_download(tmp_path) -> None:
     async def failing(staged, **kwargs):
         return ConvertResult("failed", "converter exited with 3")
@@ -437,6 +494,40 @@ async def test_a_convert_request_converts_once_and_reuses_unchanged_files(tmp_pa
     assert (project / "docs/source/raw/converted/docs/a.pdf.md").read_bytes() == b"# md\n"
     status = (turn.temp_dir / "convert" / "status.json").read_text()
     assert '"state": "converted"' in status and '"reason": "reused"' in status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_reason, reused_reason", [
+    ("structure lost; converted with pypdf (Docling: memory use over 4 GiB (converter memory cap))",
+     "reused; structure lost; converted with pypdf (Docling: memory use over 4 GiB (converter memory cap))"),
+    ("no text found; the file may be scanned images", "reused; no text found; the file may be scanned images"),
+    (None, "reused"),
+])
+async def test_a_reused_conversion_keeps_the_first_ones_warning(tmp_path, first_reason, reused_reason) -> None:
+    """U3 A2.2 (Codex review #5): the warning lives only in the record's reason; a second
+    request for the same file must not turn "structure lost" into a plain "reused"."""
+    calls = []
+
+    async def fake_convert(staged, **kwargs):
+        calls.append(kwargs["display_path"])
+        return ConvertResult("converted", first_reason, b"# md\n", "pdf")
+
+    project = tmp_path / "project"
+    (project / "docs").mkdir(parents=True)
+    (project / "docs" / "a.pdf").write_bytes(b"%PDF-1.7 a")
+    manager = DownloadManager(settings_for(tmp_path), {}, converter=fake_convert)
+    for round_n in (1, 2, 3):  # the third reuses the second's record: no "reused; reused"
+        turn = chat_turn(tmp_path, session="a" * 32, round_n=round_n, convert=True, fresh=round_n == 1)
+        manager.begin_turn(turn)
+        (turn.convert_spool / "c1.json").write_text('{"path": "docs/a.pdf"}')
+        manager.harvest(turn, final=True)
+        await manager.idle()
+        await manager.stop_watch(turn)
+        manager.end_turn(turn)
+
+    assert calls == ["docs/a.pdf"]  # reuse itself stays (the downloads design's SHA rule)
+    status = (turn.temp_dir / "convert" / "status.json").read_text()
+    assert json.dumps(reused_reason) in status and "reused; reused" not in status
 
 
 @pytest.mark.asyncio

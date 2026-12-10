@@ -11,6 +11,7 @@ from app.questions import prepare_spool
 from app.download_store import DownloadStore
 from app.main import create_app
 from app.storage import ProjectStore, RegistryStore
+from tests.platform_marks import converter_not_qualified
 
 LOCAL = ("127.0.0.1", 5000)
 
@@ -436,6 +437,7 @@ def test_on_linux_a_saved_conversion_switch_offers_no_retry_and_names_the_os(tmp
     store.update(record.id, state="downloaded", path="raw/paper.pdf", convert=True,
                  convert_state="failed", convert_reason="timed out")
     monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    converter_not_qualified(monkeypatch)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
         listing = client.get(f"{base(project)}/conversions/list").text
         response = client.post(f"{base(project)}/conversions/D1/retry")

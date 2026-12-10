@@ -11,6 +11,7 @@ import pytest
 
 from app.config import GuidancePreset, Settings
 from app.main import create_app
+from tests.platform_marks import converter_not_qualified, qualified_linux
 
 LOCAL = ("127.0.0.1", 5000)
 LAN = ("192.168.1.20", 5000)
@@ -1064,6 +1065,7 @@ def test_an_invalid_stored_roots_list_is_shown_one_per_line(tmp_path) -> None:
 ])
 def test_on_linux_downloading_converter_models_is_refused(tmp_path, monkeypatch, route, data) -> None:
     monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    converter_not_qualified(monkeypatch)
     app = make_app(tmp_path)
     downloads: list[object] = []
 
@@ -1082,6 +1084,38 @@ def test_on_linux_downloading_converter_models_is_refused(tmp_path, monkeypatch,
     assert checked.status_code == 303  # removing stays allowed
 
 
+def test_a_qualified_linux_host_whose_bwrap_probe_failed_offers_no_models_download(tmp_path, monkeypatch) -> None:
+    """Acceptance 4 (Ubuntu U3): the capability needs the passed bwrap probe, not only the host."""
+    import app.platform_support as ps
+
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    qualified_linux(monkeypatch, state=ps.BWRAP_BLOCKED)
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get("/settings/converter").text
+        refused = client.post("/settings/converter-models", follow_redirects=False)
+    assert refused.status_code == 409
+    forms = re.findall(r'<form[^>]*action="([^"]*)"[^>]*>(.*?)</form>', page, re.S)
+    download = [body for action, body in forms if action == "/settings/converter-models"]
+    assert download == []  # no Download models form
+
+
+@pytest.mark.parametrize("problem", [None, "tesseract-missing"])
+def test_the_converter_tab_warns_on_linux_when_tesseract_is_missing(tmp_path, monkeypatch, problem) -> None:
+    """A1.4: the converter stays on without Tesseract; Settings says scans are not read and how to fix it."""
+    import app.platform_support as ps
+
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    qualified_linux(monkeypatch)
+    monkeypatch.setattr(ps, "_ocr_state", ps.TESSERACT_MISSING if problem else "ok")
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get("/settings/converter").text
+    warnings = re.findall(r'<p class="warning">(.*?)</p>', page, re.S)
+    assert (str(escape(ps.TESSERACT_MISSING)) in warnings) is bool(problem)
+    assert 'action="/settings/converter-models"' in page  # the download stays offered either way
+
+
 def test_on_macos_downloading_converter_models_is_not_refused_by_the_platform(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr("app.platform_support.current_system", lambda: "darwin")
     app = make_app(tmp_path)
@@ -1098,9 +1132,96 @@ def test_on_macos_downloading_converter_models_is_not_refused_by_the_platform(tm
 @pytest.mark.parametrize("system", ["linux", "darwin"])
 def test_the_models_download_button_shows_only_where_the_converter_runs(tmp_path, monkeypatch, system) -> None:
     monkeypatch.setattr("app.platform_support.current_system", lambda: system)
+    converter_not_qualified(monkeypatch)
     app = make_app(tmp_path)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
         page = client.get("/settings/converter").text
     assert ("Download models (about 0.7 GB)" in page) is (system == "darwin")
     assert ("The document converter: not available on Linux yet." in page) is (system == "linux")
     assert "/settings/converter-models/check" in page  # checking stays available
+
+
+# U3 Amendment A1.5: "Longest conversion (minutes)" on Settings → Converter, both OSes.
+def test_the_converter_tab_shows_and_saves_the_longest_conversion(tmp_path) -> None:
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get("/settings/converter").text
+        assert re.search(r'<input type="number" name="minutes" min="5" max="480" step="1" required value="30">', page)
+        response = client.post("/settings/converter-limit", data={"minutes": " 90 "}, follow_redirects=False)
+        assert (response.status_code, response.headers["location"]) == (303, "/settings/converter")
+        assert config(tmp_path)["longest_conversion_minutes"] == 90
+        assert 'value="90"' in client.get("/settings/converter").text
+
+
+@pytest.mark.parametrize("typed", ["4", "481", "abc", "", "30.5"])
+def test_a_refused_longest_conversion_pops_up_and_keeps_what_was_typed(tmp_path, typed) -> None:
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        response = client.post("/settings/converter-limit", data={"minutes": typed})
+    assert response.status_code == 422
+    assert ("<div hidden data-page-alert>Nothing was saved: "
+            "Longest conversion must be a whole number of minutes from 5 to 480</div>") in response.text
+    assert f'name="minutes" min="5" max="480" step="1" required value="{escape(typed)}"' in response.text
+    assert not (tmp_path / "home" / "config.json").exists()
+
+
+def test_only_this_machine_may_change_the_longest_conversion(tmp_path) -> None:
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LAN) as client:
+        assert client.post("/settings/converter-limit", data={"minutes": "60"}).status_code == 403
+    assert not (tmp_path / "home" / "config.json").exists()
+
+
+# U3 Amendment A2.3 (M2): "PDF layout and table models run on" (device), Settings → Converter.
+DEVICE_SELECT = re.compile(r'<select name="device"( disabled)?>(.*?)</select>', re.S)
+
+
+def test_the_converter_tab_shows_and_saves_the_device(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("app.routes.settings.sandbox_backend", lambda: "seatbelt")
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        disabled, options = DEVICE_SELECT.search(client.get("/settings/converter").text).groups()
+        assert disabled is None
+        assert '<option value="cpu" selected>CPU (default, less memory)</option>' in options
+        assert '<option value="gpu">GPU when available (faster, more memory)</option>' in options
+        response = client.post("/settings/converter-device", data={"device": "gpu"}, follow_redirects=False)
+        assert (response.status_code, response.headers["location"]) == (303, "/settings/converter")
+        assert config(tmp_path)["converter_device"] == "gpu"
+        page = client.get("/settings/converter").text
+    assert '<option value="gpu" selected>' in DEVICE_SELECT.search(page).group(2)
+    assert "OCR on macOS uses Apple Vision either way" in page
+
+
+@pytest.mark.parametrize("typed", ["tpu", "", "GPU"])
+def test_a_refused_device_pops_up_and_saves_nothing(tmp_path, monkeypatch, typed) -> None:
+    monkeypatch.setattr("app.routes.settings.sandbox_backend", lambda: "seatbelt")
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        response = client.post("/settings/converter-device", data={"device": typed})
+    assert response.status_code == 422
+    assert "<div hidden data-page-alert>Nothing was saved: Converter device must be CPU or GPU</div>" in response.text
+    assert not (tmp_path / "home" / "config.json").exists()
+
+
+def test_on_linux_the_device_is_the_cpu_only(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("app.routes.settings.sandbox_backend", lambda: "bwrap")
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get("/settings/converter").text
+        disabled, options = DEVICE_SELECT.search(page).groups()
+        assert disabled == " disabled" and 'value="gpu"' not in options
+        assert "Linux uses the CPU only (Delibra installs CPU-only torch)" in page
+        refused = client.post("/settings/converter-device", data={"device": "gpu"})
+        assert refused.status_code == 422
+        assert ("<div hidden data-page-alert>Nothing was saved: "
+                "Linux uses the CPU only (Delibra installs CPU-only torch)</div>") in refused.text
+        assert not (tmp_path / "home" / "config.json").exists()
+        saved = client.post("/settings/converter-device", data={"device": "cpu"}, follow_redirects=False)
+    assert saved.status_code == 303 and config(tmp_path)["converter_device"] == "cpu"
+
+
+def test_only_this_machine_may_change_the_device(tmp_path) -> None:
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LAN) as client:
+        assert client.post("/settings/converter-device", data={"device": "gpu"}).status_code == 403
+    assert not (tmp_path / "home" / "config.json").exists()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import json
 import os
@@ -168,6 +169,99 @@ def write_config_file(home: Path, data: dict) -> None:
 
     encoded = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     atomic_write_bytes(home / CONFIG_FILENAME, encoded)
+
+
+# Converter settings in config.json: a bad or missing value falls back to the default, so a
+# conversion never fails on a setting; a save is validated, then replaced atomically.
+def _read_setting[T](home: Path, key: str, ok: Callable[[object], bool], default: T) -> T:
+    try:
+        value = read_config_file(home).get(key)
+    except ValueError:
+        return default
+    return value if ok(value) else default
+
+
+def _save_setting(home: Path, key: str, value: object, ok: Callable[[object], bool], refused: str) -> None:
+    if not ok(value):
+        raise ValueError(refused[:1].upper() + refused[1:])
+    data = read_config_file(home)
+    data[key] = value
+    write_config_file(home, data)
+
+
+# The document converter's Docling PDF step may take at most this long (U3 A1.5; both OSes).
+CONVERSION_MINUTES_KEY = "longest_conversion_minutes"
+CONVERSION_MINUTES_DEFAULT = 30  # the fixed cap before U3 (doc_convert.MAX_SECONDS)
+CONVERSION_MINUTES_MIN = 5
+CONVERSION_MINUTES_MAX = 480
+CONVERSION_MINUTES_REFUSED = (
+    f"longest conversion must be a whole number of minutes from {CONVERSION_MINUTES_MIN} to {CONVERSION_MINUTES_MAX}"
+)
+
+
+def _conversion_minutes_ok(value: object) -> bool:
+    return (type(value) is int  # not bool, not float
+            and CONVERSION_MINUTES_MIN <= value <= CONVERSION_MINUTES_MAX)
+
+
+def read_longest_conversion_minutes(home: Path) -> int:
+    """The saved limit; the default when absent, out of range or config.json is unreadable
+    (a conversion never fails on this; the Settings page shows what applies)."""
+
+    return _read_setting(home, CONVERSION_MINUTES_KEY, _conversion_minutes_ok, CONVERSION_MINUTES_DEFAULT)
+
+
+def longest_conversion_seconds(home: Path) -> int:
+    return read_longest_conversion_minutes(home) * 60
+
+
+def save_longest_conversion_minutes(home: Path, minutes: object) -> None:
+    """Validate, then replace the config.json entry atomically (other keys kept)."""
+
+    _save_setting(home, CONVERSION_MINUTES_KEY, minutes, _conversion_minutes_ok, CONVERSION_MINUTES_REFUSED)
+
+
+# The converter's memory cap (U3 A2.2, user decision M4): config.json only, no Settings field.
+# Measured peaks with batches of 1 stay under the default (AGENTS.md "Known figures").
+CONVERTER_MEMORY_KEY = "converter_memory_limit_gib"
+CONVERTER_MEMORY_DEFAULT_GIB = 4
+CONVERTER_MEMORY_MIN_GIB = 2  # one PDF page alone peaks near 1.2 GiB
+CONVERTER_MEMORY_MAX_GIB = 256
+
+
+def read_converter_memory_limit_bytes(home: Path) -> int:
+    """The saved cap in bytes; the default when absent, not a whole number of GiB in range,
+    or config.json is unreadable (a conversion never fails on this)."""
+
+    def ok(value: object) -> bool:
+        return type(value) is int and CONVERTER_MEMORY_MIN_GIB <= value <= CONVERTER_MEMORY_MAX_GIB
+
+    return _read_setting(home, CONVERTER_MEMORY_KEY, ok, CONVERTER_MEMORY_DEFAULT_GIB) * 1024**3
+
+
+# Which device Docling's PDF layout and table models run on (U3 A2.3, user decision M2):
+# Settings → Converter, both OSes, default CPU (less memory). "gpu" is Docling's "auto" (MPS)
+# on macOS; Linux's torch wheels are CPU-only, so Linux always runs on the CPU.
+CONVERTER_DEVICE_KEY = "converter_device"
+CONVERTER_DEVICES = ("cpu", "gpu")
+CONVERTER_DEVICE_DEFAULT = "cpu"
+CONVERTER_DEVICE_REFUSED = "converter device must be CPU or GPU"
+
+
+def _device_ok(value: object) -> bool:
+    return value in CONVERTER_DEVICES
+
+
+def read_converter_device(home: Path) -> str:
+    """The saved device; the default when absent, unknown or config.json is unreadable."""
+
+    return _read_setting(home, CONVERTER_DEVICE_KEY, _device_ok, CONVERTER_DEVICE_DEFAULT)
+
+
+def save_converter_device(home: Path, device: object) -> None:
+    """Validate, then replace the config.json entry atomically (other keys kept)."""
+
+    _save_setting(home, CONVERTER_DEVICE_KEY, device, _device_ok, CONVERTER_DEVICE_REFUSED)
 
 
 def _config_file_list(home: Path, key: str) -> list[str]:

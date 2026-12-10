@@ -1,4 +1,5 @@
-"""Convert one document to Markdown. Run only by app.doc_convert, inside sandbox-exec.
+"""Convert one document to Markdown. Run only by app.doc_convert, inside sandbox-exec (macOS)
+or bubblewrap (Linux).
 
 Lives in its own directory so app/ modules (markdown.py, models.py, ...) are not on
 sys.path when Python puts this script's folder first. Usage: worker.py <in> <out> <step>.
@@ -7,7 +8,9 @@ for PDFs). A conversion step also writes stats.json {"text_chars"}: the document
 text, without the Markdown this script adds (page markers, table rules, headings), so
 the parent can tell an empty scan from a real document. The parent sets a hard
 RLIMIT_FSIZE before this process starts.
-The models directory comes from DELIBRA_DOCLING_MODELS. Exit codes: 0 done, 2 bad
+The models directory comes from DELIBRA_DOCLING_MODELS, the OCR engine from DELIBRA_OCR_ENGINE
+(ocrmac, tesseract, or none: Docling without OCR), the PDF models' device from
+DELIBRA_CONVERTER_DEVICE (cpu, or auto: Docling picks the GPU when it can). Exit codes: 0 done, 2 bad
 arguments, 3 conversion error (reason in error.txt beside the output).
 """
 
@@ -21,6 +24,29 @@ import sys
 
 OUTPUT_MAX_BYTES = 20 * 1024**2  # same as app.doc_convert; the parent marks the cut
 KINDS = frozenset({"identify", "pdf", "docx", "xlsx", "pptx", "xls", "pdf-text"})  # .doc: textutil step first
+OCR_ENGINES = frozenset({"ocrmac", "tesseract", "none"})  # set by app.doc_convert per OS
+DEVICES = frozenset({"cpu", "auto"})  # Settings → Converter (U3 A2.3); app.doc_convert maps it
+
+
+def ocr_engine() -> str:
+    return os.environ.get("DELIBRA_OCR_ENGINE", "ocrmac")
+
+
+def converter_device() -> str:
+    return os.environ.get("DELIBRA_CONVERTER_DEVICE", "cpu")
+
+
+def ocr_options():
+    """macOS Vision (unchanged), or on Linux the system Tesseract with Vietnamese and English
+    (U3 Amendment A1: RapidOCR's models cannot write Vietnamese letters such as ứ or ộ)."""
+
+    if ocr_engine() == "tesseract":
+        from docling.datamodel.pipeline_options import TesseractCliOcrOptions
+
+        return TesseractCliOcrOptions(lang=["vie", "eng"], tesseract_cmd="/usr/bin/tesseract")
+    from docling.datamodel.pipeline_options import OcrMacOptions
+
+    return OcrMacOptions()
 
 
 def identify(source: Path) -> str:
@@ -61,17 +87,38 @@ def docling_text_chars(document) -> int:
     return count
 
 
+# Docling's PDF stages take pages one at a time and queue at most two between stages, on both
+# OSes (U3 A2.1, user decision M1). Its default (batches of 4, 100 pages queued) filled with
+# page images when OCR is slow: a 546-page scan passed 7 GiB in 8 s and was killed. Measured
+# with these values: 20 text pages 1.80 -> 1.36 GiB on Linux, 3.35 -> 2.18 GB on macOS (MPS),
+# at the same speed; a long scan levels off near 3 GiB (ubuntu-dev, 2026-12-10).
+PIPELINE_BATCH_PAGES = 1
+PIPELINE_QUEUE_PAGES = 2
+
+
+def pdf_pipeline_options():
+    from docling.datamodel.accelerator_options import AcceleratorOptions
+    from docling.datamodel.pipeline_options import PdfPipelineOptions
+
+    # OCR always on, Docling's default thresholds (user decision 2026-11-16); off only on
+    # Linux without Tesseract, where the parent notes that scanned pages were not read.
+    return PdfPipelineOptions(
+        artifacts_path=os.environ.get("DELIBRA_DOCLING_MODELS") or None,
+        do_ocr=ocr_engine() != "none",
+        ocr_options=ocr_options(),
+        layout_batch_size=PIPELINE_BATCH_PAGES,
+        table_batch_size=PIPELINE_BATCH_PAGES,
+        ocr_batch_size=PIPELINE_BATCH_PAGES,
+        queue_max_size=PIPELINE_QUEUE_PAGES,
+        accelerator_options=AcceleratorOptions(device=converter_device()),
+    )
+
+
 def docling_markdown(source: Path, extension: str) -> tuple[str, int]:
     from docling.datamodel.base_models import DocumentStream, InputFormat
-    from docling.datamodel.pipeline_options import OcrMacOptions, PdfPipelineOptions
     from docling.document_converter import DocumentConverter, PdfFormatOption
 
-    # OCR always on, macOS Vision, Docling's default thresholds (user decision 2026-11-16).
-    options = PdfPipelineOptions(
-        artifacts_path=os.environ.get("DELIBRA_DOCLING_MODELS") or None,
-        do_ocr=True,
-        ocr_options=OcrMacOptions(),
-    )
+    options = pdf_pipeline_options()
     converter = DocumentConverter(
         format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)}
     )
@@ -126,7 +173,8 @@ def convert(source: Path, kind: str, work: Path) -> tuple[str, int | None]:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 4 or argv[3] not in KINDS:
+    if (len(argv) != 4 or argv[3] not in KINDS or ocr_engine() not in OCR_ENGINES
+            or converter_device() not in DEVICES):
         return 2
     source, output, kind = Path(argv[1]), Path(argv[2]), argv[3]
     try:

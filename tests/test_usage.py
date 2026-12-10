@@ -391,8 +391,12 @@ async def test_a_reading_inside_the_write_gap_waits_for_one_trailing_write(
 ) -> None:
     # Claude records both windows within milliseconds of each other; the file
     # takes the first at once and both together after the gap, never more often.
+    # The gap is measured on an injected clock that stays still, so a CPU stall
+    # between the calls cannot end it early (a loaded suite once wrote 52 at once);
+    # the test then waits for the trailing write itself, not a fixed time.
     usage = UsageMonitor(
-        settings=Settings(home=tmp_path), clock=lambda: NOW, persist_min_seconds=0.05
+        settings=Settings(home=tmp_path), clock=lambda: NOW, persist_min_seconds=0.05,
+        monotonic=lambda: 100.0,
     )
 
     assert usage.record(observation(window="five_hour", used_percent=93.0)) is None
@@ -402,7 +406,9 @@ async def test_a_reading_inside_the_write_gap_waits_for_one_trailing_write(
     assert _written(tmp_path) == [93.0]
     # Memory is never throttled: the badge and Auto read the newest state.
     assert usage.report("codex", "seven_day").used_percent == 53.0
-    await asyncio.sleep(0.2)
+    deadline = asyncio.get_running_loop().time() + 10
+    while _written(tmp_path) == [93.0] and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.01)
     assert _written(tmp_path) == [93.0, 53.0]
 
 

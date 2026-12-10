@@ -1316,3 +1316,77 @@ file tools follow Delibra's permission rules; the evidence below shows the denia
 | default | S7 | RECORDED | total input 13387 → 13404 (delta 17) | 2026-12-09T06:15:41Z |
 | default | S8 | PASS | project 'Đồ án nghiên cứu', agent 'Người duyệt' percent-encoded | 2026-12-09T06:15:41Z |
 <!-- MCP-SPIKE:END -->
+
+## Ubuntu U3 converter (2026-12-10, ubuntu-dev VM, Lima vz)
+
+Ubuntu 24.04.5 LTS aarch64 (kernel 6.8.0-147), 4 CPUs, 8 GiB, no swap. bubblewrap 0.9.0,
+Tesseract 5.3.4 (`tesseract-ocr` + `tesseract-ocr-vie`), Python 3.12.3, Docling 2.150.1,
+torch 2.15.0+cpu, Magika 1.0.3, pypdf 7.1.0, psutil 7.2.2. Code: d28d642c (Amendment A2:
+batches of 1, CPU device, 4 GiB memory cap; no `/etc` bind). Models: the three Hugging Face
+repos, downloaded through Settings → Converter (Ready · 669 MB, 61 s), self-test passed with
+the Tesseract OCR page.
+
+**Smoke set** (`scripts/measure_converter_sandbox_linux.py --models ~/.delibra/models/docling`,
+real bubblewrap sandbox, Longest conversion 30 min, cap 4 GiB). Tree peak = summed RSS of the
+step's processes (what the cap compares).
+
+| Sample | State | Time | Tree peak | Worker HWM | Notes |
+|---|---|---|---|---|---|
+| sample.docx | converted | 3.3 s | 379 MiB | 378 MiB | |
+| sample.xlsx | converted | 3.0 s | 373 MiB | 371 MiB | |
+| sample.pptx | converted | 2.6 s | 373 MiB | 371 MiB | |
+| sample.xls | converted | 0.2 s | 5 MiB | 20 MiB | xlrd |
+| selftest.pdf | converted (Docling) | 7.5 s | 1173 MiB | 1189 MiB | table |
+| selftest-ocr.pdf | converted (Docling) | 6.3 s | 1107 MiB | 1175 MiB | Tesseract |
+| scan.pdf | converted (Docling) | 6.3 s | 1175 MiB | 1136 MiB | OCR: en 2/2, vi 3/4 (PASS) |
+| small.doc, user-d.doc | unsupported | 0.1 s | 5 MiB | 8 MiB | `DOC_ON_LINUX` |
+| user-a.pdf (132 pages, text) | converted (Docling) | 152.0 s | 1564 MiB | 1563 MiB | 1.15 s/page |
+| user-b, first 20 pages (scanned) | converted (Docling) | 111.6 s | 2348 MiB | 2277 MiB | bounded sample |
+| user-b (546 p), user-c (1071 p) | skipped | — | — | — | user rule: spikes under 1 h |
+
+All as expected, exit 0. One memory check 2.4–4.4 ms. `--without /etc/ld.so.cache` (the only
+system entry) over the small set: all as expected → removed (d28d642c); at that commit
+user-a 151.5 s / 1577 MiB and user-b-20 110.0 s / 2403 MiB with nothing under `/etc` bound.
+
+**Memory finding and fix.** At A1.7 (Docling defaults: batches of 4, 100 pages queued between
+stages) user-b and user-c were OOM-killed at ~7.2 GiB (global OOM, dmesg): Tesseract (~8 s a
+page) is slower than page rendering, so the queues filled with page images (user-b passed
+7.1 GiB in 8 s). With batches of 1 and a queue of 2 (A2.1): user-a 2738 → 1564 MiB; a 15-min
+user-b trace (~170 pages) levelled off at 2.7–2.9 GiB (HWM 3.13 GiB; context only, not a
+whole-document maximum). Floor for one page ~1.2 GiB: imports ~370 MiB, layout ~173,
+TableFormer ~254 (kept: no data-losing option, user decision M3).
+
+**Memory cap** (A2.2, `converter_memory_limit_gib`, default 4): every sample above peaks under
+it (max 2403 MiB). Forced `--memory-gib 2 --expect-memory-stop` on user-b-20: Docling stopped
+at a sampled 2107 MiB after 17.2 s; reason `structure lost; converted with pypdf (Docling:
+memory use over 2 GiB (converter memory cap)); no text found; the file may be scanned images`.
+Mechanisms measured: RLIMIT_AS 4 GiB crashed a 20-page run at RSS 1.36 GiB (virtual 4.6 GiB);
+RLIMIT_DATA ~2× RSS; cgroup `systemd-run --user --scope -p MemoryMax=` works (600M killed,
+1G passed) but needs a user systemd manager (pending row U3c).
+
+**Probes** (9.5, `tests/test_doc_convert.py tests/test_converter_bwrap.py -n 0`): 63 passed, 28
+skipped (all `MAC`); a host listener on 127.0.0.1 unreachable (the sandbox has its own
+loopback; non-loopback and external addresses were not probed separately: review S1-2,
+same private network namespace), writes outside scratch refused (`/`,
+`/dev`, `/dev/shm`), home not present, host PIDs hidden, nested user namespace refused
+(host control exit 0), file limit, scratch budget, kill on timeout and cancel. Ubuntu suite at
+d28d642c: 3743 passed; the 8 failures are the `on_linux_…` tests that expect the converter off,
+caused by the VM-only qualification edit (they pass with it stashed); skips: `macOS
+sandbox-exec` and the known case-sensitive-volume one. Rerun clean at the qualifying commit
+(below).
+
+**Live download (U3-D4).** First run (one Claude turn, public URL
+`https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf`): the request was
+correct, the fetch got HTTP 403 (w3.org answers 403 to every client that day, Mac and VM,
+any User-Agent). Rerun with a local mock (user decision): the real app, whose downloader
+resolves only `files.delibra-mock.example` to a `python3 -m http.server` on 127.0.0.1 (all
+other product checks unchanged), serving `selftest.pdf`: **PASS** — downloaded, converted by
+Docling, Markdown with the header line.
+
+**Verdict: PASS** for Ubuntu 24.04 aarch64 → `LINUX_CONVERTER_QUALIFIED = {("24.04", "aarch64")}`.
+
+**At the qualifying code** (97aad733 sets the set; 9fe650dd fixes 8 tests that simulated an
+unqualified Linux from the suite's own host, and makes the memory-cap stubs keep their pages
+resident): VM at 9fe650dd with no working-tree edit — Ubuntu suite **exit 0**, 3752 passed, 82
+skipped (`macOS sandbox-exec`, and the known case-sensitive-volume skip); a plain Delibra start
+shows Settings → Converter available, "Ready · 669 MB", the device field CPU only (disabled).

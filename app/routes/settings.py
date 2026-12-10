@@ -41,20 +41,26 @@ from app.config import (
     GUIDANCE_PRESET_FILES_MAX,
     GUIDANCE_PRESET_SKILLS_MAX,
     GUIDANCE_PRESET_MAX,
+    CONVERSION_MINUTES_REFUSED,
     GuidancePreset,
     check_preset_file,
     expand_home,
     parse_guidance_presets,
     read_config_file,
+    read_converter_device,
+    read_longest_conversion_minutes,
+    save_converter_device,
+    save_longest_conversion_minutes,
     write_config_file,
 )
+from app.doc_convert import PDF_SECONDS_PER_PAGE, PDF_SECONDS_PER_PAGE_LINUX, sandbox_backend
 from app.global_instruction import (
     GlobalInstructionError,
     read_global_instruction,
     save_global_instruction,
 )
 from app.models import holds_native_chat
-from app.platform_support import converter_refusal
+from app.platform_support import converter_refusal, ocr_warning
 from app.path_picker import display_path, kilobytes
 from app.prompts import (
     CATALOGUE, PromptError, compare_rows, display_prompts, preview, prompt_cards, save_global_prompt,
@@ -588,7 +594,67 @@ def _converter_context(home, typed: dict[str, str], busy: bool) -> dict[str, obj
         "converter_models": models_state(home), "converter_check": check, "converter_repos": repos,
         "converter_non_default": any(row.default is False for row in installed.values()),
         "converter_busy": busy,
+        "converter_ocr_warning": ocr_warning(),  # Linux without Tesseract (U3 A1.4)
+        "converter_minutes": typed.get("minutes", str(read_longest_conversion_minutes(home))),
+        "converter_device": read_converter_device(home),
+        "converter_gpu_offered": sandbox_backend() == "seatbelt",  # Linux's torch is CPU-only (U3 A2.3)
+        "platform_pdf_seconds_per_page": (
+            PDF_SECONDS_PER_PAGE_LINUX if sandbox_backend() == "bwrap" else PDF_SECONDS_PER_PAGE
+        ),
     }
+
+
+@router.post("/settings/converter-limit")
+async def save_converter_limit(request: Request, minutes: str = Form("")):
+    """Longest conversion (minutes): the Docling PDF step's cap, both OSes (U3 A1.5).
+    Read per conversion, so it applies to the next one without a restart."""
+
+    _require_local(request)
+    async with request.app.state.global_settings_lock:
+        settings = request.app.state.settings
+        try:
+            value = int(minutes.strip())  # "30.5" and "abc" raise; the range check is the store's
+        except ValueError:
+            error: str | None = _sentence(CONVERSION_MINUTES_REFUSED)
+        else:
+            try:
+                await asyncio.to_thread(save_longest_conversion_minutes, settings.home, value)
+                error = None
+            except (ValueError, OSError) as exc:
+                error = _sentence(str(exc))
+        if error is not None:
+            return _settings_page(
+                request, "converter", None, settings.allowed_clients, settings.allowed_hosts,
+                error=f"Nothing was saved: {error}", status_code=422, converter_typed={"minutes": minutes},
+            )
+    return RedirectResponse("/settings/converter", status_code=303)
+
+
+LINUX_CPU_ONLY = "Linux uses the CPU only (Delibra installs CPU-only torch)"
+
+
+@router.post("/settings/converter-device")
+async def save_converter_device_route(request: Request, device: str = Form("")):
+    """The device Docling's PDF layout and table models run on (U3 A2.3, M2). Read per
+    conversion, so it applies to the next one without a restart."""
+
+    _require_local(request)
+    async with request.app.state.global_settings_lock:
+        settings = request.app.state.settings
+        if device == "gpu" and sandbox_backend() == "bwrap":
+            error: str | None = LINUX_CPU_ONLY
+        else:
+            try:
+                await asyncio.to_thread(save_converter_device, settings.home, device)
+                error = None
+            except (ValueError, OSError) as exc:
+                error = _sentence(str(exc))
+        if error is not None:
+            return _settings_page(
+                request, "converter", None, settings.allowed_clients, settings.allowed_hosts,
+                error=f"Nothing was saved: {error}", status_code=422,
+            )
+    return RedirectResponse("/settings/converter", status_code=303)
 
 
 @router.post("/settings/converter-models")

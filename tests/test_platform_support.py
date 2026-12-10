@@ -7,6 +7,7 @@ import asyncio
 import pytest
 
 import app.platform_support as ps
+from tests.platform_marks import qualified_linux
 
 QUALIFIED = {("claude", "24.04", "aarch64"): "2.1.322 (Claude Code)",
              ("codex", "24.04", "aarch64"): "codex-cli 0.174.0"}
@@ -34,7 +35,41 @@ def test_macos_keeps_every_capability() -> None:
     assert caps.research_providers == {"claude", "codex"}
 
 
-def test_linux_starts_with_no_platform_bound_feature_and_only_qualified_providers() -> None:
+def test_the_converter_is_off_on_linux_until_its_evidence_qualifies_the_host(monkeypatch) -> None:
+    qualified_linux(monkeypatch)
+    monkeypatch.setattr(ps, "LINUX_CONVERTER_QUALIFIED", frozenset())
+    assert not ps.capabilities("linux").document_converter
+    monkeypatch.setattr(ps, "LINUX_CONVERTER_QUALIFIED", frozenset({("24.04", "aarch64")}))
+    assert ps.capabilities("linux").document_converter
+    assert not ps.capabilities("linux").image_conversion
+
+
+@pytest.mark.parametrize("state", [None, ps.BWRAP_BLOCKED, ps.BWRAP_WEAK])
+def test_a_qualified_host_without_a_passed_bwrap_probe_keeps_the_converter_off(monkeypatch, state) -> None:
+    """Acceptance 4: not run yet (None) or failed probe -> off for Settings, the POST and the policy."""
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    qualified_linux(monkeypatch, state=state)
+    assert not ps.capabilities().document_converter
+    assert ps.converter_refusal() is not None
+    from app.coding import DownloadPolicy
+    assert ps.turn_download_policy(DownloadPolicy(enabled=True, convert=True)).convert is False
+
+
+@pytest.mark.parametrize("host", [ps.Host("debian", "24.04", "aarch64"), ps.Host("ubuntu", "22.04", "aarch64"),
+                                  ps.Host("ubuntu", "24.04", "x86_64")])
+def test_the_converter_stays_off_on_an_unqualified_linux_host(monkeypatch, host) -> None:
+    qualified_linux(monkeypatch, host=(host.os_id, host.version_id, host.machine))
+    assert not ps.capabilities("linux").document_converter
+    assert ps.linux_converter_qualified(host) is False
+
+
+def test_the_u3_evidence_qualifies_the_converter_on_ubuntu_24_04_arm64_only() -> None:
+    assert ps.LINUX_CONVERTER_QUALIFIED == frozenset({("24.04", "aarch64")})
+
+
+def test_linux_starts_with_no_platform_bound_feature_and_only_qualified_providers(monkeypatch) -> None:
+    # A host the U3 evidence does not cover: the converter stays off there.
+    monkeypatch.setattr(ps, "_cached_host", lambda: ps.Host("debian", "12", "aarch64"))
     caps = ps.capabilities("linux")
     assert caps.os_name == "Linux"
     assert not (caps.code_execution or caps.document_converter or caps.image_conversion
@@ -200,3 +235,55 @@ def test_a_bubblewrap_profile_that_lets_sandboxed_programs_escape_is_refused(
     else:
         assert problem == ps.BWRAP_WEAK
         assert "/etc/apparmor.d/bwrap" in problem and "bwrap-userns-restrict" in problem
+
+
+# Ubuntu U3 Amendment A1.4: the Tesseract probe (a fake binary; runs on every OS).
+def _fake_tesseract(tmp_path, monkeypatch, languages: list[str] | None, code: int = 0) -> None:
+    script = tmp_path / "tesseract"
+    listing = "".join(f"{lang}\\n" for lang in languages or [])
+    script.write_text(f"#!/bin/sh\nprintf 'List of available languages in \"/usr/share\" ({len(languages or [])}):\\n{listing}'\nexit {code}\n")
+    script.chmod(0o755)
+    monkeypatch.setattr(ps, "TESSERACT", str(script) if languages is not None else str(tmp_path / "missing"))
+    monkeypatch.setattr(ps, "_ocr_state", None)
+
+
+@pytest.mark.parametrize("languages, code, ready", [
+    (["eng", "osd", "vie"], 0, True),
+    (["eng", "osd"], 0, False),        # no Vietnamese data
+    (["vie"], 0, False),               # no English data
+    (["eng", "vie"], 1, False),        # the binary failed
+    (None, 0, False),                  # not installed
+])
+def test_ocr_needs_tesseract_with_vietnamese_and_english(tmp_path, monkeypatch, languages, code, ready) -> None:
+    _fake_tesseract(tmp_path, monkeypatch, languages, code)
+    assert ps.ocr_warning() is None  # not probed yet: no warning shown
+    problem = asyncio.run(ps.ocr_problem())
+    assert (problem is None) is ready
+    if not ready:
+        assert problem == ps.TESSERACT_MISSING and "sudo apt-get install tesseract-ocr tesseract-ocr-vie" in problem
+        assert ps.ocr_warning() == ps.TESSERACT_MISSING
+    else:
+        assert ps.ocr_warning() is None
+
+
+def test_the_tesseract_probe_runs_once(tmp_path, monkeypatch) -> None:
+    _fake_tesseract(tmp_path, monkeypatch, ["eng", "vie"])
+    assert asyncio.run(ps.ocr_problem()) is None
+    (tmp_path / "tesseract").unlink()
+    assert asyncio.run(ps.ocr_problem()) is None  # cached for the process, like the bwrap probe
+
+
+def test_the_converter_needs_the_bwrap_its_conversions_run(monkeypatch) -> None:
+    # The probe runs `bwrap` from PATH (as Codex does); conversions run /usr/bin/bwrap only.
+    qualified_linux(monkeypatch)
+    assert ps.capabilities("linux").document_converter
+    monkeypatch.setattr(ps, "converter_bwrap_present", lambda: False)
+    assert not ps.capabilities("linux").document_converter
+
+
+def test_an_unreadable_os_release_names_no_host(tmp_path) -> None:
+    # Every Linux page reads it (capabilities); a bad byte must not raise there.
+    bad = tmp_path / "os-release"
+    bad.write_bytes(b'ID=ubuntu\nVERSION_ID="24.04\xff"\n')
+    host = ps.read_host(bad)
+    assert (host.os_id, host.version_id) == ("", "")

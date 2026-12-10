@@ -10,6 +10,7 @@ import re
 import socket
 import subprocess
 import sys
+import time
 import uuid
 
 import pytest
@@ -17,7 +18,7 @@ import pytest
 import app.doc_convert as doc_convert
 from app.doc_convert import convert_file, stage_source
 from app.storage import ProjectFileSecurityError
-from tests.platform_marks import MAC
+from tests.platform_marks import CONVERTER, LINUX, MAC
 
 
 def needs(package: str) -> None:
@@ -69,7 +70,7 @@ def staged_pdf(tmp_path: Path) -> Path:
     return staged
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_convert_file_adds_the_header_and_cleans_scratch(tmp_path) -> None:
     worker = stub_worker(tmp_path, "open(output, 'w').write('# Title\\n\\nBody text here for the test.')\n")
@@ -85,7 +86,7 @@ async def test_convert_file_adds_the_header_and_cleans_scratch(tmp_path) -> None
     assert list((tmp_path / "scratch").iterdir()) == []
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_a_failed_docling_pdf_falls_back_to_pypdf_text(tmp_path) -> None:
     worker = stub_worker(tmp_path, (
@@ -103,7 +104,7 @@ async def test_a_failed_docling_pdf_falls_back_to_pypdf_text(tmp_path) -> None:
     assert b"plain words from every page" in result.markdown
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_without_models_a_pdf_uses_pypdf_and_says_why(tmp_path) -> None:
     worker = stub_worker(tmp_path, (
@@ -119,7 +120,7 @@ async def test_without_models_a_pdf_uses_pypdf_and_says_why(tmp_path) -> None:
     )
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_convert_file_kills_a_worker_that_runs_too_long(tmp_path) -> None:
     worker = stub_worker(tmp_path, "import time\ntime.sleep(30)\n", label="docx")
@@ -132,7 +133,7 @@ async def test_convert_file_kills_a_worker_that_runs_too_long(tmp_path) -> None:
     assert (result.state, result.reason) == ("failed", "timed out after 1 s")
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_the_sandbox_blocks_network_and_writes_outside_scratch(tmp_path) -> None:
     listener = socket.socket()
@@ -163,14 +164,17 @@ async def test_the_sandbox_blocks_network_and_writes_outside_scratch(tmp_path) -
 
 
 @pytest.mark.asyncio
-async def test_without_sandbox_exec_conversion_is_skipped(tmp_path) -> None:
+@pytest.mark.parametrize("backend, reason", [("seatbelt", "conversion needs macOS sandbox-exec"),
+                                             ("bwrap", "conversion needs bubblewrap (README, Platforms)")])
+async def test_without_sandbox_exec_conversion_is_skipped(tmp_path, monkeypatch, backend, reason) -> None:
+    monkeypatch.setattr(doc_convert, "sandbox_backend", lambda: backend)
     result = await convert_file(staged_pdf(tmp_path), display_path="a.pdf",
                                 source_sha256="a" * 64, scratch_root=tmp_path / "scratch",
                                 sandbox=str(tmp_path / "none"))
-    assert (result.state, result.reason) == ("unsupported", "conversion needs macOS sandbox-exec")
+    assert (result.state, result.reason) == ("unsupported", reason)
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_content_magika_does_not_support_is_unsupported_and_not_converted(tmp_path) -> None:
     worker = stub_worker(tmp_path, "raise SystemExit('no conversion step may run')\n", label="html")
@@ -182,7 +186,7 @@ async def test_content_magika_does_not_support_is_unsupported_and_not_converted(
     )
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 @pytest.mark.parametrize("identity", ['not json', '{"label": "PDF; rm"}', '[1]'])
 async def test_a_malformed_identify_answer_fails_closed(tmp_path, identity) -> None:
@@ -195,7 +199,7 @@ async def test_a_malformed_identify_answer_fails_closed(tmp_path, identity) -> N
     assert (result.state, result.reason) == ("failed", "could not identify the file type")
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_the_real_engine_converts_a_small_docx(tmp_path) -> None:
     needs("docling")
@@ -208,7 +212,7 @@ async def test_the_real_engine_converts_a_small_docx(tmp_path) -> None:
     assert b"Delibra converter fixture" in result.markdown
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_the_real_engine_leaves_plain_text_unconverted(tmp_path) -> None:
     needs("magika")
@@ -239,7 +243,7 @@ def test_a_source_that_grows_past_the_limit_while_copying_is_refused(tmp_path, m
     assert not staged.exists()
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_plain_text_is_reported_as_already_text(tmp_path) -> None:
     worker = stub_worker(tmp_path, "raise SystemExit('no conversion step may run')\n", label="txt", is_text=True)
@@ -248,7 +252,7 @@ async def test_plain_text_is_reported_as_already_text(tmp_path) -> None:
     assert (result.state, result.reason, result.kind) == ("unsupported", "already text; read it directly", "txt")
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_magic_bytes_must_agree_with_magikas_label(tmp_path) -> None:
     worker = stub_worker(tmp_path, "raise SystemExit('no conversion step may run')\n", label="pdf")
@@ -261,7 +265,7 @@ async def test_magic_bytes_must_agree_with_magikas_label(tmp_path) -> None:
     )
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_a_misleading_extension_is_only_noted(tmp_path) -> None:
     worker = stub_worker(tmp_path, "open(output, 'w').write('A heading and enough words to count.')\n", label="docx")
@@ -272,7 +276,7 @@ async def test_a_misleading_extension_is_only_noted(tmp_path) -> None:
     assert (result.state, result.reason) == ("converted", "named .xlsx but content is docx")
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_the_sandbox_blocks_reads_under_the_private_root(tmp_path) -> None:
     # Everything lives under the private root, as Delibra does under the user's home:
@@ -283,7 +287,8 @@ async def test_the_sandbox_blocks_reads_under_the_private_root(tmp_path) -> None
     bodies = {
         "secret": (
             f"try:\n    text = open({str(tmp_path / 'secret.txt')!r}).read()\n"
-            "except PermissionError:\n    text = 'blocked by the sandbox, as it must be'\n"
+            "except (PermissionError, FileNotFoundError) as exc:\n"
+            "    text = 'blocked by the sandbox, as it must be: ' + type(exc).__name__\n"
             "open(output, 'w').write(text)\n"
         ),
         "allowed": "open(output, 'w').write(open(source, encoding='latin-1').read() + ' and more words')\n",
@@ -296,13 +301,15 @@ async def test_the_sandbox_blocks_reads_under_the_private_root(tmp_path) -> None
             worker=stub_worker(tmp_path / name, body, label="docx"), private_root=tmp_path,
         )
 
-    assert b"blocked by the sandbox, as it must be" in results["secret"].markdown
+    # Seatbelt denies the read; bubblewrap never mounts the private root, so the file is absent.
+    error = b"FileNotFoundError" if doc_convert.sandbox_backend() == "bwrap" else b"PermissionError"
+    assert b"blocked by the sandbox, as it must be: " + error in results["secret"].markdown
     assert b"SECRET-TOKEN" not in results["secret"].markdown
     assert results["allowed"].state == "converted", results["allowed"].reason
     assert b"staged words and more words" in results["allowed"].markdown
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_a_worker_cannot_write_a_file_over_the_file_limit(tmp_path) -> None:
     worker = stub_worker(tmp_path, "open(output, 'wb').write(b'x' * (2 * 1024 * 1024))\n", label="docx")
@@ -318,7 +325,7 @@ async def test_a_worker_cannot_write_a_file_over_the_file_limit(tmp_path) -> Non
     assert roomy.state == "converted"  # the same worker succeeds under a larger limit
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_a_worker_over_the_scratch_budget_is_killed(tmp_path) -> None:
     worker = stub_worker(tmp_path, (
@@ -334,6 +341,172 @@ async def test_a_worker_over_the_scratch_budget_is_killed(tmp_path) -> None:
                                 scratch_limit=1024 * 1024, poll=0.05)
     assert (result.state, result.reason) == ("failed", "scratch use over 1 MiB")
     assert list((tmp_path / "scratch").iterdir()) == []
+
+
+@CONVERTER
+@pytest.mark.asyncio
+async def test_scratch_is_still_checked_when_the_memory_watch_polls_faster(tmp_path) -> None:
+    # A poll slower than the memory check (production: 2 s scratch, 0.5 s memory) runs both.
+    worker = stub_worker(tmp_path, (
+        "import pathlib, time\n"
+        "(pathlib.Path(output).parent / 'big').write_bytes(b'x' * (2 * 1024 * 1024))\n"
+        "time.sleep(30)\n"
+    ), label="docx")
+    staged = tmp_path / "in.bin"
+    staged.write_bytes(b"PK\x03\x04")
+    result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", worker=worker,
+                                scratch_limit=1024 * 1024, poll=1.0, memory_limit=1024**3)
+    assert (result.state, result.reason) == ("failed", "scratch use over 1 MiB")
+
+
+@CONVERTER
+@pytest.mark.asyncio
+async def test_memory_is_checked_every_half_second_whatever_the_scratch_poll(tmp_path, monkeypatch) -> None:
+    calls = []
+    real = doc_convert.process_tree_rss
+    monkeypatch.setattr(doc_convert, "process_tree_rss", lambda pid: calls.append(pid) or real(pid))
+    worker = stub_worker(tmp_path, "import time\ntime.sleep(2.2)\nopen(output, 'w').write('# Hi\\n')\n",
+                         label="docx")
+    staged = tmp_path / "in.bin"
+    staged.write_bytes(b"PK\x03\x04")
+    result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", worker=worker,
+                                poll=10.0, memory_limit=1024**3)
+    assert result.state == "converted"
+    assert len(calls) >= 3  # ~4 checks in 2.2 s at 0.5 s; a 10 s poll alone would give none
+
+
+# 300 MiB the stub keeps using, as a converting worker does. Bytes written once and left idle
+# were swapped or compressed out of RSS under the full parallel suite's memory pressure (the
+# Mac swapped ~1.3 GB during a run), so the cap never saw them: random bytes (incompressible),
+# every 16 KiB page touched again every 50 ms, for at most 30 s.
+HOG = "import os, time\nhog = bytearray(os.urandom(300 * 1024**2))\n"
+HOLD = ("end = time.monotonic() + 30\n"
+        "while time.monotonic() < end:\n"
+        "    for page in range(0, len(hog), 16384):\n"
+        "        hog[page] ^= 1\n"
+        "    time.sleep(0.05)\n")
+
+
+@CONVERTER
+@pytest.mark.asyncio
+async def test_a_worker_over_the_memory_cap_is_killed(tmp_path) -> None:
+    """U3 A2.2 (M4): the parent sums the step's process-tree RSS and kills it over the cap."""
+    worker = stub_worker(tmp_path, HOG + HOLD, label="docx")
+    staged = tmp_path / "in.bin"
+    staged.write_bytes(b"PK\x03\x04")
+    result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", worker=worker, memory_limit=128 * 1024**2)
+    assert (result.state, result.reason) == ("failed", "memory use over 128 MiB (converter memory cap)")
+    assert list((tmp_path / "scratch").iterdir()) == []
+
+
+@CONVERTER
+@pytest.mark.asyncio
+async def test_a_worker_under_the_memory_cap_converts(tmp_path) -> None:
+    worker = stub_worker(tmp_path, HOG + "time.sleep(1.2)\nopen(output, 'w').write('A heading and enough words.')\n",
+                         label="docx")
+    staged = tmp_path / "in.bin"
+    staged.write_bytes(b"PK\x03\x04")
+    result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", worker=worker, memory_limit=1024**3)
+    assert (result.state, result.reason) == ("converted", None)
+
+
+@CONVERTER
+@pytest.mark.asyncio
+async def test_a_pdf_over_the_memory_cap_falls_back_and_says_why(tmp_path) -> None:
+    """Never a silent loss of structure: the pypdf note names the cap."""
+    worker = stub_worker(tmp_path, (
+        "if kind == 'pdf':\n    " + (HOG + HOLD).replace("\n", "\n    ").rstrip(" ") +
+        "open(output, 'w').write('Plain text from pypdf with enough words.')\n"
+    ))
+    (tmp_path / "models").mkdir()
+    result = await convert_file(staged_pdf(tmp_path), display_path="a.pdf", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", worker=worker, models_dir=tmp_path / "models",
+                                memory_limit=128 * 1024**2)
+    assert (result.state, result.reason) == (
+        "converted", "structure lost; converted with pypdf (Docling: memory use over 128 MiB (converter memory cap))")
+
+
+@LINUX
+@pytest.mark.asyncio
+async def test_a_child_of_the_worker_counts_toward_the_memory_cap(tmp_path) -> None:
+    """Tesseract runs as the worker's child inside the sandbox: its memory counts too."""
+    worker = stub_worker(tmp_path, (
+        "import subprocess, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {HOG + HOLD!r}])\n"
+        "time.sleep(30)\n"
+    ), label="docx")
+    staged = tmp_path / "in.bin"
+    staged.write_bytes(b"PK\x03\x04")
+    result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", worker=worker, memory_limit=128 * 1024**2)
+    assert (result.state, result.reason) == ("failed", "memory use over 128 MiB (converter memory cap)")
+
+
+@CONVERTER
+@pytest.mark.asyncio
+async def test_a_live_worker_that_cannot_be_measured_is_stopped(tmp_path, monkeypatch) -> None:
+    """Fail closed (Codex review #1): never keep converting unwatched."""
+    import psutil
+
+    def denied(pid: int) -> int:
+        raise psutil.AccessDenied(pid)
+
+    monkeypatch.setattr(doc_convert, "process_tree_rss", denied)
+    worker = stub_worker(tmp_path, "import time\ntime.sleep(30)\n", label="docx")
+    staged = tmp_path / "in.bin"
+    staged.write_bytes(b"PK\x03\x04")
+    result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", worker=worker)
+    assert (result.state, result.reason) == ("failed", "memory check failed")
+    assert list((tmp_path / "scratch").iterdir()) == []
+
+
+class _FakeProcess:
+    def __init__(self, rss: int | None = None, error: Exception | None = None, children=()) -> None:
+        self.rss, self.error, self._children = rss, error, list(children)
+
+    def memory_info(self):
+        if self.error is not None:
+            raise self.error
+        return type("Mem", (), {"rss": self.rss})()
+
+    def children(self, recursive: bool = False):
+        assert recursive
+        return self._children
+
+
+def test_a_child_that_exits_during_the_walk_is_skipped(monkeypatch) -> None:
+    import psutil
+    root = _FakeProcess(100, children=[_FakeProcess(error=psutil.NoSuchProcess(7)),
+                                       _FakeProcess(error=psutil.ZombieProcess(8)), _FakeProcess(5)])
+    monkeypatch.setattr(psutil, "Process", lambda pid: root)
+    assert doc_convert.process_tree_rss(1) == 105
+
+
+def test_a_live_child_that_cannot_be_read_is_an_error(monkeypatch) -> None:
+    import psutil
+    root = _FakeProcess(100, children=[_FakeProcess(error=psutil.AccessDenied(7))])
+    monkeypatch.setattr(psutil, "Process", lambda pid: root)
+    with pytest.raises(psutil.AccessDenied):
+        doc_convert.process_tree_rss(1)
+
+
+def test_process_tree_rss_reads_a_real_process_tree() -> None:
+    child = subprocess.Popen([sys.executable, "-c", "import time; hog = b'x' * (64 * 1024**2); time.sleep(30)"])
+    try:
+        import psutil
+        for _ in range(100):  # until the child has written its bytes
+            if psutil.Process(child.pid).memory_info().rss > 64 * 1024**2:
+                break
+            time.sleep(0.05)
+        assert doc_convert.process_tree_rss(os.getpid()) > 64 * 1024**2 + psutil.Process().memory_info().rss
+    finally:
+        child.kill()
+        child.wait()
 
 
 @MAC
@@ -366,7 +539,7 @@ async def test_cancelling_a_conversion_kills_the_worker_and_cleans_scratch(tmp_p
     assert list(scratch.iterdir()) == []
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_the_worker_runs_in_its_scratch_directory(tmp_path) -> None:
     # Task 1: the server's cwd is under the home, where reads are denied, so
@@ -382,17 +555,28 @@ async def test_the_worker_runs_in_its_scratch_directory(tmp_path) -> None:
     assert f"cwd {(tmp_path / 'scratch').resolve()}/convert-".encode() in result.markdown
 
 
-@MAC
-@pytest.mark.asyncio
-@pytest.mark.parametrize("name, kind", [("small.doc", "doc"), ("small.xls", "xls")])
-async def test_the_real_engine_converts_legacy_office_files(tmp_path, name, kind) -> None:
+async def _convert_fixture(tmp_path: Path, name: str):
     needs("docling")
     fixture = Path(__file__).with_name("fixtures") / "convert" / name
     staged = tmp_path / "in.bin"
     staged.write_bytes(fixture.read_bytes())
-    result = await convert_file(staged, display_path=name, source_sha256="a" * 64,
-                                scratch_root=tmp_path / "scratch")
-    assert (result.state, result.kind, result.reason) == ("converted", kind, None)  # its text counts
+    return await convert_file(staged, display_path=name, source_sha256="a" * 64,
+                              scratch_root=tmp_path / "scratch")
+
+
+@CONVERTER
+@pytest.mark.asyncio
+async def test_the_real_engine_converts_legacy_office_files(tmp_path) -> None:
+    result = await _convert_fixture(tmp_path, "small.xls")
+    assert (result.state, result.kind, result.reason) == ("converted", "xls", None)  # its text counts
+    assert b"Delibra converter fixture" in result.markdown
+
+
+@MAC
+@pytest.mark.asyncio
+async def test_the_real_engine_converts_a_legacy_doc_through_textutil(tmp_path) -> None:
+    result = await _convert_fixture(tmp_path, "small.doc")
+    assert (result.state, result.kind, result.reason) == ("converted", "doc", None)  # its text counts
     assert b"Delibra converter fixture" in result.markdown
 
 
@@ -425,7 +609,7 @@ async def test_the_worker_cannot_run_other_programs(tmp_path, argv) -> None:
     assert b"blocked PermissionError" in await _run_probe(tmp_path, worker)
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_the_worker_cannot_signal_or_inspect_other_processes(tmp_path) -> None:
     needs("psutil")
@@ -439,7 +623,8 @@ async def test_the_worker_cannot_signal_or_inspect_other_processes(tmp_path) -> 
     finally:
         outside.kill()
         outside.wait()
-    assert b"blocked PermissionError" in signalled
+    # Linux: the worker's own PID namespace cannot see the process at all.
+    assert b"blocked PermissionError" in signalled or b"blocked ProcessLookupError" in signalled
     assert b"s3cr3t-value" not in environ  # blocked, or an empty environment
 
 
@@ -460,7 +645,7 @@ async def test_the_worker_cannot_use_the_pasteboard(tmp_path) -> None:
 
 # Review round 1, finding 2: the parent reads out.md / error.txt without following
 # anything the worker planted in scratch.
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 @pytest.mark.parametrize("plant", [
     "import os\nos.symlink(SECRET, output)\n",
@@ -483,7 +668,7 @@ async def test_planted_links_and_fifos_are_never_read(tmp_path, plant) -> None:
         assert result.reason == "converter output is not a regular file"
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_an_error_reason_names_only_the_exception_type(tmp_path) -> None:
     worker = stub_worker(tmp_path, (
@@ -496,7 +681,7 @@ async def test_an_error_reason_names_only_the_exception_type(tmp_path) -> None:
     assert (result.state, result.reason) == ("failed", "converter error: ValueError")
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_the_worker_keeps_the_venv_it_was_started_with(tmp_path) -> None:
     # Review round 2, A1: resolving the venv's python symlink drops pyvenv.cfg,
@@ -523,12 +708,12 @@ async def test_the_worker_cannot_fork(tmp_path) -> None:
     assert b"FORKED" not in await _run_probe(tmp_path, worker)
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_the_worker_reads_only_allowed_places(tmp_path) -> None:
     import uuid
 
-    outside_home = Path("/private/tmp") / f"delibra-sandbox-probe-{uuid.uuid4().hex}.txt"
+    outside_home = Path("/private/tmp" if sys.platform == "darwin" else "/tmp") / f"delibra-sandbox-probe-{uuid.uuid4().hex}.txt"
     unlisted = tmp_path / "unlisted" / "probe.txt"
     unlisted.parent.mkdir()
     for path in (outside_home, unlisted):
@@ -573,7 +758,7 @@ async def test_the_worker_cannot_write_user_preferences(tmp_path) -> None:
         plist.unlink(missing_ok=True)  # only this exact probe domain
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_a_hard_link_cannot_bring_a_private_file_into_scratch(tmp_path) -> None:
     secret = tmp_path / "private.txt"
@@ -589,7 +774,7 @@ async def test_a_hard_link_cannot_bring_a_private_file_into_scratch(tmp_path) ->
     assert b"LINKED-SECRET" not in (result.markdown or b"")
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_a_worker_that_swaps_its_scratch_for_a_symlink_gets_a_clear_reason(tmp_path) -> None:
     worker = stub_worker(tmp_path, (
@@ -600,7 +785,9 @@ async def test_a_worker_that_swaps_its_scratch_for_a_symlink_gets_a_clear_reason
     staged.write_bytes(b"PK\x03\x04")
     result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
                                 scratch_root=tmp_path / "scratch", worker=worker)
-    assert (result.state, result.reason) == ("failed", "converter output is not a regular file")
+    # bubblewrap mounts scratch, so the swap itself fails (EBUSY) and the stub exits 1.
+    expected = "converter exited with 1" if doc_convert.sandbox_backend() == "bwrap" else doc_convert.NOT_REGULAR
+    assert (result.state, result.reason) == ("failed", expected)
     assert list((tmp_path / "scratch").iterdir()) == []
 
 
@@ -618,7 +805,7 @@ def test_each_step_may_look_up_only_its_measured_services() -> None:
     assert set(doc_convert.MACH_SERVICES["worker"]) < set(doc_convert.MACH_SERVICES["textutil"])
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_an_aborted_worker_is_a_normal_converter_error(tmp_path) -> None:
     # A mach denial usually makes the worker abort without writing error.txt.
@@ -627,7 +814,9 @@ async def test_an_aborted_worker_is_a_normal_converter_error(tmp_path) -> None:
     staged.write_bytes(b"PK\x03\x04")
     result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
                                 scratch_root=tmp_path / "scratch", worker=worker)
-    assert (result.state, result.reason) == ("failed", "converter error: stopped by signal 6")
+    # bwrap reports a child killed by signal N as its own exit status 128 + N.
+    expected = "converter exited with 134" if doc_convert.sandbox_backend() == "bwrap" else "converter error: stopped by signal 6"
+    assert (result.state, result.reason) == ("failed", expected)
 
 
 @MAC
@@ -655,7 +844,7 @@ async def test_the_converter_reports_the_whole_conversions_time_limit(
     assert limits == [expected]
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_no_time_limit_is_reported_for_a_file_that_is_not_converted(tmp_path) -> None:
     worker = stub_worker(tmp_path, "raise SystemExit(9)\n", label="txt", pages=None, is_text=True)
@@ -665,7 +854,7 @@ async def test_no_time_limit_is_reported_for_a_file_that_is_not_converted(tmp_pa
     assert limits == []
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_a_blank_scanned_pdf_says_no_text_was_found_through_the_pypdf_fallback(tmp_path) -> None:
     needs("magika")
@@ -693,7 +882,7 @@ async def test_a_blank_scanned_pdf_says_no_text_was_found_through_the_pypdf_fall
     assert b"<!-- page 3 -->" in result.markdown  # the page markers stay in the output
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 async def test_the_workers_own_text_count_decides_the_no_text_warning(tmp_path) -> None:
     worker = stub_worker(tmp_path, (
@@ -708,7 +897,7 @@ async def test_the_workers_own_text_count_decides_the_no_text_warning(tmp_path) 
     assert (result.state, result.reason) == ("converted", "no text found; the file may be scanned images")
 
 
-@MAC
+@CONVERTER
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stats", [
     "[]", '"x"', '{"text_chars": -1}', '{"text_chars": true}', '{"text_chars": 0, "pad": "' + "x" * 300 + '"}', None,
@@ -745,6 +934,21 @@ async def _sips(tmp_path: Path, staged: Path, kind: str, args: tuple[str, ...] =
         scratch_root=tmp_path / "scratch", private_root=Path.home(), output_name=name,
         max_bytes=64 * 1024**2, limit=60,
     )
+
+
+@MAC
+@pytest.mark.asyncio
+async def test_an_image_preview_runs_without_the_memory_watch(tmp_path, monkeypatch) -> None:
+    """U3 A2.2 (Codex review #7): the memory cap is the document converter's; sips steps
+    for the image viewer share the runner but keep today's behaviour."""
+
+    def never(pid: int) -> int:
+        raise AssertionError("an image step must not be memory-watched")
+
+    monkeypatch.setattr(doc_convert, "process_tree_rss", never)
+    staged = _png(tmp_path / "source.png", (640, 320))
+    body, reason = await _sips(tmp_path, staged, "sips-info", name="info.txt")
+    assert reason is None and b"pixelWidth: 640" in body
 
 
 @MAC
@@ -971,3 +1175,298 @@ async def test_the_worker_group_is_killed_only_while_the_worker_is_unreaped(monk
     doc_convert._kill_group(again)  # tolerated
     again.kill()
     await again.wait()
+
+
+# Ubuntu U3: the bubblewrap sandbox (Linux only) and the per-OS choices.
+@LINUX
+@pytest.mark.asyncio
+async def test_a_child_process_stays_inside_the_same_sandbox(tmp_path) -> None:
+    """U3-D3: no fork ban on Linux; a child runs, but sees the same mounts and no host network.
+    Each check first proves the child ran, then the specific refusal; the controls run unsandboxed."""
+    secret = Path.home() / f".delibra-u3-probe-{uuid.uuid4().hex}"
+    secret.write_text("HOME-SECRET")
+    listener = socket.create_server(("127.0.0.1", 0))  # a host service the sandbox must not reach
+    port = listener.getsockname()[1]
+    connect = f"import socket; socket.create_connection(('127.0.0.1', {port}), timeout=2)"
+    try:
+        # positive controls, outside the sandbox
+        assert subprocess.run(["/bin/cat", str(secret)], capture_output=True, text=True).stdout == "HOME-SECRET"
+        assert subprocess.run([sys.executable, "-c", connect]).returncode == 0
+        worker = _probe(tmp_path, "child", (
+            "import subprocess, sys\n"
+            "ran = subprocess.run(['/bin/echo', 'CHILD-RAN'], capture_output=True, text=True).stdout.strip()\n"
+            f"read = subprocess.run(['/bin/cat', {str(secret)!r}], capture_output=True, text=True)\n"
+            f"net = subprocess.run([sys.executable, '-c', {connect!r}], capture_output=True, text=True)\n"
+            "return f'child={ran} read={read.returncode}:{read.stdout}|{read.stderr.strip()} "
+            "net={net.returncode}:{net.stderr.strip().splitlines()[-1] if net.stderr else \"\"}'"
+        ))
+        markdown = await _run_probe(tmp_path, worker)
+    finally:
+        listener.close()
+        secret.unlink()
+    assert b"child=CHILD-RAN" in markdown                  # the child really started
+    assert b"read=1:|" in markdown and b"No such file or directory" in markdown
+    assert b"HOME-SECRET" not in markdown
+    assert b"ConnectionRefusedError" in markdown           # the sandbox's own loopback has no listener
+
+
+@LINUX
+@pytest.mark.asyncio
+async def test_the_worker_cannot_create_a_user_namespace(tmp_path) -> None:
+    worker = _probe(tmp_path, "userns", (
+        "import os\ntry:\n    os.unshare(os.CLONE_NEWUSER)\nexcept OSError as exc:\n"
+        "    return f'refused errno={exc.errno}'\nreturn 'CREATED'"
+    ))
+    markdown = await _run_probe(tmp_path, worker)
+    # --disable-userns sets the namespace limit to 0 (ENOSPC); EPERM if a host policy refuses first.
+    assert b"refused errno=28" in markdown or b"refused errno=1" in markdown, markdown
+    # Positive control, unsandboxed (Ubuntu's AppArmor restriction may refuse it on the host: then
+    # the test still passes on the sandbox refusal, and 9.5 records the control as inconclusive).
+    control = subprocess.run([sys.executable, "-c", "import os; os.unshare(os.CLONE_NEWUSER)"])
+    print(f"userns control on the host: exit {control.returncode}")
+
+
+@LINUX
+@pytest.mark.asyncio
+async def test_bwraps_own_tmpfs_is_read_only_inside_the_sandbox(tmp_path) -> None:
+    """Codex review #1: / and /dev are tmpfs in bwrap; writes there escape the scratch budget."""
+    worker = _probe(tmp_path, "tmpfs", (
+        "import pathlib\nout = []\n"
+        "for place in ('/', '/dev', '/dev/shm', '/home'):\n"
+        "    try:\n        pathlib.Path(place, 'probe').write_text('x')\n        out.append(place + '=WRITTEN')\n"
+        "    except OSError as exc:\n        out.append(f'{place}={exc.errno}')\n"
+        "open('/dev/null', 'w').write('x')\npathlib.Path('scratch-ok').write_text('x')\n"
+        "return 'probe-ran ' + ' '.join(out)"
+    ))
+    markdown = await _run_probe(tmp_path, worker)
+    assert b"probe-ran" in markdown and b"WRITTEN" not in markdown, markdown
+
+
+@LINUX
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["cancel", "timeout"])
+async def test_stopping_a_linux_conversion_kills_the_worker_and_its_child(tmp_path, stop) -> None:
+    """The macOS test reads the worker's own PID; in a PID namespace that names another host
+    process (Codex review #5). Find both by a unique token in their host /proc cmdline."""
+    token = f"u3-stop-{uuid.uuid4().hex}"
+    worker = stub_worker(tmp_path, (
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)', {token!r}])\n"
+        "time.sleep(60)\n"
+    ), label="docx")
+    staged = tmp_path / "in.bin"
+    staged.write_bytes(b"PK\x03\x04")
+    scratch = tmp_path / "scratch"
+
+    def host_pids(needle: bytes) -> set[int]:
+        found = set()
+        for proc in Path("/proc").iterdir():
+            try:
+                if proc.name.isdigit() and needle in (proc / "cmdline").read_bytes():
+                    found.add(int(proc.name))
+            except OSError:
+                continue
+        return found
+
+    def alive() -> tuple[set[int], set[int]]:  # (the worker, its child), as host PIDs
+        return host_pids(str(worker).encode()), host_pids(token.encode())
+
+    task = asyncio.create_task(convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
+                                            scratch_root=scratch, worker=worker,
+                                            timeout=3 if stop == "timeout" else None))
+    for _ in range(200):
+        if all(alive()):
+            break
+        await asyncio.sleep(0.05)
+    assert all(alive()), "the worker or its child never started"  # positive control: visible from the host
+    if stop == "cancel":
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        assert (await task).state == "failed"
+    for _ in range(100):
+        if not any(alive()):
+            break
+        await asyncio.sleep(0.05)
+    assert alive() == (set(), set())
+    assert list(scratch.iterdir()) == []
+
+
+@LINUX
+@pytest.mark.asyncio
+async def test_host_processes_are_invisible(tmp_path) -> None:
+    outside = subprocess.Popen(["/bin/sleep", "30"])
+    try:
+        assert Path(f"/proc/{outside.pid}").exists()  # positive control outside the sandbox
+        worker = _probe(tmp_path, "pids", f"import os\nreturn 'SEEN' if os.path.exists('/proc/{outside.pid}/cmdline') and open('/proc/{outside.pid}/cmdline').read().startswith('/bin/sleep') else 'HIDDEN'")
+        markdown = await _run_probe(tmp_path, worker)
+    finally:
+        outside.kill()
+        outside.wait()
+    assert b"HIDDEN" in markdown
+
+
+@LINUX
+@pytest.mark.asyncio
+async def test_a_dot_doc_is_unsupported_on_linux_and_nothing_converts_it(tmp_path) -> None:
+    worker = stub_worker(tmp_path, "raise SystemExit('no step may run for .doc on Linux')\n", label="doc")
+    staged = tmp_path / "in.bin"
+    staged.write_bytes(doc_convert.OLE_MAGIC + b"\0" * 64)
+    limits: list[float] = []
+    result = await convert_file(staged, display_path="a.doc", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", worker=worker, on_limit=limits.append)
+    assert (result.state, result.reason) == ("unsupported", doc_convert.DOC_ON_LINUX)
+    assert limits == []
+
+
+@LINUX
+@pytest.mark.asyncio
+async def test_a_blocked_bubblewrap_makes_conversion_unsupported(tmp_path, monkeypatch) -> None:
+    import app.platform_support as ps
+
+    async def blocked() -> str:
+        return ps.BWRAP_BLOCKED
+    monkeypatch.setattr(ps, "sandbox_problem", blocked)
+    result = await convert_file(staged_pdf(tmp_path), display_path="a.pdf", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch")
+    assert (result.state, result.reason) == ("unsupported", ps.BWRAP_BLOCKED)
+
+
+def test_the_ocr_engine_follows_the_sandbox(monkeypatch) -> None:
+    monkeypatch.setattr(doc_convert, "sandbox_backend", lambda: "bwrap")
+    assert doc_convert.ocr_engine() == "tesseract"
+    monkeypatch.setattr(doc_convert, "sandbox_backend", lambda: "seatbelt")
+    assert doc_convert.ocr_engine() == "ocrmac"
+
+
+def test_the_worker_refuses_an_unknown_ocr_engine(tmp_path, monkeypatch) -> None:
+    from app.converter import worker
+    monkeypatch.setenv("DELIBRA_OCR_ENGINE", "rapidocr")  # Amendment A1: no longer an engine
+    source = tmp_path / "in.pdf"
+    source.write_bytes(b"%PDF-1.7")
+    assert worker.main(["worker.py", str(source), str(tmp_path / "out.md"), "pdf"]) == 2
+
+
+def test_the_worker_names_each_ocr_engine(monkeypatch) -> None:
+    from app.converter import worker
+    for engine in ("ocrmac", "tesseract", "none"):
+        monkeypatch.setenv("DELIBRA_OCR_ENGINE", engine)
+        assert worker.ocr_engine() == engine
+
+
+def test_the_worker_refuses_an_unknown_device(tmp_path, monkeypatch) -> None:
+    from app.converter import worker
+    monkeypatch.setenv("DELIBRA_OCR_ENGINE", "ocrmac")
+    monkeypatch.setenv("DELIBRA_CONVERTER_DEVICE", "mps")  # only cpu or auto (U3 A2.3)
+    source = tmp_path / "in.pdf"
+    source.write_bytes(b"%PDF-1.7")
+    assert worker.main(["worker.py", str(source), str(tmp_path / "out.md"), "pdf"]) == 2
+
+
+@pytest.mark.parametrize("device", ["cpu", "auto"])
+def test_docling_s_pdf_models_run_on_the_device_the_parent_names(monkeypatch, tmp_path, device) -> None:
+    pytest.importorskip("docling")
+    from app.converter import worker
+    monkeypatch.setenv("DELIBRA_OCR_ENGINE", "ocrmac")
+    monkeypatch.setenv("DELIBRA_CONVERTER_DEVICE", device)
+    monkeypatch.setenv("DELIBRA_DOCLING_MODELS", str(tmp_path))
+    assert worker.pdf_pipeline_options().accelerator_options.device == device
+
+
+def test_without_a_device_the_worker_uses_the_cpu(monkeypatch) -> None:
+    from app.converter import worker
+    monkeypatch.delenv("DELIBRA_CONVERTER_DEVICE", raising=False)
+    assert worker.converter_device() == "cpu"
+
+
+@CONVERTER
+@pytest.mark.asyncio
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+async def test_the_worker_gets_the_chosen_device(tmp_path, device) -> None:
+    """GPU means Docling's "auto" (MPS) on macOS; Linux's torch is CPU-only, so always cpu."""
+    worker = stub_worker(tmp_path, (
+        "import os\nopen(output, 'w').write('device ' + os.environ['DELIBRA_CONVERTER_DEVICE'] + ' and words')\n"
+    ), label="docx")
+    staged = tmp_path / "in.bin"
+    staged.write_bytes(b"PK\x03\x04")
+    result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", worker=worker, device=device)
+    expected = "auto" if device == "gpu" and doc_convert.sandbox_backend() == "seatbelt" else "cpu"
+    assert f"device {expected} and words".encode() in result.markdown
+
+
+@pytest.mark.parametrize("engine", ["tesseract", "ocrmac", "none"])
+def test_docling_runs_pdf_pages_one_at_a_time_with_a_short_queue(monkeypatch, tmp_path, engine) -> None:
+    """U3 A2.1 (M1): Docling's default (batches of 4, 100 pages queued between stages) filled
+    with page images: a 546-page scan passed 7 GiB and was killed; batches of 1 with a queue
+    of 2 took user-a's 20 pages from 1.80 to 1.36 GiB at the same speed (macOS 3.35 to 2.18 GB
+    on MPS). Checked on the stages Docling 2.150.1's StandardPdfPipeline builds from the
+    options, not only on the options: revisit on a Docling upgrade."""
+    pytest.importorskip("docling")
+    import threading
+
+    from docling.document_converter import PdfFormatOption
+    from docling.pipeline.standard_pdf_pipeline import StandardPdfPipeline
+
+    from app.converter import worker
+    monkeypatch.setenv("DELIBRA_OCR_ENGINE", engine)
+    monkeypatch.setenv("DELIBRA_DOCLING_MODELS", str(tmp_path))
+    option = PdfFormatOption(pipeline_options=worker.pdf_pipeline_options())
+    assert option.pipeline_cls is StandardPdfPipeline
+    pipeline = object.__new__(StandardPdfPipeline)  # no model loading: only the stage wiring
+    pipeline.pipeline_options = option.pipeline_options
+    pipeline._idle_model_threads, pipeline._model_threads_lock = [], threading.Lock()
+    for name in ("preprocessing_model", "ocr_model", "layout_model", "layout_postprocessing_model",
+                 "table_model", "assemble_model", "form_field_model"):
+        setattr(pipeline, name, None)
+    context = pipeline._create_run_ctx()
+    try:
+        stages = {stage.name: stage for stage in context.stages}
+        assert {name: stages[name].batch_size for name in ("ocr", "layout", "table")} == {
+            "ocr": 1, "layout": 1, "table": 1}
+        assert {stage.input_queue._max for stage in context.stages} == {2}
+        assert context.output_queue._max == 2
+    finally:
+        for executor in (context.model_threads or {}).values():
+            executor.shutdown(wait=False)
+
+
+@LINUX
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label, noted", [("pdf", True), ("docx", False)])
+async def test_without_tesseract_pdfs_convert_without_ocr_and_say_so(tmp_path, monkeypatch, label, noted) -> None:
+    """A1.4 (user decision): the converter stays on; Docling runs with OCR off and each PDF
+    says scanned pages were not read. Office files need no OCR and carry no note."""
+    import app.platform_support as ps
+
+    async def missing() -> str:
+        return ps.TESSERACT_MISSING
+
+    monkeypatch.setattr(ps, "ocr_problem", missing)
+    worker = stub_worker(tmp_path, (
+        "import os\nopen(output, 'w').write('engine=' + os.environ['DELIBRA_OCR_ENGINE'] + ' and enough words here')\n"
+    ), label=label)
+    staged = tmp_path / "in.bin"
+    staged.write_bytes(b"%PDF-1.7" if label == "pdf" else b"PK\x03\x04")
+    result = await convert_file(staged, display_path=f"a.{label}", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", models_dir=tmp_path, worker=worker)
+    assert result.state == "converted" and b"engine=none" in result.markdown
+    assert (result.reason == doc_convert.OCR_OFF) is noted
+
+
+@LINUX
+@pytest.mark.asyncio
+async def test_with_tesseract_the_worker_is_told_to_use_it(tmp_path, monkeypatch) -> None:
+    import app.platform_support as ps
+
+    async def ready() -> None:
+        return None
+
+    monkeypatch.setattr(ps, "ocr_problem", ready)
+    worker = stub_worker(tmp_path, (
+        "import os\nopen(output, 'w').write('engine=' + os.environ['DELIBRA_OCR_ENGINE'] + ' and enough words here')\n"
+    ))
+    result = await convert_file(staged_pdf(tmp_path), display_path="a.pdf", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", models_dir=tmp_path, worker=worker)
+    assert (result.state, result.reason) == ("converted", None) and b"engine=tesseract" in result.markdown

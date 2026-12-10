@@ -85,6 +85,7 @@ from app.storage import (
     atomic_write_bytes,
     atomic_write_json,
 )
+from tests.platform_marks import converter_not_qualified
 
 
 FAKE_CLI = Path(__file__).with_name("fake_cli.py")
@@ -602,10 +603,11 @@ def auto_manager_fixture(
     stateless_history_limit: int | None = None,
     project_dir_name: str = "project",
     docker=None,
+    run_timeout: int = 2,
 ) -> tuple[AutoManager, RecordingAutoFactory, str, list[str], ProjectStore]:
     settings = Settings(
         home=tmp_path / "home",
-        run_timeout=2,
+        run_timeout=run_timeout,
         captured_output_limit=(
             captured_output_limit
             if captured_output_limit is not None
@@ -4430,12 +4432,18 @@ async def test_auto_stop_bounds_active_key_churn(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The turn must outlive all 100 stop attempts. With the fixture's 2 s turn timeout a
+    # loaded machine (full parallel suite) stretched the attempts past it: the turn timed
+    # out, the run released its reservation, and stop failed "does not own the active
+    # reservation" instead of "stop timed out" (U3 flaky-test fix; reproduced by raising
+    # AUTO_STOP_RETRY_SECONDS to 0.03). The finally block still stops it.
     manager, _, project_id, session_ids, store = auto_manager_fixture(
         tmp_path,
         [
             PlannedOutput("never completes", sleep=True),
             PlannedOutput("must not run"),
         ],
+        run_timeout=120,
     )
     round_started = asyncio.Event()
     publish_current_status = manager.publish_current_status
@@ -6758,6 +6766,7 @@ async def test_a_participant_blocked_by_the_removed_folder_check_takes_its_turns
 
 def _auto_on_linux(monkeypatch, admission) -> None:
     monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    converter_not_qualified(monkeypatch)
     monkeypatch.setattr("app.platform_support.linux_research_admission", admission)
 
 

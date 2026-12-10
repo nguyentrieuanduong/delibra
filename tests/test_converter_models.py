@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import app.converter_models as cm
 from app.converter import hub
 from app.converter_models import (
     MANIFEST_NAME, MODEL_REPOS, READY_NAME, check_updates, download_models, installed_models,
@@ -416,6 +417,8 @@ async def test_the_self_test_verdict(tmp_path, monkeypatch, result, verdict) -> 
     from app.converter_models import run_self_test
 
     async def fake_convert(staged, **kwargs):
+        if staged.name == "selftest-ocr.pdf":  # Linux only: the OCR page reads
+            return dc.ConvertResult("converted", None, b"Delibra OCR self-test page quick brown fox", "pdf")
         return dc.ConvertResult(result[0], result[1], result[2], "pdf")
 
     monkeypatch.setattr(dc, "convert_file", fake_convert)
@@ -473,3 +476,99 @@ async def test_a_status_write_after_the_swap_keeps_the_new_models(tmp_path, monk
     assert (models_dir(home) / MANIFEST_NAME).exists()  # the new set stays in place
     assert models_state(home).status == "ready"  # not "downloading", not "failed"
     assert "disk full" in caplog.text
+
+
+# Ubuntu U3 (Amendment A1): on Linux the self-test also proves OCR through Tesseract.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ocr, verdict", [
+    (("converted", None, b"Delibra OCR self-test page The quick brown fox"), None),
+    (("converted", None, b"Delibra OCR self-test page"), "self-test failed: the OCR test page was not read"),
+    (("converted", "no text found; the file may be scanned images", b"Delibra quick brown fox"),
+     "self-test failed: the OCR test page was not read"),
+    (("failed", "converter error: RuntimeError", None), "self-test failed: the OCR test page was not read"),
+])
+async def test_on_linux_the_self_test_needs_the_ocr_page_read(tmp_path, monkeypatch, ocr, verdict) -> None:
+    import app.doc_convert as dc
+    import app.platform_support as ps
+
+    monkeypatch.setattr(cm, "_ocr_needed", lambda: True)
+
+    async def present() -> None:
+        return None
+
+    monkeypatch.setattr(ps, "ocr_problem", present)  # Tesseract with vie + eng installed
+    seen: list[str] = []
+
+    async def fake_convert(staged, **kwargs):
+        seen.append(staged.name)
+        if staged.name == "selftest-ocr.pdf":
+            return dc.ConvertResult(ocr[0], ocr[1], ocr[2], "pdf")
+        return dc.ConvertResult("converted", None, b"checks that the PDF models load | Alpha |", "pdf")
+
+    monkeypatch.setattr(dc, "convert_file", fake_convert)
+    assert await cm.run_self_test(tmp_path, tmp_path / "models") == verdict
+    assert seen == ["selftest.pdf", "selftest-ocr.pdf"]
+
+
+@pytest.mark.asyncio
+async def test_on_macos_the_self_test_converts_only_the_table_page(tmp_path, monkeypatch) -> None:
+    import app.doc_convert as dc
+
+    monkeypatch.setattr(cm, "_ocr_needed", lambda: False)
+    seen: list[str] = []
+
+    async def fake_convert(staged, **kwargs):
+        seen.append(staged.name)
+        return dc.ConvertResult("converted", None, b"checks that the PDF models load | Alpha |", "pdf")
+
+    monkeypatch.setattr(dc, "convert_file", fake_convert)
+    assert await cm.run_self_test(tmp_path, tmp_path / "models") is None
+    assert seen == ["selftest.pdf"]
+
+
+@pytest.mark.asyncio
+async def test_on_linux_without_tesseract_the_self_test_accepts_the_ocr_off_note(tmp_path, monkeypatch) -> None:
+    """A1.4: the converter stays on without Tesseract, so the models download must still work."""
+    import app.doc_convert as dc
+    import app.platform_support as ps
+
+    monkeypatch.setattr(cm, "_ocr_needed", lambda: True)
+
+    async def missing() -> str:
+        return ps.TESSERACT_MISSING
+
+    monkeypatch.setattr(ps, "ocr_problem", missing)
+    seen: list[str] = []
+
+    async def fake_convert(staged, **kwargs):
+        seen.append(staged.name)
+        return dc.ConvertResult("converted", dc.OCR_OFF, b"checks that the PDF models load | Alpha |", "pdf")
+
+    monkeypatch.setattr(dc, "convert_file", fake_convert)
+    assert await cm.run_self_test(tmp_path, tmp_path / "models") is None
+    assert seen == ["selftest.pdf"]  # no OCR page while OCR is off
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("saved", "kwarg", "expected"), [
+    ({"longest_conversion_minutes": 15}, "max_seconds", 15 * 60),  # U3 A1.5: the Settings limit
+    ({"converter_memory_limit_gib": 3}, "memory_limit", 3 * 1024**3),  # A2.2 (M4): the same cap
+    ({"converter_device": "gpu"}, "device", "gpu"),  # A2.3 (M2): the device conversions will use
+])
+async def test_the_self_test_converts_under_the_saved_converter_settings(tmp_path, monkeypatch, saved,
+                                                                         kwarg, expected) -> None:
+    """The models self-test converts under the same saved settings as any document."""
+    import app.doc_convert as dc
+    from app.config import write_config_file
+
+    monkeypatch.setattr(cm, "_ocr_needed", lambda: False)
+    write_config_file(tmp_path, saved)
+    seen = []
+
+    async def fake_convert(staged, **kwargs):
+        seen.append(kwargs[kwarg])
+        return dc.ConvertResult("converted", None, b"checks that the PDF models load | Alpha |", "pdf")
+
+    monkeypatch.setattr(dc, "convert_file", fake_convert)
+    assert await cm.run_self_test(tmp_path, tmp_path / "models") is None
+    assert seen == [expected]
