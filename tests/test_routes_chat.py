@@ -1739,17 +1739,19 @@ def test_session_view_prompt_carries_no_out_of_band_usage_badge(
     assert "usage-badge" not in response.text
 
 
-def test_a_huge_provider_token_count_never_breaks_the_chat_page(tmp_path: Path) -> None:
-    # A valid JSON integer far past a float's range, stored as a provider reported
-    # it: the percentage is computed exactly instead of overflowing on render.
+def test_the_largest_token_count_renders_its_exact_percentage(tmp_path: Path) -> None:
+    # TOKEN_COUNT_LIMIT over a 3-token window: a float division would print
+    # 300239975158033088, the exact percentage is 300239975158033067.
+    from app.models import TOKEN_COUNT_LIMIT
+
     alpha = session("a" * 32, "Alpha", rounds=[record(1, "2026-01-01T00:00:01Z")])
     app, project, store = setup_project(tmp_path, [alpha])
 
     with TestClient(app, base_url="http://localhost") as client:
         config = store.load_session(alpha.id)
         config.context_observation = ContextObservation(
-            used_tokens=10**400,
-            context_window=1,
+            used_tokens=TOKEN_COUNT_LIMIT,
+            context_window=3,
             numerator_source="claude_final_assistant",
             resolved_model="claude-sonnet-5",
             round_n=1,
@@ -1759,6 +1761,7 @@ def test_a_huge_provider_token_count_never_breaks_the_chat_page(tmp_path: Path) 
         response = client.get(f"/projects/{quote(project.name, safe='')}/chat")
 
     assert response.status_code == 200
+    assert "(300239975158033067%)" in response.text
 
 
 def test_agent_card_shows_last_observed_occupancy_and_forgets_retired_ones(

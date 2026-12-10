@@ -332,3 +332,17 @@ def test_a_rollout_line_past_pythons_digit_limit_is_skipped_not_raised() -> None
     line = '{"type": "event_msg", "payload": {"n": ' + "9" * 5000 + "}}"
 
     assert _rollout_record(line) is None
+
+
+def test_a_segment_past_the_token_limit_is_unknown_and_keeps_the_rest_of_the_read(
+    tmp_path: Path,
+) -> None:
+    from app.models import TOKEN_COUNT_LIMIT
+
+    huge = TOKEN_COUNT_LIMIT + 1
+    rollout(tmp_path, STARTED, counted(usage(huge, 0, 5), usage(huge, 0, 5)))
+
+    read = state(tmp_path)
+
+    assert read.turn_usage is not None
+    assert (read.turn_usage.input_tokens, read.turn_usage.output_tokens) == (None, 5)

@@ -652,14 +652,27 @@ class AutoTurn:
         return result
 
 
+# No real token count comes near this, and every count below it is exact as a
+# float. json.loads stops at 4300 digits, but a sum of such counts, or a count
+# times 100, can be neither printed nor saved.
+TOKEN_COUNT_LIMIT = 2**53
+
+
 def _checked_tokens(value: Any, name: str) -> int | None:
-    """Accept an absent count, reject anything that is not a real token count."""
+    """Accept an absent count, reject anything that is not a token count.
+
+    A count past ``TOKEN_COUNT_LIMIT`` is a count, just not a believable one:
+    it reads as unknown rather than raising, so a sum, an Auto total or a
+    session saved before the limit can never fail a turn or a page.
+    """
 
     if value is None:
         return None
     # ``type(...) is not int`` and not ``isinstance``: ``True`` is an ``int``.
     if type(value) is not int or value < 0:
         raise ValueError(f"{name} must be a non-negative integer or None")
+    if value > TOKEN_COUNT_LIMIT:
+        return None
     return value
 
 
@@ -762,6 +775,10 @@ def total_turn_usage(usages: Iterable["TurnUsage | None"]) -> TurnUsage:
             if value is None:
                 continue
             totals[name] = (totals[name] or 0) + value
+    cost = totals["total_cost_usd"]
+    if cost is not None and not math.isfinite(cost):
+        # Finite costs can still sum past a float: unknown, never a failed page.
+        totals["total_cost_usd"] = None
     return TurnUsage(**totals)  # type: ignore[arg-type]
 
 

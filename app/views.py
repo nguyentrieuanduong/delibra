@@ -280,7 +280,7 @@ def context_occupancy(config: SessionConfig) -> dict[str, Any] | None:
         "used_tokens": observation.used_tokens,
         "context_window": window,
         "percent": (
-            # Exact: a huge reported count must not overflow a float division.
+            # Exact rather than a float division; counts are at most TOKEN_COUNT_LIMIT.
             round(Fraction(observation.used_tokens * 100, window))
             if window is not None and window > 0
             else None

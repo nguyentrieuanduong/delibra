@@ -66,7 +66,7 @@ def codex_argv(executable: str, model: str, workdir: Path) -> list[str]:
 def parse_verdicts(text: str, ids: list[str]) -> dict[str, tuple[str, str]]:
     try:
         data = json.loads(text.strip())
-    except json.JSONDecodeError as exc:
+    except ValueError as exc:  # also an integer past the 4300-digit limit
         raise CheckError("model check unavailable: answer was not JSON") from exc
     items = data.get("verdicts") if isinstance(data, dict) else None
     if not isinstance(items, list):
@@ -134,7 +134,7 @@ async def run_model_check(provider: str, executable: str, model: str, items: lis
         else:
             try:
                 envelope = json.loads(stdout)
-            except json.JSONDecodeError as exc:
+            except ValueError as exc:  # also an integer past the 4300-digit limit
                 raise CheckError("model check unavailable: output was not JSON") from exc
             if not isinstance(envelope, dict) or envelope.get("is_error") or not isinstance(envelope.get("result"), str):
                 raise CheckError("model check unavailable: the CLI reported an error")
