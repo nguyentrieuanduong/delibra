@@ -44,7 +44,6 @@ from app.coding import (
 )
 from app.models import (
     AUTO_FORMAT,
-    TOKEN_COUNT_LIMIT,
     AutoArtifact,
     AutoRunRecord,
     AutoSummary,
@@ -1184,10 +1183,7 @@ def _rollout_counts(info: Any, key: str) -> dict[str, int] | None:
         return None
     counts = {name: usage.get(name) for name in _ROLLOUT_USAGE_FIELDS}
     # ``type(...)`` and not ``isinstance``: ``True`` is an ``int``.
-    if any(
-        type(value) is not int or not 0 <= value <= TOKEN_COUNT_LIMIT
-        for value in counts.values()
-    ):
+    if any(type(value) is not int or value < 0 for value in counts.values()):
         return None
     return counts
 
@@ -1281,7 +1277,7 @@ def _codex_rollout_state(
             readings = _rollout_rate_limits(payload.get("rate_limits"))
             info = payload.get("info")
             window = info.get("model_context_window") if isinstance(info, dict) else None
-            if type(window) is not int or not 1 <= window <= TOKEN_COUNT_LIMIT:
+            if type(window) is not int or window < 1:
                 window = None
             if readings or window is not None:
                 return CodexRolloutState(readings, window, *figures)
