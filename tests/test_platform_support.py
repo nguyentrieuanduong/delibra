@@ -34,6 +34,39 @@ def test_macos_keeps_every_capability() -> None:
     assert caps.research_providers == {"claude", "codex"}
 
 
+def test_the_converter_is_off_on_linux_until_its_evidence_qualifies_the_host(monkeypatch) -> None:
+    monkeypatch.setattr(ps, "_cached_host", lambda: ps.Host("ubuntu", "24.04", "aarch64"))
+    monkeypatch.setattr(ps, "_sandbox_state", "ok")
+    monkeypatch.setattr(ps, "LINUX_CONVERTER_QUALIFIED", frozenset())
+    assert not ps.capabilities("linux").document_converter
+    monkeypatch.setattr(ps, "LINUX_CONVERTER_QUALIFIED", frozenset({("24.04", "aarch64")}))
+    assert ps.capabilities("linux").document_converter
+    assert not ps.capabilities("linux").image_conversion
+
+
+@pytest.mark.parametrize("state", [None, ps.BWRAP_BLOCKED, ps.BWRAP_WEAK])
+def test_a_qualified_host_without_a_passed_bwrap_probe_keeps_the_converter_off(monkeypatch, state) -> None:
+    """Acceptance 4: not run yet (None) or failed probe -> off for Settings, the POST and the policy."""
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    monkeypatch.setattr(ps, "_cached_host", lambda: ps.Host("ubuntu", "24.04", "aarch64"))
+    monkeypatch.setattr(ps, "LINUX_CONVERTER_QUALIFIED", frozenset({("24.04", "aarch64")}))
+    monkeypatch.setattr(ps, "_sandbox_state", state)
+    assert not ps.capabilities().document_converter
+    assert ps.converter_refusal() is not None
+    from app.coding import DownloadPolicy
+    assert ps.turn_download_policy(DownloadPolicy(enabled=True, convert=True)).convert is False
+
+
+@pytest.mark.parametrize("host", [ps.Host("debian", "24.04", "aarch64"), ps.Host("ubuntu", "22.04", "aarch64"),
+                                  ps.Host("ubuntu", "24.04", "x86_64")])
+def test_the_converter_stays_off_on_an_unqualified_linux_host(monkeypatch, host) -> None:
+    monkeypatch.setattr(ps, "_cached_host", lambda: host)
+    monkeypatch.setattr(ps, "_sandbox_state", "ok")
+    monkeypatch.setattr(ps, "LINUX_CONVERTER_QUALIFIED", frozenset({("24.04", "aarch64")}))
+    assert not ps.capabilities("linux").document_converter
+    assert ps.linux_converter_qualified(host) is False
+
+
 def test_linux_starts_with_no_platform_bound_feature_and_only_qualified_providers() -> None:
     caps = ps.capabilities("linux")
     assert caps.os_name == "Linux"

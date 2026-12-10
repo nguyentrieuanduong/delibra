@@ -1082,6 +1082,24 @@ def test_on_linux_downloading_converter_models_is_refused(tmp_path, monkeypatch,
     assert checked.status_code == 303  # removing stays allowed
 
 
+def test_a_qualified_linux_host_whose_bwrap_probe_failed_offers_no_models_download(tmp_path, monkeypatch) -> None:
+    """Acceptance 4 (Ubuntu U3): the capability needs the passed bwrap probe, not only the host."""
+    import app.platform_support as ps
+
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    monkeypatch.setattr(ps, "_cached_host", lambda: ps.Host("ubuntu", "24.04", "aarch64"))
+    monkeypatch.setattr(ps, "LINUX_CONVERTER_QUALIFIED", frozenset({("24.04", "aarch64")}))
+    monkeypatch.setattr(ps, "_sandbox_state", ps.BWRAP_BLOCKED)
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get("/settings/converter").text
+        refused = client.post("/settings/converter-models", follow_redirects=False)
+    assert refused.status_code == 409
+    forms = re.findall(r'<form[^>]*action="([^"]*)"[^>]*>(.*?)</form>', page, re.S)
+    download = [body for action, body in forms if action == "/settings/converter-models"]
+    assert download == []  # no Download models form
+
+
 def test_on_macos_downloading_converter_models_is_not_refused_by_the_platform(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr("app.platform_support.current_system", lambda: "darwin")
     app = make_app(tmp_path)

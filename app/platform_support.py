@@ -10,6 +10,7 @@ working bubblewrap sandbox (Claude uses one only for code execution, not on Linu
 from __future__ import annotations
 
 import asyncio
+import functools
 import platform
 import shutil
 import sys
@@ -31,6 +32,9 @@ LINUX_RESEARCH_QUALIFIED: dict[tuple[str, str, str], str] = {
     # replay, and its model turns skip writes they can see are refused (INCONCLUSIVE rows).
     ("codex", "24.04", "aarch64"): "codex-cli 0.174.0",
 }
+# (Ubuntu VERSION_ID, machine) where the converter's bubblewrap sandbox passed the U3 evidence
+# (spike/FINDINGS.md "Ubuntu U3 converter"). Empty until then: the converter stays off.
+LINUX_CONVERTER_QUALIFIED: frozenset[tuple[str, str]] = frozenset()
 BWRAP_PROBE = ("bwrap", "--ro-bind", "/", "/", "--unshare-user", "--unshare-net", "--", "/bin/true")
 # Must fail where Ubuntu restricts user namespaces: a program bubblewrap runs creating its own.
 # A fresh /proc as Codex's sandbox has: through the read-only host /proc the uid_map write
@@ -76,7 +80,8 @@ def capabilities(system: str | None = None) -> Capabilities:
         return MACOS
     if system.startswith("linux"):
         providers = frozenset(provider for provider, _release, _machine in LINUX_RESEARCH_QUALIFIED)
-        return Capabilities("Linux", False, False, False, False, False, providers)
+        return Capabilities("Linux", False, linux_converter_qualified() and sandbox_ready(),
+                            False, False, False, providers)
     return Capabilities(platform.system() or system, False, False, False, False, False, frozenset())
 
 
@@ -126,7 +131,25 @@ def read_host(os_release: Path = Path("/etc/os-release")) -> Host:
     return Host(values.get("ID", ""), values.get("VERSION_ID", ""), platform.machine())
 
 
+@functools.cache
+def _cached_host() -> Host:
+    """/etc/os-release and the machine do not change while Delibra runs."""
+
+    return read_host()
+
+
+def linux_converter_qualified(host: Host | None = None) -> bool:
+    host = _cached_host() if host is None else host
+    return host.os_id == "ubuntu" and (host.version_id, host.machine) in LINUX_CONVERTER_QUALIFIED
+
+
 _sandbox_state: str | None = None  # "ok" or the refusal; None until probed
+
+
+def sandbox_ready() -> bool:
+    """The cached bwrap probe passed (sync; a probe not run yet counts as not ready)."""
+
+    return _sandbox_state == "ok"
 
 
 async def _probe(argv: tuple[str, ...]) -> bool:
