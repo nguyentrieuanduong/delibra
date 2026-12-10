@@ -85,6 +85,7 @@ from app.storage import (
     atomic_write_bytes,
     atomic_write_json,
 )
+from tests.platform_marks import converter_not_qualified
 
 
 FAKE_CLI = Path(__file__).with_name("fake_cli.py")
@@ -6765,6 +6766,7 @@ async def test_a_participant_blocked_by_the_removed_folder_check_takes_its_turns
 
 def _auto_on_linux(monkeypatch, admission) -> None:
     monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    converter_not_qualified(monkeypatch)
     monkeypatch.setattr("app.platform_support.linux_research_admission", admission)
 
 

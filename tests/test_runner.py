@@ -54,6 +54,7 @@ from app.storage import (
     atomic_write_text,
     read_codex_rollout_state,
 )
+from tests.platform_marks import converter_not_qualified
 
 
 FAKE_CLI = Path(__file__).with_name("fake_cli.py")
@@ -3006,6 +3007,7 @@ async def test_unverified_cli_refuses_the_reply(tmp_path, monkeypatch) -> None:
 
 def _linux(monkeypatch, admission):
     monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    converter_not_qualified(monkeypatch)
     monkeypatch.setattr("app.platform_support.linux_research_admission", admission)
 
 

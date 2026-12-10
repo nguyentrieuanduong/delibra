@@ -11,6 +11,7 @@ import pytest
 
 from app.config import GuidancePreset, Settings
 from app.main import create_app
+from tests.platform_marks import converter_not_qualified
 
 LOCAL = ("127.0.0.1", 5000)
 LAN = ("192.168.1.20", 5000)
@@ -1064,6 +1065,7 @@ def test_an_invalid_stored_roots_list_is_shown_one_per_line(tmp_path) -> None:
 ])
 def test_on_linux_downloading_converter_models_is_refused(tmp_path, monkeypatch, route, data) -> None:
     monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    converter_not_qualified(monkeypatch)
     app = make_app(tmp_path)
     downloads: list[object] = []
 
@@ -1134,6 +1136,7 @@ def test_on_macos_downloading_converter_models_is_not_refused_by_the_platform(tm
 @pytest.mark.parametrize("system", ["linux", "darwin"])
 def test_the_models_download_button_shows_only_where_the_converter_runs(tmp_path, monkeypatch, system) -> None:
     monkeypatch.setattr("app.platform_support.current_system", lambda: system)
+    converter_not_qualified(monkeypatch)
     app = make_app(tmp_path)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
         page = client.get("/settings/converter").text

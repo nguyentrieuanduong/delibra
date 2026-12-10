@@ -343,16 +343,23 @@ async def test_a_worker_over_the_scratch_budget_is_killed(tmp_path) -> None:
     assert list((tmp_path / "scratch").iterdir()) == []
 
 
-# Random bytes: resident (unlike bytearray(n)) and incompressible, so macOS cannot compress
-# them out of RSS under memory pressure (a full parallel suite once saw the cap not trip).
-HOG = "import os, time\nhog = os.urandom(300 * 1024**2)\n"
+# 300 MiB the stub keeps using, as a converting worker does. Bytes written once and left idle
+# were swapped or compressed out of RSS under the full parallel suite's memory pressure (the
+# Mac swapped ~1.3 GB during a run), so the cap never saw them: random bytes (incompressible),
+# every 16 KiB page touched again every 50 ms, for at most 30 s.
+HOG = "import os, time\nhog = bytearray(os.urandom(300 * 1024**2))\n"
+HOLD = ("end = time.monotonic() + 30\n"
+        "while time.monotonic() < end:\n"
+        "    for page in range(0, len(hog), 16384):\n"
+        "        hog[page] ^= 1\n"
+        "    time.sleep(0.05)\n")
 
 
 @CONVERTER
 @pytest.mark.asyncio
 async def test_a_worker_over_the_memory_cap_is_killed(tmp_path) -> None:
     """U3 A2.2 (M4): the parent sums the step's process-tree RSS and kills it over the cap."""
-    worker = stub_worker(tmp_path, HOG + "time.sleep(30)\n", label="docx")
+    worker = stub_worker(tmp_path, HOG + HOLD, label="docx")
     staged = tmp_path / "in.bin"
     staged.write_bytes(b"PK\x03\x04")
     result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
@@ -378,7 +385,7 @@ async def test_a_worker_under_the_memory_cap_converts(tmp_path) -> None:
 async def test_a_pdf_over_the_memory_cap_falls_back_and_says_why(tmp_path) -> None:
     """Never a silent loss of structure: the pypdf note names the cap."""
     worker = stub_worker(tmp_path, (
-        "if kind == 'pdf':\n    " + HOG.replace("\n", "\n    ") + "time.sleep(30)\n"
+        "if kind == 'pdf':\n    " + (HOG + HOLD).replace("\n", "\n    ").rstrip(" ") +
         "open(output, 'w').write('Plain text from pypdf with enough words.')\n"
     ))
     (tmp_path / "models").mkdir()
@@ -395,7 +402,7 @@ async def test_a_child_of_the_worker_counts_toward_the_memory_cap(tmp_path) -> N
     """Tesseract runs as the worker's child inside the sandbox: its memory counts too."""
     worker = stub_worker(tmp_path, (
         "import subprocess, time\n"
-        "subprocess.Popen([sys.executable, '-c', \"import os, time; hog = os.urandom(300 * 1024**2); time.sleep(30)\"])\n"
+        f"subprocess.Popen([sys.executable, '-c', {HOG + HOLD!r}])\n"
         "time.sleep(30)\n"
     ), label="docx")
     staged = tmp_path / "in.bin"

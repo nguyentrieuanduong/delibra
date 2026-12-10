@@ -38,7 +38,7 @@ from app.storage import (
     RegistryStore,
     StorageError,
 )
-from tests.platform_marks import LINUX, MAC
+from tests.platform_marks import LINUX, MAC, converter_not_qualified
 
 
 FAKE_CLI = Path(__file__).with_name("fake_cli.py")
@@ -3886,6 +3886,7 @@ def test_interrupted_creation_keeps_the_folder_it_was_preparing(tmp_path, monkey
 
 def on_system(monkeypatch, system: str) -> None:
     monkeypatch.setattr("app.platform_support.current_system", lambda: system)
+    converter_not_qualified(monkeypatch)  # "linux" here means a Linux without the converter
 
 
 def copied_code_project(tmp_path, monkeypatch, controller=None, *, docker: DockerPolicy | None = None):
