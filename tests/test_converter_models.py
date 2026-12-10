@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -473,3 +475,63 @@ async def test_a_status_write_after_the_swap_keeps_the_new_models(tmp_path, monk
     assert (models_dir(home) / MANIFEST_NAME).exists()  # the new set stays in place
     assert models_state(home).status == "ready"  # not "downloading", not "failed"
     assert "disk full" in caplog.text
+
+
+# Ubuntu U3: hub.py fetches RapidOCR's pinned files (fake opener; no network).
+class _Body(io.BytesIO):
+    def __enter__(self): return self
+    def __exit__(self, *exc): self.close()
+
+
+OCR_URL = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/x.onnx"
+
+
+def test_a_pinned_file_lands_only_with_its_sha256(tmp_path) -> None:
+    data = b"onnx-bytes"
+    found = hub.fetch_file(lambda url, timeout: _Body(data), tmp_path / "RapidOcr", "x.onnx", OCR_URL,
+                           hashlib.sha256(data).hexdigest())
+    assert (tmp_path / "RapidOcr" / "x.onnx").read_bytes() == data
+    assert found == {"name": "x.onnx", "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+
+
+@pytest.mark.parametrize("name, url, digest, error", [
+    ("x.onnx", OCR_URL, "0" * 64, "SHA-256 mismatch"),
+    ("x.onnx", "http://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/x", None, "refused"),
+    ("x.onnx", "https://example.com/x.onnx", None, "refused"),
+    ("../x.onnx", OCR_URL, None, "refused"),
+])
+def test_a_wrong_hash_host_or_name_is_refused_and_leaves_nothing(tmp_path, name, url, digest, error) -> None:
+    data = b"onnx-bytes"
+    with pytest.raises(ValueError, match=error):
+        hub.fetch_file(lambda u, timeout: _Body(data), tmp_path / "RapidOcr", name, url,
+                       digest or hashlib.sha256(data).hexdigest())
+    assert not list((tmp_path / "RapidOcr").glob("x.onnx*"))
+
+
+def test_a_file_over_the_cap_is_refused(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(hub, "FILE_MAX_BYTES", 4)
+    with pytest.raises(ValueError, match="larger than"):
+        hub.fetch_file(lambda u, timeout: _Body(b"12345"), tmp_path / "RapidOcr", "x.onnx", OCR_URL, "0" * 64)
+    assert not list((tmp_path / "RapidOcr").glob("x.onnx*"))
+
+
+@pytest.mark.parametrize("target, allowed", [
+    ("https://cdn.example-modelscope.com/x.onnx", True),   # another HTTPS host: the SHA-256 decides
+    ("http://www.modelscope.cn/x.onnx", False),
+    ("ftp://www.modelscope.cn/x.onnx", False),
+])
+def test_every_redirect_must_stay_https(target, allowed) -> None:
+    import urllib.request
+    handler = hub.HttpsOnlyRedirects()
+    request = urllib.request.Request(OCR_URL)
+    if allowed:
+        assert handler.redirect_request(request, None, 302, "Found", {}, target).full_url == target
+    else:
+        with pytest.raises(ValueError, match="refused redirect"):
+            handler.redirect_request(request, None, 302, "Found", {}, target)
+
+
+def test_download_arguments_split_repos_and_files() -> None:
+    pairs, files = hub.parse_download(["org/a=main", "--file", f"x.onnx={OCR_URL}={'a' * 64}"])
+    assert pairs == [("org/a", "main")] and files == [("x.onnx", OCR_URL, "a" * 64)]
+
