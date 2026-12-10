@@ -450,21 +450,117 @@ def rate_limit_from(info: dict) -> list:
     ]
 
 
-def test_claude_reports_the_window_its_rate_limit_event_names() -> None:
+def test_claude_reports_both_windows_from_its_rate_limit_event() -> None:
+    # spike/fixtures/m5/claude_a_small_fresh.jsonl (CLI 2.1.296, healthy):
+    # unifiedWindows carries both windows; their entries name no status.
     events = rate_limit_events("claude_a_small_fresh.jsonl")
 
-    assert len(events) == 1
-    reading = events[0].rate_limit
-    assert reading.window == "five_hour"
-    assert reading.status == "healthy"
-    # Measured: resetsAt is epoch seconds, spike/fixtures/m5/claude_a_small_fresh.jsonl.
-    assert reading.resets_at == datetime(2026, 10, 16, 18, 10, tzinfo=timezone.utc)
-    assert reading.source == "claude_rate_limit_event"
+    readings = [event.rate_limit for event in events]
+    assert [reading.window for reading in readings] == ["five_hour", "seven_day"]
+    five_hour, seven_day = readings
+    assert five_hour.used_percent == 15.0
+    # The top-level status belongs to the window `rateLimitType` names.
+    assert five_hour.status == "healthy"
+    # Measured: resetsAt is epoch seconds.
+    assert five_hour.resets_at == datetime(2026, 10, 16, 18, 10, tzinfo=timezone.utc)
+    assert seven_day.used_percent == 35.0
+    assert seven_day.status == "unknown"
+    assert seven_day.resets_at == datetime.fromtimestamp(1792501200, tz=timezone.utc)
+    assert {reading.source for reading in readings} == {"claude_rate_limit_event"}
 
 
-def test_claude_percentages_stay_unknown_because_their_unit_is_unproven() -> None:
-    # `utilization` was null on all five Phase 0 turns, and 0.8 is either 0.8%
-    # or 80%: structural presence does not establish a unit.
+# One real turn, CLI 2.1.339, 2026-12-09; session and event ids removed.
+WARNED_RATE_LIMIT_INFO = {
+    "status": "allowed_warning",
+    "resetsAt": 1796832000,
+    "rateLimitType": "five_hour",
+    "utilization": 0.93,
+    "overageStatus": "rejected",
+    "overageDisabledReason": "org_level_disabled",
+    "isUsingOverage": False,
+    "surpassedThreshold": 0.9,
+    "unifiedWindows": {
+        "five_hour": {
+            "utilization": 0.93,
+            "resetsAt": 1796832000,
+            "status": "allowed_warning",
+            "surpassedThreshold": 0.9,
+        },
+        "seven_day": {"utilization": 0.52, "resetsAt": 1797339600, "status": "allowed"},
+    },
+    "overageEnabled": False,
+}
+
+
+def test_claude_utilization_is_a_fraction_of_the_limit_used() -> None:
+    # 0.93 beside `allowed_warning` past `surpassedThreshold: 0.9` only reads
+    # as a fraction; Claude Code's /usage showed 94 % used minutes later.
+    events = rate_limit_from(WARNED_RATE_LIMIT_INFO)
+
+    by_window = {event.rate_limit.window: event.rate_limit for event in events}
+    assert by_window["five_hour"].used_percent == 93.0
+    assert by_window["five_hour"].status == "warning"
+    assert by_window["seven_day"].used_percent == 52.0
+    assert by_window["seven_day"].status == "healthy"
+
+
+@pytest.mark.parametrize("utilization", [True, -0.1, 1.5, "0.5", None, float("nan")])
+def test_a_utilization_that_is_not_a_fraction_leaves_the_status_alone(utilization) -> None:
+    events = rate_limit_from(
+        {
+            "rateLimitType": "five_hour",
+            "status": "allowed_warning",
+            "resetsAt": 1788750000,
+            "unifiedWindows": {
+                "five_hour": {"utilization": utilization, "resetsAt": 1788750000}
+            },
+        }
+    )
+
+    assert [event.rate_limit.window for event in events] == ["five_hour"]
+    assert events[0].rate_limit.used_percent is None
+    assert events[0].rate_limit.status == "warning"
+
+
+def test_a_missing_utilization_leaves_the_status_alone() -> None:
+    events = rate_limit_from(
+        {
+            "rateLimitType": "five_hour",
+            "status": "allowed",
+            "resetsAt": 1788750000,
+            "unifiedWindows": {"five_hour": {"resetsAt": 1788750000}},
+        }
+    )
+
+    assert events[0].rate_limit.used_percent is None
+    assert events[0].rate_limit.status == "healthy"
+
+
+def test_a_model_scoped_weekly_refusal_outranks_a_healthy_weekly_window() -> None:
+    # Phase 8a: a per-model weekly `rejected` must still pause, even when
+    # unifiedWindows reports the plain weekly window as fine.
+    events = rate_limit_from(
+        {
+            "rateLimitType": "seven_day_opus",
+            "status": "rejected",
+            "resetsAt": 1788750000,
+            "unifiedWindows": {
+                "five_hour": {"utilization": 0.2, "resetsAt": 1788700000},
+                "seven_day": {"utilization": 0.4, "resetsAt": 1788800000},
+            },
+        }
+    )
+
+    by_window = {event.rate_limit.window: event.rate_limit for event in events}
+    assert by_window["seven_day"].status == "rejected"
+    assert by_window["seven_day"].resets_at == datetime.fromtimestamp(
+        1788750000, tz=timezone.utc
+    )
+    assert by_window["five_hour"].used_percent == 20.0
+    assert by_window["five_hour"].status == "unknown"
+
+
+def test_without_unified_windows_the_top_level_reading_takes_a_fraction() -> None:
     events = rate_limit_from(
         {
             "rateLimitType": "five_hour",
@@ -474,7 +570,23 @@ def test_claude_percentages_stay_unknown_because_their_unit_is_unproven() -> Non
         }
     )
 
-    assert events[0].rate_limit.used_percent is None
+    assert len(events) == 1
+    assert events[0].rate_limit.used_percent == 80.0
+    assert events[0].rate_limit.status == "healthy"
+
+
+def test_unknown_unified_window_keys_are_attributed_to_neither() -> None:
+    events = rate_limit_from(
+        {
+            "unifiedWindows": {
+                "overage": {"utilization": 0.9, "resetsAt": 1788750000},
+                "monthly": {"utilization": 0.9, "resetsAt": 1788750000},
+                "five_hour": "busy",
+            }
+        }
+    )
+
+    assert events == []
 
 
 def test_claude_overage_status_never_decides_the_quota_state() -> None:

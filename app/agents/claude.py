@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 from app.agents.base import (
@@ -35,7 +36,7 @@ CREDENTIAL_VARS = (
 # plain `seven_day` left a `rejected` on the Sonnet or Opus window producing no
 # observation at all, so nothing could pause on it (8a). `overage` stays absent
 # on purpose -- it reports whether pay-as-you-go is available, not whether the
-# subscription window is exhausted.
+# subscription window is exhausted. The same table names `unifiedWindows` keys.
 _RATE_LIMIT_WINDOWS = {
     "five_hour": "five_hour",
     "seven_day": "seven_day",
@@ -48,6 +49,10 @@ _RATE_LIMIT_STATUSES = {
     "allowed_warning": "warning",
     "rejected": "rejected",
 }
+
+# Picks one reading when two name the same Delibra window: the merge's order
+# in app/usage.py, so the adapter never hides what the monitor would keep.
+_STATUS_SEVERITY = {"unknown": 0, "healthy": 1, "warning": 2, "rejected": 3}
 
 
 _TOOL_PROGRESS = {
@@ -110,29 +115,90 @@ def _prompt_tokens(usage: Any) -> int | None:
     return sum(parts)  # type: ignore[arg-type]
 
 
-def _rate_limit_events(info: Any) -> list[AgentEvent]:
-    """Report the quota window Claude named, and only what Phase 0 proved.
+def _utilization_percent(value: Any) -> float | None:
+    """Claude's `utilization` as percent used, or None when it is not a fraction.
 
-    Two traps live in this payload. `overageStatus` read `rejected` on all five
-    successful Phase 0 turns -- it means the account declined pay-as-you-go
-    overage -- so only `status` decides. And `utilization` is either a fraction
-    or a percentage; nothing established which, so no percentage is reported
-    for Claude at all.
+    A fraction of the limit used: 0.93 beside `allowed_warning` past
+    `surpassedThreshold: 0.9` (CLI 2.1.339, 2026-12-09), and 0.15 -> 0.17
+    over successive healthy turns (spike/fixtures/m5, CLI 2.1.296). A value
+    outside [0, 1] is not one Delibra can read, so the status decides alone.
+    """
+
+    # ``type(...) not in`` and not ``isinstance``: ``True`` is an ``int``.
+    if type(value) not in (int, float) or not math.isfinite(value):
+        return None
+    if not 0 <= value <= 1:
+        return None
+    return round(float(value) * 100, 2)
+
+
+def _window_reading(
+    window: str, status: Any, resets_at: Any, utilization: Any
+) -> RateLimitReading:
+    return RateLimitReading(
+        window=window,
+        used_percent=_utilization_percent(utilization),
+        status=_RATE_LIMIT_STATUSES.get(_optional_str(status), "unknown"),
+        resets_at=epoch_instant(resets_at),
+        source="claude_rate_limit_event",
+    )
+
+
+def _severity(reading: RateLimitReading) -> tuple[int, float]:
+    percent = reading.used_percent
+    return (_STATUS_SEVERITY[reading.status], -1.0 if percent is None else percent)
+
+
+def _rate_limit_events(info: Any) -> list[AgentEvent]:
+    """Report each quota window Claude names, at most one reading per window.
+
+    `unifiedWindows` carries both windows on every turn, each with a
+    `utilization` fraction; in a healthy event its entries name no status,
+    so the top-level `status` belongs only to the window `rateLimitType`
+    names. The top-level reading stays a candidate because a per-model weekly
+    refusal may not be repeated there. `overageStatus` never decides: it read
+    `rejected` on all five successful Phase 0 turns -- it means the account
+    declined pay-as-you-go overage.
     """
 
     if not isinstance(info, dict):
         return []
-    window = _RATE_LIMIT_WINDOWS.get(_optional_str(info.get("rateLimitType")))
-    if window is None:
-        return []
-    reading = RateLimitReading(
-        window=window,
-        used_percent=None,
-        status=_RATE_LIMIT_STATUSES.get(_optional_str(info.get("status")), "unknown"),
-        resets_at=epoch_instant(info.get("resetsAt")),
-        source="claude_rate_limit_event",
-    )
-    return [AgentEvent("rate_limit", rate_limit=reading)]
+    named = _optional_str(info.get("rateLimitType"))
+    candidates: list[RateLimitReading] = []
+    window = _RATE_LIMIT_WINDOWS.get(named)
+    if window is not None:
+        candidates.append(
+            _window_reading(
+                window, info.get("status"), info.get("resetsAt"), info.get("utilization")
+            )
+        )
+    unified = info.get("unifiedWindows")
+    if isinstance(unified, dict):
+        for key, entry in unified.items():
+            window = _RATE_LIMIT_WINDOWS.get(_optional_str(key))
+            if window is None or not isinstance(entry, dict):
+                continue
+            if "status" in entry:
+                status = entry.get("status")
+            elif key == named:
+                status = info.get("status")
+            else:
+                status = None
+            candidates.append(
+                _window_reading(
+                    window, status, entry.get("resetsAt"), entry.get("utilization")
+                )
+            )
+    chosen: dict[str, RateLimitReading] = {}
+    for reading in candidates:
+        held = chosen.get(reading.window)
+        if held is None or _severity(reading) > _severity(held):
+            chosen[reading.window] = reading
+    return [
+        AgentEvent("rate_limit", rate_limit=chosen[window])
+        for window in ("five_hour", "seven_day")
+        if window in chosen
+    ]
 
 
 def _classify_result(event: dict[str, Any], message: str) -> ProviderErrorInfo:
