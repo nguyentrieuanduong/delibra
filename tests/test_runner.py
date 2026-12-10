@@ -114,7 +114,7 @@ class FakeAdapter:
                 AgentEvent(
                     "rate_limit",
                     rate_limit=RateLimitReading(
-                        window=window,
+                        window=payload["window"],
                         used_percent=None,
                         status=payload["status"],
                         resets_at=datetime.fromtimestamp(
@@ -123,7 +123,6 @@ class FakeAdapter:
                         source="claude_rate_limit_event",
                     ),
                 )
-                for window in payload.get("windows", [payload["window"]])
             ]
         if kind == "result":
             self._final = payload.get("text", "")
@@ -1997,41 +1996,6 @@ async def test_a_rate_limit_event_reaches_the_shared_account_wide_monitor(
 
 
 @pytest.mark.asyncio
-async def test_a_recorded_quota_reading_tells_the_round_stream_at_once(
-    tmp_path: Path,
-) -> None:
-    # The badge redraws on this event instead of waiting for its poll, which
-    # can be 30 minutes away; it must already find the reading in the monitor.
-    # One provider line naming both windows tells it once, after both are in:
-    # htmx 1.9 ignores `delay:` on an `sse:` trigger, so the browser cannot
-    # fold two events into one fetch.
-    manager, project_id, session_id, _ = setup_manager(tmp_path, mode="rate-limit-both")
-    seen: list[tuple[str | None, ...]] = []
-    publish = manager._publish
-
-    def spy(active, kind, data=""):
-        if kind == "usage":
-            seen.append(
-                tuple(
-                    None if reading is None else reading.status
-                    for reading in (
-                        manager.usage.report("fake", "five_hour"),
-                        manager.usage.report("fake", "seven_day"),
-                    )
-                )
-            )
-        return publish(active, kind, data)
-
-    manager._publish = spy
-    key = await manager.start(project_id, session_id, "Ask")
-    await manager.wait(key)
-
-    kinds = [event.kind for event in await collect(manager, key, 0)]
-    assert seen == [("rejected", "rejected")]
-    assert kinds.index("usage") < kinds.index("done")
-
-
-@pytest.mark.asyncio
 async def test_quota_write_failure_warns_without_failing_a_successful_round(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2103,11 +2067,6 @@ async def test_an_auto_turn_still_seeds_codex_quota_from_its_own_rollout(
     assert record.status == "complete"
     assert store.load_session(session_id).cli_session_id is None
     assert manager.usage.report("codex", "five_hour").used_percent == 94.0
-    # The rollout read happens before `done`, so an open chat page redraws its
-    # badge once from it.
-    kinds = [event.kind for event in await collect(manager, key, 0)]
-    assert kinds.count("usage") == 1
-    assert kinds.index("usage") < kinds.index("done")
 
 
 def ready_build_project(store: ProjectStore) -> None:

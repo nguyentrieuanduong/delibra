@@ -175,7 +175,8 @@ def parse_request(data: bytes) -> ProposedDownload:
         raise RequestError("request file is over 16 KiB")
     try:
         value = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    # ValueError: also an integer past Python's 4300-digit limit.
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         raise RequestError("request file is not UTF-8 JSON") from exc
     if not isinstance(value, dict) or "url" not in value or set(value) - _REQUEST_KEYS:
         raise RequestError('request must be {"url", "purpose", "filename"}')

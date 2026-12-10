@@ -100,7 +100,7 @@ def _state(revision: str, refusals: dict[str, str | None]) -> str:
 
 
 def access_state(store: ProjectStore) -> str:
-    """The project list's state, as its section's `data-revision`: the transfer stream
+    """The project list's state, as its section's `data-revision`: the page channel (`GET /events`)
     sends it, and the page refreshes only on a value it has not shown."""
 
     requests = RequestStore(store)

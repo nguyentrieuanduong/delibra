@@ -1158,7 +1158,7 @@ def _rollout_record(line: str) -> tuple[datetime | None, dict[str, Any]] | None:
 
     try:
         record = json.loads(line)
-    except json.JSONDecodeError:
+    except ValueError:  # also an integer past Python's 4300-digit limit
         return None
     if not isinstance(record, dict) or record.get("type") != "event_msg":
         return None

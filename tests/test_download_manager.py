@@ -198,16 +198,17 @@ async def test_actions_refuse_wrong_states(tmp_path):
         manager.allow(turn.project_root, turn.store_root, "D1")
 
 @pytest.mark.asyncio
-async def test_subscribers_get_the_current_revision_then_each_change(tmp_path):
-    # Plan review S1: a (re)connection first receives the current revision.
+async def test_a_change_wakes_the_projects_pages_with_a_newer_revision(tmp_path):
+    # Plan review S1: a (re)connection first receives every kind, then each change.
     manager, turn = setup(tmp_path)
     manager.begin_turn(turn)
     current = manager.revision("p1")
-    events = manager.subscribe("p1")
-    assert await asyncio.wait_for(anext(events), 1) == current
+    events = manager.events.subscribe("p1")
+    assert "transfers" in await asyncio.wait_for(anext(events), 1)
     drop(turn, "a", url="https://a.org/x.pdf")
     manager.harvest(turn, final=True)
-    assert await asyncio.wait_for(anext(events), 1) > current
+    assert await asyncio.wait_for(anext(events), 1) == {"transfers"}
+    assert manager.revision("p1") > current
     await events.aclose()
     await manager.stop_watch(turn)
 

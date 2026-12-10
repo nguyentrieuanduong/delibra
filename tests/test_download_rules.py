@@ -25,6 +25,8 @@ def test_a_request_parses_and_trims() -> None:
     request(url="https://a.org", purpose="p" * 501),
     request(url="https://a.org", filename="f" * 129),
     request(url=7),
+    # Past Python's 4300-digit limit json.loads raises a plain ValueError.
+    b'{"url": ' + b"9" * 5000 + b"}",
 ])
 def test_bad_requests_are_refused(data: bytes) -> None:
     with pytest.raises(RequestError):

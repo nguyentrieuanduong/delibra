@@ -177,7 +177,7 @@ function unchangedAccessSection(target, responseText) {
   return Boolean(incoming && incoming[1] === target.dataset.state);
 }
 
-// The transfer stream also says when access requests changed (P2); every
+// The page channel (GET /events) also says when access requests changed (P2); every
 // place that shows them refreshes only when the revision is not the one shown.
 function accessEventIsNew(event, doc) {
   const section = doc.getElementById("access-requests");

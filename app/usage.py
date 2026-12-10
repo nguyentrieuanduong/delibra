@@ -127,6 +127,14 @@ def quota_verdict(
     )
 
 
+def _shown(observation: RateLimitObservation | None) -> tuple | None:
+    """What the badge renders of one window; ``observed_at`` alone moves nothing."""
+
+    if observation is None:
+        return None
+    return (observation.used_percent, observation.status, observation.resets_at)
+
+
 class UsageMonitor:
     """The single account-wide quota view, shared by the runner and Auto."""
 
@@ -147,6 +155,9 @@ class UsageMonitor:
         self._last_write: float | None = None
         # The trailing write that covers every reading recorded inside the gap.
         self._pending: asyncio.TimerHandle | None = None
+        # Told when a record changes what the badge shows (main.py wires it to
+        # the page channel). Never told about the file.
+        self.on_change: Callable[[], None] | None = None
         self._path = settings.home / "usage.json"
         self.durability_degraded = False
         self._entries = self._load() if persist else {}
@@ -158,9 +169,11 @@ class UsageMonitor:
         it. A deferred one sets ``durability_degraded``, which the badge shows.
         """
 
-        self._entries[observation.key] = merge_rate_limit(
-            self._live(self._entries.get(observation.key)), observation
-        )
+        before = self._live(self._entries.get(observation.key))
+        merged = merge_rate_limit(before, observation)
+        self._entries[observation.key] = merged
+        if _shown(before) != _shown(merged):
+            self._notify()
         if not self._persist or self._pending is not None:
             return None
         if self._last_write is not None:
@@ -175,6 +188,15 @@ class UsageMonitor:
                     self._pending = loop.call_later(gap, self._write_pending)
                     return None
         return self._write()
+
+    def _notify(self) -> None:
+        if self.on_change is None:
+            return
+        try:
+            self.on_change()
+        except Exception:
+            # Advisory display only: the run that recorded must never fail on it.
+            LOGGER.warning("Quota change listener failed", exc_info=True)
 
     def flush(self) -> str | None:
         """Write what the gap held back; for shutdown, before the loop closes."""

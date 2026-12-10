@@ -74,6 +74,8 @@ def test_parse_outbox_accepts_an_empty_list() -> None:
         (b'{"questions": [{"question": "q", "blocking": 1}]}', "blocking must be true or false"),
         (b'{"questions": [{"question": "a\\u0000b"}]}', "question 1 needs 1 to 2000"),
         (b"[" * 100_000, "not valid UTF-8 JSON"),
+        # Past Python's 4300-digit limit json.loads raises a plain ValueError.
+        (b'{"questions": ' + b"9" * 5000 + b"}", "not valid UTF-8 JSON"),
     ],
 )
 def test_parse_outbox_rejects_anything_outside_the_schema(data: bytes, message: str) -> None:

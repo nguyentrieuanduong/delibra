@@ -1,20 +1,15 @@
-"""The Chat page's Downloads panel: list, actions, live stream."""
+"""The Chat page's Downloads panel: list and actions (its live events: app/routes/events.py)."""
 
 from __future__ import annotations
 
-import asyncio
-import json
 import re
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
-from sse_starlette.sse import EventSourceResponse
 
 from app.download_store import DownloadBook, DownloadStore
 from app.models import Project
 from app.project_routing import request_project
-from app.routes.conversions import conversions_revision
-from app.routes.requests import access_state
 from app.security import is_loopback_client
 from app.storage import NotFoundError, ProjectStore, StorageError
 
@@ -78,37 +73,6 @@ async def downloads_panel(request: Request, project_id: str) -> HTMLResponse:
 async def downloads_list(request: Request, project_id: str) -> HTMLResponse:
     project = request_project(request, project_id)
     return _render(request, "_downloads_list.html", _list_context(request, project))
-
-
-@router.get("/projects/{project_id}/downloads/stream")
-async def downloads_stream(request: Request, project_id: str) -> EventSourceResponse:
-    project = request_project(request, project_id)
-    manager = request.app.state.download_manager
-    project_store = ProjectStore(project)
-    store = DownloadStore(project_store.root)
-
-    async def events():
-        # One stream for both panels (a second one per tab would crowd the
-        # browser's six connections per host). The first events come on
-        # (re)connection (plan review S1). Each carries the revision its list
-        # renders, so the page re-fetches only what it has not shown.
-        async for _change in manager.subscribe(project.id):
-            try:
-                book = store.load()
-            except StorageError:
-                pass
-            else:
-                yield {"event": "downloads", "data": json.dumps({"revision": book.revision, "epoch": book.epoch})}
-            revision, epoch = conversions_revision(request, project_store)
-            yield {"event": "conversions", "data": json.dumps({"revision": revision, "epoch": epoch})}
-            # Access requests ride this stream too (P2): no extra connection per tab.
-            try:
-                state = await asyncio.to_thread(access_state, project_store)
-            except StorageError:
-                continue
-            yield {"event": "access", "data": json.dumps({"revision": state})}
-
-    return EventSourceResponse(events(), ping=15)
 
 
 @router.get("/projects/{project_id}/downloads/{rid}/url", response_class=PlainTextResponse)

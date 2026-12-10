@@ -55,6 +55,8 @@ def monitor(settings: Settings | None = None, now: datetime = NOW) -> UsageMonit
         {"used_percent": 100.1},
         {"used_percent": float("nan")},
         {"used_percent": float("inf")},
+        # A valid JSON integer too large for a float must not overflow.
+        {"used_percent": 10**400},
         {"used_percent": True},
         {"window": "monthly"},
         {"status": "throttled"},
@@ -65,6 +67,14 @@ def monitor(settings: Settings | None = None, now: datetime = NOW) -> UsageMonit
 def test_malformed_observations_are_rejected(kwargs: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         observation(**kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("cost", [10**400, float("nan"), float("inf"), -0.01])
+def test_an_unusable_turn_cost_is_rejected_as_a_value_error(cost) -> None:
+    from app.models import TurnUsage
+
+    with pytest.raises(ValueError):
+        TurnUsage(input_tokens=1, output_tokens=1, total_cost_usd=cost)
 
 
 def test_remaining_percent_is_derived_and_never_stored() -> None:
@@ -471,3 +481,35 @@ async def test_shutdown_writes_a_reading_the_gap_held_back(tmp_path: Path) -> No
         assert _written(settings.home) == [93.0]
 
     assert _written(settings.home) == [93.0, 52.0]
+
+
+def test_the_monitor_signals_only_a_change_the_badge_can_show() -> None:
+    usage = monitor()
+    signals: list[None] = []
+    usage.on_change = lambda: signals.append(None)
+
+    usage.record(observation(used_percent=40.0))
+    # Same figure, observed later: nothing on the badge moves.
+    usage.record(observation(used_percent=40.0, observed_at=NOW + timedelta(seconds=5)))
+    # An older reading the merge discards.
+    usage.record(observation(used_percent=90.0, observed_at=NOW - timedelta(seconds=5)))
+    assert len(signals) == 1
+
+    usage.record(observation(used_percent=41.0, observed_at=NOW + timedelta(seconds=6)))
+    usage.record(
+        observation(used_percent=41.0, status="warning", observed_at=NOW + timedelta(seconds=7))
+    )
+    usage.record(observation(window="seven_day", used_percent=10.0))
+    assert len(signals) == 4
+
+
+def test_a_failing_listener_never_fails_the_recording_run() -> None:
+    usage = monitor()
+
+    def broken() -> None:
+        raise RuntimeError("listener bug")
+
+    usage.on_change = broken
+
+    assert usage.record(observation()) is None
+    assert usage.report("codex", "five_hour") is not None

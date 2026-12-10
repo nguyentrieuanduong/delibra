@@ -1739,6 +1739,28 @@ def test_session_view_prompt_carries_no_out_of_band_usage_badge(
     assert "usage-badge" not in response.text
 
 
+def test_a_huge_provider_token_count_never_breaks_the_chat_page(tmp_path: Path) -> None:
+    # A valid JSON integer far past a float's range, stored as a provider reported
+    # it: the percentage is computed exactly instead of overflowing on render.
+    alpha = session("a" * 32, "Alpha", rounds=[record(1, "2026-01-01T00:00:01Z")])
+    app, project, store = setup_project(tmp_path, [alpha])
+
+    with TestClient(app, base_url="http://localhost") as client:
+        config = store.load_session(alpha.id)
+        config.context_observation = ContextObservation(
+            used_tokens=10**400,
+            context_window=1,
+            numerator_source="claude_final_assistant",
+            resolved_model="claude-sonnet-5",
+            round_n=1,
+            observed_at="2026-01-01T00:00:02Z",
+        )
+        store.save_session(config)
+        response = client.get(f"/projects/{quote(project.name, safe='')}/chat")
+
+    assert response.status_code == 200
+
+
 def test_agent_card_shows_last_observed_occupancy_and_forgets_retired_ones(
     tmp_path: Path,
 ) -> None:

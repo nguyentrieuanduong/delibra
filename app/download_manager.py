@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from functools import partial
@@ -31,6 +31,7 @@ from app.download_rules import (
     STATUS_NAME, TURN_MAX_CONVERSIONS, TURN_MAX_REQUESTS, RequestError, convert_prompt, converted_output,
     downloads_prompt, parse_convert_request, parse_request, url_flags,
 )
+from app.events import EventHub
 from app.health import probe_build_version
 from app.platform_support import admission_needed, research_admission
 from app.download_store import (
@@ -140,8 +141,11 @@ class DownloadManager:
     def __init__(self, settings: Settings, provider_commands: dict[str, str], *,
                  fetcher: Fetcher | None = None,
                  model_check: Callable[..., Awaitable[dict[str, tuple[str, str]]]] | None = None,
-                 converter: Callable[..., Awaitable[ConvertResult]] | None = None) -> None:
+                 converter: Callable[..., Awaitable[ConvertResult]] | None = None,
+                 events: EventHub | None = None) -> None:
         self.settings = settings
+        # The page channel (`GET /events`) this manager wakes on every change.
+        self.events = events or EventHub()
         self.commands = dict(provider_commands)
         self.fetcher = fetcher or Fetcher()
         self.model_check = model_check or run_model_check
@@ -157,41 +161,24 @@ class DownloadManager:
         self._tasks: set[asyncio.Task[None]] = set()
         self._closing = False
         self._revisions: dict[str, int] = defaultdict(int)
-        self._subscribers: dict[str, set[asyncio.Queue[int]]] = defaultdict(set)
         self._pending: dict[DownloadTurn, list[str]] = {}
 
     # ----- events
     def _publish(self, project_id: str) -> None:
         self._revisions[project_id] += 1
-        for queue in list(self._subscribers[project_id]):
-            try:
-                queue.put_nowait(self._revisions[project_id])
-            except asyncio.QueueFull:
-                pass
+        self.events.publish("transfers", project_id)
 
     def publish(self, project_id: str) -> None:
-        """Wake the project's transfer stream for a change it also carries (access requests)."""
+        """Wake the project's pages for a change the channel also carries (access requests)."""
 
         self._publish(project_id)
 
     def _publish_all(self) -> None:
-        for project_id in list(self._subscribers):
-            self._publish(project_id)
+        # Every project's pages: a finished conversion moves every queue position.
+        self.events.publish("transfers")
 
     def revision(self, project_id: str) -> int:
         return self._revisions[project_id]
-
-    async def subscribe(self, project_id: str) -> AsyncIterator[int]:
-        queue: asyncio.Queue[int] = asyncio.Queue(maxsize=64)
-        self._subscribers[project_id].add(queue)
-        try:
-            # The panel re-fetches on every event: sending the current
-            # revision first closes the render-to-subscribe gap (S1).
-            yield self._revisions[project_id]
-            while True:
-                yield await queue.get()
-        finally:
-            self._subscribers[project_id].discard(queue)
 
     # ----- rendering
     def _refresh(self, project_id: str, project_root: Path, store: DownloadStore,

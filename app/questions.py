@@ -68,7 +68,8 @@ def parse_outbox(data: bytes) -> list[ProposedQuestion]:
         raise OutboxError(f"outbox is larger than {SPOOL_FILE_MAX_BYTES} bytes")
     try:
         payload = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+    # ValueError: also an integer past Python's 4300-digit limit.
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise OutboxError("outbox is not valid UTF-8 JSON") from exc
     if not isinstance(payload, dict) or set(payload) != {"questions"}:
         raise OutboxError('outbox must be an object whose only key is "questions"')

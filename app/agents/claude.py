@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 from app.agents.base import (
@@ -84,9 +85,16 @@ def _positive_tokens(container: Any, key: str) -> int | None:
 
 
 def _cost(value: Any) -> float | None:
-    if type(value) not in (int, float) or value < 0:
+    if type(value) not in (int, float):
         return None
-    return float(value)
+    try:
+        # A huge JSON integer overflows; JSON's NaN and Infinity literals parse.
+        converted = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(converted) or converted < 0:
+        return None
+    return converted
 
 
 def _prompt_tokens(usage: Any) -> int | None:
@@ -414,7 +422,9 @@ class ClaudeAdapter:
             return []
         try:
             event = json.loads(line)
-        except json.JSONDecodeError:
+        except ValueError:
+            # JSONDecodeError, and the plain ValueError an integer past
+            # Python's 4300-digit limit raises.
             return [AgentEvent("error", "Claude emitted malformed JSONL")]
         if not isinstance(event, dict):
             return [AgentEvent("error", "Claude emitted malformed JSONL")]

@@ -43,6 +43,7 @@ from app.routes.picker import router as picker_router
 from app.routes.settings import router as settings_router
 from app.routes.conversions import router as conversions_router
 from app.routes.downloads import router as downloads_router
+from app.routes.events import router as events_router
 from app.routes.questions import router as questions_router
 from app.routes.requests import agent_grants_view, project_grants_view
 from app.routes.requests import router as requests_router
@@ -68,6 +69,7 @@ from app.storage import (
 )
 from app.timefmt import clock_duration, utc_stamp, utc_stamp_range
 from app.urls import project_url, static_url
+from app.events import EventHub
 from app.usage import UsageMonitor
 
 
@@ -195,6 +197,10 @@ def create_app(
             # One account-wide quota view: it can change because of a run in any
             # project, so every component reads the same instance.
             usage_monitor = UsageMonitor(settings=app_settings)
+            # The page channel (`GET /events`): quota is account-wide, so a
+            # change reaches every open page, in every project.
+            events = EventHub()
+            usage_monitor.on_change = functools.partial(events.publish, "usage")
             manager = RunManager(
                 registry=registry,
                 locks=locks,
@@ -208,7 +214,7 @@ def create_app(
             )
             docker_controller = docker_controller_override or DockerController(app_settings)
             mark_interrupted(app_settings.home)  # a models download cut by the last stop
-            download_manager = DownloadManager(app_settings, commands)
+            download_manager = DownloadManager(app_settings, commands, events=events)
             manager.downloads = download_manager  # chat replies request downloads too
             manager.docker = docker_controller  # P4: chat replies lease Docker too
             auto_manager = AutoManager(
@@ -228,6 +234,7 @@ def create_app(
             app.state.docker_controller = docker_controller
             docker_controller.on_cold_start = functools.partial(record_docker_backend, app)
             app.state.usage_monitor = usage_monitor
+            app.state.events = events
             app.state.health = checking_health(commands)
 
             async def refresh_health() -> None:
@@ -359,6 +366,7 @@ def create_app(
     # Every converter models action (check, update, choose, remove) takes this lock.
     app.state.converter_models_lock = asyncio.Lock()
     app.state.usage_monitor = None
+    app.state.events = None
     app.state.templates = templates
     app.state.health = []
     app.state.coding_env_tasks = {}
@@ -380,6 +388,7 @@ def create_app(
     app.include_router(questions_router)
     app.include_router(requests_router)
     app.include_router(downloads_router)
+    app.include_router(events_router)
     app.include_router(conversions_router)
     app.include_router(notes_router)
     app.include_router(settings_router)

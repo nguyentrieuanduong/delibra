@@ -409,6 +409,10 @@ def mutate_result(name: str, mutate) -> tuple[list, list]:
         lambda payload: payload.update({"usage": {"input_tokens": -3}}),
         lambda payload: payload.update({"usage": {"input_tokens": True}}),
         lambda payload: payload.update({"total_cost_usd": "free"}),
+        # A valid JSON integer too large for a float, and JSON's NaN literal.
+        lambda payload: payload.update({"total_cost_usd": 10**400}),
+        lambda payload: payload.update({"total_cost_usd": float("nan")}),
+        lambda payload: payload.update({"total_cost_usd": float("inf")}),
     ],
 )
 def test_claude_billing_degrades_to_unknown_rather_than_failing(mutate) -> None:
@@ -954,3 +958,12 @@ def test_the_workspace_deny_survives_a_comma_in_the_project_path(tmp_path: Path,
     disallowed = argv[argv.index("--disallowedTools") + 1].split(",")
     assert "Edit(/**/.git/**)" in disallowed and "Edit(/**/.delibra/**)" in disallowed
     assert all(re.fullmatch(r"Edit\(/[^(),]*\)", rule) for rule in disallowed), disallowed
+
+
+def test_an_integer_past_pythons_digit_limit_is_malformed_jsonl_not_a_crash() -> None:
+    # json.loads raises a plain ValueError (not JSONDecodeError) past 4300 digits.
+    line = '{"type": "result", "total_cost_usd": ' + "9" * 5000 + "}"
+
+    events = ClaudeAdapter().parse_line(line)
+
+    assert [event.kind for event in events] == ["error"]
