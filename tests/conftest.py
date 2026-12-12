@@ -154,3 +154,18 @@ def reserve_auto_run():
         return record
 
     return reserve
+
+
+@pytest.fixture(scope="session")  # per xdist worker: each probes once
+def converter_python() -> str:
+    """The converter pack's interpreter; a missing pack fails (never skips) the test."""
+
+    import asyncio
+
+    from app import converter_env
+
+    asyncio.run(converter_env.probe_main_env())  # the same selection as `status` (re-review PK-5)
+    state = converter_env.refresh(converter_env.default_home())
+    if state.selected is None:
+        pytest.fail(f"the converter pack is not installed: scripts/setup_env.sh --pack all ({state.reason})")
+    return state.selected.python

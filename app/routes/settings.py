@@ -11,6 +11,7 @@ from pathlib import Path
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from app import converter_env, converter_models
 from app.code_execution import (
     CONFIG_KEY as CODE_ROOTS_KEY,
     global_code_roots_view,
@@ -568,7 +569,14 @@ async def _start_models_download(request: Request, revisions: dict[str, str] | N
 
     async def run() -> None:
         try:
-            await download_models(request.app.state.settings.home, revisions, slot=manager.conversion_slot)
+            home = request.app.state.settings.home
+            async with converter_env.use(home) as selected:
+                if selected is None:
+                    converter_models._write_status(home, "failed", converter_env.current_state().reason)
+                    return
+                await download_models(home, revisions, python=selected.python, slot=manager.conversion_slot)
+        except converter_env.PackGone as exc:
+            converter_models._write_status(home, "failed", str(exc))
         finally:
             lock.release()
 
@@ -684,7 +692,14 @@ async def check_converter_models(request: Request):
     if busy is not None:
         return _models_refusal(request, busy, 409, download=False)
     async with request.app.state.converter_models_lock:
-        await check_updates(request.app.state.settings.home)
+        home = request.app.state.settings.home
+        try:
+            async with converter_env.use(home) as selected:
+                if selected is None:
+                    return _models_refusal(request, converter_env.current_state().reason, 409, download=False)
+                await check_updates(home, python=selected.python)
+        except converter_env.PackGone as exc:
+            return _models_refusal(request, str(exc), 409, download=False)
     return RedirectResponse("/settings/converter", status_code=303)
 
 

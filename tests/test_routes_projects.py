@@ -4027,8 +4027,8 @@ def test_platform_bound_controls_show_only_where_the_os_can_run_them(tmp_path, m
     assert ('name="code_execution"' in agents) is not linux
     assert ('name="code_execution"' in chat) is not linux
     assert ('name="downloads_convert"' in general) is not linux
-    for page, feature in ((coding, "Code execution"), (coding, "Docker"), (agents, "Code execution"),
-                          (general, "The document converter")):
+    assert ("The document converter is not available on Linux yet" in general) is linux
+    for page, feature in ((coding, "Code execution"), (coding, "Docker"), (agents, "Code execution")):
         assert (f"{feature}: not available on Linux yet." in page) is linux
 
 

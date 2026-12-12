@@ -22,7 +22,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import sys
 import uuid
 
 from app.converter import hub as hub_module
@@ -50,7 +49,7 @@ SELF_TEST_OCR_PDF = HUB.with_name("selftest-ocr.pdf")
 SELF_TEST_OCR_MARKS = (b"Delibra", b"quick brown fox")
 LOGGER = logging.getLogger(__name__)
 _COMMIT = re.compile(r"[0-9a-f]{7,40}")
-SelfTest = Callable[[Path, Path], Awaitable[str | None]]
+SelfTest = Callable[[Path, Path, str], Awaitable[str | None]]
 # The server's one conversion slot: held for the self-test and the swap, so no user
 # conversion runs beside the self-test or loads models while they are renamed.
 Slot = Callable[[], AbstractAsyncContextManager[object]]
@@ -237,7 +236,7 @@ async def _hub(home: Path, *args: str, hub: Path, python: str, timeout: float, e
     return answer
 
 
-async def check_updates(home: Path, *, hub: Path = HUB, python: str = sys.executable) -> None:
+async def check_updates(home: Path, *, hub: Path = HUB, python: str) -> None:
     """List each repo's refs and recent commits; nothing is downloaded or changed."""
 
     try:
@@ -271,7 +270,7 @@ def resolve_revision(repo_id: str, selected: str, sha: str, check: Mapping | Non
     return selected
 
 
-async def run_self_test(home: Path, staged: Path) -> str | None:
+async def run_self_test(home: Path, staged: Path, python: str) -> str | None:
     """Convert the bundled table PDF with the staged models in the real sandbox."""
 
     from app import platform_support
@@ -288,7 +287,7 @@ async def run_self_test(home: Path, staged: Path) -> str | None:
         shutil.copyfile(SELF_TEST_PDF, source)
         result = await convert_file(
             source, display_path="selftest.pdf", source_sha256=sha256(source.read_bytes()).hexdigest(),
-            scratch_root=work / "scratch", models_dir=staged, **limits,
+            scratch_root=work / "scratch", models_dir=staged, python=python, **limits,
         )
         ocr = None
         # Linux: Tesseract must load and read the image-only page. Without Tesseract the
@@ -300,7 +299,7 @@ async def run_self_test(home: Path, staged: Path) -> str | None:
             ocr = await convert_file(
                 ocr_source, display_path=ocr_source.name,
                 source_sha256=sha256(ocr_source.read_bytes()).hexdigest(),
-                scratch_root=work / "scratch", models_dir=staged, **limits,
+                scratch_root=work / "scratch", models_dir=staged, python=python, **limits,
             )
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -316,7 +315,7 @@ async def run_self_test(home: Path, staged: Path) -> str | None:
 
 async def download_models(
     home: Path, revisions: Mapping[str, str] | None = None, *, hub: Path = HUB,
-    python: str = sys.executable, self_test: SelfTest = run_self_test, slot: Slot | None = None,
+    python: str, self_test: SelfTest = run_self_test, slot: Slot | None = None,
 ) -> None:
     """Download Docling's default revisions (or the chosen ones), self-test, then swap."""
 
@@ -338,7 +337,7 @@ async def download_models(
         atomic_write_bytes(staging / MANIFEST_NAME, json.dumps(manifest, indent=1).encode("utf-8"))
         (staging / READY_NAME).write_text(now, encoding="utf-8")
         async with (slot() if slot is not None else nullcontext()):
-            reason = await self_test(home, staging)
+            reason = await self_test(home, staging, python)
             if reason is not None:
                 raise RuntimeError(reason)
             _swap(home, staging)

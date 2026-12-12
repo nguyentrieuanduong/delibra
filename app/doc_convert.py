@@ -796,7 +796,7 @@ async def convert_file(
     source_sha256: str,
     scratch_root: Path,
     models_dir: Path | None = None,
-    python: str = sys.executable,
+    python: str | None = None,
     worker: Path = WORKER,
     sandbox: str | None = None,
     timeout: float | None = None,
@@ -810,6 +810,13 @@ async def convert_file(
     device: str = "cpu",
     on_step: Callable[[int | None], None] | None = None,
 ) -> ConvertResult:
+    if python is None:
+        from app import converter_env
+
+        state = converter_env.current_state()
+        if state.selected is None:
+            return ConvertResult("unsupported", state.reason)
+        python = state.selected.python
     backend = sandbox_backend()
     sandbox = default_sandbox() if sandbox is None else sandbox
     if not Path(sandbox).is_file():

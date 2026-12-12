@@ -26,6 +26,7 @@ def qualified_linux(monkeypatch: pytest.MonkeyPatch, state: str | None = "ok",
 
     import app.platform_support as ps
 
+    monkeypatch.setattr("app.converter_env.ready", lambda: True)
     monkeypatch.setattr(ps, "_cached_host", lambda: ps.Host(*host))
     monkeypatch.setattr(ps, "LINUX_CONVERTER_QUALIFIED", frozenset({("24.04", "aarch64")}))
     monkeypatch.setattr(ps, "_sandbox_state", state)

@@ -1,8 +1,9 @@
 {% from "_form_macros.html" import takes_effect, unavailable_here %}
 <section aria-labelledby="converter-heading" class="global-settings">
   <h2 id="converter-heading">Document converter</h2>
+  {% set can_convert = platform().document_converter %}
   {{ takes_effect("now") }}
-  <p class="hint">Delibra converts PDFs, Word, Excel and PowerPoint files to Markdown in a sandbox with no network; each project turns it on or off under General → Downloads and documents. The PDF layout and table models are downloaded once for this machine into <code>$DELIBRA_HOME/models/docling</code>. Until then PDFs are converted to plain text with pypdf (no tables or headings); Office files do not need the models.</p>
+  <p class="hint">Delibra converts PDFs, Word, Excel and PowerPoint files to Markdown. {% if can_convert %}{{ converter_sentence() }} {% endif %}Each project turns it on or off under General → Downloads and documents. The PDF layout and table models are downloaded once for this machine into <code>$DELIBRA_HOME/models/docling</code>. Until then PDFs are converted to plain text with pypdf (no tables or headings); Office files do not need the models.</p>
   <form method="post" action="/settings/converter-limit" class="converter-limit">
     <label>Longest conversion (minutes)
       <input type="number" name="minutes" min="5" max="480" step="1" required value="{{ converter_minutes }}">
@@ -37,8 +38,7 @@
   {% set off = " disabled" if converter_busy else "" %}
   {% if converter_busy %}<p class="hint">A models action is running; the buttons come back when it ends (reload the page).</p>{% endif %}
   {% if converter_non_default %}<p class="warning">Not the version this Docling release expects; conversions may fail or differ.</p>{% endif %}
-  {% set can_convert = platform().document_converter %}
-  {% if not can_convert %}{{ unavailable_here("The document converter") }}{% endif %}
+  {% if not can_convert %}<p class="warning">{{ converter_sentence() }}</p>{% endif %}
   {% if can_convert and converter_ocr_warning %}<p class="warning">{{ converter_ocr_warning }}</p>{% endif %}
   {% if can_convert and models.status in ("absent", "failed") and not converter_repos[0].installed %}
     <form method="post" action="/settings/converter-models">

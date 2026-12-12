@@ -828,7 +828,7 @@ def test_a_non_default_version_carries_the_warning(tmp_path) -> None:
 def test_check_for_updates_runs_and_returns(tmp_path, monkeypatch) -> None:
     calls = []
 
-    async def fake_check(home):
+    async def fake_check(home, *, python):
         calls.append(home)
 
     monkeypatch.setattr("app.routes.settings.check_updates", fake_check)
@@ -954,7 +954,7 @@ def test_downloads_hold_the_conversion_slot_for_the_self_test(tmp_path, monkeypa
 
     seen = []
 
-    async def fake_download(home, revisions=None, *, slot=None):
+    async def fake_download(home, revisions=None, *, python, slot=None):
         async with slot():
             seen.append(app.state.download_manager.converting())
 
@@ -1137,7 +1137,7 @@ def test_the_models_download_button_shows_only_where_the_converter_runs(tmp_path
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
         page = client.get("/settings/converter").text
     assert ("Download models (about 0.7 GB)" in page) is (system == "darwin")
-    assert ("The document converter: not available on Linux yet." in page) is (system == "linux")
+    assert ("The document converter is not available on Linux yet" in page) is (system == "linux")
     assert "/settings/converter-models/check" in page  # checking stays available
 
 
