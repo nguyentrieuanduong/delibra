@@ -172,16 +172,16 @@ def docling_pin(lock: Path) -> str | None:
     return match.group(1) if match else None
 
 
-def _regular(path: Path) -> int:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+def _regular(path: Path | str, parent: int | None = None) -> int:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
     if not stat.S_ISREG(os.fstat(fd).st_mode):
         os.close(fd)
         raise OSError(f"expected regular file: {path}")
     return fd
 
 
-def _small_file(path: Path, limit: int = 4096) -> bytes:
-    with os.fdopen(_regular(path), "rb") as stream:
+def _small_file(path: Path | str, limit: int = 4096, *, parent: int | None = None) -> bytes:
+    with os.fdopen(_regular(path, parent), "rb") as stream:
         data = stream.read(limit + 1)
     if len(data) > limit:
         raise OSError(f"oversized pack metadata: {path}")
@@ -253,7 +253,7 @@ def refresh(home: Path, *, repo: Path | None = None, main_env_ok: bool | None = 
             return _state
         stale = stale or data is not None
     ok = _main_env_ok if main_env_ok is None else main_env_ok
-    if ok and main_env_ok is None and _main_pin is not None:
+    if main_env_ok is None and _main_pin is not None:
         ok = bool(sha) and docling_pin(lock) == _main_pin
     if ok:
         _state = PackState(Selected(sys.executable, None, "main environment"), None)
@@ -295,6 +295,7 @@ async def probe_main_env(python: str | None = None, *, repo: Path | None = None)
     lock = (REPO if repo is None else repo) / LOCK_NAME
     pin = docling_pin(lock) if lock.is_file() else None
     _main_env_ok = False
+    _main_pin = None
     if pin is None:
         return False
     code = "import importlib.metadata as m\ntry: print(m.version('docling'))\nexcept Exception: print('')\n"
@@ -327,41 +328,62 @@ def install_location(home: Path, repo: Path = REPO) -> Path:
 
 
 @contextlib.contextmanager
-def install_lock(location: Path) -> Iterator[None]:
+def install_lock(location: Path) -> Iterator[int]:
     """One install or removal at a time per location, across the script and the button."""
 
     location.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(location / INSTALL_LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
-    try:
+    with _directory(location) as parent:
+        fd = os.open(INSTALL_LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600, dir_fd=parent)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise InstallBusy(BUSY) from None
-        yield
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise InstallBusy(BUSY) from None
+            yield parent
+        finally:
+            os.close(fd)
+
+
+def write_at(parent: int, name: str, data: bytes) -> None:
+    """Atomically publish a small metadata file within an already opened directory."""
+    temp = f".{uuid.uuid4().hex}.tmp"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
     finally:
-        os.close(fd)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp, dir_fd=parent)
 
 
-def reserve(location: Path, sha: str) -> Path:
+def reserve(location: Path, sha: str, parent: int | None = None) -> Path:
     """A new, never-reused generation directory, marked as Delibra's before anything else."""
-
     from datetime import UTC, datetime
 
+    if parent is None:
+        with _directory(location) as fd:
+            return reserve(location, sha, fd)
     while True:
         generation = location / f"{GEN_PREFIX}{sha[:8]}-{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
         try:
-            os.mkdir(generation, 0o700)
+            os.mkdir(generation.name, 0o700, dir_fd=parent)
             break
         except FileExistsError:
             continue
-    (generation / OWNER).write_text(OWNER_TEXT, encoding="utf-8")
-    os.close(os.open(generation / IN_USE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600))
+    with _directory(generation.name, parent) as child:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        with os.fdopen(os.open(OWNER, flags, 0o600, dir_fd=child), "wb") as marker:
+            marker.write(OWNER_TEXT.encode())
+        os.close(os.open(IN_USE, flags, 0o600, dir_fd=child))
     return generation
 
 
 @contextlib.contextmanager
-def _directory(path: Path) -> Iterator[int]:
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+def _directory(path: Path | str, parent: int | None = None) -> Iterator[int]:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
     try:
         yield fd
     finally:
@@ -384,31 +406,39 @@ def switch(location: Path, generation: Path, *, parent: int | None = None) -> No
             os.unlink(temp, dir_fd=parent)
 
 
-def remove_old(location: Path) -> None:
-    """Remove every owned generation but `current` that no step holds. Under install_lock."""
-
-    keep = _current_generation(location)
-    for entry in sorted(os.scandir(location), key=lambda item: item.name):
-        generation = Path(entry.path)
-        if not entry.name.startswith(GEN_PREFIX) or generation == keep or not _owned(generation):
+def remove_old(location: Path, parent: int | None = None) -> None:
+    """Under the location lock, skip current, held, malformed and substituted entries."""
+    if parent is None:
+        with _directory(location) as fd:
+            remove_old(location, fd)
+        return
+    try:
+        keep = os.readlink(CURRENT, dir_fd=parent)
+    except FileNotFoundError:
+        keep = None
+    for name in os.listdir(parent):
+        if name == keep or not name.startswith(GEN_PREFIX):
             continue
         try:
-            fd = _regular(generation / IN_USE)
-        except FileNotFoundError:  # cut before .in-use existed: nothing can hold it
-            fd = None
-        except OSError:
-            continue
-        try:
-            if fd is not None:
+            with _directory(name, parent) as directory, contextlib.ExitStack() as stack:
+                if _small_file(OWNER, parent=directory) != OWNER_TEXT.encode():
+                    continue
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    continue  # a step still runs from it; removed by a later install or start
-            (generation / PACK_JSON).unlink(missing_ok=True)  # hold() refuses it from here on
-            shutil.rmtree(generation, ignore_errors=True)
-        finally:
-            if fd is not None:
-                os.close(fd)
+                    hold_fd = _regular(IN_USE, directory)
+                except FileNotFoundError:
+                    pass  # reservation interrupted before any step could use it
+                else:
+                    stack.callback(os.close, hold_fd)
+                    fcntl.flock(hold_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if not os.path.samestat(os.stat(name, dir_fd=parent, follow_symlinks=False), os.fstat(directory)):
+                    continue
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(PACK_JSON, dir_fd=directory)
+                shutil.rmtree(name, dir_fd=parent)
+        except (BlockingIOError, FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            LOGGER.warning("could not clean converter generation %s", name)
 
 
 def cleanup(home: Path, repo: Path = REPO) -> None:
@@ -418,8 +448,8 @@ def cleanup(home: Path, repo: Path = REPO) -> None:
         if not location.is_dir():
             continue
         try:
-            with install_lock(location):
-                remove_old(location)
+            with install_lock(location) as parent:
+                remove_old(location, parent)
         except InstallBusy:
             continue
         except OSError:
@@ -476,6 +506,7 @@ READINESS_PDF = Path(__file__).with_name("converter") / "selftest.pdf"
 READINESS_DOCX_MARK = b"Delibra readiness check"
 READINESS_PDF_MARK = b"checks that the PDF models load"
 IMPORT_SECONDS = 600
+_step_parent: int | None = None
 _step_file: Path | None = None  # set by main() for the Settings job (re-review PK-3)
 
 
@@ -488,7 +519,8 @@ def _record_step(pid: int | None) -> None:
     from app.storage import atomic_write_bytes
 
     if pid is None:
-        _step_file.unlink(missing_ok=True)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(_step_file if _step_parent is None else _step_file.name, dir_fd=_step_parent)
         return
     import psutil
 
@@ -496,7 +528,11 @@ def _record_step(pid: int | None) -> None:
         created = psutil.Process(pid).create_time()
     except psutil.Error:
         return
-    atomic_write_bytes(_step_file, json.dumps({"pid": pid, "create_time": created}).encode("utf-8"))
+    data = json.dumps({"pid": pid, "create_time": created}).encode()
+    if _step_parent is None:
+        atomic_write_bytes(_step_file, data)
+    else:
+        write_at(_step_parent, _step_file.name, data)
 
 
 def import_problem(python: str) -> str | None:
@@ -572,12 +608,12 @@ def install(home: Path, *, tool: str, base_python: str | None = None, repo: Path
     contents = lock.read_bytes()
     sha = hashlib.sha256(contents).hexdigest()
     location = install_location(home, repo)
-    with install_lock(location), _directory(location) as parent, contextlib.ExitStack() as stack:
+    with install_lock(location) as parent, contextlib.ExitStack() as stack:
         if location not in _mutable(home, repo):
             raise InstallFailed(UNSAFE)
-        remove_old(location)
-        generation = reserve(location, sha)
-        directory = stack.enter_context(_directory(generation))
+        remove_old(location, parent)
+        generation = reserve(location, sha, parent)
+        directory = stack.enter_context(_directory(generation.name, parent))
         python = generation / "bin" / "python"
 
         def unchanged() -> bool:
@@ -626,7 +662,7 @@ def install(home: Path, *, tool: str, base_python: str | None = None, repo: Path
             check()
             switch(location, generation, parent=parent)
             if unchanged():
-                remove_old(location)
+                remove_old(location, parent)
         except BaseException as exc:
             published = False
             try:
@@ -648,13 +684,15 @@ def remove(home: Path, repo: Path = REPO) -> None:
 
     targets = [location for location in _mutable(home, repo) if location.is_dir() and os.access(location, os.W_OK | os.X_OK)]
     with contextlib.ExitStack() as stack:
-        for location in targets:
-            stack.enter_context(install_lock(location))  # InstallBusy before any change
+        parents = {path: stack.enter_context(install_lock(path)) for path in targets}
         if set(targets) - set(_mutable(home, repo)):  # re-checked under every lock
             raise InstallFailed(UNSAFE)
-        for location in targets:
-            (location / CURRENT).unlink(missing_ok=True)  # a symlink: _pointer_ok held
-            remove_old(location)
+        for location, parent in parents.items():
+            if not os.path.samefile(location, parent) or not _pointer_ok(location):
+                raise InstallFailed(UNSAFE)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(CURRENT, dir_fd=parent)
+            remove_old(location, parent)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -667,10 +705,12 @@ def main(argv: list[str] | None = None) -> int:
     install_cmd.add_argument("--tool", choices=("pip", "uv"), default="pip")
     install_cmd.add_argument("--home", type=Path)  # the Settings job passes the server's home
     install_cmd.add_argument("--step-file", type=Path)  # the Settings job: where readiness records its step
+    install_cmd.add_argument("--step-dir-fd", type=int, help=argparse.SUPPRESS)
     commands.add_parser("status")
     args = parser.parse_args(argv)
     home = (getattr(args, "home", None) or default_home()).resolve()
-    global _step_file
+    global _step_file, _step_parent
+    _step_parent = getattr(args, "step_dir_fd", None)
     _step_file = getattr(args, "step_file", None)
     if args.command == "status":
         asyncio.run(probe_main_env())

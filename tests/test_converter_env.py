@@ -530,7 +530,7 @@ def test_changes_during_readiness_never_publish_or_delete_a_replacement(tmp_path
 
 def test_interrupt_in_post_publish_cleanup_is_reported_as_live(tmp_path, monkeypatch):
     repo = make_repo(tmp_path)
-    def interrupt(location):
+    def interrupt(location, parent):
         if (location / ce.CURRENT).is_symlink():
             raise KeyboardInterrupt
     monkeypatch.setattr(ce, "remove_old", interrupt)
@@ -563,3 +563,31 @@ def test_implicit_conversion_holds_selected_pack(tmp_path, monkeypatch):
     monkeypatch.setattr(doc_convert, "sandbox_backend", sandbox)
     asyncio.run(doc_convert.convert_file(tmp_path / "source", display_path="file", source_sha256="0" * 64,
                                          scratch_root=tmp_path, sandbox=str(tmp_path / "missing")))
+
+
+def test_cleanup_rechecks_generation_after_locking(tmp_path, monkeypatch):
+    gen = make_generation(tmp_path, "gen-a", None, current=False)
+    real = fcntl.flock
+
+    def race(fd, mode):
+        real(fd, mode)
+        gen.rename(tmp_path / "moved")
+        gen.mkdir()
+        (gen / "keep").touch()
+
+    monkeypatch.setattr(fcntl, "flock", race)
+    ce.remove_old(tmp_path)
+    assert (gen / "keep").exists()
+
+
+def test_cleanup_tolerates_unusable_old_manifest(tmp_path):
+    gen = make_generation(tmp_path, "gen-broken", None, current=False)
+    (gen / ce.PACK_JSON).mkdir()
+    ce.remove_old(tmp_path)
+
+
+def test_legacy_mismatch_becomes_eligible(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    monkeypatch.setattr(ce, "_main_env_ok", False)
+    monkeypatch.setattr(ce, "_main_pin", "2.150.1")
+    assert ce.refresh(tmp_path, repo=repo).selected is not None

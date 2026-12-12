@@ -235,3 +235,52 @@ time.sleep(30)
                 child.kill()
 
     asyncio.run(go())
+
+
+def test_status_cleanup_never_touches_a_replacement(tmp_path):
+    target = tmp_path / "target"
+    target.mkdir()
+    for name in (ci.STATUS_NAME, ci.STEP_NAME):
+        (target / name).write_text("keep")
+    body = """from pathlib import Path
+import sys
+directory = Path(sys.argv[1])
+directory.rename(directory.with_name('old'))
+directory.symlink_to(sys.argv[2])
+"""
+    argv = [*script(tmp_path, "switch.py", body), str(tmp_path / "envs"), str(target)]
+    asyncio.run(ci.InstallJob(tmp_path, argv=argv).run())
+    assert (target / ci.STATUS_NAME).read_text() == (target / ci.STEP_NAME).read_text() == "keep"
+
+
+def test_disconnected_cancel_request_does_not_abandon_worker_cleanup(tmp_path, monkeypatch):
+    monkeypatch.setattr(ci, "CANCEL_GRACE_SECONDS", 0.1)
+    entered, resume = asyncio.Event(), asyncio.Event()
+    cleanup = ci.kill_recorded_step
+
+    async def delayed(*args):
+        entered.set()
+        await resume.wait()
+        await cleanup(*args)
+
+    monkeypatch.setattr(ci, "kill_recorded_step", delayed)
+    argv = [*script(tmp_path, "hung.py", IGNORES_SIGINT), "--step-file", str(ci.step_path(tmp_path))]
+    job = ci.InstallJob(tmp_path, argv=argv)
+
+    async def go():
+        task = asyncio.create_task(job.run())
+        pid = await asyncio.to_thread(wait_for_step, ci.step_path(tmp_path))
+        request = asyncio.create_task(job.cancel())
+        await asyncio.wait_for(entered.wait(), 10)
+        request.cancel()
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await request
+            assert job.running()
+        finally:
+            resume.set()
+        await asyncio.wait_for(task, 10)
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    asyncio.run(go())
