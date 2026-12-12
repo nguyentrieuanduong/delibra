@@ -62,3 +62,10 @@ async def test_the_sampler_measures_the_processes_this_script_started() -> None:
     peak = await measure.sample_while(task, interval=0.1)
     assert peak.tree_bytes > 64 * 1024**2
     assert peak.polls >= 3 and peak.poll_seconds > 0
+
+def test_lightweight_measurements_require_exact_packages():
+    from scripts.check_light_converter import exact
+    assert exact({"pypdf", "pycryptodome"}, {"pypdf", "pycryptodome"})
+    assert not exact({"pypdf", "pycryptodome"}, {"pypdf"})
+    assert not exact({"pypdf"}, {"pypdf", "torch"})
+    assert not exact({"pypdf"}, set())
