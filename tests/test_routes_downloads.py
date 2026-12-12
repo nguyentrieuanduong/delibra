@@ -774,3 +774,134 @@ def test_unlock_lifecycle_and_private_errors(tmp_path, monkeypatch, caplog):
 
         client.portal.call(run)
         assert not (canary in caplog.text or canary in repr(records.load()))
+
+
+def test_unlock_waits_for_worker_exit_before_releasing_slot(tmp_path, unlock_pack):
+    from functools import partial
+    import hashlib
+    import os
+    import psutil
+    from app import converter_env as ce
+    from app.convert_store import ConversionStore
+    from app.doc_convert import convert_file
+    from app.download_manager import unlock_target
+    from tests.test_download_manager import until
+
+    app, project, _ = downloads_app(tmp_path)
+    store = ProjectStore(project)
+    records = ConversionStore(store.root)
+    source = store.project_path / "doc"
+    source.write_bytes(b"%PDF-1.7 sample")
+    worker = tmp_path / "stub" / "worker.py"
+    worker.parent.mkdir()
+    worker.write_text(
+        "import os, sys, pathlib, time\n"
+        "out = pathlib.Path(sys.argv[2])\n"
+        "if sys.argv[3].startswith('identify'):\n"
+        "    out.write_text('{\"label\":\"pdf\",\"password_required\":true}')\n"
+        "else:\n"
+        "    assert sys.argv[3]=='pdf-text' and len(sys.stdin.buffer.read())==32\n"
+        "    out.with_name('pid.tmp').write_text(str(os.getpid()))\n"
+        "    out.with_name('pid.tmp').rename(out.with_name('pid'))\n"
+        "    time.sleep(60)\n")
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        manager = app.state.download_manager
+        manager.converter = partial(convert_file, worker=worker)
+        scratch = store.root / "downloads/.converting"
+
+        async def check():
+            for cancel in (True, False):
+                row = records.add("doc", request="", agent="", auto_run=0, round_n=None, manual=True)
+                row = records.update(row.id, state="failed", reason="Password required",
+                                     source_sha256=hashlib.sha256(source.read_bytes()).hexdigest())
+                target = unlock_target(project, row, store.coding_policy().downloads.folder, ce.current_state().selected)
+                secret = bytearray(os.urandom(32))
+                assert await manager.start_unlock(project, row.id, target.revision, secret) is None
+                await until(lambda: any(scratch.glob("convert-*/pid")))
+                pid = int(next(scratch.glob("convert-*/pid")).read_text())
+                # A sandbox's PID namespace may hide the host PID. Track the owned process tree.
+                workers = psutil.Process().children(recursive=True)
+                owned = []
+                for proc in workers:
+                    try:
+                        if proc.pid == pid or any("worker.py" in arg for arg in proc.cmdline()):
+                            owned.append(proc)
+                    except psutil.NoSuchProcess:
+                        pass
+                assert owned and not any(secret)
+                if cancel:
+                    await manager.cancel_conversion(store.root, row.id)
+                else:
+                    await manager.shutdown()
+                async with manager.conversion_slot():
+                    assert all(not p.is_running() for p in owned)
+                    assert not list(scratch.iterdir())
+                    assert records.load()[-1].state == ("cancelled" if cancel else "failed")
+
+        client.portal.call(check)
+
+
+def test_unlock_survives_http_disconnect_until_uvicorn_shutdown(tmp_path, unlock_pack):
+    import hashlib
+    import httpx
+    import os
+    import psutil
+    import re
+    import threading
+    import time
+    import uvicorn
+    from functools import partial
+    from app.convert_store import ConversionStore
+    from app.doc_convert import convert_file
+
+    app, project, _ = downloads_app(tmp_path)
+    store = ProjectStore(project)
+    source = store.project_path / "doc"
+    source.write_bytes(b"%PDF-1.7 sample")
+    records = ConversionStore(store.root)
+    row = records.add("doc", request="", agent="", auto_run=0, round_n=None, manual=True)
+    records.update(row.id, state="failed", reason="Password required",
+                   source_sha256=hashlib.sha256(source.read_bytes()).hexdigest())
+    worker = tmp_path / "stub" / "worker.py"
+    worker.parent.mkdir()
+    worker.write_text(
+        "import pathlib, sys, time\n"
+        "out = pathlib.Path(sys.argv[2])\n"
+        "if sys.argv[3].startswith('identify'):\n"
+        "    out.write_text('{\"label\":\"pdf\",\"password_required\":true}')\n"
+        "else:\n"
+        "    assert len(sys.stdin.buffer.read()) == 32\n"
+        "    out.with_name('accepted').touch()\n"
+        "    time.sleep(60)\n")
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_config=None))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    scratch = store.root / "downloads/.converting"
+    pids = []
+    try:
+        deadline = time.monotonic() + 15
+        while not server.started:
+            assert time.monotonic() < deadline
+            time.sleep(.05)
+        port = server.servers[0].sockets[0].getsockname()[1]
+        manager = app.state.download_manager
+        manager.converter = partial(convert_file, worker=worker, on_step=lambda pid: pids.append(pid))
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
+            url = base(project) + "/conversions/"
+            revision = re.search(r'data-revision="([a-f0-9]{64})"', client.get(url + "list").text)[1]
+            response = client.post(url + "C1/unlock", content=os.urandom(16).hex().encode(),
+                                   headers={"Content-Type": "application/octet-stream",
+                                            "X-Conversion-Revision": revision})
+            assert response.status_code == 202
+        while not any(scratch.glob("convert-*/accepted")):
+            assert time.monotonic() < deadline
+            time.sleep(.05)
+        process = psutil.Process(pids[-1])
+        owned = [process, *process.children(recursive=True)]
+        assert manager.converting()
+    finally:
+        server.should_exit = True
+        thread.join(15)
+    assert not thread.is_alive() and all(not proc.is_running() for proc in owned)
+    assert records.load()[0].state == "failed" and not manager.converting()
+    assert not list(scratch.iterdir())
