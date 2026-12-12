@@ -300,3 +300,9 @@ def test_force_stop_rejects_system_own_and_nonleader_pids(tmp_path, monkeypatch,
     monkeypatch.setattr(os, "killpg", lambda *_: pytest.fail("unsafe group"))
     asyncio.run(ci.kill_recorded_step(tmp_path))
     assert not path.exists()
+
+def test_job_includes_formats_only_for_lightweight(tmp_path):
+    from app.converter_install import InstallJob
+    assert "--formats" not in InstallJob.argv_default(tmp_path)
+    assert InstallJob.argv_default(tmp_path, ("word", "excel"))[-2:] == [
+        "--formats", "word,excel"]

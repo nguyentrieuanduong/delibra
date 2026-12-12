@@ -89,15 +89,16 @@ def mark_interrupted(home: Path) -> None:
 
 class InstallJob:
     @staticmethod
-    def argv_default(home: Path) -> list[str]:
+    def argv_default(home: Path, formats: tuple[str, ...] | None = None) -> list[str]:
         tool = "uv" if shutil.which("uv") else "pip"
         return [sys.executable, "-m", "app.converter_env", "install", "--tool", tool,
                 "--home", str(home.resolve()), "--step-file", str(step_path(home).absolute()),
-                "--sandbox-policy", platform_support.sandbox_policy_json()]
+                "--sandbox-policy", platform_support.sandbox_policy_json()] + (
+                    [] if formats is None else ["--formats", ",".join(formats)])
 
-    def __init__(self, home: Path, *, argv: list[str] | None = None) -> None:
+    def __init__(self, home: Path, *, argv: list[str] | None = None, formats: tuple[str, ...] | None = None) -> None:
         self.home = home
-        self.argv = argv or self.argv_default(home)
+        self.argv = argv or self.argv_default(home, formats)
         self.step = step_path(home)
         if argv is None and "--step-file" in self.argv:
             self.step = self.step.with_suffix(f".{uuid.uuid4().hex}.step")
