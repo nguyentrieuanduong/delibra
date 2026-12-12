@@ -9,6 +9,9 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from functools import partial
 import logging
+import hashlib
+import json
+import re
 from pathlib import Path
 import shutil
 import tempfile
@@ -46,7 +49,9 @@ from app.download_store import (
 )
 from app.prompts import BUILT_IN, PromptError, Prompts
 from app.questions import OutboxError, prepare_spool, read_spool_file, remove_spool_entry, scan_spool
-from app.storage import StorageError
+from app.storage import ProjectStore, RegistryStore, StorageError
+from app.models import Project
+from app.platform_support import converter_host_ready
 
 LOGGER = logging.getLogger(__name__)
 PROJECT_CONCURRENCY = 4
@@ -106,6 +111,46 @@ class _Conversion:
     sha256: str | None = None
     reused: ConversionRecord | None = None  # the earlier conversion whose Markdown is reused
     result: ConvertResult = field(default_factory=lambda: ConvertResult("failed", "not converted"))
+
+
+@dataclass(frozen=True)
+class Unlock:
+    project: Project
+    root: Path
+    record: ConversionRecord | DownloadRecord
+    folder: str
+    destination: str
+    digest: str
+    selected: converter_env.Selected
+    revision: str
+
+
+def pdf_capable(selected: converter_env.Selected | None) -> bool:
+    return selected is not None and (selected.formats is None or "pdf" in selected.formats)
+
+
+def unlock_target(project: Project, record: ConversionRecord | DownloadRecord | None, folder: str,
+                  selected: converter_env.Selected | None) -> Unlock | None:
+    if not pdf_capable(selected) or not record or not record.path:
+        return None
+    if isinstance(record, ConversionRecord):
+        if record.state != "failed" or record.reason not in PASSWORD_REASONS:
+            return None
+        digest = record.source_sha256
+        destination = converted_output(folder, record.path)
+    else:
+        if (record.state != "downloaded" or record.convert_state != "failed"
+                or record.convert_reason not in PASSWORD_REASONS):
+            return None
+        digest = record.convert_source_sha256
+        destination = record.path + ".md"
+    if not digest or not re.fullmatch("[0-9a-f]{64}", digest):
+        return None
+    root = Path(project.path).resolve()
+    fields = (project.id, str(root), record.id, record.updated_at, record.path, destination,
+              selected.python, selected.formats, digest)
+    revision = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+    return Unlock(project, root, record, folder, destination, digest, selected, revision)
 
 
 @dataclass(eq=False)
@@ -354,17 +399,24 @@ class DownloadManager:
             LOGGER.warning("could not remove request file %s", name, exc_info=True)
 
     def _start(self, coroutine: Coroutine[Any, Any, None]) -> bool:
+        return self._track(coroutine) is not None
+
+    def _track(self, coroutine: Coroutine[Any, Any, None]) -> asyncio.Task | None:
         """Track a background task; none starts once shutdown began (review round 1:
         a chat reply finalised after the last shutdown step). What was recorded is
         failed by the next start's recovery."""
 
         if self._closing:
             coroutine.close()
-            return False
-        task = asyncio.create_task(coroutine)
+            return None
+        try:
+            task = asyncio.create_task(coroutine)
+        except BaseException:
+            coroutine.close()
+            raise
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
-        return True
+        return task
 
     # ----- conversion requests (design Part B)
     def _harvest_conversions(self, turn: DownloadTurn, *, final: bool) -> None:
@@ -412,47 +464,172 @@ class DownloadManager:
         (review round 1: staging 100 MiB per request outside it multiplied the cost).
         `started` runs once the slot is held; raises ConversionCancelled on a Cancel."""
 
-        scratch = store_root / DOWNLOADS_DIR / ".converting"
         async with self._queue.turn(job):
             started()
-            scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
-            staged = Path(tempfile.mkdtemp(dir=scratch)) / "source"
+            return await self._in_slot(job, project_root, store_root, path, reusable)
+
+    async def _in_slot(
+        self, job: QueueJob, project_root: Path, store_root: Path, path: str,
+        reusable: Callable[[str], ConversionRecord | None] = lambda _digest: None,
+        *, unlock: Unlock | None = None, pdf_secret: bytearray | None = None,
+    ) -> _Conversion:
+        scratch = store_root / DOWNLOADS_DIR / ".converting"
+        scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+        staged = Path(tempfile.mkdtemp(dir=scratch)) / "source"
+        try:
             try:
-                try:
-                    source = await _stage(project_root, path, staged)
-                except ValueError as exc:
-                    return _Conversion(refusal=str(exc))
-                except (StorageError, OSError):  # StorageError covers every app.storage refusal
-                    return _Conversion(refusal=NOT_CONVERTIBLE)
-                if (earlier := reusable(source.sha256)) is not None:
-                    return _Conversion(sha256=source.sha256, reused=earlier)
-                try:
-                    async with converter_env.use(self.settings.home) as selected:
-                        if selected is None and self.converter is convert_file:
-                            return _Conversion(sha256=source.sha256, result=ConvertResult(
-                                "unsupported", converter_env.current_state().reason))
-                        formats = selected.formats if selected is not None else None
-                        models = ready_models_dir(self.settings.home) if formats is None else None
-                        extra = {} if formats is None else {"formats": formats}
-                        result = await self.converter(
-                            staged, display_path=path, source_sha256=source.sha256, scratch_root=scratch,
-                            models_dir=models, **extra,
-                            python=selected.python if selected is not None else None,
-                            on_limit=partial(self._queue.set_limit, job),
-                            max_seconds=longest_conversion_seconds(self.settings.home),  # Settings, U3 A1.5
-                            memory_limit=read_converter_memory_limit_bytes(self.settings.home),  # config.json, U3 A2.2
-                            device=read_converter_device(self.settings.home),  # Settings, U3 A2.3
-                        )
-                except converter_env.PackGone as exc:
-                    result = ConvertResult("failed", str(exc))
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
+                source = await _stage(project_root, path, staged)
+            except ValueError as exc:
+                return _Conversion(refusal=str(exc))
+            except (StorageError, OSError):  # StorageError covers every app.storage refusal
+                return _Conversion(refusal=NOT_CONVERTIBLE)
+            if unlock is None and (earlier := reusable(source.sha256)) is not None:
+                return _Conversion(sha256=source.sha256, reused=earlier)
+            try:
+                async with converter_env.use(self.settings.home) as selected:
+                    if unlock is not None:
+                        if source.sha256 != unlock.digest:
+                            return _Conversion(refusal="File changed. Convert it again.")
+                        if selected != unlock.selected or not self._still_bound(unlock):
+                            return _Conversion(refusal="Converter or project changed. Convert it again.")
+                    if selected is None and self.converter is convert_file:
+                        return _Conversion(sha256=source.sha256, result=ConvertResult(
+                            "unsupported", converter_env.current_state().reason))
+                    formats = selected.formats if selected is not None else None
+                    models = ready_models_dir(self.settings.home) if formats is None and unlock is None else None
+                    extra = {} if formats is None else {"formats": formats}
+                    if pdf_secret is not None:
+                        extra["pdf_secret"] = pdf_secret
+                    result = await self.converter(
+                        staged, display_path=path, source_sha256=source.sha256, scratch_root=scratch,
+                        models_dir=models, **extra,
+                        python=selected.python if selected is not None else None,
+                        on_limit=partial(self._queue.set_limit, job),
+                        max_seconds=longest_conversion_seconds(self.settings.home),  # Settings, U3 A1.5
+                        memory_limit=read_converter_memory_limit_bytes(self.settings.home),  # config.json, U3 A2.2
+                        device=read_converter_device(self.settings.home),  # Settings, U3 A2.3
+                    )
+            except converter_env.PackGone as exc:
+                result = ConvertResult("failed", str(exc))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                if unlock is None:
                     LOGGER.exception("conversion of %s failed unexpectedly", path)
-                    result = ConvertResult("failed", UNEXPECTED)
-                return _Conversion(sha256=source.sha256, result=result)
+                result = ConvertResult("failed", UNEXPECTED)
+            return _Conversion(sha256=source.sha256, result=result)
+        finally:
+            shutil.rmtree(staged.parent, ignore_errors=True)
+
+    def unlock_candidate(self, project: Project, cid: str, revision: str) -> tuple[str | None, Unlock | None]:
+        if self._closing or not converter_host_ready():
+            return "disabled", None
+        if RegistryStore(self.settings.home).get(project.id) != project:
+            return "stale", None
+        store = ProjectStore(project)
+        policy = store.coding_policy().downloads
+        if not policy.convert:
+            return "disabled", None
+        selected = converter_env.refresh(self.settings.home).selected
+        if not pdf_capable(selected):
+            return "pack", None
+        if cid.startswith("C"):
+            record = next((r for r in ConversionStore(store.root).load() if r.id == cid), None)
+        else:
+            record = DownloadStore(store.root).get(cid)
+        target = unlock_target(project, record, policy.folder, selected)
+        if target is None or target.revision != revision:
+            return "stale", None
+        return None, target
+
+    async def start_unlock(self, project: Project, cid: str, revision: str, secret: bytearray) -> str | None:
+        refusal, target = self.unlock_candidate(project, cid, revision)
+        if refusal:
+            return refusal
+        key = _job_key(ProjectStore(project).root, cid)
+        project_id = project.id
+        if self._closing:
+            return "disabled"
+        job = await self._queue.reserve_now(key, project_id)
+        if job is None:
+            return "busy"
+
+        def finish():
+            if not job.settled.is_set():
+                secret[:] = bytes(len(secret))
+                self._queue.finish_reserved(job)
+
+        def on_done(task):
+            # A task cancelled before first execution leaves the original failed row intact.
+            finish()
+
+        async def attempt():
+            try:
+                await self._unlock_reserved(project, cid, revision, job, secret)
+            except Exception:
+                LOGGER.error("Could not record PDF conversion result")
             finally:
-                shutil.rmtree(staged.parent, ignore_errors=True)
+                finish()
+
+        try:
+            task = self._track(attempt())
+            if task is None:
+                finish()
+                return "disabled"
+            job.task = task
+            task.add_done_callback(on_done)
+        except BaseException:
+            finish()
+            raise
+        return None
+
+    async def _unlock_reserved(self, project: Project, cid: str, revision: str,
+                               job: QueueJob, secret: bytearray) -> None:
+        refusal, target = self.unlock_candidate(project, cid, revision)
+        if refusal or target is None:
+            return
+        store = ProjectStore(project)
+        requests = ConversionStore(store.root)
+        downloads = DownloadStore(store.root)
+        record = target.record
+
+        def update(state: str, reason: str | None, **changes: Any) -> None:
+            if isinstance(record, ConversionRecord):
+                requests.update(cid, state=state, reason=reason, **changes)
+                self._notify_request(project.id, store.root, record)
+            else:
+                saved = downloads.update(cid, convert_state=state, convert_reason=reason, **changes)
+                self._refresh(project.id, store.project_path, downloads, saved)
+
+        try:
+            update("converting", None)
+            result = await self._in_slot(job, store.project_path, store.root, record.path,
+                                         unlock=target, pdf_secret=secret)
+            if not self._still_bound(target):
+                update("failed", "Project or output changed. Convert it again.")
+            elif result.refusal:
+                update("failed", result.refusal)
+            elif isinstance(record, ConversionRecord):
+                changes = self._request_result(store.project_path, target.folder, target.destination, result)
+                update(**changes)
+            else:
+                saved = self._download_result(store.project_path, downloads, record, result)
+                self._refresh(project.id, store.project_path, downloads, saved)
+        except asyncio.CancelledError:
+            if job.cancelled:
+                update("cancelled", CANCELLED)
+            else:
+                update("failed", "Server stopping")
+            raise
+        except Exception:
+            update("failed", UNEXPECTED)
+
+    def _still_bound(self, target: Unlock) -> bool:
+        project = RegistryStore(self.settings.home).get(target.project.id)
+        if project != target.project or Path(project.path).resolve() != target.root:
+            return False
+        policy = ProjectStore(project).coding_policy().downloads
+        return policy.convert and policy.folder == target.folder
 
     def convert_manual(self, project_root: Path, store_root: Path, project_id: str,
                        folder: str, path: str) -> ConversionRecord:
@@ -510,6 +687,10 @@ class DownloadManager:
             changed()
 
         done = await self._run_conversion(job, project_root, store_root, record.path, started, reusable)
+        return self._request_result(project_root, folder, output, done)
+
+    @staticmethod
+    def _request_result(project_root: Path, folder: str, output: str, done: _Conversion) -> dict[str, Any]:
         if done.refusal is not None:
             return {"state": "refused", "reason": done.refusal}
         root = f"{folder}/converted"
@@ -530,12 +711,15 @@ class DownloadManager:
                 "converted_root": root}
 
     def _conversion_changed(self, turn: DownloadTurn, record: ConversionRecord) -> None:
+        self._notify_request(turn.project_id, turn.store_root, record)
+
+    def _notify_request(self, project_id: str, store_root: Path, record: ConversionRecord) -> None:
         # The live turn that owns it, which may be a later one: an ended turn's
         # request names must not overwrite the next turn's status file.
         for live in list(self._turns.values()):
-            if live.convert and live.store_root == turn.store_root and self._turn_owns(live, record):
+            if live.convert and live.store_root == store_root and self._turn_owns(live, record):
                 self._write_convert_status(live)
-        self._publish(turn.project_id)
+        self._publish(project_id)
 
     # ----- model check batching
     def _queue_check(self, turn: DownloadTurn, rid: str) -> None:
@@ -731,6 +915,11 @@ class DownloadManager:
             done = await self._run_conversion(job, project_root, store.root, record.path, started)
         except ConversionCancelled:
             return store.update(record.id, convert_state="cancelled", convert_reason=CANCELLED)
+        return self._download_result(project_root, store, record, done)
+
+    @staticmethod
+    def _download_result(project_root: Path, store: DownloadStore, record: DownloadRecord,
+                         done: _Conversion) -> DownloadRecord:
         if done.refusal is not None:
             return store.update(record.id, convert_state="failed", convert_reason=done.refusal)
         result = done.result
@@ -865,7 +1054,8 @@ class DownloadManager:
 
         self._closing = True
         for task in list(self._tasks):
-            task.cancel()
+            if not task.cancelling():
+                task.cancel()
 
     async def shutdown(self) -> None:
         self.close()

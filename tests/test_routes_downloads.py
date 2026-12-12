@@ -482,3 +482,152 @@ def test_manual_conversion_validates_local_file(tmp_path, monkeypatch):
         policy.downloads = DownloadPolicy(convert=False)
         store.replace_coding_policy(policy)
         assert client.post(path, data={"path": "view"}).status_code == 409
+
+def test_unlock_is_local_before_reading_a_secret(tmp_path):
+    app, project, _ = downloads_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=("192.0.2.1", 5000)) as client:
+        response = client.post(base(project) + "/conversions/C1/unlock",
+                               content=b"fixture only", headers={"Content-Type": "application/octet-stream"})
+    assert response.status_code == 403
+    assert "fixture only" not in response.text
+
+
+def test_unlock_rejections_and_immediate_admission(tmp_path):
+    import hashlib
+    import re
+    import threading
+    from app.convert_store import ConversionStore
+    app, project, _ = downloads_app(tmp_path)
+    store = ProjectStore(project)
+    records = ConversionStore(store.root)
+    source = store.project_path / "locked"
+    source.write_bytes(b"%PDF-1.7 sample")
+    row = records.add("locked", request="", agent="", auto_run=0, round_n=None, manual=True)
+    records.update(row.id, state="failed", source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+                   reason="Password required")
+    path = base(project) + "/conversions/C1/unlock"
+    started = threading.Event()
+    gate = asyncio.Event()
+    buffers = []
+
+    async def fake(staged, pdf_secret, **kwargs):
+        buffers.append(pdf_secret)
+        started.set()
+        await gate.wait()
+        return ConvertResult("converted", None, b"plain", "pdf")
+
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        manager = app.state.download_manager
+        manager.converter = fake
+        listing = client.get(base(project) + "/conversions/list").text
+        revision = re.search(r'data-revision="([a-f0-9]{64})"', listing)[1]
+        headers = {"Content-Type": "application/octet-stream", "X-Conversion-Revision": revision}
+        for body in (b"", b"x"*513, b"\xff"):
+            assert client.post(path, headers=headers, content=body).status_code == 422
+        for extra, code in (({"Content-Type": "text/plain"}, 415), ({"Origin": "https://example.org"}, 403),
+                            ({"X-Conversion-Revision": "0"*64}, 409)):
+            assert client.post(path, headers=headers | extra, content=b"x").status_code == code
+        assert client.post(path+"?x=y", headers=headers, content=b"x").status_code == 422
+        assert not buffers
+        slot = manager.conversion_slot()
+        client.portal.call(slot.__aenter__)
+        try:
+            assert client.post(path, headers=headers, content=b"x").text == "busy"
+        finally:
+            client.portal.call(slot.__aexit__, None, None, None)
+        response = client.post(path, headers=headers, content=b" valid ")
+        try:
+            assert response.status_code == 202 and not response.content and response.headers["cache-control"] == "no-store"
+            assert started.wait(5)
+            assert buffers == [b" valid "]
+            assert client.post(path, headers=headers, content=b"x").status_code == 409
+        finally:
+            client.portal.call(gate.set)
+        client.portal.call(manager.idle)
+        assert len(buffers) == 1 and not any(buffers[0]) and not manager.converting()
+        done = records.load()[0]
+        assert done.state == "converted" and (store.project_path / done.output).read_bytes() == b"plain"
+
+
+def test_unlock_access_redaction():
+    import logging
+    from app.main import QuietPollFilter
+    path = "/projects/p/conversions/D1/unlock"
+    args = ("local", "POST", path+"?test", "1.1", 422)
+    record = logging.LogRecord("access", logging.INFO, "", 1, "", args, None)
+    assert QuietPollFilter().filter(record)
+    assert record.args == ("local", "POST", path, "1.1", 422)
+
+
+def test_unlock_download_agent_guidance(tmp_path):
+    from app.download_store import render_status
+    _, _, store = downloads_app(tmp_path)
+    row = add(store, "https://example.org/doc", state="downloaded")
+    for reason in ("Password required", "Incorrect password", "unrelated", None):
+        saved = store.update(row.id, convert_state="failed" if reason else "converted", convert_reason=reason)
+        status = render_status([saved]).decode()
+        assert ("Never request the password" in status) == (reason in ("Password required", "Incorrect password"))
+        assert store.get(row.id).convert_reason == reason
+
+
+def test_unlock_replacement_skips_secret_and_preserves_download_hash(tmp_path, unlock_pack):
+    import hashlib
+    import re
+    from scripts.check_light_converter import pdf_fixture
+    app, project, records = downloads_app(tmp_path)
+    src = ProjectStore(project).project_path / "raw/view"
+    src.parent.mkdir()
+    original, other = [pdf_fixture(bits, "locked").read_bytes() for bits in (128, 256)]
+    digest = hashlib.sha256(original).hexdigest()
+    rec = add(records, "https://example.org/paper")
+    records.update(rec.id, state="downloaded", path="raw/view", sha256=digest,
+                   convert=True, convert_state="failed")
+    src.write_bytes(other)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        url = base(project) + "/conversions/"
+        manager = app.state.download_manager
+        assert client.post(url + "D1/retry").status_code == 200
+        client.portal.call(manager.idle)
+        row = records.get(rec.id)
+        assert row.convert_source_sha256 == hashlib.sha256(other).hexdigest()
+        assert row.sha256 == digest
+        src.write_bytes(original)
+        called = []
+
+        async def unexpected(*args, **kwargs):
+            called.append(True)
+
+        manager.converter = unexpected
+        revision = re.search(r'data-revision="([a-f0-9]{64})"', client.get(url + "list").text)[1]
+        response = client.post(url + "D1/unlock", headers={"Content-Type": "application/octet-stream",
+                               "X-Conversion-Revision": revision}, content=b"fixture only")
+        assert response.status_code == 202
+        client.portal.call(manager.idle)
+        assert not called and "changed" in records.get(rec.id).convert_reason
+        assert records.get(rec.id).sha256 == digest
+
+
+def test_unlock_unstarted_cleanup(tmp_path, monkeypatch):
+    from app.convert_store import ConversionStore
+    from app.download_manager import unlock_target
+    from app import converter_env as ce
+    app, project, _ = downloads_app(tmp_path)
+    store = ProjectStore(project)
+    records = ConversionStore(store.root)
+    row = records.add("doc", request="", agent="", auto_run=0, round_n=None, manual=True)
+    row = records.update(row.id, state="failed", reason="Password required", source_sha256="0"*64)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        manager = app.state.download_manager
+        revision = unlock_target(project, row, store.coding_policy().downloads.folder, ce.current_state().selected).revision
+
+        async def check():
+            secret = bytearray(b"fixture")
+            assert await manager.start_unlock(project, row.id, revision, secret) is None
+            task = next(iter(manager._tasks))
+            assert "fixture" not in repr(task)
+            task.cancel()
+            await manager.idle()
+            assert not any(secret) and not manager.converting() and not manager.conversion_jobs(store.root)
+            assert records.load()[0] == row
+
+        client.portal.call(check)

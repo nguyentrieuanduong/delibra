@@ -144,6 +144,13 @@ class ConversionStore:
         return None
 
 
+def agent_conversion_reason(reason):
+    if reason in PASSWORD_REASONS:
+        return (reason + ". Ask the user to unlock the PDF in the Conversions panel. "
+                "Never request the password in chat or retry automatically.")
+    return reason
+
+
 def render_convert_status(records: list[ConversionRecord], requests: dict[str, str]) -> bytes:
     """One request per line, as for downloads, so a wait loop can grep it."""
 
@@ -152,7 +159,7 @@ def render_convert_status(records: list[ConversionRecord], requests: dict[str, s
         item: dict[str, Any] = {"id": record.id}
         if record.id in requests:
             item["request"] = requests[record.id]
-        item.update(path=record.path, state=record.state, reason=record.reason, output=record.output)
+        item.update(path=record.path, state=record.state, reason=agent_conversion_reason(record.reason), output=record.output)
         lines.append("    " + json.dumps(item))
     body = ",\n".join(lines)
     return (

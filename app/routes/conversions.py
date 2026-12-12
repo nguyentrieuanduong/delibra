@@ -9,17 +9,20 @@ import re
 import time
 import unicodedata
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import Response
+from starlette.requests import ClientDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
 
+from app import converter_env
 from app.convert_store import ACTIVE, ConversionStore
 from app.download_rules import RequestError, parse_convert_request
-from app.download_manager import conversion_state
+from app.download_manager import conversion_state, unlock_target
 from app.download_store import DownloadStore
 from app.models import Project
 from app.platform_support import converter_refusal, turn_download_policy
 from app.project_routing import request_project
-from app.security import require_loopback_client
+from app.security import is_loopback_client, require_loopback_client
 from app.storage import RESERVED_SHARED_ROOTS, open_project_file, NotFoundError, ProjectStore, StorageError
 
 router = APIRouter()
@@ -45,6 +48,8 @@ class ConversionRow:
     output: str | None
     updated_at: str
     manual: bool = False
+    unlock_revision: str | None = None
+    unlock_destination: str | None = None
     position: int | None = None  # 1 is next; queued only
     started_at: float | None = None  # epoch seconds; converting only
     limit: float | None = None  # seconds, once the file type is known
@@ -61,12 +66,18 @@ class ConversionRow:
         return round(max(0.0, time.time() - self.started_at), 1) if self.started_at is not None else 0.0
 
 
-def _rows(store: ProjectStore) -> tuple[list[ConversionRow] | None, list[ConversionRow] | None]:
+def _rows(store: ProjectStore, project: Project, folder: str, selected: converter_env.Selected | None) -> tuple[list[ConversionRow] | None, list[ConversionRow] | None]:
     """(requested files, download conversions); None for a store that is unreadable."""
+
+    def unlock_fields(record) -> dict[str, str]:
+        target = unlock_target(project, record, folder, selected)
+        if not target:
+            return {}
+        return {"unlock_revision": target.revision, "unlock_destination": plain_text(target.destination)}
 
     try:
         requested = [
-            ConversionRow(r.id, "request", r.path, r.state, r.reason, r.output, r.updated_at, manual=r.manual)
+            ConversionRow(r.id, "request", r.path, r.state, r.reason, r.output, r.updated_at, manual=r.manual, **unlock_fields(r))
             for r in ConversionStore(store.root).load()
         ]
     except StorageError:
@@ -74,7 +85,7 @@ def _rows(store: ProjectStore) -> tuple[list[ConversionRow] | None, list[Convers
     try:
         downloads = [
             ConversionRow(r.id, "download", r.path or "", r.convert_state, r.convert_reason, r.converted_path,
-                          r.updated_at)
+                          r.updated_at, **unlock_fields(r))
             for r in DownloadStore(store.root).load().requests if r.convert_state is not None
         ]
     except StorageError:
@@ -103,7 +114,10 @@ def conversions_revision(request: Request, store: ProjectStore) -> tuple[int, st
 
 def conversions_panel_context(request: Request, project: Project) -> dict:
     store = ProjectStore(project)
-    requested, downloads = _rows(store)
+    policy = store.coding_policy().downloads
+    local = is_loopback_client(request)
+    selected = converter_env.current_state().selected if local and policy.convert and not converter_refusal() else None
+    requested, downloads = _rows(store, project, policy.folder, selected)
     manager = request.app.state.download_manager
     jobs = manager.conversion_jobs(store.root) if manager is not None else {}
     rows = []
@@ -129,6 +143,7 @@ def conversions_panel_context(request: Request, project: Project) -> dict:
         "convert_unavailable": converter_refusal(),
         "slot_busy": manager is not None and manager.conversion_slot_busy_elsewhere(),
         "retryable": RETRYABLE,
+        "local": local,
         "revision": revision,
         "epoch": epoch,
     }
@@ -215,3 +230,68 @@ async def manual_conversion(request: Request, project_id: str):
     except StorageError:
         return JSONResponse({"detail": "Conversion unavailable or already in progress"}, status_code=409)
     return _render_list(request, project)
+
+
+async def read_secret(request: Request) -> bytearray:
+    if request.headers.get("content-type") != "application/octet-stream":
+        raise HTTPException(415, "Invalid PDF input")
+    if len(request.headers.getlist("content-type")) != 1 or len(request.headers.getlist("content-length")) != 1:
+        raise HTTPException(422)
+    size = request.headers.get("content-length", "")
+    if not re.fullmatch(r"[1-9][0-9]{0,2}", size) or int(size) > 512:
+        raise HTTPException(422, "Invalid PDF input")
+    secret = bytearray()
+    try:
+        async for chunk in request.stream():
+            if len(secret) + len(chunk) > int(size):
+                raise HTTPException(422, "Invalid PDF input")
+            secret.extend(chunk)
+        if len(secret) != int(size):
+            raise HTTPException(422, "Invalid PDF input")
+        secret.decode("utf-8")
+        return secret
+    except BaseException:
+        secret[:] = bytes(len(secret))
+        raise
+
+
+@router.post("/projects/{project_id}/conversions/{cid}/unlock")
+async def unlock_pdf(request: Request, project_id: str, cid: str) -> Response:
+    def reply(status: int, message: str = "") -> Response:
+        return Response(message, status_code=status, headers={"Cache-Control": "no-store"})
+
+    if not is_loopback_client(request):
+        return reply(403)
+    if request.scope.get("query_string"):
+        return reply(422)
+    revision = request.headers.get("x-conversion-revision", "")
+    if len(request.headers.getlist("x-conversion-revision")) != 1 or not re.fullmatch("[0-9a-f]{64}", revision):
+        return reply(422)
+    manager = request.app.state.download_manager
+    try:
+        project = request_project(request, project_id)
+        if not _known(ProjectStore(project), cid):
+            return reply(409, "stale")
+        refusal, _ = manager.unlock_candidate(project, cid, revision)
+        if refusal:
+            return reply(409, refusal)
+        secret = await read_secret(request)
+    except HTTPException as exc:
+        return reply(exc.status_code)
+    except (UnicodeError, ClientDisconnect):
+        return reply(422)
+    except (OSError, StorageError):
+        return reply(409, "stale")
+    accepted = False
+    try:
+        if request_project(request, project_id) != project:
+            return reply(409, "stale")
+        refusal = await manager.start_unlock(project, cid, revision, secret)
+        accepted = refusal is None
+        return reply(202) if accepted else reply(409, refusal)
+    except Exception:
+        return reply(409, "disabled")
+    finally:
+        if not accepted:
+            secret[:] = bytes(len(secret))
+        del secret

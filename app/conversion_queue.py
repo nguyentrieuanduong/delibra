@@ -68,6 +68,26 @@ class ConversionQueue:
         self._changed()
         return job
 
+    async def reserve_now(self, key: JobKey, project_id: str) -> QueueJob | None:
+        if self._jobs or self._slot.locked():
+            return None
+        # On this loop an unlocked asyncio.Semaphore acquires without suspension.
+        await self._slot.acquire()
+        try:
+            job = self.enqueue(key, project_id)
+            job.started_at = time.time()
+            self._changed()
+            return job
+        except BaseException:
+            self._slot.release()
+            raise
+
+    def finish_reserved(self, job: QueueJob) -> None:
+        if self._jobs.get(job.key) is job:
+            self._slot.release()
+            self.discard(job)
+        job.settled.set()
+
     def discard(self, job: QueueJob) -> None:
         """Forget a job whose task never started (the server is shutting down)."""
 

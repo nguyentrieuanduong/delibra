@@ -1806,6 +1806,91 @@ function confirmOngoingChats(form, submitter, ask) {
   return (ask || window.confirm.bind(window))(ONGOING_CHATS_MESSAGE);
 }
 
+async function submitPdfPassword(button, dialog) {
+  const input = dialog.querySelector("input");
+  const bytes = new TextEncoder().encode(input.value);
+  input.value = "";
+  const submit = dialog.querySelector("[data-submit]");
+  if (submit.disabled) { bytes.fill(0); return; }
+  submit.disabled = true;
+  try {
+    const status = dialog.querySelector('[role="status"]');
+    if (!bytes.length || bytes.length > 512) {
+      status.textContent = "Enter a password of 1 to 512 UTF-8 bytes.";
+      return;
+    }
+    const request = new Request(button.dataset.pdfUnlock, {
+      method: "POST", mode: "same-origin", redirect: "error", cache: "no-store",
+      headers: {"Content-Type": "application/octet-stream",
+                "X-Conversion-Revision": button.dataset.revision}, body: bytes
+    });
+    bytes.fill(0);
+    const response = await fetch(request);
+    if (response.status === 202) {
+      dialog.close();
+      return;
+    }
+    const conflict = new Map([
+      ["busy", "Another conversion is running. Try again when it finishes."],
+      ["changed", "The file changed. Convert it again."],
+      ["stale", "Reopen the current conversion and check its destination."],
+      ["pack", "Check the active PDF converter and reopen this dialog."],
+      ["disabled", "Conversion is unavailable. Check project settings."]
+    ]);
+    const errors = new Map([
+      [403, "Unlock this PDF locally on the computer running Delibra."],
+      [415, "The request format was rejected. Reload this page."],
+      [422, "Enter a password of 1 to 512 UTF-8 bytes."]
+    ]);
+    const message = response.status === 409
+      ? conflict.get(await response.text()) : errors.get(response.status);
+    status.textContent = message || "Check the conversion status and try again.";
+  } catch {
+    dialog.querySelector('[role="status"]').textContent =
+      "Connection interrupted. Check the conversion status before retrying.";
+  } finally {
+    bytes.fill(0);
+    submit.disabled = false;
+    document.getElementById("conversions-panel").open = true;
+    htmx.trigger("#conversions-refresh", "conversions-changed");
+  }
+}
+
+function bindPdfUnlock(dialog) {
+  if (!dialog) return;
+  const input = dialog.querySelector("input");
+  const submit = dialog.querySelector("[data-submit]");
+  let opener = null;
+  document.addEventListener("click", event => {
+    const button = event.target.closest?.("[data-pdf-unlock]");
+    if (!button || submit.disabled || dialog.open) return;
+    opener = button;
+    input.value = "";
+    dialog.querySelector("[data-paths]").textContent =
+      button.dataset.source + " → " + button.dataset.destination;
+    dialog.querySelector('[role="status"]').textContent = "";
+    dialog.showModal();
+    input.focus();
+  });
+  submit.addEventListener("click", () => {
+    if (opener) submitPdfPassword(opener, dialog);
+  });
+  input.addEventListener("keydown", event => {
+    if (event.key === "Enter" && !event.isComposing) submit.click();
+  });
+  dialog.querySelector("[data-cancel]").addEventListener("click", () => dialog.close());
+  dialog.addEventListener("close", () => {
+    input.value = "";
+    if (opener?.isConnected) opener.focus();
+    else document.querySelector("#conversions-panel summary")?.focus();
+    opener = null;
+  });
+  window.addEventListener("pagehide", () => {
+    input.value = "";
+    dialog.close();
+  });
+}
+
 function converterBytes(groups, keys) {
   return groups.reduce((n, [members, size]) =>
     n + (members.some(key => keys.includes(key)) ? size : 0), 0);
@@ -1939,6 +2024,7 @@ if (typeof document !== "undefined") {
 
   initializeDynamicPresentation(document);
   if (document.querySelector("#conversions-panel")) {
+    bindPdfUnlock(document.getElementById("pdf-unlock"));
     tickElapsedClocks(document, Date.now());
     setInterval(function () {
       tickElapsedClocks(document, Date.now());
