@@ -1209,3 +1209,22 @@ async def test_queued_job_leases_formats_at_start(tmp_path, monkeypatch):
     assert not held
     await manager.stop_watch(turn)
     manager.end_turn(turn)
+
+@pytest.mark.asyncio
+async def test_manual_file_needs_no_live_chat(tmp_path):
+    from app.convert_store import ConversionStore
+    from app.doc_convert import ConvertResult
+    manager, turn = setup(tmp_path)
+    src = turn.project_root / "report.pdf"
+    src.write_bytes(b"%PDF-1.7 synthetic file")
+    async def fake(staged, **kwargs):
+        assert staged.read_bytes() == src.read_bytes()
+        return ConvertResult("converted", None, b"Sample report", "pdf")
+    manager.converter = fake
+    row = manager.convert_manual(turn.project_root, turn.store_root,
+                                 turn.project_id, "raw", "report.pdf")
+    await drain(manager)
+    saved = next(r for r in ConversionStore(turn.store_root).load() if r.id == row.id)
+    assert saved.manual and saved.state == "converted"
+    assert (turn.project_root / saved.output).read_bytes() == b"Sample report"
+    assert not manager._turns and not manager._turn_owns(turn, saved)

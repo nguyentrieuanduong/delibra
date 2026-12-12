@@ -16,8 +16,11 @@ from starlette.types import Receive, Scope, Send
 from app.attachments import attachment_disposition
 from app.download_rules import safe_name
 from app.image_view import MEDIA_TYPES, ImageRefused, image_kind
+from app.security import is_loopback_client
+from app.platform_support import converter_refusal
 from app.project_routing import request_project
 from app.storage import (
+    ProjectStore,
     ProjectFileDisplayError,
     ProjectFileSecurityError,
     list_project_directory,
@@ -160,6 +163,8 @@ async def list_files(
         context={
             "project": project,
             "entries": entry_views,
+            "can_convert_here": (is_loopback_client(request) and converter_refusal() is None
+                                 and ProjectStore(project).coding_policy().downloads.convert),
             "breadcrumbs": breadcrumbs,
             "file_error": error,
         },

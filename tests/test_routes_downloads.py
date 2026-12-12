@@ -445,3 +445,40 @@ def test_on_linux_a_saved_conversion_switch_offers_no_retry_and_names_the_os(tmp
     assert response.status_code == 409 and "The document converter is not available on Linux yet" in response.text
     assert store.get("D1").convert_state == "failed"
     assert ProjectStore(project).coding_policy().downloads.convert is True
+
+
+def test_manual_conversion_validates_local_file(tmp_path, monkeypatch):
+    from app.convert_store import ConversionStore
+    app, project, _ = downloads_app(tmp_path)
+    store = ProjectStore(project)
+    source = store.project_path / "view"
+    source.write_bytes(b"%PDF-1.7 raw")
+    (store.project_path / "link").symlink_to(source)
+    (store.project_path / "dir").mkdir()
+    path = base(project) + "/conversions/manual"
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        converter = GatedConverter()
+        app.state.download_manager.converter = converter
+        for name in ("", "link", "dir", ".delibra/config.json", "../view", "/view", "a"*1025):
+            assert client.post(path, data={"path": name}).status_code == 422
+        for data in ({"path": ["view", "view"]}, {"path": "view", "output": "view"}):
+            assert client.post(path, data=data).status_code == 422
+        assert client.post(path, data={"path": "view"}, headers={"Origin": "https://example.org"}).status_code == 403
+        lan = TestClient(app, base_url="http://localhost", client=("192.0.2.1", 5000))
+        assert lan.post(path, data={"path": "view"}).status_code == 403
+        result = client.post(path, data={"path": "view"})
+        try:
+            assert result.status_code == 200 and "Project file" in result.text
+            assert client.post(path, data={"path": "view"}).status_code == 409
+        finally:
+            client.portal.call(converter.release.set)
+        client.portal.call(app.state.download_manager.idle)
+        assert client.post(path, data={"path": "view"}).status_code == 200
+        client.portal.call(app.state.download_manager.idle)
+        first, second = ConversionStore(store.root).load()
+        assert first.manual and second.state == "converted" and "reused" in second.reason
+        assert source.read_bytes() == b"%PDF-1.7 raw"
+        policy = store.coding_policy()
+        policy.downloads = DownloadPolicy(convert=False)
+        store.replace_coding_policy(policy)
+        assert client.post(path, data={"path": "view"}).status_code == 409

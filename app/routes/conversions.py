@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import json
+import os
 import re
 import time
 import unicodedata
@@ -11,13 +13,14 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from app.convert_store import ACTIVE, ConversionStore
+from app.download_rules import RequestError, parse_convert_request
 from app.download_manager import conversion_state
 from app.download_store import DownloadStore
 from app.models import Project
 from app.platform_support import converter_refusal, turn_download_policy
 from app.project_routing import request_project
 from app.security import require_loopback_client
-from app.storage import NotFoundError, ProjectStore, StorageError
+from app.storage import RESERVED_SHARED_ROOTS, open_project_file, NotFoundError, ProjectStore, StorageError
 
 router = APIRouter()
 _CONVERSION_ID = re.compile(r"[CD][1-9][0-9]{0,8}")
@@ -41,6 +44,7 @@ class ConversionRow:
     reason: str | None
     output: str | None
     updated_at: str
+    manual: bool = False
     position: int | None = None  # 1 is next; queued only
     started_at: float | None = None  # epoch seconds; converting only
     limit: float | None = None  # seconds, once the file type is known
@@ -62,7 +66,7 @@ def _rows(store: ProjectStore) -> tuple[list[ConversionRow] | None, list[Convers
 
     try:
         requested = [
-            ConversionRow(r.id, "request", r.path, r.state, r.reason, r.output, r.updated_at)
+            ConversionRow(r.id, "request", r.path, r.state, r.reason, r.output, r.updated_at, manual=r.manual)
             for r in ConversionStore(store.root).load()
         ]
     except StorageError:
@@ -184,4 +188,30 @@ async def retry_conversion(request: Request, project_id: str, rid: str):
         raise
     except StorageError as exc:
         return JSONResponse({"detail": str(exc)}, status_code=409)
+    return _render_list(request, project)
+
+
+@router.post("/projects/{project_id}/conversions/manual", response_class=HTMLResponse)
+async def manual_conversion(request: Request, project_id: str):
+    require_loopback_client(request, "Only this machine may convert files")
+    form = await request.form()
+    project = request_project(request, project_id)
+    store = ProjectStore(project)
+    policy = store.coding_policy().downloads
+    if converter_refusal() or not policy.convert:
+        return JSONResponse({"detail": "Document conversion is unavailable"}, status_code=409)
+    try:
+        if len(form.multi_items()) != 1 or not isinstance(form.get("path"), str):
+            raise RequestError("Expected one path")
+        path = parse_convert_request(json.dumps({"path": form["path"]}, ensure_ascii=False).encode())
+        if any(part.casefold() in RESERVED_SHARED_ROOTS or part in ("", ".", "..") for part in path.split("/")):
+            raise RequestError("Invalid file")
+        os.close(open_project_file(store.project_path, path))
+    except (ValueError, StorageError, OSError):
+        return JSONResponse({"detail": "Invalid project file"}, status_code=422)
+    try:
+        request.app.state.download_manager.convert_manual(
+            store.project_path, store.root, project.id, policy.folder, path)
+    except StorageError:
+        return JSONResponse({"detail": "Conversion unavailable or already in progress"}, status_code=409)
     return _render_list(request, project)

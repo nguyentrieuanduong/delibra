@@ -197,3 +197,21 @@ def test_a_refused_cancel_pops_up_once_and_only_as_a_pop_up(
     page.wait_for_timeout(500)  # a second pop-up or a chat error would come within this
     assert dialogs == ["C1 has nothing to cancel: it is queued"]
     assert page.locator("#chat-errors").inner_text().strip() == ""
+
+
+@pytest.mark.browser
+def test_manual_from_files(live_server, page, tmp_path):
+    app = live_server(["success"], tmp_path)
+    (app["store"].project_path / "report.docx").write_bytes(b"example")
+
+    async def fake(staged, **kwargs):
+        return ConvertResult("converted", None, b"Manual output", "docx")
+
+    app["app"].state.download_manager.converter = fake
+    page.goto(f"{app['base_url']}/projects/Verify/chat")
+    page.wait_for_function("""() => document.querySelector('[data-manual-convert]') &&
+        !document.querySelector('#file-browser-host .htmx-added, #file-browser-host .htmx-settling, #file-browser-host.htmx-settling')""")
+    page.locator(".file-entry").filter(has_text="report.docx").locator("[data-manual-convert]").click(timeout=5000)
+    expect(page.locator("#conversions-panel")).to_have_attribute("open", "")
+    expect(page.locator("#conversion-C1")).to_contain_text("Project file")
+    expect(page.locator("#conversion-C1 .conversion-state")).to_have_text("converted")

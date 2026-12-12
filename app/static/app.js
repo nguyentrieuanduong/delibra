@@ -2501,6 +2501,9 @@ if (typeof document !== "undefined") {
 
   document.addEventListener("htmx:afterRequest", function (event) {
     const source = (event.detail && event.detail.elt) || event.target;
+    if (source?.matches?.("[data-manual-convert]") && event.detail.successful) {
+      document.getElementById("conversions-panel").open = true;
+    }
     const timeoutForm =
       source && typeof source.closest === "function"
         ? source.closest("[data-timeout-extension-form]")

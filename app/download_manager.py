@@ -232,6 +232,8 @@ class DownloadManager:
     def _turn_owns(turn: DownloadTurn, record: DownloadRecord | ConversionRecord) -> bool:
         """Auto turns list their run's records; a chat turn lists its agent's chat records."""
 
+        if isinstance(record, ConversionRecord) and record.manual:
+            return False
         if turn.auto_run:
             return record.auto_run == turn.auto_run
         return not record.auto_run and record.agent == turn.session_id
@@ -384,7 +386,9 @@ class DownloadManager:
                 return
             turn.convert_files[record.id] = name
             job = self._queue.enqueue(_job_key(turn.store_root, record.id), turn.project_id)
-            if not self._start(self._convert_request(turn, record, job)):
+            changed = partial(self._conversion_changed, turn, record)
+            if not self._start(self._convert_request(turn.project_root, turn.store_root, turn.policy.folder,
+                                                     record, job, changed)):
                 self._queue.discard(job)
             added = True
         self._write_convert_status(turn)
@@ -450,11 +454,29 @@ class DownloadManager:
             finally:
                 shutil.rmtree(staged.parent, ignore_errors=True)
 
-    async def _convert_request(self, turn: DownloadTurn, record: ConversionRecord, job: QueueJob) -> None:
-        conversions = ConversionStore(turn.store_root)
+    def convert_manual(self, project_root: Path, store_root: Path, project_id: str,
+                       folder: str, path: str) -> ConversionRecord:
+        records = ConversionStore(store_root)
+        if self._closing or any(r.path == path and r.state in ("queued", "converting")
+                                for r in records.load()):
+            raise StorageError("Conversion unavailable or already in progress")
+        record = records.add(path, request="", auto_run=0, round_n=None, agent="", manual=True)
+        job = self._queue.enqueue(_job_key(store_root, record.id), project_id)
+        changed = partial(self._publish, project_id)
+        if not self._start(self._convert_request(project_root, store_root, folder,
+                                                  record, job, changed)):
+            self._queue.discard(job)
+            records.update(record.id, state="failed", reason="Server stopping")
+            raise StorageError("Server stopping")
+        changed()
+        return record
+
+    async def _convert_request(self, project_root: Path, store_root: Path, folder: str,
+                               record: ConversionRecord, job: QueueJob, changed: Callable[[], None]) -> None:
+        conversions = ConversionStore(store_root)
         try:
             try:
-                changes = await self._request_outcome(turn, record, job, conversions)
+                changes = await self._request_outcome(project_root, store_root, folder, record, job, changed, conversions)
             except ConversionCancelled:
                 changes = {"state": "cancelled", "reason": CANCELLED}
             except Exception:
@@ -467,29 +489,30 @@ class DownloadManager:
             LOGGER.exception("conversion %s could not be recorded", record.id)
         finally:
             self._queue.discard(job)  # an error before its turn began leaves it queued
-            self._conversion_changed(turn, record)
+            changed()
             job.settled.set()
 
     async def _request_outcome(
-        self, turn: DownloadTurn, record: ConversionRecord, job: QueueJob, conversions: ConversionStore
+        self, project_root: Path, store_root: Path, folder: str,
+                               record: ConversionRecord, job: QueueJob, changed: Callable[[], None], conversions: ConversionStore
     ) -> dict[str, Any]:
         """Convert one requested file; returns the record's final fields."""
 
-        output = converted_output(turn.policy.folder, record.path)
+        output = converted_output(folder, record.path)
 
         def reusable(sha256: str) -> ConversionRecord | None:
             reused = conversions.latest_converted(record.path, sha256)
-            usable = reused is not None and reused.output == output and (turn.project_root / output).is_file()
+            usable = reused is not None and reused.output == output and (project_root / output).is_file()
             return reused if usable else None
 
         def started() -> None:
             conversions.update(record.id, state="converting")
-            self._conversion_changed(turn, record)
+            changed()
 
-        done = await self._run_conversion(job, turn.project_root, turn.store_root, record.path, started, reusable)
+        done = await self._run_conversion(job, project_root, store_root, record.path, started, reusable)
         if done.refusal is not None:
             return {"state": "refused", "reason": done.refusal}
-        root = f"{turn.policy.folder}/converted"
+        root = f"{folder}/converted"
         if done.reused is not None:
             return {"state": "converted", "reason": _reused_reason(done.reused.reason), "source_sha256": done.sha256,
                     "output": output, "converted_root": root}
@@ -499,7 +522,7 @@ class DownloadManager:
             return {"state": "failed", "reason": done.result.reason}
         folder, _, leaf = output.rpartition("/")
         try:
-            write_project_file(turn.project_root, folder, leaf, done.result.markdown)
+            write_project_file(project_root, folder, leaf, done.result.markdown)
         except (OSError, StorageError) as exc:
             return {"state": "failed", "reason": f"could not save the Markdown: {exc}"}
         return {"state": "converted", "reason": done.result.reason, "source_sha256": done.sha256, "output": output,

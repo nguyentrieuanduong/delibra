@@ -1,5 +1,5 @@
 <li id="conversion-{{ row.id }}" class="download conversion conversion-{{ row.state }}">
-  <p><strong>{{ row.id }}</strong> · {% if row.origin == "download" %}Downloaded file{% else %}Requested file{% endif %}
+  <p><strong>{{ row.id }}</strong> · {% if row.origin == "download" %}Downloaded file{% elif row.manual %}Project file{% else %}Requested file{% endif %}
      · <span class="conversion-state">{{ row.state }}</span></p>
   <p class="download-url"><code>{{ row.shown_path }}</code></p>
   {% if row.cancelling %}

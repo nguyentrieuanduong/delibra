@@ -33,6 +33,7 @@ class ConversionRecord:
     output: str | None = None
     # `<download folder>/converted`, where `output` is; older records do not have it.
     converted_root: str | None = None
+    manual: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ConversionRecord":
@@ -98,12 +99,12 @@ class ConversionStore:
         return book.revision, book.epoch
 
     def add(self, path: str, *, request: str, auto_run: int, round_n: int | None,
-            agent: str) -> ConversionRecord:
+            agent: str, manual: bool = False) -> ConversionRecord:
         next_id, records = self._load()
         now = utc_now()
         record = ConversionRecord(
             id=f"C{next_id}", path=path, request=request, state="queued", reason=None,
-            auto_run=auto_run, round_n=round_n, agent=agent, created_at=now, updated_at=now,
+            auto_run=auto_run, round_n=round_n, agent=agent, manual=manual, created_at=now, updated_at=now,
         )
         self._save(next_id + 1, [*records, record])
         return record

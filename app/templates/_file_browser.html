@@ -26,6 +26,13 @@
           {% else %}
             <span aria-disabled="true">{{ item.entry.name }}</span>
           {% endif %}
+          {% if can_convert_here and item.entry.kind == "file" %}
+            <button type="button" data-manual-convert data-refusal-popup
+                    hx-post="{{ project_url(project.name, '/conversions/manual') }}"
+                    hx-vals='{{ {"path": item.entry.relative_path}|tojson }}'
+                    hx-target="#conversions-list" hx-swap="outerHTML"
+                    hx-disabled-elt="this">Convert to Markdown</button>
+          {% endif %}
         </li>
       {% else %}
         <li>No files.</li>
