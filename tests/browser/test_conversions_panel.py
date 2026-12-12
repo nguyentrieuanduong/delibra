@@ -278,3 +278,48 @@ def test_unlock_real_pdf(live_server, page, tmp_path, unlock_pack, bits, downloa
     persisted = page.evaluate("JSON.stringify([localStorage,sessionStorage,history.state])")
     assert not (canary in persisted or canary in page.content())
     assert not any(canary.encode() in p.read_bytes() for p in tmp_path.rglob("*") if p.is_file() and not p.is_symlink())
+
+
+@pytest.mark.browser
+def test_unlock_dialog_refusals_and_navigation(live_server, page, tmp_path, unlock_pack):
+    from app.convert_store import ConversionStore
+    app = live_server(["success"], tmp_path)
+    records = ConversionStore(app["store"].root)
+    row = records.add("file.pdf", request="", agent="", auto_run=0, round_n=None, manual=True)
+    records.update(row.id, state="failed", reason="Password required", source_sha256="a"*64)
+    page.goto(f"{app['base_url']}/projects/Verify/chat")
+    page.locator("#conversions-panel").evaluate("p => p.open = true")
+    opener = page.locator("[data-pdf-unlock]")
+    dialog = page.locator("#pdf-unlock")
+    field = dialog.locator("input")
+    submit = dialog.locator("[data-submit]")
+    opener.click()
+    field.fill("unsent")
+    dialog.locator("[data-cancel]").click()
+    expect(opener).to_be_focused()
+    assert not field.input_value()
+    opener.click()
+    held = []
+    page.route("**/conversions/C1/unlock", lambda route: held.append(route))
+    for status, body, message in [
+        (409, "busy", "Another conversion"), (409, "changed", "file changed"),
+        (409, "stale", "Reopen"), (409, "disabled", "unavailable"), (409, "pack", "active PDF"),
+        (409, "arbitrary body", "Check the conversion"), (403, "", "locally"),
+        (415, "", "format"), (422, "", "512"),
+    ]:
+        field.fill("fixture only")
+        submit.click()
+        expect(submit).to_be_disabled()
+        assert not field.input_value()
+        for _ in range(100):
+            if held:
+                break
+            page.wait_for_timeout(20)
+        held.pop().fulfill(status=status, body=body)
+        expect(dialog.locator('[role="status"]')).to_contain_text(message)
+        assert "arbitrary body" not in dialog.inner_text()
+        expect(submit).to_be_enabled()
+    field.fill("unsent")
+    page.goto(f"{app['base_url']}/settings/converter")
+    page.go_back()
+    assert not field.input_value()
