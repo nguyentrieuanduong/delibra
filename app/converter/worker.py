@@ -23,7 +23,9 @@ from pathlib import Path
 import sys
 
 OUTPUT_MAX_BYTES = 20 * 1024**2  # same as app.doc_convert; the parent marks the cut
-KINDS = frozenset({"identify", "pdf", "docx", "xlsx", "pptx", "xls", "pdf-text"})  # .doc: textutil step first
+from zipfile import BadZipFile, ZipFile
+
+KINDS = frozenset({"identify-lite", "identify", "pdf", "docx", "xlsx", "pptx", "xls", "pdf-text"})  # .doc: textutil step first
 OCR_ENGINES = frozenset({"ocrmac", "tesseract", "none"})  # set by app.doc_convert per OS
 DEVICES = frozenset({"cpu", "auto"})  # Settings → Converter (U3 A2.3); app.doc_convert maps it
 
@@ -47,6 +49,41 @@ def ocr_options():
     from docling.datamodel.pipeline_options import OcrMacOptions
 
     return OcrMacOptions()
+
+
+def light_label(source: Path) -> str:
+    with source.open("rb") as stream:
+        head = stream.read(1024)
+    if head.startswith(bytes.fromhex("d0cf11e0a1b11ae1")):
+        return "ole"
+    if not head.startswith(b"PK\x03\x04"):
+        return "pdf" if b"%PDF-" in head else "other"
+    roots = {"word/document.xml": "docx", "xl/workbook.xml": "xlsx",
+             "ppt/presentation.xml": "pptx"}
+    try:
+        with ZipFile(source) as package:
+            files = package.infolist()
+            names = {f.filename for f in files}
+            if sum(f.file_size for f in files) > 1024**3:
+                raise ValueError("Office archive expansion exceeds 1 GiB")
+            if len(names) != len(files) or any(f.flag_bits & 1 for f in files):
+                return "other"
+            if not {"[Content_Types].xml", "_rels/.rels"} <= names:
+                return "other"
+            kinds = [kind for root, kind in roots.items() if root in names]
+            return kinds[0] if len(kinds) == 1 else "other"
+    except BadZipFile:
+        return "other"
+
+def text_hint(source: Path) -> bool:
+    import codecs
+    with source.open("rb") as stream:
+        prefix = stream.read(4096)
+    try:
+        sample = codecs.getincrementaldecoder("utf-8")().decode(prefix)
+    except UnicodeDecodeError:
+        return False
+    return bool(sample.strip()) and all(c.isprintable() or c.isspace() for c in sample)
 
 
 def identify(source: Path) -> str:
@@ -163,6 +200,10 @@ def pdf_text(source: Path) -> tuple[str, int]:
 def convert(source: Path, kind: str, work: Path) -> tuple[str, int | None]:
     """(output, the document's own text characters; None for identify)."""
 
+    if kind == "identify-lite":
+        label = light_label(source)
+        return json.dumps({"label": label, "pages": None,
+                           "is_text": label == "other" and text_hint(source)}), None
     if kind == "identify":
         return identify(source), None
     if kind == "pdf-text":
