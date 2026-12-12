@@ -1714,3 +1714,51 @@ async def test_cancel_during_unwrapped_sweep_waits_for_cleanup(tmp_path, monkeyp
     assert steps == [pid, None]
     with pytest.raises(ChildProcessError):
         os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+
+@CONVERTER
+@pytest.mark.asyncio
+async def test_lightweight_ignores_present_models(tmp_path, converter_python):
+    source = tmp_path / "source"
+    source.write_bytes(doc_convert.WORKER.with_name("selftest.pdf").read_bytes())
+    result = await doc_convert.convert_file(source, display_path="raw/view", source_sha256="0"*64,
+        scratch_root=tmp_path / "work", python=converter_python,
+        formats=("pdf",), models_dir=tmp_path / "absent")
+    assert result.state == "converted" and "pypdf" in result.reason
+    assert "Docling" not in result.reason
+    assert b"checks that the PDF models load" in result.markdown
+
+
+@pytest.mark.asyncio
+async def test_lightweight_subsets(tmp_path, monkeypatch):
+    from itertools import combinations
+    from app.converter_formats import KINDS, ORDER
+    dc = doc_convert
+    monkeypatch.setattr(dc, "wrapper", lambda: "none")
+    source = tmp_path / "source"
+    signatures = {"pdf": b"%PDF-", "zip": b"PK\x03\x04%PDF-", "ole": dc.OLE_MAGIC + b"%PDF-"}
+    calls = []
+
+    async def step(run, staged, name, limit):
+        assert run.ocr == "none" and run.models_dir is None and run.device == "cpu"
+        calls.append((name, limit))
+        if name.startswith("identify"):
+            return dc._Text(json.dumps({"label": kind}))
+        return dc._Text(None, "memory limit")
+
+    monkeypatch.setattr(dc, "_step", step)
+    for n in range(1, 5):
+        for formats in combinations(ORDER, n):
+            allowed = {kind for key in formats for kind in KINDS[key]}
+            for kind in dc.SUPPORTED_KINDS:
+                calls.clear()
+                source.write_bytes(signatures[dc.EXPECTED_BYTES[kind]])
+                result = await dc.convert_file(source, display_path="raw/view", source_sha256="0"*64,
+                                               scratch_root=tmp_path, python=sys.executable,
+                                               formats=formats, models_dir=tmp_path, device="gpu")
+                expected = [("identify-lite-excel" if "excel" in formats else "identify-lite", 60)]
+                if kind in allowed:
+                    expected.append(("pdf-text" if kind == "pdf" else "lite-" + kind, 300))
+                    assert result.state == "failed" and result.reason == "memory limit"
+                else:
+                    assert result.state == "unsupported"
+                assert calls == expected

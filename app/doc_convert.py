@@ -33,6 +33,7 @@ from typing import Literal
 import psutil
 
 from app import converter_bwrap, platform_support
+from app.converter_formats import KINDS
 from app.config import CONVERTER_MEMORY_DEFAULT_GIB
 from app.storage import (
     RESERVED_SHARED_ROOTS,
@@ -821,12 +822,12 @@ def _identity(text: str) -> tuple[str | None, int, bool]:
     return label, pages, data.get("is_text") is True
 
 
-def _bytes_kind(staged: Path) -> str:
+def _bytes_kind(staged: Path, *, light: bool = False) -> str:
     """The container the first bytes show; the server's own check of Magika's label."""
 
     with staged.open("rb") as handle:
         head = handle.read(1024)
-    if b"%PDF-" in head:
+    if b"%PDF-" in head and not (light and head.startswith((OLE_MAGIC, b"PK\x03\x04"))):
         return "pdf"
     if head.startswith(b"PK\x03\x04"):
         return "zip"
@@ -928,6 +929,7 @@ async def convert_file(
     memory_limit: int = MEMORY_LIMIT_BYTES,
     device: str = "cpu",
     on_step: Callable[[int | None], None] | None = None,
+    formats: tuple[str, ...] | None = None,
 ) -> ConvertResult:
     if python is None:
         from app import converter_env
@@ -950,18 +952,48 @@ async def convert_file(
         return ConvertResult("unsupported", NO_SANDBOX[backend])  # design Non-goals: skipped
     if backend == "bwrap" and (problem := await platform_support.sandbox_problem()) is not None:
         return ConvertResult("unsupported", problem)
-    ocr = ocr_engine()
-    if converter_os() == "linux" and await platform_support.ocr_problem() is not None:
+    identify_kind = "identify"
+    if formats is not None:
+        models_dir, ocr, device = None, "none", "cpu"
+        identify_kind = "identify-lite-excel" if "excel" in formats else "identify-lite"
+    else:
+        ocr = ocr_engine()
+    if formats is None and converter_os() == "linux" and await platform_support.ocr_problem() is not None:
         ocr = "none"  # the converter still runs: Docling without OCR (U3 A1.4, user decision)
     run = _Run(backend, sandbox, python, worker, scratch_root, models_dir,
                private_root or Path.home(), file_limit, scratch_limit, poll, ocr, memory_limit,
                on_step=on_step, device=worker_device(device))
-    identify = await _step(run, staged, "identify", IDENTIFY_SECONDS)
+    identify = await _step(run, staged, identify_kind, IDENTIFY_SECONDS)
     if identify.text is None:
         return ConvertResult("failed", f"could not identify the file type: {identify.reason}")
     kind, pages, is_text = _identity(identify.text)
     if kind is None:
         return ConvertResult("failed", "could not identify the file type")
+    if formats is not None:
+        allowed = {item for key in formats for item in KINDS[key]}
+        if kind not in allowed:
+            if is_text:
+                reason = ALREADY_TEXT
+            elif any(kind in kinds for kinds in KINDS.values()):
+                reason = "This format is disabled in the selected converter"
+            elif kind == "ole":
+                reason = "Unrecognized or disabled legacy Office document"
+            else:
+                reason = "Unsupported document in Lightweight mode"
+            return ConvertResult("unsupported", reason, kind=kind)
+        if _bytes_kind(staged, light=True) != EXPECTED_BYTES[kind]:
+            return ConvertResult("failed", "Document type checks disagree", kind=kind)
+        limit = min(timeout or OFFICE_SECONDS, FALLBACK_SECONDS if kind == "pdf" else OFFICE_SECONDS)
+        if on_limit is not None:
+            on_limit(IDENTIFY_SECONDS + limit)
+        name = "pdf-text" if kind == "pdf" else "lite-" + kind
+        step = await _step(run, staged, name, limit)
+        if step.text is None:
+            return ConvertResult("failed", step.reason, kind=kind)
+        result = _result(step, display_path, source_sha256, kind)
+        if kind == "pdf":
+            result = _with_note(result, "Plain text extracted with pypdf (no OCR)")
+        return _with_note(result, _name_note(display_path, kind))
     if kind not in SUPPORTED_KINDS:
         reason = ALREADY_TEXT if is_text else f"not a supported document (Magika: {kind})"
         return ConvertResult("unsupported", reason, kind=kind)
