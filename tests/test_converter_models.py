@@ -91,7 +91,7 @@ def test_download_uses_docling_tools_folder_names_and_records_the_commit(tmp_pat
     assert result == {"models": [{"repo_id": "docling-project/docling-models", "revision": "v2.3.0", "commit": SHA}]}
 
 
-def test_the_default_repos_are_docling_s(tmp_path) -> None:
+def test_the_default_repos_are_docling_s(tmp_path, converter_python) -> None:
     # In a child process with HOME in tmp: importing Docling writes caches under HOME.
     probe = (
         "import inspect\n"
@@ -103,10 +103,9 @@ def test_the_default_repos_are_docling_s(tmp_path) -> None:
         "rev = src.split('revision=\"')[1].split('\"')[0]\n"
         "print(repr(repos + [('docling-project/docling-models', rev)]))\n"
     )
-    found = subprocess.run([sys.executable, "-I", "-c", probe], capture_output=True, text=True,
+    found = subprocess.run([converter_python, "-I", "-c", probe], capture_output=True, text=True,
                            env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "HF_HUB_OFFLINE": "1"})
-    if found.returncode != 0:
-        pytest.skip("docling is not importable here")
+    assert found.returncode == 0, found.stderr
     assert eval(found.stdout.strip()) == list(MODEL_REPOS)
 
 
@@ -264,15 +263,15 @@ async def test_a_cancelled_download_stops_the_tool_and_keeps_the_old_models(tmp_
 
 @MAC
 @pytest.mark.asyncio
-async def test_the_real_self_test_needs_working_models(tmp_path) -> None:
+async def test_the_real_self_test_needs_working_models(tmp_path, converter_python) -> None:
     from app.converter_models import run_self_test
 
     models = os.environ.get("DELIBRA_TEST_DOCLING_MODELS")
     if not models:
         pytest.skip("set DELIBRA_TEST_DOCLING_MODELS to a downloaded models folder")
-    assert await run_self_test(tmp_path, Path(models), sys.executable) is None
+    assert await run_self_test(tmp_path, Path(models), converter_python) is None
     (tmp_path / "empty").mkdir()
-    assert (await run_self_test(tmp_path, tmp_path / "empty", sys.executable)).startswith("self-test failed: structure lost")
+    assert (await run_self_test(tmp_path, tmp_path / "empty", converter_python)).startswith("self-test failed: structure lost")
 
 
 # ----- Task 14 review round 1

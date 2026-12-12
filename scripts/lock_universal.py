@@ -6,8 +6,7 @@ Python version for version-specific wheels). So no extra package index is needed
 NVIDIA package is installed (Ubuntu design D4).
 
 Usage: envs/bin/python scripts/lock_universal.py [--keep-current] [--release NAME ...] [--output-dir DIR]
-  --keep-current  keep every pin of the current requirements.lock (first migration, or a pure
-                  re-generation); combine with --release for a targeted update
+  --keep-current  keep every pin across the three current locks; combine with --release for a targeted update
   --release NAME  with --keep-current: let NAME (and only NAME) move, e.g. after changing its
                   pin in the pack input; repeat for each package that must move
 Without --keep-current every pin is resolved afresh from requirements-*.txt.
@@ -264,12 +263,9 @@ def compile_raw(inputs: list[Path], constraints: Path | None) -> str:
 
 
 def _current_pins() -> str:
-    """The pins to keep: the three pack locks, or (first migration) requirements.lock."""
+    """Constrain each pack to the shared pins from the previous resolution."""
 
-    locks = [REPO / f"requirements-{pack}.lock" for pack in PACKS]
-    if all(lock.is_file() for lock in locks):
-        return "".join(lock.read_text(encoding="utf-8") for lock in locks)
-    return (REPO / "requirements.lock").read_text(encoding="utf-8")
+    return "".join((REPO / f"requirements-{pack}.lock").read_text(encoding="utf-8") for pack in PACKS)
 
 
 def main() -> int:
