@@ -405,3 +405,84 @@ async def use(home: Path) -> AsyncIterator[Selected | None]:
         await stack.enter_async_context(hold(selected))
     async with stack:
         yield selected
+
+
+IMPORT_CHECK = "import docling, magika, pypdf, xlrd"
+READINESS_DOCX = Path(__file__).with_name("converter") / "selftest.docx"
+READINESS_PDF = Path(__file__).with_name("converter") / "selftest.pdf"
+READINESS_DOCX_MARK = b"Delibra readiness check"
+READINESS_PDF_MARK = b"checks that the PDF models load"
+IMPORT_SECONDS = 600
+_step_file: Path | None = None  # set by main() for the Settings job (re-review PK-3)
+
+
+def _record_step(pid: int | None) -> None:
+    """Tell the Settings job which process group a readiness step runs in (None: it ended), so
+    a forced cancel can still stop it when this installer no longer answers."""
+
+    if _step_file is None:
+        return
+    from app.storage import atomic_write_bytes
+
+    if pid is None:
+        _step_file.unlink(missing_ok=True)
+        return
+    import psutil
+
+    try:
+        created = psutil.Process(pid).create_time()
+    except psutil.Error:
+        return
+    atomic_write_bytes(_step_file, json.dumps({"pid": pid, "create_time": created}).encode("utf-8"))
+
+
+def import_problem(python: str) -> str | None:
+    """The pack's packages import (a child; HOME and TMPDIR in a temp folder because
+    Docling's import writes Hugging Face files under HOME)."""
+
+    import subprocess
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="delibra-readiness-") as scratch:
+        env = {"PATH": "/usr/bin:/bin", "HOME": scratch, "TMPDIR": scratch,
+               "HF_HUB_OFFLINE": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+        try:
+            result = subprocess.run([python, "-I", "-c", IMPORT_CHECK], env=env, capture_output=True,
+                                    text=True, timeout=IMPORT_SECONDS, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return f"the converter pack could not start: {exc}"
+    if result.returncode != 0:
+        tail = (result.stderr.strip().splitlines() or ["no error output"])[-1]
+        return f"the converter pack does not import: {tail[:300]}"
+    return None
+
+
+async def fixture_problem(python: str, home: Path) -> str | None:
+    """Where the converter can run here, convert a Word file (Docling, no models) and a PDF
+    with no models (the pypdf path) with this interpreter. Elsewhere, the import check only.
+    Cancelled (Ctrl-C, Settings Cancel), convert_file kills its worker group first."""
+
+    import tempfile
+    from hashlib import sha256
+
+    from app import doc_convert, platform_support
+
+    if platform_support.current_system().startswith("linux"):
+        await platform_support.sandbox_problem()
+    if not platform_support.converter_host_ready():
+        LOGGER.info("converter readiness: import check only (the converter cannot run here)")
+        return None
+    home.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="converter-readiness-", dir=home))
+    try:
+        for fixture, mark in ((READINESS_DOCX, READINESS_DOCX_MARK), (READINESS_PDF, READINESS_PDF_MARK)):
+            source = work / fixture.name
+            shutil.copyfile(fixture, source)
+            result = await doc_convert.convert_file(
+                source, display_path=fixture.name, source_sha256=sha256(source.read_bytes()).hexdigest(),
+                scratch_root=work / "scratch", models_dir=None, python=python, on_step=_record_step)
+            if result.state != "converted" or mark not in (result.markdown or b""):
+                return f"readiness check failed on {fixture.name}: {result.reason or 'no expected text'}"
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return None

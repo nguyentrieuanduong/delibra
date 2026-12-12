@@ -74,9 +74,13 @@ def staged_pdf(tmp_path: Path) -> Path:
 @pytest.mark.asyncio
 async def test_convert_file_adds_the_header_and_cleans_scratch(tmp_path) -> None:
     worker = stub_worker(tmp_path, "open(output, 'w').write('# Title\\n\\nBody text here for the test.')\n")
+    steps = []
     result = await convert_file(staged_pdf(tmp_path), display_path="docs/a.pdf",
                                 source_sha256="a" * 64, scratch_root=tmp_path / "scratch",
-                                models_dir=tmp_path, worker=worker)
+                                models_dir=tmp_path, worker=worker, on_step=steps.append)
+    assert len(steps) >= 4 and len(steps) % 2 == 0
+    assert all(isinstance(pid, int) and pid > 0 for pid in steps[::2])
+    assert all(end is None for end in steps[1::2])
 
     assert (result.state, result.reason, result.kind) == ("converted", None, "pdf")
     assert result.markdown.startswith(

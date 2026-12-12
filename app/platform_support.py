@@ -303,3 +303,15 @@ async def linux_research_admission(provider: str, cli_version: str | None, *, ho
     if provider != "claude" and (problem := await sandbox_problem()) is not None:
         return prefix + problem
     return None
+
+
+def converter_host_ready() -> bool:
+    """Everything the converter needs except the pack: macOS, or a qualified Linux host with a
+    passed bwrap probe and /usr/bin/bwrap."""
+
+    system = current_system()
+    if system == "darwin":
+        return True
+    if system.startswith("linux"):
+        return linux_converter_qualified() and sandbox_ready() and converter_bwrap_present()
+    return False

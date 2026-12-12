@@ -262,3 +262,34 @@ def test_the_server_modules_import_no_converter_package() -> None:
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
                          cwd=Path(__file__).resolve().parents[1])
     assert out.stdout.strip() == "[]"
+
+
+def test_readiness_reports_an_import_failure(tmp_path) -> None:
+    broken = tmp_path / "python"
+    broken.write_text("#!/bin/sh\necho 'ModuleNotFoundError: No module named docling' >&2\nexit 1\n")
+    broken.chmod(0o755)
+    problem = ce.import_problem(str(broken))
+    assert problem is not None and "No module named docling" in problem
+
+
+def test_readiness_runs_both_fixtures_when_the_converter_can_run(tmp_path, monkeypatch) -> None:
+    from app.doc_convert import NO_MODELS, ConvertResult
+    calls = []
+
+    async def fake_convert(source, **kwargs):
+        calls.append((source.name, kwargs["python"], kwargs["models_dir"]))
+        if source.suffix == ".docx":
+            return ConvertResult("converted", None, markdown=b"# Delibra readiness check")
+        return ConvertResult("converted", f"structure lost; converted with pypdf ({NO_MODELS})",
+                             markdown=b"This PDF checks that the PDF models load")
+
+    monkeypatch.setattr("app.doc_convert.convert_file", fake_convert)
+    monkeypatch.setattr("app.platform_support.converter_host_ready", lambda: True)
+    assert asyncio.run(ce.fixture_problem("/x/python", tmp_path)) is None
+    assert [name for name, _, _ in calls] == ["selftest.docx", "selftest.pdf"]
+    assert all(python == "/x/python" and models is None for _, python, models in calls)
+
+
+def test_readiness_skips_conversion_where_the_converter_cannot_run(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("app.platform_support.converter_host_ready", lambda: False)
+    assert asyncio.run(ce.fixture_problem("/x/python", tmp_path)) is None

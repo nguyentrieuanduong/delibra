@@ -352,6 +352,7 @@ class _Run:
     poll: float
     ocr: str = "ocrmac"  # DELIBRA_OCR_ENGINE for the worker: ocrmac, tesseract or none
     memory_limit: int | None = None  # bytes; None: no memory watch (image viewer steps)
+    on_step: Callable[[int | None], None] | None = None
     device: str = "cpu"  # DELIBRA_CONVERTER_DEVICE for the worker: cpu or auto
 
 
@@ -543,12 +544,16 @@ async def _step_bytes(
             os.close(stdout)
             stdout = None
         try:
+            if run.on_step:
+                run.on_step(process.pid)
             failure = await _watch(process, scratch, run, limit)
         finally:
             # Timeout, scratch overuse or cancellation (review B5). After an exit the
             # group is empty: the sandbox denies the worker any fork (review round 1).
             _kill_group(process)
             await process.wait()
+            if run.on_step:
+                run.on_step(None)
         if failure is not None:
             return _Output(None, failure)
         try:
@@ -803,6 +808,7 @@ async def convert_file(
     max_seconds: float = MAX_SECONDS,
     memory_limit: int = MEMORY_LIMIT_BYTES,
     device: str = "cpu",
+    on_step: Callable[[int | None], None] | None = None,
 ) -> ConvertResult:
     backend = sandbox_backend()
     sandbox = default_sandbox() if sandbox is None else sandbox
@@ -815,7 +821,7 @@ async def convert_file(
         ocr = "none"  # the converter still runs: Docling without OCR (U3 A1.4, user decision)
     run = _Run(backend, sandbox, python, worker, scratch_root, models_dir,
                private_root or Path.home(), file_limit, scratch_limit, poll, ocr, memory_limit,
-               worker_device(backend, device))
+               on_step=on_step, device=worker_device(backend, device))
     identify = await _step(run, staged, "identify", IDENTIFY_SECONDS)
     if identify.text is None:
         return ConvertResult("failed", f"could not identify the file type: {identify.reason}")
