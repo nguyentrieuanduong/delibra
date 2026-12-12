@@ -631,3 +631,146 @@ def test_unlock_unstarted_cleanup(tmp_path, monkeypatch):
             assert records.load()[0] == row
 
         client.portal.call(check)
+
+
+def test_unlock_guards_after_identification_and_extraction(tmp_path, monkeypatch):
+    import hashlib
+    from app import converter_env as ce, doc_convert as dc
+    from app.convert_store import ConversionStore
+    from app.download_manager import unlock_target
+
+    app, project, downloads = downloads_app(tmp_path)
+    store = ProjectStore(project)
+    records = ConversionStore(store.root)
+    path = store.project_path / "doc"
+    path.write_bytes(b"%PDF-1.7 original")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        manager = app.state.download_manager
+        folder = store.coding_policy().downloads.folder
+        selected = ce.current_state().selected
+
+        async def race():
+            for interrupt in ("identify", "pdf-text"):
+                path.write_bytes(b"%PDF-1.7 original")
+                row = records.add("doc", request="", agent="", auto_run=0, round_n=None, manual=True)
+                row = records.update(row.id, state="failed", reason="Password required", source_sha256=digest)
+                target = unlock_target(project, row, folder, selected)
+                calls = []
+                paused, resume = asyncio.Event(), asyncio.Event()
+
+                async def step(run, staged, kind, limit, **kw):
+                    calls.append(kind)
+                    if kind == interrupt:
+                        paused.set()
+                        await resume.wait()
+                    if kind == "identify":
+                        return dc._Text('{"label":"pdf","password_required":true}')
+                    return dc._Text("content" * 12, text_chars=84)
+
+                monkeypatch.setattr(dc, "_step", step)
+                secret = bytearray(b"fixture")
+                assert await manager.start_unlock(project, row.id, target.revision, secret) is None
+                await asyncio.wait_for(paused.wait(), 5)
+                path.write_bytes(b"%PDF-1.7 different")
+                resume.set()
+                await manager.idle()
+                assert calls[-1] == interrupt
+                assert records.load()[-1].state == "failed" and not any(secret)
+                assert not (store.project_path / target.destination).exists()
+
+        client.portal.call(race)
+
+
+def test_unlock_reservation_blocks_ordinary_retry(tmp_path):
+    from app import converter_env as ce
+    from app.download_manager import unlock_target
+    from app.storage import StorageError
+    import pytest
+    app, project, downloads = downloads_app(tmp_path)
+    store = ProjectStore(project)
+    row = add(downloads, "https://example.org/doc")
+    row = downloads.update(row.id, state="downloaded", path="raw/doc", convert_state="failed",
+                           convert_reason="Password required", convert_source_sha256="f"*64)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        manager = app.state.download_manager
+        target = unlock_target(project, row, store.coding_policy().downloads.folder, ce.current_state().selected)
+
+        async def race():
+            assert await manager.start_unlock(project, row.id, target.revision, bytearray(b"test")) is None
+            with pytest.raises(StorageError):
+                manager.retry_conversion(store.project_path, store.root, row.id, project.id)
+            assert downloads.get(row.id) == row
+            await manager.idle()
+
+        client.portal.call(race)
+
+
+def test_unlock_lifecycle_and_private_errors(tmp_path, monkeypatch, caplog):
+    import hashlib
+    import secrets
+    import pytest
+    from app import converter_env as ce, download_manager as dm
+    from app.convert_store import ConversionStore
+    from app.routes.conversions import read_secret
+    from starlette.requests import ClientDisconnect, Request
+
+    app, project, _ = downloads_app(tmp_path)
+    store = ProjectStore(project)
+    records = ConversionStore(store.root)
+    path = store.project_path / "locked"
+    path.write_bytes(b"%PDF-1.7")
+    canary = secrets.token_hex(16)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        manager = app.state.download_manager
+
+        async def run():
+            async def disconnect():
+                return {"type": "http.disconnect"}
+
+            request = Request({"type":"http", "headers":[(b"content-length", b"1"),
+                              (b"content-type", b"application/octet-stream")]}, disconnect)
+            with pytest.raises(ClientDisconnect):
+                await read_secret(request)
+            for event in ("schedule", "exception", "cancel", "shutdown", "stage"):
+                row = records.add(path.name, request="", agent="", auto_run=0, round_n=None, manual=True)
+                row = records.update(row.id, state="failed", reason="Password required",
+                                     source_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+                target = dm.unlock_target(project, row, store.coding_policy().downloads.folder, ce.current_state().selected)
+                secret = bytearray(canary.encode())
+                manager._closing = False
+                started = asyncio.Event()
+
+                async def held(*args, **kwargs):
+                    started.set()
+                    if event == "exception":
+                        raise ValueError(canary)
+                    await asyncio.Event().wait()
+
+                def scheduling_error(coro):
+                    coro.close()
+                    raise RuntimeError("scheduling failed")
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(manager, "converter", held)
+                    if event == "schedule":
+                        patch.setattr(manager, "_track", scheduling_error)
+                        with pytest.raises(RuntimeError):
+                            await manager.start_unlock(project, row.id, target.revision, secret)
+                    else:
+                        if event == "stage":
+                            patch.setattr(dm, "_stage", held)
+                        assert await manager.start_unlock(project, row.id, target.revision, secret) is None
+                        await asyncio.wait_for(started.wait(), 3)
+                        if event == "cancel":
+                            await manager.cancel_conversion(store.root, row.id)
+                        if event in ("shutdown", "stage"):
+                            manager.close()
+                            await manager.shutdown()
+                        await manager.idle()
+                assert not manager.converting() and not manager.conversion_jobs(store.root)
+                assert not any(secret)
+                assert records.load()[-1].state == ("cancelled" if event == "cancel" else "failed")
+
+        client.portal.call(run)
+        assert not (canary in caplog.text or canary in repr(records.load()))

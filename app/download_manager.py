@@ -6,9 +6,10 @@ import asyncio
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 import logging
+import os
 import hashlib
 import json
 import re
@@ -49,7 +50,7 @@ from app.download_store import (
 )
 from app.prompts import BUILT_IN, PromptError, Prompts
 from app.questions import OutboxError, prepare_spool, read_spool_file, remove_spool_entry, scan_spool
-from app.storage import ProjectStore, RegistryStore, StorageError
+from app.storage import ProjectStore, RegistryStore, StorageError, open_project_file
 from app.models import Project
 from app.platform_support import converter_host_ready
 
@@ -123,6 +124,17 @@ class Unlock:
     digest: str
     selected: converter_env.Selected
     revision: str
+    file_version: tuple[int, ...] | None = None
+
+
+def _file_version(root: Path, path: str) -> tuple[int, ...]:
+    # Check continuity of the no-follow source across the async copy and both worker steps.
+    fd = open_project_file(root, path)
+    try:
+        info = os.fstat(fd)
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    finally:
+        os.close(fd)
 
 
 def pdf_capable(selected: converter_env.Selected | None) -> bool:
@@ -498,8 +510,9 @@ class DownloadManager:
                     formats = selected.formats if selected is not None else None
                     models = ready_models_dir(self.settings.home) if formats is None and unlock is None else None
                     extra = {} if formats is None else {"formats": formats}
-                    if pdf_secret is not None:
+                    if unlock is not None:
                         extra["pdf_secret"] = pdf_secret
+                        extra["unlock_valid"] = partial(self._still_bound, unlock)
                     result = await self.converter(
                         staged, display_path=path, source_sha256=source.sha256, scratch_root=scratch,
                         models_dir=models, **extra,
@@ -593,20 +606,24 @@ class DownloadManager:
         downloads = DownloadStore(store.root)
         record = target.record
 
-        def update(state: str, reason: str | None, **changes: Any) -> None:
+        def update(state: str, reason: str | None, **changes: Any) -> ConversionRecord | DownloadRecord:
             if isinstance(record, ConversionRecord):
-                requests.update(cid, state=state, reason=reason, **changes)
+                saved = requests.update(cid, state=state, reason=reason, **changes)
                 self._notify_request(project.id, store.root, record)
             else:
                 saved = downloads.update(cid, convert_state=state, convert_reason=reason, **changes)
                 self._refresh(project.id, store.project_path, downloads, saved)
+            return saved
 
         try:
-            update("converting", None)
+            active = update("converting", None)
+            target = replace(target, record=active, file_version=_file_version(target.root, record.path))
             result = await self._in_slot(job, store.project_path, store.root, record.path,
                                          unlock=target, pdf_secret=secret)
+            if not self._same_record(target):
+                return
             if not self._still_bound(target):
-                update("failed", "Project or output changed. Convert it again.")
+                update("failed", "File, project or converter changed. Convert it again.")
             elif result.refusal:
                 update("failed", result.refusal)
             elif isinstance(record, ConversionRecord):
@@ -624,12 +641,24 @@ class DownloadManager:
         except Exception:
             update("failed", UNEXPECTED)
 
+    @staticmethod
+    def _same_record(target: Unlock) -> bool:
+        root = ProjectStore(target.project).root
+        if isinstance(target.record, ConversionRecord):
+            return target.record in ConversionStore(root).load()
+        return DownloadStore(root).get(target.record.id) == target.record
+
     def _still_bound(self, target: Unlock) -> bool:
-        project = RegistryStore(self.settings.home).get(target.project.id)
-        if project != target.project or Path(project.path).resolve() != target.root:
+        try:
+            project = RegistryStore(self.settings.home).get(target.project.id)
+            if project != target.project or Path(project.path).resolve() != target.root:
+                return False
+            policy = ProjectStore(project).coding_policy().downloads
+            return (policy.convert and policy.folder == target.folder and self._same_record(target)
+                    and converter_env.refresh(self.settings.home).selected == target.selected
+                    and _file_version(target.root, target.record.path) == target.file_version)
+        except (StorageError, OSError):
             return False
-        policy = ProjectStore(project).coding_policy().downloads
-        return policy.convert and policy.folder == target.folder
 
     def convert_manual(self, project_root: Path, store_root: Path, project_id: str,
                        folder: str, path: str) -> ConversionRecord:

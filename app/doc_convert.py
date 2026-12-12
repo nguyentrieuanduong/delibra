@@ -971,6 +971,7 @@ async def convert_file(
     on_step: Callable[[int | None], None] | None = None,
     formats: tuple[str, ...] | None = None,
     pdf_secret: bytearray | None = None,
+    unlock_valid: Callable[[], bool] | None = None,
 ) -> ConvertResult:
     if python is None:
         from app import converter_env
@@ -982,7 +983,7 @@ async def convert_file(
                 return await convert_file(
                     staged, display_path=display_path, source_sha256=source_sha256, scratch_root=scratch_root,
                     models_dir=models_dir, python=selected.python, formats=selected.formats,
-                    pdf_secret=pdf_secret, worker=worker, sandbox=sandbox,
+                    pdf_secret=pdf_secret, unlock_valid=unlock_valid, worker=worker, sandbox=sandbox,
                     timeout=timeout, private_root=private_root, file_limit=file_limit, scratch_limit=scratch_limit,
                     poll=poll, on_limit=on_limit, max_seconds=max_seconds, memory_limit=memory_limit,
                     device=device, on_step=on_step)
@@ -1017,6 +1018,8 @@ async def convert_file(
         if (kind != "pdf" or (formats is not None and "pdf" not in formats)
                 or _bytes_kind(staged, light=True) != "pdf"):
             return ConvertResult("failed", "PDF unlock unavailable", kind=kind)
+        if unlock_valid is not None and not unlock_valid():
+            return ConvertResult("failed", "File, project or converter changed. Convert it again.", kind=kind)
         return await unlock_text(run, staged, display_path, source_sha256, pdf_secret, timeout, on_limit)
     if formats is not None:
         allowed = {item for key in formats for item in KINDS[key]}
