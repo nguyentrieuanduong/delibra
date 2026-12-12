@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build or update Delibra's Python environment from requirements-core.lock.
+# Build or update Delibra's Python environment from the selected pack locks.
 #
 # Usage: scripts/setup_env.sh [--tool conda|pip|uv] [--python 3.12|3.13|3.14] [--pack core|converter|dev|all] [ENV_PATH]
 #   --pack    core (default), dev (core + test tools), converter (core + converter in a separate environment), all.
@@ -10,7 +10,7 @@
 #             .venv/ and venv/, then the active one ($VIRTUAL_ENV, or $CONDA_PREFIX
 #             unless it is conda's base); else a new envs/.
 # An existing environment is updated in place: nothing is removed, its Python
-# version and kind never change, but the packages requirements-core.lock pins are set
+# version and kind never change, but the packages pinned by the selected locks are set
 # to exactly the locked versions (an installed newer version is replaced).
 # The base environment of the conda on PATH is never used (another installation's
 # base is not detected). When a found environment is not envs/, envs becomes a
@@ -195,7 +195,7 @@ if [ -n "$found" ] && [ "$found" != "$repo/envs" ]; then
     link="yes"
 fi
 
-# Claim the envs link before changing anything; remove it again if this run fails.
+# Claim the envs link before changing anything; remove it if the main environment fails.
 link_made=""
 finished=""
 cleanup() {
@@ -269,6 +269,8 @@ case "$tool" in
         ;;
 esac
 
+# The optional converter can fail independently of the ready main environment.
+finished="yes"
 case "$pack" in
     converter|all)
         converter_tool="pip"
@@ -280,5 +282,4 @@ case "$pack" in
         ;;
 esac
 
-finished="yes"
 printf 'setup_env: %s environment (Python %s) ready at %s\n' "$tool" "$python" "$env_path"

@@ -463,3 +463,57 @@ def test_conda_with_the_dev_pack_also_installs_the_dev_lock(tmp_path) -> None:
 def test_an_unknown_pack_is_refused(tmp_path) -> None:
     result = run("--pack", "gpu", str(tmp_path / "env"))
     assert result.returncode != 0 and "unknown pack 'gpu' (use core, converter, dev or all)" in result.stderr
+
+
+def test_converter_failure_preserves_the_new_core_link(tmp_path):
+    repo = make_repo(tmp_path)
+    venv = make_venv(repo / ".venv", "3.12", tmp_path)
+    python = venv / "bin/python"
+    with python.open("a") as script:
+        script.write('[ "$2" != app.converter_env ] || exit 1\n')
+    result = run_repo(repo, "--tool", "uv", "--pack=converter", path=fake_tools(tmp_path), cwd=tmp_path)
+    assert result.returncode == 1
+    assert "the core environment is ready" in result.stderr
+    assert "-m app.converter_env install --tool uv" in (tmp_path / "calls.txt").read_text()
+    assert (repo / "envs/bin/python").samefile(python)
+
+
+@pytest.mark.parametrize("source", ["missing", "home", "checkout"])
+def test_pre_push_passes_a_home_pack_to_isolated_pytest(tmp_path, source):
+    import sys
+
+    from tests.test_converter_env import make_generation, make_repo as pack_repo, sha_of
+
+    repo = pack_repo(tmp_path, lock="pypdf==7.1.0\n")  # no legacy Docling fallback
+    git = tmp_path / "git"
+    git.write_text("#!/bin/sh\npwd\n")
+    git.chmod(0o755)
+    home = tmp_path / "custom home"
+    pack = home / "envs" / "converter"
+    if source != "missing":
+        make_generation(pack if source == "home" else repo / "envs-converter", "gen-test", sha_of(repo))
+    python = repo / "envs/bin/python"
+    python.parent.mkdir(parents=True)
+    # Run the real status command against the disposable checkout. Stub the browser and pytest.
+    python.write_text("""#!/bin/sh
+case "$*" in
+  '-m app.converter_env status')
+    exec "$TEST_PYTHON" -c 'from pathlib import Path
+from app import converter_env as ce
+ce.REPO = Path.cwd()
+raise SystemExit(ce.main(["status"]))' ;;
+  '-m pytest -q') echo "${DELIBRA_CONVERTER_ENV-unset}" > called ;;
+esac
+""")
+    python.chmod(0o755)
+    env = dict(os.environ, DELIBRA_HOME=str(home), TEST_PYTHON=sys.executable, PYTHONPATH=str(REPO))
+    env["PATH"] = f"{tmp_path}:{env['PATH']}"
+    env.pop("DELIBRA_CONVERTER_ENV", None)
+    result = subprocess.run(["/bin/sh", str(REPO / "scripts/pre-push")], cwd=repo, env=env,
+                            capture_output=True, text=True, timeout=30)
+    if source == "missing":
+        assert result.returncode == 1 and "--pack all" in result.stderr
+        assert not (repo / "called").exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert (repo / "called").read_text().strip() == (str(pack) if source == "home" else "unset")

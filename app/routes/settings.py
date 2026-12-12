@@ -613,6 +613,7 @@ def _converter_context(request: Request, typed: dict[str, str], busy: bool) -> d
         "converter_busy": busy,
         "converter_remove_busy": busy or request.app.state.download_manager.converting(),
         "converter_pack": pack,
+        "converter_pack_managed": converter_env.has_managed_pack(home),
         "converter_outdated": converter_env.OUT_OF_DATE,
         "converter_pack_status": converter_install.read_status(home),
         "converter_pack_running": _pack_job(request) is not None,
@@ -1087,7 +1088,9 @@ async def install_converter_pack(request: Request):
         return _models_refusal(request, converter_env.BUSY, 409, download=False)
     home = request.app.state.settings.home
     if (home / "envs").is_symlink():
-        return _models_refusal(request, converter_env.UNSAFE, 409, download=False)
+        reason = ("$DELIBRA_HOME/envs is a link. Settings cannot record the install there. "
+                  "Run scripts/setup_env.sh --pack converter instead.")
+        return _models_refusal(request, reason, 409, download=False)
     job = converter_install.InstallJob(home)
     request.app.state.converter_pack_job = job  # reserved before any await (review PK-3)
 
@@ -1126,7 +1129,12 @@ async def remove_converter_pack(request: Request):
     try:
         async with request.app.state.converter_models_lock, request.app.state.download_manager.conversion_slot():
             await asyncio.to_thread(converter_env.remove, home)
+            remaining = converter_env.has_managed_pack(home)
     except (converter_env.InstallBusy, converter_env.InstallFailed, OSError) as exc:
         return _models_refusal(request, str(exc), 409, download=False)
     converter_env.refresh(home)
+    if remaining:
+        reason = ("A converter pack remains in a linked or read-only location. "
+                  "Delibra cannot remove it from Settings.")
+        return _models_refusal(request, reason, 409, download=False)
     return RedirectResponse("/settings/converter", status_code=303)

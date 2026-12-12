@@ -65,12 +65,15 @@ async def kill_recorded_step(home: Path, record_path: Path | None = None, parent
     path = (record_path or step_path(home)).name if parent is not None else step_path(home)
     try:
         record = json.loads(_small_file(path, parent=parent))
-        process = psutil.Process(int(record["pid"]))
+        pid = record["pid"]
+        if type(pid) is not int or pid <= 1 or pid == os.getpgrp() or os.getpgid(pid) != pid:
+            return
+        process = psutil.Process(pid)
         if process.create_time() != record["create_time"]:
             return
         os.killpg(process.pid, signal.SIGKILL)
         await asyncio.to_thread(process.wait, STEP_KILL_SECONDS)
-    except (OSError, ValueError, KeyError, TypeError, psutil.Error):
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, psutil.Error):
         return
     finally:
         with contextlib.suppress(FileNotFoundError):

@@ -19,7 +19,7 @@
       <form method="post" action="/settings/converter-pack/cancel"><button type="submit">Cancel install</button></form>
     {% else %}
       <form method="post" action="/settings/converter-pack/install"><button type="submit">{% if pack.selected or pack.reason == converter_outdated %}Update converter pack{% else %}Install converter pack{% endif %}</button></form>
-      {% if pack.selected and pack.selected.generation %}<form method="post" action="/settings/converter-pack/remove" onsubmit="return confirm('Remove the converter pack? Documents are not converted until you install it again.')"><button type="submit"{{ " disabled" if converter_remove_busy else "" }}>Remove converter pack</button></form>{% endif %}
+      {% if converter_pack_managed %}<form method="post" action="/settings/converter-pack/remove" onsubmit="return confirm('Remove the managed converter pack?')"><button type="submit"{{ " disabled" if converter_remove_busy else "" }}>Remove converter pack</button></form>{% endif %}
     {% endif %}
   </div>
   <form method="post" action="/settings/converter-limit" class="converter-limit">

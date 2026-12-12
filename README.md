@@ -266,8 +266,9 @@ These sizes exclude optional PDF models.
 With all three packs and pip caches, the test installs used 2.11 GiB on macOS
 and 2.32 GiB on Ubuntu. During an update with a conversion running, the largest
 samples were 4.57 GiB on macOS and 3.98 GiB on Ubuntu. The Mac used uv for the
-update and retained both pip and uv caches. Ubuntu used pip. A later cleanup
-removes old environments after their last conversion finishes.
+update and retained both pip and uv caches. Ubuntu used pip. If an update finds an
+old environment still in use, it stays on disk until a later server startup,
+pack installation or removal finds it idle.
 
 ## Platforms
 
@@ -332,9 +333,11 @@ agent's `code_execution` in `<project>/.delibra/sessions/<agent>/config.json`. O
 they are kept but not used: turns run without code execution or Docker.
 
 Install on Ubuntu 24.04. Delibra's setup changes nothing system-wide: the environment
-goes into `envs/`. The optional converter uses CPU-only PyTorch in a separate environment. Outside the repository it
-writes only pip's or uv's download cache and, with `--tool uv` when the system lacks
-that Python version, the Python uv downloads into `~/.local/share/uv`. The system packages come first, with `sudo`:
+goes into `envs/`. The optional converter uses CPU-only PyTorch in a separate
+environment under `envs-converter/`. If the checkout is read-only, the installer
+uses `$DELIBRA_HOME/envs/converter/`. pip and uv also keep download caches.
+If the requested Python is missing, uv can install it in `~/.local/share/uv`.
+Install the system packages first with `sudo`.
 
 ```sh
 sudo apt-get install python3.12-venv git
@@ -367,8 +370,9 @@ namespaces with full rights, so remove it:
 `sudo apparmor_parser -R /etc/apparmor.d/bwrap && sudo rm /etc/apparmor.d/bwrap`. Claude's research turns need
 neither bubblewrap nor this step.
 
-**The document converter on Ubuntu** runs each step in bubblewrap, so it needs the same
-system step as Codex (above). Scanned PDF pages are read by Tesseract (Vietnamese and
+**The document converter on Ubuntu** requires the optional pack. Install it with
+`scripts/setup_env.sh --pack converter` or **Settings → Converter → Install converter pack**.
+Each conversion step runs in bubblewrap and needs the same system setup as Codex (above). Scanned PDF pages are read by Tesseract (Vietnamese and
 English), installed once per machine:
 
 ```sh

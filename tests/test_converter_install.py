@@ -284,3 +284,19 @@ def test_disconnected_cancel_request_does_not_abandon_worker_cleanup(tmp_path, m
             os.kill(pid, 0)
 
     asyncio.run(go())
+
+
+@pytest.mark.parametrize("pid", [0, 1, -1, 200, 301])
+def test_force_stop_rejects_system_own_and_nonleader_pids(tmp_path, monkeypatch, pid):
+    from types import SimpleNamespace
+    import psutil
+
+    path = ci.step_path(tmp_path)
+    path.parent.mkdir()
+    path.write_text(json.dumps({"pid": pid, "create_time": 1.0}))
+    monkeypatch.setattr(psutil, "Process", lambda n: SimpleNamespace(pid=n, create_time=lambda: 1.0))
+    monkeypatch.setattr(os, "getpgrp", lambda: 200)
+    monkeypatch.setattr(os, "getpgid", lambda n: 300 if n == 301 else n)
+    monkeypatch.setattr(os, "killpg", lambda *_: pytest.fail("unsafe group"))
+    asyncio.run(ci.kill_recorded_step(tmp_path))
+    assert not path.exists()

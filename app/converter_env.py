@@ -212,6 +212,11 @@ def _current_generation(location: Path) -> Path | None:
     return target if _owned(target) else None
 
 
+def has_managed_pack(home: Path) -> bool:
+    """Include owned generations that no longer match the lock or Python version."""
+    return any(_current_generation(location) is not None for _, location in _labelled(home, REPO))
+
+
 def _manifest(generation: Path) -> dict | None:
     try:
         data = json.loads(_small_file(generation / PACK_JSON))

@@ -1253,6 +1253,15 @@ def test_pack_removal_holds_the_models_lock_and_conversion_slot(tmp_path, monkey
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
+    from app import converter_env as ce
+    from tests.test_converter_env import make_generation, make_repo, sha_of
+
+    repo = make_repo(tmp_path)
+    monkeypatch.delenv(ce.OVERRIDE_ENV, raising=False)
+    monkeypatch.setattr(ce, "REPO", repo)
+    monkeypatch.setattr(ce, "cleanup", lambda home: None)
+    gen = make_generation(repo / ce.CHECKOUT_DIR, "gen-review", sha_of(repo))
+    remove_pack = ce.remove
     entered = threading.Event()
     finish = threading.Event()
     started = threading.Event()
@@ -1261,6 +1270,7 @@ def test_pack_removal_holds_the_models_lock_and_conversion_slot(tmp_path, monkey
         assert app.state.converter_models_lock.locked()
         entered.set()
         assert finish.wait(5)
+        remove_pack(home, repo)
 
     async def conversion():
         async with app.state.download_manager.conversion_slot():
@@ -1277,5 +1287,73 @@ def test_pack_removal_holds_the_models_lock_and_conversion_slot(tmp_path, monkey
         finally:
             finish.set()
         assert response.result().status_code == 303
+        assert not gen.exists()
         task.result(timeout=5)
         assert started.is_set()
+
+
+@pytest.mark.parametrize("state", ["missing", "stale", "ready", "legacy", "legacy-stale", "installing"])
+def test_converter_pack_actions_follow_disk_and_job_state(tmp_path, monkeypatch, state):
+    from types import SimpleNamespace
+    from app import converter_env as ce, converter_install as ci
+    from tests.test_converter_env import make_generation
+
+    location = tmp_path / "managed"
+    monkeypatch.setenv(ce.OVERRIDE_ENV, str(location))
+    if state in ("ready", "stale", "legacy-stale"):
+        digest = ce.lock_sha256(ce.REPO / ce.LOCK_NAME) if state == "ready" else "0" * 64
+        make_generation(location, "gen-review", digest)
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        monkeypatch.setattr(ce, "_main_pin", None)
+        monkeypatch.setattr(ce, "_main_env_ok", state.startswith("legacy"))
+        if state == "installing":
+            app.state.converter_pack_job = SimpleNamespace(running=lambda: True)
+        page = client.get("/settings/converter").text
+        assert ("Install converter pack</button>" in page) == (state == "missing")
+        assert ("Update converter pack</button>" in page) == (state not in ("missing", "installing"))
+        assert ("Remove converter pack</button>" in page) == (state in ("stale", "ready", "legacy-stale"))
+        assert ("Cancel install</button>" in page) == (state == "installing")
+        if state == "missing":
+            for status in ("failed", "interrupted"):
+                ci.write_status(app.state.settings.home, status, "review failure")
+                assert "review failure" in client.get("/settings/converter").text
+
+
+@pytest.mark.parametrize("protected", ["override", "linked", "read-only"])
+def test_settings_reports_a_pack_that_cannot_be_removed(tmp_path, monkeypatch, protected):
+    from app import converter_env as ce
+    from tests.test_converter_env import make_generation, make_repo, sha_of
+
+    repo = make_repo(tmp_path)
+    monkeypatch.setattr(ce, "REPO", repo)
+    monkeypatch.delenv(ce.OVERRIDE_ENV, raising=False)
+    location = repo / ce.CHECKOUT_DIR
+    if protected == "override":
+        monkeypatch.setenv(ce.OVERRIDE_ENV, str(location))
+    if protected == "linked":
+        (tmp_path / "elsewhere").mkdir()
+        location.symlink_to(tmp_path / "elsewhere")
+    gen = make_generation(location, "gen-review", sha_of(repo))
+    if protected == "read-only":
+        access = os.access
+        monkeypatch.setattr(os, "access", lambda path, flags, **kw:
+                            False if path == location and flags & os.W_OK else access(path, flags, **kw))
+    remove = ce.remove
+    monkeypatch.setattr(ce, "remove", lambda home: remove(home, repo))
+    monkeypatch.setattr(ce, "cleanup", lambda home: None)
+    with TestClient(make_app(tmp_path), base_url="http://localhost", client=LOCAL) as client:
+        result = client.post("/settings/converter-pack/remove", follow_redirects=False)
+        assert result.status_code == 409
+        assert "read-only" in result.text
+        assert gen.exists() and (location / ce.CURRENT).is_symlink()
+
+
+def test_settings_identifies_linked_install_status_directory(tmp_path):
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        (app.state.settings.home / "envs").symlink_to(tmp_path / "elsewhere")
+        result = client.post("/settings/converter-pack/install", follow_redirects=False)
+        assert result.status_code == 409
+        assert "$DELIBRA_HOME/envs is a link" in result.text
+        assert "scripts/setup_env.sh --pack converter" in result.text
