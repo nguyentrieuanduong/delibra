@@ -25,3 +25,25 @@ def test_selection_grammar():
         else:
             with pytest.raises(ValueError):
                 cf.parse(raw)
+
+def test_snapshot_rejects_conflicts_and_deduplicates(tmp_path):
+    first = tmp_path / "requirements-converter-word.lock"
+    second = tmp_path / "requirements-converter-pptx.lock"
+    first.write_text("python-docx==1.2.0\nlxml==6.1.3\n")
+    second.write_text("python-pptx==1.0.2\nlxml==6.1.3\n")
+    keys = ("word", "pptx")
+    assert cf.snapshot(tmp_path, keys).count(b"lxml==") == 1
+    second.write_text("lxml==6.1.2\n")
+    with pytest.raises(ValueError):
+        cf.snapshot(tmp_path, keys)
+
+
+@pytest.mark.parametrize("line", ["", "-r other", "pkg @ https://example.com", "pin>=1", "ab==1 ; marker"])
+def test_snapshot_grammar(tmp_path, line):
+    from pathlib import Path
+    for key in cf.ORDER:
+        assert cf.snapshot(Path(__file__).resolve().parents[1], (key,)).startswith(b"# lightweight ")
+    (tmp_path / "requirements-converter-pdf.lock").write_text(line)
+    for keys in (("pdf",), ("../pdf",), ("pdf", "pdf"), (), ("excel", "pdf")):
+        with pytest.raises(ValueError):
+            cf.snapshot(tmp_path, keys)

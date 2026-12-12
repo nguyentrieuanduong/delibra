@@ -94,7 +94,7 @@ def check_light(texts: dict[str, str]) -> None:
             active = _active_pins(texts[key], target)
             names = {_norm(p.split("==")[0]) for p in active}
             if (names != expected or len(active) != len(names) or not active <= full
-                    or any(";" in line for line in texts[key].splitlines()
+                    or any(not re.fullmatch(r"[A-Za-z0-9_.-]+==[A-Za-z0-9.+!-]+", line) for line in texts[key].splitlines()
                            if line and not line.startswith("#"))):
                 raise SystemExit(f"unexpected {key} dependencies for {target}")
 
