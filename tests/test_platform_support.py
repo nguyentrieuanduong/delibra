@@ -361,3 +361,34 @@ def test_research_admission_applies_the_switch_and_the_model_check_does_not(monk
     assert ps.BWRAP_BLOCKED in admit(purpose="model_check")
     monkeypatch.setattr(ps, "read_host", lambda: ps.Host("ubuntu", "22.04", "aarch64"))
     assert "no evidence for Ubuntu 22.04" in admit()
+
+
+def test_opt_out_only_replaces_the_converter_sandbox_requirement(monkeypatch) -> None:
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    qualified_linux(monkeypatch, state=ps.BWRAP_BLOCKED)
+    monkeypatch.setattr(ps, "converter_bwrap_present", lambda: False)
+    ps.configure_sandbox_off((), True)
+    assert ps.capabilities().document_converter
+    assert ps.converter_sentence() == (
+        "Documents are converted without a sandbox (config.json unsandboxed_converter): no network or file restrictions."
+    )
+    monkeypatch.setattr(ps, "LINUX_CONVERTER_QUALIFIED", frozenset())
+    assert not ps.capabilities().document_converter
+    assert ps.converter_sentence() == "The document converter is not available on Linux yet"
+
+
+@pytest.mark.parametrize("state", ["ok", ps.BWRAP_BLOCKED])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_no_switch_can_replace_the_converter_pack(monkeypatch, enabled, state) -> None:
+    from app import converter_env
+
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    ready = converter_env.ready
+    qualified_linux(monkeypatch, state=state)
+    monkeypatch.setattr(converter_env, "ready", ready)
+    missing = converter_env.PackState(None, converter_env.NOT_INSTALLED)
+    monkeypatch.setattr(converter_env, "current_state", lambda: missing)
+    ps.configure_sandbox_off((), enabled)
+    assert not ps.capabilities().document_converter
+    if enabled or state == "ok":
+        assert ps.converter_sentence() == converter_env.NOT_INSTALLED

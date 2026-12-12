@@ -169,6 +169,9 @@ def converter_sentence() -> str:
     refusal = converter_refusal()
     if refusal is not None:
         return refusal
+    if converter_sandbox_off():
+        return ("Documents are converted without a sandbox (config.json unsandboxed_converter): "
+                "no network or file restrictions.")
     return "Documents are converted in a sandbox with no network."
 
 
@@ -367,11 +370,13 @@ async def linux_research_admission(
 
 def converter_host_ready(system: str | None = None) -> bool:
     """Everything the converter needs except the pack: macOS, or a qualified Linux host with a
-    passed bwrap probe and /usr/bin/bwrap."""
+    working bubblewrap sandbox or the explicit converter opt-out."""
 
     system = current_system() if system is None else system
     if system == "darwin":
         return True
     if system.startswith("linux"):
-        return linux_converter_qualified() and sandbox_ready() and converter_bwrap_present()
+        return linux_converter_qualified() and (
+            converter_sandbox_off() or (sandbox_ready() and converter_bwrap_present())
+        )
     return False

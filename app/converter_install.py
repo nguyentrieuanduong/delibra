@@ -15,6 +15,7 @@ import signal
 import sys
 from pathlib import Path
 
+from app import platform_support
 from app.converter_env import REPO, _directory, _small_file, write_at
 from app.storage import utc_now
 
@@ -91,7 +92,8 @@ class InstallJob:
     def argv_default(home: Path) -> list[str]:
         tool = "uv" if shutil.which("uv") else "pip"
         return [sys.executable, "-m", "app.converter_env", "install", "--tool", tool,
-                "--home", str(home.resolve()), "--step-file", str(step_path(home).absolute())]
+                "--home", str(home.resolve()), "--step-file", str(step_path(home).absolute()),
+                "--sandbox-policy", platform_support.sandbox_policy_json()]
 
     def __init__(self, home: Path, *, argv: list[str] | None = None) -> None:
         self.home = home

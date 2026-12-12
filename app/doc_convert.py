@@ -1,6 +1,6 @@
 """Delibra-side document conversion to Markdown (design 2026-11-15/16, Part B).
 
-Untrusted binaries are parsed only in a sandboxed subprocess: no network, no
+By default, untrusted binaries are parsed in a sandboxed subprocess: no network, no
 reads of file contents under the user's home except what the worker needs, and
 writes only to a fresh scratch directory under a per-file and a total size
 limit. The source is copied in first through a no-follow descriptor, so a later
@@ -16,6 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -38,6 +39,8 @@ from app.storage import (
     open_project_directory,
     project_path_parts,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 SUPPORTED_KINDS = frozenset({"pdf", "docx", "xlsx", "pptx", "doc", "xls"})  # Magika labels
 LABEL = re.compile(r"[a-z0-9_]{1,40}")
@@ -254,7 +257,7 @@ def worker_device(device: str) -> str:
 
 
 def default_sandbox() -> str:
-    return converter_bwrap.BWRAP if wrapper() == "bwrap" else SANDBOX_EXEC
+    return {"bwrap": converter_bwrap.BWRAP, "seatbelt": SANDBOX_EXEC, "none": ""}[wrapper()]
 
 
 def ocr_engine() -> str:
@@ -348,7 +351,7 @@ class ConvertResult:
 
 @dataclass(frozen=True)
 class _Run:
-    backend: str  # "seatbelt" (macOS) or "bwrap" (Linux): which sandbox `sandbox` is
+    backend: str  # seatbelt on macOS, bwrap or explicitly none on Linux
     sandbox: str
     python: str
     worker: Path
@@ -404,6 +407,43 @@ def _tree_size(root: Path) -> int:
     return total
 
 
+SWEEP_SECONDS = 5.0
+
+
+def _group_members(group: int) -> list[int]:
+    """Live (not zombie) processes in this process group, from /proc (Linux)."""
+
+    found = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", encoding="ascii", errors="replace") as handle:
+                fields = handle.read().rpartition(")")[2].split()
+        except OSError:
+            continue
+        if len(fields) > 2 and fields[0] != "Z" and int(fields[2]) == group:  # state, ppid, pgrp
+            found.append(int(name))
+    return found
+
+
+def _sweep_group(group: int) -> list[int]:
+    """Kill what a worker left in its group until none is alive; the pids still alive at the
+    bound. Signal only a group with live members. A child that starts its own session
+    escapes this cleanup."""
+
+    deadline = time.monotonic() + SWEEP_SECONDS
+    while members := _group_members(group):
+        if time.monotonic() > deadline:
+            return members
+        try:
+            os.killpg(group, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        time.sleep(0.01)
+    return []
+
+
 def _kill_group(process: asyncio.subprocess.Process) -> None:
     """Kill the worker's group while the worker is still unreaped.
 
@@ -411,6 +451,7 @@ def _kill_group(process: asyncio.subprocess.Process) -> None:
     stranger's group). The sandbox denies process-fork, so after an exit there
     is nothing left in the group to kill. On Linux the group is bwrap's:
     --die-with-parent and the PID namespace take the worker and its children with it.
+    Without a wrapper, _sweep_group removes what is left after the worker exits.
     """
 
     if process.returncode is not None:
@@ -504,7 +545,7 @@ async def _step_bytes(
     run: _Run, staged: Path, kind: str, limit: float, max_bytes: int, *,
     args: tuple[str, ...] = (), output_name: str = "out.md",
 ) -> _Output:
-    """Run one sandboxed step; at most max_bytes of its output, or why it failed."""
+    """Run one step; at most max_bytes of its output, or why it failed."""
 
     run.scratch_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix="convert-", dir=run.scratch_root)).resolve()
@@ -537,9 +578,14 @@ async def _step_bytes(
                 out=scratch, source=params["SOURCE"], prefix=params["PREFIX"],
                 base_prefix=params["BASE_PREFIX"], worker_dir=params["WORKER_DIR"], models=params["MODELS"])
             sandboxed = converter_bwrap.argv(run.sandbox, binds, argv)
-        else:
+        elif run.backend == "seatbelt":
             defines = [arg for name, value in params.items() for arg in ("-D", f"{name}={value}")]
             sandboxed = [run.sandbox, *defines, "-p", profile_for(kind), *argv]
+        elif run.backend == "none":
+            LOGGER.info("converter step %s runs without a sandbox (config.json unsandboxed_converter)", kind)
+            sandboxed = argv
+        else:
+            raise ValueError(f"unknown converter wrapper {run.backend!r}")
         process = await asyncio.create_subprocess_exec(
             run.python, "-I", "-B", "-c", LIMIT_SHIM, str(run.file_limit), *sandboxed,
             stdin=asyncio.subprocess.DEVNULL,
@@ -551,17 +597,24 @@ async def _step_bytes(
         if stdout is not None:
             os.close(stdout)
             stdout = None
+        left: list[int] = []
         try:
             if run.on_step:
                 run.on_step(process.pid)
             failure = await _watch(process, scratch, run, limit)
         finally:
-            # Timeout, scratch overuse or cancellation (review B5). After an exit the
-            # group is empty: the sandbox denies the worker any fork (review round 1).
-            _kill_group(process)
-            await process.wait()
-            if run.on_step:
-                run.on_step(None)
+            try:
+                _kill_group(process)
+                await process.wait()
+                if run.backend == "none":
+                    left = await asyncio.to_thread(_sweep_group, process.pid)
+                    if left:
+                        LOGGER.error("converter step %s: worker children would not stop: %s", kind, left)
+            finally:
+                if run.on_step:
+                    run.on_step(None)
+        if left:
+            return _Output(None, "converter error: a worker child would not stop")
         if failure is not None:
             return _Output(None, failure)
         try:
@@ -835,7 +888,7 @@ async def convert_file(
             return ConvertResult("failed", str(exc))
     backend = wrapper()
     sandbox = default_sandbox() if sandbox is None else sandbox
-    if not Path(sandbox).is_file():
+    if backend != "none" and not Path(sandbox).is_file():
         return ConvertResult("unsupported", NO_SANDBOX[backend])  # design Non-goals: skipped
     if backend == "bwrap" and (problem := await platform_support.sandbox_problem()) is not None:
         return ConvertResult("unsupported", problem)

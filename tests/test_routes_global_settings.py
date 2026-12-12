@@ -1381,7 +1381,9 @@ def test_either_opt_out_blocks_remote_requests_even_after_policy_replacement(tmp
 def test_conflicting_app_cannot_change_the_running_policy(tmp_path, monkeypatch, enabled) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
-    from app import platform_support as ps
+    from app import doc_convert, platform_support as ps
+
+    monkeypatch.setattr(doc_convert, "converter_os", lambda: "linux")
 
     monkeypatch.setattr(ps, "current_system", lambda: "linux")
     converter_not_qualified(monkeypatch)
@@ -1400,12 +1402,12 @@ def test_conflicting_app_cannot_change_the_running_policy(tmp_path, monkeypatch,
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         attempt = pool.submit(conflict)
-        queued = pool.submit(ps.converter_sandbox_off)
+        queued = pool.submit(doc_convert.wrapper)
         barrier.wait()
         if enabled:
             assert TestClient(first, base_url="http://localhost", client=LAN).get("/").status_code == 403
         attempt.result()
-        assert queued.result() is enabled
+        assert queued.result() == ("none" if enabled else "bwrap")
     assert path.stat().st_mtime_ns == original
     make_app(tmp_path, unsandboxed_converter=enabled)
 
