@@ -130,7 +130,7 @@ def test_macos_needs_no_admission_and_other_systems_are_refused(monkeypatch) -> 
 
 
 def test_on_linux_the_admission_is_the_linux_one(monkeypatch) -> None:
-    async def linux(provider, version, *, host=None, sandbox_off=False):
+    async def linux(provider, version, *, host=None, purpose="research"):
         return f"linux:{provider}:{version}"
 
     monkeypatch.setattr(ps, "linux_research_admission", linux)
@@ -359,8 +359,17 @@ def test_research_admission_applies_the_switch_and_the_model_check_does_not(monk
     ps.configure_sandbox_off(("codex",), False)
     assert admit() is None
     assert ps.BWRAP_BLOCKED in admit(purpose="model_check")
+    assert "unsandboxed_providers" not in admit(purpose="model_check")
     monkeypatch.setattr(ps, "read_host", lambda: ps.Host("ubuntu", "22.04", "aarch64"))
     assert "no evidence for Ubuntu 22.04" in admit()
+
+
+def test_codex_creation_warning_ends_after_opt_out(monkeypatch) -> None:
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    qualified_linux(monkeypatch, state=ps.BWRAP_BLOCKED)
+    assert "unsandboxed_providers" in ps.codex_creation_warning()
+    ps.configure_sandbox_off(("codex",), False)
+    assert not ps.codex_creation_warning()
 
 
 def test_opt_out_only_replaces_the_converter_sandbox_requirement(monkeypatch) -> None:

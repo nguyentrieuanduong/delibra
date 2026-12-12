@@ -28,7 +28,7 @@ from app.download_manager import DownloadManager
 from app.coding import CodingEnvState, build_capable, cli_newer_than_verified
 from app.config import Settings, read_config_file, write_config_file
 from app.docker_backend import DockerController
-from app.platform_support import capabilities, converter_sentence, ocr_problem, sandbox_problem
+from app.platform_support import capabilities, codex_creation_warning, converter_sentence, ocr_problem, sandbox_problem
 from app.health import checking_health, probe_all
 from app.image_view import ImageService
 from app.log_setup import LOG_DIRNAME, LOG_FILENAME, install_logging
@@ -215,6 +215,7 @@ def create_app(
     templates.env.globals["static_url"] = static_url
     # Ubuntu U1: a callable, so each render reads the OS (tests switch it).
     templates.env.globals["converter_sentence"] = converter_sentence
+    templates.env.globals["codex_creation_warning"] = codex_creation_warning
     templates.env.globals["platform"] = capabilities
     templates.env.globals["is_loopback_client"] = is_loopback_client
     templates.env.globals["code_local_only"] = code_local_only

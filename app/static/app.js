@@ -2068,6 +2068,13 @@ if (typeof document !== "undefined") {
     }, 0);
   });
 
+  document.addEventListener("submit", function (event) {
+    const form = event.target;
+    if (form.dataset.codexWarning && form.elements.namedItem("agent").value === "codex") {
+      window.alert(form.dataset.codexWarning);
+    }
+  }, true);
+
   document.querySelectorAll("[data-session-config-form]").forEach(function (form) {
     syncEffortOptions(form);
   });

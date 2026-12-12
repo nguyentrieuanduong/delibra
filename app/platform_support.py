@@ -223,6 +223,28 @@ def linux_converter_qualified(host: Host | None = None) -> bool:
 _sandbox_state: str | None = None  # "ok" or the refusal; None until probed
 
 
+CODEX_SANDBOX_HELP = (
+    "Use Claude or fix bubblewrap (README, Platforms). To run Codex without a sandbox, "
+    "add or update this field in ~/.delibra/config.json (or $DELIBRA_HOME/config.json), "
+    "then restart Delibra.\n\n"
+    '"unsandboxed_providers": ["codex"]\n\n'
+    "Codex will have full access to your files and network. Delibra will replace the access lists "
+    "and allow connections only from this machine."
+)
+
+
+def codex_creation_warning() -> str:
+    """Use the startup probe. Creation never runs a CLI or changes admission."""
+    if not current_system().startswith("linux") or _sandbox_state not in (BWRAP_BLOCKED, BWRAP_WEAK):
+        return ""
+    if provider_sandbox_off("codex"):
+        return ""
+    host = _cached_host()
+    if host.os_id != "ubuntu" or ("codex", host.version_id, host.machine) not in LINUX_RESEARCH_QUALIFIED:
+        return ""
+    return "You can create this agent, but Codex cannot run because the sandbox check failed.\n\n" + CODEX_SANDBOX_HELP
+
+
 def sandbox_ready() -> bool:
     """The cached bwrap probe passed (sync; a probe not run yet counts as not ready)."""
 
@@ -337,7 +359,7 @@ async def research_admission(provider: str, cli_version: str | None, *, purpose:
         return None
     if system.startswith("linux"):
         return await linux_research_admission(
-            provider, cli_version, sandbox_off=purpose == "research" and provider_sandbox_off(provider)
+            provider, cli_version, purpose=purpose
         )
     return (f"{_label(provider)} is not qualified on this system: Delibra runs on macOS and Ubuntu "
             f"(found {capabilities().os_name})")
@@ -348,7 +370,7 @@ def _label(provider: str) -> str:
 
 
 async def linux_research_admission(
-    provider: str, cli_version: str | None, *, host: Host | None = None, sandbox_off: bool = False,
+    provider: str, cli_version: str | None, *, host: Host | None = None, purpose: str = "research",
 ) -> str | None:
     """None when this provider may run a research turn on this Linux host, else the reason."""
 
@@ -363,8 +385,9 @@ async def linux_research_admission(
         return prefix + f"CLI {cli_version or '(version probe failed)'} is not {verified} or a newer release of that major"
     # Codex sandboxes even research turns with bubblewrap. Claude uses bwrap (and socat)
     # only for code execution, which Linux does not have yet (user decision 2026-12-09).
+    sandbox_off = purpose == "research" and provider_sandbox_off(provider)
     if provider != "claude" and not sandbox_off and (problem := await sandbox_problem()) is not None:
-        return prefix + problem
+        return prefix + problem + ("\n\n" + CODEX_SANDBOX_HELP if provider == "codex" and purpose == "research" else "")
     return None
 
 
