@@ -225,6 +225,30 @@ when the output is empty. **Manage** opens
 the project's settings (see "Project settings"). The footer starts in a checking state, then reports missing CLIs and version drift
 without delaying or preventing the rest of the UI from loading.
 
+## Install measurements
+
+We tested fresh pip installs on an ARM64 Mac and Ubuntu 24.04 ARM64 with
+Python 3.12 on 2026-12-12. Each row shows the size of the cached wheels for that pack and the
+space added to installed environments. Shared wheels can appear in two packs.
+Elapsed times include other work on the test machine, so use them as estimates.
+
+| Pack | Mac wheels | Mac installed | Mac time | Ubuntu wheels | Ubuntu installed | Ubuntu time |
+|---|---:|---:|---:|---:|---:|---:|
+| Core | 4.5 MB | 36 MiB | 15 s | 5.2 MB | 43 MiB | 22 s |
+| Dev added to core | 50 MB | 167 MiB | 14 s | 57 MB | 179 MiB | 20 s |
+| Converter | 352 MB | 1.53 GiB | 341 s | 408 MB | 1.66 GiB | 324 s |
+
+The core server used 70 MiB RSS on macOS and 68 MiB on Ubuntu after loading
+Settings. Torch, OpenCV and SciPy account for much of the converter’s disk use.
+The converter loads these libraries in a worker process.
+These sizes exclude optional PDF models.
+
+With all three packs and pip caches, the test installs used 2.11 GiB on macOS
+and 2.32 GiB on Ubuntu. During an update with a conversion running, the largest
+samples were 4.57 GiB on macOS and 3.98 GiB on Ubuntu. The Mac used uv for the
+update and retained both pip and uv caches. Ubuntu used pip. A later cleanup
+removes old environments after their last conversion finishes.
+
 ## Platforms
 
 **macOS** is the main platform: every feature, and every change is tested there.
