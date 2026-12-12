@@ -37,3 +37,77 @@ def test_unknown_zip(tmp_path, converter_python, roots):
         for name in ["[Content_Types].xml", "_rels/.rels", *roots]:
             archive.writestr(name, b"%PDF-")
     assert json.loads(step(converter_python, source, tmp_path, "identify-lite"))["label"] == "other"
+
+@pytest.mark.parametrize("kind,mark", [
+    ("docx", "Delibra readiness check"), ("xlsx", "Delibra smoke sample"),
+    ("xls", "Delibra converter fixture"), ("pptx", "Revenue grew in every region")])
+def test_office(tmp_path, converter_python, kind, mark):
+    source = tmp_path / "source"
+    source.write_bytes(WORKER.with_name("selftest." + kind).read_bytes())
+    info = json.loads(step(converter_python, source, tmp_path, "identify-lite-excel"))
+    assert info["label"] == kind
+    assert mark in step(converter_python, source, tmp_path, "lite-" + kind)
+    assert json.loads((tmp_path / "stats.json").read_text())["text_chars"] >= 20
+
+
+def test_office_content(tmp_path, converter_python):
+    subprocess.run([converter_python, "-I", "-c", r"""
+from docx import Document
+from pptx import Presentation
+from xlsxwriter import Workbook
+d = Document()
+d.add_heading("Résumé", level=2)
+d.save("word")
+p = Presentation()
+s = p.slides.add_slide(p.slide_layouts[6])
+s.shapes.add_group_shape().shapes.add_textbox(0,0,100,100).text = "group"
+s.notes_slide.notes_text_frame.text = "private notes"
+p.save("slides")
+with Workbook("sheet") as book:
+    sheet = book.add_worksheet()
+    sheet.write(0, 0, "Nghiên cứu|\nitem")
+    sheet.write_blank("XFD2", None, book.add_format({"bold": True}))
+    sheet.write_formula("A430", "=SUM(B2:B4)", None, "")
+    sheet.write_formula("C430", "=0", None, 0)
+    sheet.write_formula("D430", "=FALSE()", None, False)
+    book.add_worksheet("Empty")
+    book.add_worksheet("Next").write("A1", "last")
+"""], check=True, cwd=tmp_path)
+    assert "## Résumé" in step(converter_python, tmp_path / "word", tmp_path, "lite-docx")
+    slides = step(converter_python, tmp_path / "slides", tmp_path, "lite-pptx")
+    assert slides.index("group") < slides.index("### Speaker notes") < slides.index("private notes")
+    sheet = step(converter_python, tmp_path / "sheet", tmp_path, "lite-xlsx")
+    assert "| 1 | Nghiên cứu\\| item |" in sheet
+    assert "| 430 | =SUM(B2:B4) (no stored value) |  | 0 | False |" in sheet
+    assert "## Empty" in sheet and "## Next" in sheet and "last" in sheet and len(sheet) < 400
+
+
+def test_generic_ole(tmp_path, converter_python):
+    from pathlib import Path
+    source = Path(__file__).parent / "fixtures/convert/small.doc"
+    assert json.loads(step(converter_python, source, tmp_path, "identify-lite-excel"))["label"] == "ole"
+
+
+def test_root_metadata_only(tmp_path, converter_python):
+    subprocess.run([converter_python, "-I", "-c", """
+import json, runpy, sys
+from pathlib import Path
+from unittest.mock import patch
+from types import SimpleNamespace
+worker = runpy.run_path(sys.argv[1])
+with patch("xlrd.compdoc.CompDoc") as ctor:
+    doc = ctor.return_value
+    doc.dirlist = [SimpleNamespace(children=[1]), SimpleNamespace(etype=1, children=[2]),
+                   SimpleNamespace(etype=2, name="Workbook")]
+    source = Path(sys.argv[1]).with_name("selftest.xls")
+    assert json.loads(worker["convert"](source, "identify-lite-excel", Path.cwd())[0])["label"] == "ole"
+    doc.get_named_stream.assert_not_called()
+    doc.locate_named_stream.assert_not_called()
+""", str(WORKER)], cwd=tmp_path, check=True)
+
+
+def test_bounded_output(monkeypatch):
+    from app.converter import worker
+    monkeypatch.setattr(worker, "OUTPUT_MAX_BYTES", 9)
+    text, _ = worker.collect_blocks((("ế" * 100, 100) for _ in range(1)))
+    assert 9 < len(text.encode()) <= 13
