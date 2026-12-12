@@ -31,7 +31,7 @@ from app.download_fetch import FetchError, Fetcher
 from app.download_model_check import (
     BATCH_MAX, BATCH_WINDOW_SECONDS, CheckError, run_model_check,
 )
-from app.convert_store import ConversionRecord, ConversionStore, render_convert_status
+from app.convert_store import PASSWORD_REASONS, ConversionRecord, ConversionStore, render_convert_status
 from app.download_rules import (
     CONVERT_DIR, CONVERT_REQUEST_MAX_BYTES, CONVERT_SPOOL, DOWNLOAD_SPOOL, DOWNLOADS_DIR, REQUEST_FILE_MAX_BYTES,
     STATUS_NAME, TURN_MAX_CONVERSIONS, TURN_MAX_REQUESTS, RequestError, convert_prompt, converted_output,
@@ -519,7 +519,8 @@ class DownloadManager:
         if done.result.state == "unsupported":
             return {"state": "refused", "reason": done.result.reason}
         if done.result.state != "converted" or done.result.markdown is None:
-            return {"state": "failed", "reason": done.result.reason}
+            return {"state": "failed", "reason": done.result.reason,
+                    "source_sha256": done.sha256 if done.result.reason in PASSWORD_REASONS else None}
         folder, _, leaf = output.rpartition("/")
         try:
             write_project_file(project_root, folder, leaf, done.result.markdown)
@@ -679,7 +680,7 @@ class DownloadManager:
     ) -> tuple[DownloadRecord, QueueJob]:
         """Mark a download's conversion queued and register its job, at once."""
 
-        record = store.update(rid, convert_state="queued", convert_reason=None)
+        record = store.update(rid, convert_state="queued", convert_reason=None, convert_source_sha256=None)
         return record, self._queue.enqueue(_job_key(store.root, rid), project_id)
 
     async def _converted_download(
@@ -736,7 +737,8 @@ class DownloadManager:
         if result.state == "unsupported":
             return store.update(record.id, convert_state="skipped", convert_reason=result.reason)
         if result.state != "converted" or result.markdown is None:
-            return store.update(record.id, convert_state="failed", convert_reason=result.reason)
+            return store.update(record.id, convert_state="failed", convert_reason=result.reason,
+                                convert_source_sha256=done.sha256 if result.reason in PASSWORD_REASONS else None)
         folder, _, leaf = record.path.rpartition("/")
         try:
             write_project_file(project_root, folder, f"{leaf}.md", result.markdown)

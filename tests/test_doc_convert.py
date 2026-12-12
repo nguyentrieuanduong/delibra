@@ -1762,3 +1762,51 @@ async def test_lightweight_subsets(tmp_path, monkeypatch):
                 else:
                     assert result.state == "unsupported"
                 assert calls == expected
+
+
+from scripts.check_light_converter import check_entry
+
+@CONVERTER
+@pytest.mark.asyncio
+@pytest.mark.parametrize("formats", [None, ("pdf",)])
+async def test_password_in_both_packs(tmp_path, converter_python, formats):
+    await check_entry(tmp_path, converter_python, formats)
+
+
+def test_password_channel_closes_on_launch_error():
+    secret = bytearray(os.urandom(512))
+    with pytest.raises(OSError):
+        with doc_convert.worker_input("pdf-text", secret) as fd:
+            assert not any(secret)
+            assert len(os.read(fd, 513)) == 512 and os.read(fd, 1) == b""
+            raise OSError
+    with pytest.raises(OSError):
+        os.fstat(fd)
+    with pytest.raises(ValueError):
+        with doc_convert.worker_input("identify", bytearray(1)):
+            pytest.fail("secret passed to identify")
+
+
+@pytest.mark.asyncio
+async def test_password_gate_precedes_models(tmp_path, monkeypatch):
+    dc = doc_convert
+    calls = []
+    monkeypatch.setattr(dc, "wrapper", lambda: "none")
+    source = tmp_path / "file"
+    source.write_bytes(b"%PDF-1.7")
+    locked = True
+
+    async def step(run, staged, kind, limit):
+        calls.append(kind)
+        if kind == "identify":
+            return dc._Text(json.dumps({"label": "pdf", "password_required": locked}))
+        return dc._Text("x"*100, text_chars=100)
+
+    monkeypatch.setattr(dc, "_step", step)
+    options = dict(display_path="file", source_sha256="0"*64, python=sys.executable,
+                   scratch_root=tmp_path, models_dir=tmp_path)
+    assert (await dc.convert_file(source, **options)).reason == "Password required"
+    assert calls == ["identify"]
+    locked = False
+    assert (await dc.convert_file(source, **options)).state == "converted"
+    assert calls[-1] == "pdf"

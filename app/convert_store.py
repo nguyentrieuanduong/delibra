@@ -13,6 +13,7 @@ from app.storage import StorageError, atomic_write_bytes, read_owned_json, utc_n
 FORMAT = "delibra-conversions/1"
 STATUS_FORMAT = "delibra-conversions-status/1"
 # queued: waiting for the server's one conversion slot; converting: holding it.
+PASSWORD_REASONS = ("Password required", "Incorrect password")
 STATES = frozenset({"queued", "converting", "converted", "failed", "refused", "cancelled"})
 ACTIVE = frozenset({"queued", "converting"})
 

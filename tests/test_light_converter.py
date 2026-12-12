@@ -111,3 +111,8 @@ def test_bounded_output(monkeypatch):
     monkeypatch.setattr(worker, "OUTPUT_MAX_BYTES", 9)
     text, _ = worker.collect_blocks((("ế" * 100, 100) for _ in range(1)))
     assert 9 < len(text.encode()) <= 13
+
+
+def test_encrypted_inputs(tmp_path, converter_python):
+    from scripts.check_light_converter import check_encrypted
+    check_encrypted(converter_python, tmp_path)

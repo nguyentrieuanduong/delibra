@@ -95,16 +95,21 @@ def identify(source: Path) -> str:
     result = Magika().identify_path(source)
     label = str(result.output.label)  # ContentTypeLabel is a str enum: str() is the bare label
     pages = None
+    password_required = False
     if label == "pdf":
-        try:
-            from pypdf import PdfReader
+        from pypdf import PdfReader
+        from pypdf.errors import FileNotDecryptedError
 
+        try:
             pages = len(PdfReader(str(source)).pages)
-        except Exception:  # the count only sizes the time limit; Docling reports real errors
+        except FileNotDecryptedError:
+            password_required = True
+            pages = None
+        except Exception:
             pages = None
     return json.dumps({
         "label": label, "score": float(result.score), "pages": pages,
-        "is_text": bool(result.output.is_text),
+        "is_text": bool(result.output.is_text), "password_required": password_required,
     })
 
 
@@ -189,11 +194,26 @@ def xls_markdown(source: Path) -> tuple[str, int]:
     return "\n".join(parts), chars
 
 
+class PdfPasswordError(Exception):
+    pass
+
+
 def pdf_text(source: Path) -> tuple[str, int]:
     from pypdf import PdfReader
+    from pypdf.errors import FileNotDecryptedError, WrongPasswordError
 
-    reader = PdfReader(str(source))
-    pages = [page.extract_text() or "" for page in reader.pages]
+    secret = sys.stdin.buffer.read(513)
+    supplied = bool(secret)
+    try:
+        try:
+            if len(secret) > 512:
+                raise ValueError("Input too long")
+            reader = PdfReader(str(source), password=secret.decode("utf-8") if supplied else None)
+        finally:
+            del secret
+        pages = [page.extract_text() or "" for page in reader.pages]
+    except (WrongPasswordError, FileNotDecryptedError):
+        raise PdfPasswordError("PasswordIncorrect" if supplied else "PasswordRequired") from None
     text = "\n\n".join(f"<!-- page {number} -->\n{page}" for number, page in enumerate(pages, start=1))
     return text, sum(_chars(page) for page in pages)
 
@@ -335,8 +355,12 @@ def main(argv: list[str]) -> int:
     source, output, kind = Path(argv[1]), Path(argv[2]), argv[3]
     try:
         text, chars = convert(source, kind, output.parent)
-    except Exception as exc:  # the parent records one reason line; nothing else to do here
-        (output.parent / "error.txt").write_text(f"{type(exc).__name__}: {exc}"[:300], encoding="utf-8")
+    except PdfPasswordError as exc:
+        (output.parent / "error.txt").write_text(str(exc), encoding="ascii")
+        return 3
+    except Exception as exc:
+        detail = type(exc).__name__ if kind == "pdf-text" else f"{type(exc).__name__}: {exc}"[:300]
+        (output.parent / "error.txt").write_text(detail, encoding="utf-8")
         return 3
     output.write_bytes(text.encode("utf-8")[: OUTPUT_MAX_BYTES + 1])  # never more than the parent reads
     if chars is not None:

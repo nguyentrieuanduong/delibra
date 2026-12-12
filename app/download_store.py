@@ -59,6 +59,7 @@ class DownloadRecord:
     converted_path: str | None = None
     convert_state: str | None = None  # queued | converting | converted | failed | skipped | cancelled
     convert_reason: str | None = None
+    convert_source_sha256: str | None = None
 
     @property
     def shown_url(self) -> str:
