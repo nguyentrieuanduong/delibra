@@ -7,6 +7,7 @@ import functools
 import os
 import shutil
 from contextlib import asynccontextmanager
+from dataclasses import replace
 import logging
 from pathlib import Path
 import re
@@ -17,7 +18,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from app import converter_env, converter_install
+from app import converter_env, converter_install, platform_support
 from app.agent_defaults import defaults_json, read_agent_defaults
 from app.agents.claude import ClaudeAdapter
 from app.agents.codex import CodexAdapter
@@ -25,7 +26,7 @@ from app.auto import AutoManager
 from app.converter_models import mark_interrupted
 from app.download_manager import DownloadManager
 from app.coding import CodingEnvState, build_capable, cli_newer_than_verified
-from app.config import Settings
+from app.config import Settings, read_config_file, write_config_file
 from app.docker_backend import DockerController
 from app.platform_support import capabilities, converter_sentence, ocr_problem, sandbox_problem
 from app.health import checking_health, probe_all
@@ -59,6 +60,7 @@ from app.security import (
     AccessPolicy,
     LocalSecurityMiddleware,
     is_loopback_client,
+    normalize_allowed_client,
 )
 from app.storage import (
     ConflictError,
@@ -137,6 +139,35 @@ def resolve_commands(commands: dict[str, str]) -> dict[str, str]:
     }
 
 
+LOCAL_ONLY_CLIENTS = ("127.0.0.1",)
+
+
+def _enforce_local_only(settings: Settings, notes: list[str]) -> Settings:
+    """Sandbox-off design D9: the file and memory say what is enforced (review SO-3); the
+    middleware enforces it whatever they say. Warnings go to `notes`, logged by the lifespan
+    once logging is installed (re-review SO-3)."""
+
+    data = read_config_file(settings.home)
+    old_clients, old_hosts = data.get("allowed_clients", []), data.get("allowed_hosts", [])
+    if old_clients != list(LOCAL_ONLY_CLIENTS) or data.get("allowed_hosts") != []:
+        data["allowed_clients"], data["allowed_hosts"] = list(LOCAL_ONLY_CLIENTS), []
+        settings.home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        write_config_file(settings.home, data)
+        notes.append("Access lists rewritten to this machine only; previous "
+                     f"allowed_clients={old_clients} allowed_hosts={old_hosts}")
+    notes.append("The sandbox is off (config.json): only this machine can use Delibra")
+    for variable in ("DELIBRA_ALLOWED_CLIENTS", "DELIBRA_ALLOWED_HOSTS"):
+        if variable in os.environ:
+            notes.append(f"{variable} is overridden: the sandbox is off, so only this machine can use Delibra")
+    if settings.unsandboxed_providers:
+        notes.append("Codex runs without a sandbox (config.json unsandboxed_providers): its shell can "
+                     "read and write anything this user can and has network access")
+    if settings.unsandboxed_converter:
+        notes.append("The document converter runs without a sandbox (config.json unsandboxed_converter)")
+    clients = tuple(normalize_allowed_client(item) for item in LOCAL_ONLY_CLIENTS)
+    return replace(settings, allowed_clients=clients, allowed_hosts=())
+
+
 def create_app(
     *,
     settings_override: Settings | None = None,
@@ -148,6 +179,13 @@ def create_app(
     # must fail the server that would have used it, not every import of this
     # package.
     app_settings = settings_override or Settings.from_env()
+    platform_support.configure_sandbox_off(app_settings.unsandboxed_providers, app_settings.unsandboxed_converter)
+    startup_notes: list[str] = []
+    if platform_support.any_sandbox_off():
+        app_settings = _enforce_local_only(app_settings, startup_notes)
+    elif app_settings.unsandboxed_providers or app_settings.unsandboxed_converter:
+        startup_notes.append("config.json unsandboxed_providers/unsandboxed_converter are ignored on macOS "
+                             "(its sandbox always works)")
     converter_env.configure(app_settings.home)
     commands = resolve_commands(provider_commands or {"claude": "claude", "codex": "codex"})
 
@@ -193,6 +231,8 @@ def create_app(
         registry = RegistryStore(app_settings.home)
         uninstall_logging = install_logging(app_settings.home, app_settings.log_level)
         try:
+            for note in startup_notes:
+                LOGGER.warning("%s", note)
             LOGGER.info(
                 "Delibra started: home %s, log %s",
                 app_settings.home, app_settings.home / LOG_DIRNAME / LOG_FILENAME,

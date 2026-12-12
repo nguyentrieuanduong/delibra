@@ -169,3 +169,8 @@ def converter_python() -> str:
     if state.selected is None:
         pytest.fail(f"the converter pack is not installed: scripts/setup_env.sh --pack all ({state.reason})")
     return state.selected.python
+
+
+@pytest.fixture(autouse=True)
+def fresh_sandbox_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("app.platform_support._sandbox_policy", None)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 from dataclasses import replace
 import logging
 import os
@@ -11,7 +12,7 @@ from pathlib import Path
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
-from app import converter_env, converter_install, converter_models
+from app import converter_env, converter_install, converter_models, platform_support
 from app.code_execution import (
     CONFIG_KEY as CODE_ROOTS_KEY,
     global_code_roots_view,
@@ -303,6 +304,7 @@ def _settings_page(
         name="settings.html",
         status_code=status_code,
         context={
+            "access_local_only": platform_support.any_sandbox_off(),
             "allowed_clients": clients,
             "allowed_hosts": hosts,
             "clients_from_env": CLIENTS_ENV in os.environ,
@@ -429,6 +431,23 @@ def _access_field(form, key: str, label: str) -> list[str]:
     return _lines(value)
 
 
+_LOOPBACK_HOSTS = frozenset(normalize_allowed_host(name) for name in ("localhost", "127.0.0.1", "[::1]"))
+
+
+def _local_only_lists(clients: tuple[str, ...], hosts: tuple[str, ...]) -> bool:
+    """Review SO-3: at least one client entry, every one loopback ("*", LAN ranges and blank
+    do not count: blank means no restriction); hosts blank or loopback names only."""
+
+    def loopback(item: str) -> bool:
+        try:  # normalize first (re-review SO-3): "127.0.0.1" and "127.0.0.1/32" are the same entry
+            network = ipaddress.ip_network(normalize_allowed_client(item), strict=False)
+        except ValueError:  # "*" and garbage
+            return False
+        return network.network_address.is_loopback and network.broadcast_address.is_loopback
+
+    return bool(clients) and all(loopback(item) for item in clients) and all(host in _LOOPBACK_HOSTS for host in hosts)
+
+
 @router.post("/settings/access")
 async def save_access(request: Request):
     _require_local(request)
@@ -474,6 +493,8 @@ async def save_access(request: Request):
             policy = AccessPolicy.build(hosts, clients)
         except ValueError as exc:
             return refused(_sentence(str(exc)))
+        if platform_support.any_sandbox_off() and not _local_only_lists(clients, hosts):
+            return refused("the sandbox is off (config.json), so only this machine can use Delibra")
         if not clients_env:
             data["allowed_clients"] = list(clients)
         if not hosts_env:

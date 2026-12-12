@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
+import threading
 import platform
 import shutil
 import sys
@@ -84,6 +86,48 @@ def current_system() -> str:
     """A seam for tests: sys.platform, which the rest of Delibra already branches on."""
 
     return sys.platform
+
+
+_policy_lock = threading.Lock()
+_sandbox_policy: tuple[frozenset[str], bool] | None = None  # (providers, converter), bound once
+POLICY_CONFLICT = "the sandbox policy is already set differently in this process; restart Delibra"
+
+
+def configure_sandbox_off(providers: tuple[str, ...], converter: bool) -> None:
+    """From config.json at startup (sandbox-off design). Process-wide and bound once (review
+    SO-2 and its re-review): the argv, the converter wrapper and the local-only middleware read
+    the same policy, and nothing in this process can change it while work is admitted."""
+
+    global _sandbox_policy
+    policy = (frozenset(providers), converter)
+    with _policy_lock:
+        if _sandbox_policy is not None and _sandbox_policy != policy:
+            raise RuntimeError(POLICY_CONFLICT)
+        _sandbox_policy = policy
+
+
+def _policy() -> tuple[frozenset[str], bool]:
+    return _sandbox_policy if _sandbox_policy is not None else (frozenset(), False)
+
+
+def provider_sandbox_off(provider: str) -> bool:
+    return current_system().startswith("linux") and provider in _policy()[0]
+
+
+def converter_sandbox_off() -> bool:
+    return current_system().startswith("linux") and _policy()[1]
+
+
+def any_sandbox_off() -> bool:
+    providers, converter = _policy()
+    return current_system().startswith("linux") and (bool(providers) or converter)
+
+
+def sandbox_policy_json() -> str:
+    """For the Settings pack installer (re-review SO-2): the policy this server runs under."""
+
+    providers, converter = _policy()
+    return json.dumps({"providers": sorted(providers), "converter": converter})
 
 
 def capabilities(system: str | None = None) -> Capabilities:

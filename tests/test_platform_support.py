@@ -325,3 +325,23 @@ def test_turn_policy_tracks_cli_changes_without_settings(tmp_path, monkeypatch):
     assert ps.turn_download_policy(policy).convert
     shutil.rmtree(generation)
     assert not ps.turn_download_policy(policy).convert
+
+
+def test_the_switch_is_effective_only_on_linux(monkeypatch) -> None:
+    ps.configure_sandbox_off(("codex",), True)
+    monkeypatch.setattr(ps, "current_system", lambda: "darwin")
+    assert not ps.provider_sandbox_off("codex") and not ps.converter_sandbox_off()
+    assert not ps.any_sandbox_off()
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    assert ps.provider_sandbox_off("codex") and ps.converter_sandbox_off() and ps.any_sandbox_off()
+    assert not ps.provider_sandbox_off("claude")
+
+
+def test_the_policy_is_bound_once_per_process(monkeypatch) -> None:
+    """Re-review SO-2: a second, different policy is refused before anything changes."""
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    ps.configure_sandbox_off((), True)
+    ps.configure_sandbox_off((), True)  # the same policy again: fine
+    with pytest.raises(RuntimeError, match="already set differently"):
+        ps.configure_sandbox_off(("codex",), False)
+    assert ps.converter_sandbox_off() and not ps.provider_sandbox_off("codex")
