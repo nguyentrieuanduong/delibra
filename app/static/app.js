@@ -1878,17 +1878,22 @@ function bindPdfUnlock(dialog) {
   input.addEventListener("keydown", event => {
     if (event.key === "Enter" && !event.isComposing) submit.click();
   });
-  dialog.querySelector("[data-cancel]").addEventListener("click", () => dialog.close());
+  // Native focus restoration precedes the asynchronous close event.
+  const clearPassword = () => { input.value = ""; };
+  const dismiss = () => {
+    clearPassword();
+    dialog.close();
+  };
+  dialog.querySelector("[data-cancel]").addEventListener("click", dismiss);
+  dialog.addEventListener("cancel", clearPassword);
   dialog.addEventListener("close", () => {
-    input.value = "";
+    if (dialog.open) return; // A new attempt already owns the field.
+    clearPassword();
     if (opener?.isConnected) opener.focus();
     else document.querySelector("#conversions-panel summary")?.focus();
     opener = null;
   });
-  window.addEventListener("pagehide", () => {
-    input.value = "";
-    dialog.close();
-  });
+  window.addEventListener("pagehide", dismiss);
 }
 
 function converterBytes(groups, keys) {

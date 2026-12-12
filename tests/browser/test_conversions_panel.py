@@ -295,9 +295,22 @@ def test_unlock_dialog_refusals_and_navigation(live_server, page, tmp_path, unlo
     submit = dialog.locator("[data-submit]")
     opener.click()
     field.fill("unsent")
-    dialog.locator("[data-cancel]").click()
+    # The browser restores focus before the deferred dialog close event.
+    # Verify erasure in the same turn as cancellation, before that event.
+    assert dialog.evaluate("""dialog => {
+        dialog.querySelector('[data-cancel]').click();
+        return !dialog.open && !dialog.querySelector('input').value;
+    }""")
     expect(opener).to_be_focused()
-    assert not field.input_value()
+    opener.click()
+    field.fill("unsent")
+    assert dialog.evaluate("""dialog => {
+        dialog.dispatchEvent(new Event('cancel'));
+        return !dialog.querySelector('input').value;
+    }""")
+    page.keyboard.press("Escape")
+    expect(dialog).not_to_be_visible()
+    expect(opener).to_be_focused()
     opener.click()
     held = []
     page.route("**/conversions/C1/unlock", lambda route: held.append(route))
