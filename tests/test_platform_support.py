@@ -315,6 +315,7 @@ def test_turn_policy_tracks_cli_changes_without_settings(tmp_path, monkeypatch):
     monkeypatch.delenv(ce.OVERRIDE_ENV, raising=False)
     monkeypatch.setattr(ce, "REPO", repo)
     monkeypatch.setattr(ce, "_main_env_ok", False)
+    monkeypatch.setattr(ce, "_main_pin", None)
     monkeypatch.setattr(ce, "_home", None)
     monkeypatch.setattr(ps, "current_system", lambda: "darwin")
     ce.configure(tmp_path)
