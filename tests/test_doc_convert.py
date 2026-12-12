@@ -1617,15 +1617,19 @@ async def test_pdf_cleanup_failure_does_not_launch_fallback(tmp_path, monkeypatc
     from app import platform_support as ps
 
     monkeypatch.setattr(ps, "_ocr_state", "ok")
-    sweeps = iter([[], [101], []])
-    monkeypatch.setattr(doc_convert, "_sweep_group", lambda pid: next(sweeps))
-    worker = stub_worker(tmp_path, "open(output, 'w').write('Enough text for either PDF path.')")
     steps = []
+
+    async def failed_step(run, staged, kind, limit):
+        steps.append(kind)
+        if kind == "identify":
+            return doc_convert._Text(json.dumps({"label": "pdf", "score": 1, "pages": 1, "is_text": False}))
+        return doc_convert._Text(None, doc_convert.CHILD_STILL_RUNNING)
+
+    monkeypatch.setattr(doc_convert, "_step", failed_step)
     result = await convert_file(staged_pdf(tmp_path), display_path="f.pdf", source_sha256="a" * 64,
-                                scratch_root=tmp_path / "scratch", worker=worker, models_dir=tmp_path,
-                                python=sys.executable, on_step=steps.append)
+                                scratch_root=tmp_path / "scratch", models_dir=tmp_path, python=sys.executable)
     assert (result.state, result.reason) == ("failed", "converter error: a worker child would not stop")
-    assert len([pid for pid in steps if pid]) == 2
+    assert steps == ["identify", "pdf"]
 
 
 def test_a_zombie_leader_can_have_live_threads(monkeypatch) -> None:
@@ -1649,3 +1653,28 @@ def test_group_cleanup_signals_before_a_racing_descendant_can_evade_the_scan(mon
     monkeypatch.setattr(doc_convert, "_group_members", lambda group: [])
     assert doc_convert._sweep_group(99999999) == []
     assert (99999999, signal.SIGKILL) in signals
+
+
+@LINUX
+@pytest.mark.asyncio
+async def test_unwrapped_group_is_only_signalled_while_its_leader_is_reserved(tmp_path, monkeypatch, no_wrapper):
+    original = os.killpg
+    signals = []
+
+    def check_leader(group, sig):
+        # WNOWAIT succeeds only for our own unreaped child. Never signal a recycled ID.
+        status = os.waitid(os.P_PID, group, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        signals.append((group, status is not None))
+        original(group, sig)
+
+    monkeypatch.setattr(os, "killpg", check_leader)
+    worker = stub_worker(tmp_path, "open(output, 'w').write('Successful worker output.')", label="docx")
+    source = tmp_path / "in.bin"
+    source.write_bytes(b"PK\x03\x04")
+    result = await convert_file(source, display_path="a.docx", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", worker=worker, python=sys.executable)
+    assert result.state == "converted"
+    assert len({pid for pid, exited in signals if exited}) == 2
+    for pid, _ in signals:
+        with pytest.raises(ChildProcessError):
+            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)

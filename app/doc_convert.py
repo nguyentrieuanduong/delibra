@@ -23,6 +23,7 @@ import re
 import shutil
 import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -430,14 +431,11 @@ def _group_members(group: int) -> list[int]:
 
 
 def _sweep_group(group: int) -> list[int]:
-    """Kill what a worker left in its group until none is alive; the pids still alive at the
-    bound. A child that starts its own session escapes this cleanup."""
+    """Signal only while the worker is unreaped and its group ID cannot be recycled.
+    Return live members at the bound. A child that starts its own session escapes cleanup."""
 
     deadline = time.monotonic() + SWEEP_SECONDS
     while True:
-        # The leader has been reaped. A new leader at that PID means the number was reused.
-        if os.path.exists(f"/proc/{group}"):
-            return []
         try:
             # Signal before enumerating. Otherwise a forking child could exit between
             # listdir and stat, leaving only a descendant missing from that snapshot.
@@ -452,7 +450,22 @@ def _sweep_group(group: int) -> list[int]:
         time.sleep(0.01)
 
 
-def _kill_group(process: asyncio.subprocess.Process) -> None:
+_Process = asyncio.subprocess.Process | subprocess.Popen
+
+
+def _wait_unreaped(pid: int) -> None:
+    """Linux only. Observe exit without releasing the worker's PID."""
+    os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+
+
+def _sweep_and_reap(process: subprocess.Popen) -> list[int]:
+    try:
+        return _sweep_group(process.pid)
+    finally:
+        process.wait()
+
+
+def _kill_group(process: _Process) -> None:
     """Kill the worker's group while the worker is still unreaped.
 
     Once reaped, its id may name another process group (EPERM, or worse, a
@@ -470,7 +483,7 @@ def _kill_group(process: asyncio.subprocess.Process) -> None:
         pass
 
 
-async def _memory_problem(process: asyncio.subprocess.Process, limit: int) -> str | None:
+async def _memory_problem(process: _Process, limit: int) -> str | None:
     """Why the step must stop for memory, or None (also when it has just exited)."""
 
     try:
@@ -484,7 +497,9 @@ async def _memory_problem(process: asyncio.subprocess.Process, limit: int) -> st
     return None
 
 
-async def _watch(process: asyncio.subprocess.Process, scratch: Path, run: _Run, limit: float) -> str | None:
+async def _watch(
+    process: _Process, exited: asyncio.Future, scratch: Path, run: _Run, limit: float,
+) -> str | None:
     """Wait for the worker; returns why it must be killed, or None when it exited."""
 
     loop = asyncio.get_running_loop()
@@ -495,11 +510,10 @@ async def _watch(process: asyncio.subprocess.Process, scratch: Path, run: _Run, 
         remaining = deadline - loop.time()
         if remaining <= 0:
             return f"timed out after {limit:g} s"
-        try:
-            await asyncio.wait_for(process.wait(), min(interval, remaining))
+        done, _ = await asyncio.wait((exited,), timeout=min(interval, remaining))
+        if done:
+            exited.result()
             return None
-        except TimeoutError:
-            pass
         if run.memory_limit is not None and (problem := await _memory_problem(process, run.memory_limit)):
             return problem
         if loop.time() >= next_scratch:
@@ -594,14 +608,24 @@ async def _step_bytes(
             sandboxed = argv
         else:
             raise ValueError(f"unknown converter wrapper {run.backend!r}")
-        process = await asyncio.create_subprocess_exec(
-            run.python, "-I", "-B", "-c", LIMIT_SHIM, str(run.file_limit), *sandboxed,
+        command = [run.python, "-I", "-B", "-c", LIMIT_SHIM, str(run.file_limit), *sandboxed]
+        options = dict(
             stdin=asyncio.subprocess.DEVNULL,
             stdout=stdout if stdout is not None else asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL, start_new_session=True, env=env,
             # getcwd() needs a readable cwd; the server's own is under the denied home (Task 1).
             cwd=scratch,
         )
+        if run.backend == "none":
+            # asyncio's child watcher would reap on exit, allowing the group ID to
+            # be reused before cleanup. Own this Linux child's wait through the sweep.
+            if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+                raise RuntimeError("unsandboxed conversion requires waitable child processes")
+            process = subprocess.Popen(command, **options)
+            exited = asyncio.get_running_loop().run_in_executor(None, _wait_unreaped, process.pid)
+        else:
+            process = await asyncio.create_subprocess_exec(*command, **options)
+            exited = asyncio.create_task(process.wait())
         if stdout is not None:
             os.close(stdout)
             stdout = None
@@ -609,13 +633,14 @@ async def _step_bytes(
         try:
             if run.on_step:
                 run.on_step(process.pid)
-            failure = await _watch(process, scratch, run, limit)
+            failure = await _watch(process, exited, scratch, run, limit)
         finally:
             try:
-                _kill_group(process)
-                await process.wait()
-                if run.backend == "none":
-                    left = await asyncio.to_thread(_sweep_group, process.pid)
+                if not exited.done():
+                    _kill_group(process)
+                await asyncio.shield(exited)
+                if isinstance(process, subprocess.Popen):
+                    left = await asyncio.to_thread(_sweep_and_reap, process)
                     if left:
                         LOGGER.error("converter step %s: worker children would not stop: %s", kind, left)
             finally:
