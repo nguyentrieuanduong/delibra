@@ -408,6 +408,7 @@ def _tree_size(root: Path) -> int:
 
 
 SWEEP_SECONDS = 5.0
+CHILD_STILL_RUNNING = "converter error: a worker child would not stop"
 
 
 def _group_members(group: int) -> list[int]:
@@ -422,26 +423,33 @@ def _group_members(group: int) -> list[int]:
                 fields = handle.read().rpartition(")")[2].split()
         except OSError:
             continue
-        if len(fields) > 2 and fields[0] != "Z" and int(fields[2]) == group:  # state, ppid, pgrp
+        # /proc stat starts here at field 3 (state). A zombie leader can have live threads.
+        if len(fields) > 17 and int(fields[2]) == group and (fields[0] != "Z" or int(fields[17]) > 1):
             found.append(int(name))
     return found
 
 
 def _sweep_group(group: int) -> list[int]:
     """Kill what a worker left in its group until none is alive; the pids still alive at the
-    bound. Signal only a group with live members. A child that starts its own session
-    escapes this cleanup."""
+    bound. A child that starts its own session escapes this cleanup."""
 
     deadline = time.monotonic() + SWEEP_SECONDS
-    while members := _group_members(group):
-        if time.monotonic() > deadline:
-            return members
+    while True:
+        # The leader has been reaped. A new leader at that PID means the number was reused.
+        if os.path.exists(f"/proc/{group}"):
+            return []
         try:
+            # Signal before enumerating. Otherwise a forking child could exit between
+            # listdir and stat, leaving only a descendant missing from that snapshot.
             os.killpg(group, signal.SIGKILL)
         except ProcessLookupError:
-            pass
+            return []
+        except PermissionError:
+            return [group]
+        members = _group_members(group)
+        if not members or time.monotonic() >= deadline:
+            return members
         time.sleep(0.01)
-    return []
 
 
 def _kill_group(process: asyncio.subprocess.Process) -> None:
@@ -614,7 +622,7 @@ async def _step_bytes(
                 if run.on_step:
                     run.on_step(None)
         if left:
-            return _Output(None, "converter error: a worker child would not stop")
+            return _Output(None, CHILD_STILL_RUNNING)
         if failure is not None:
             return _Output(None, failure)
         try:
@@ -841,6 +849,8 @@ async def _convert(
         step = await _step(run, staged, "pdf", limit)
         if step.text is not None:
             return _result(step, display_path, source_sha256, kind)
+        if step.reason == CHILD_STILL_RUNNING:
+            return ConvertResult("failed", step.reason, kind=kind)
         docling_reason = step.reason
     fallback = await _step(run, staged, "pdf-text", FALLBACK_SECONDS)
     if fallback.text is None:

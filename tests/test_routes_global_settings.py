@@ -1448,6 +1448,7 @@ def test_local_only_rewrite_survives_restart_and_logs_old_lists(tmp_path, monkey
     ("192.168.1.0/24", "", False), ("", "", False), ("*", "", False),
     ("127.0.0.1", "my.local", False), ("127.0.0.1", "", True), ("127.0.0.1/32", "", True),
     ("127.0.0.1\n::1", "localhost", True), ("127.0.0.1/7", "", False),
+    ("127.0.0.1", "localhost:8000\n[::1]:8000\n127.0.0.2", True),
 ])
 def test_local_only_access_save(tmp_path, monkeypatch, clients, hosts, accepted) -> None:
     monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
@@ -1516,6 +1517,33 @@ def test_notices_follow_only_the_effective_sandbox_switches(tmp_path, monkeypatc
     for page in (settings, general):
         assert ("Documents are converted without a sandbox" in page) == converter
         assert ("Documents are converted in a sandbox" in page) != converter
+
+
+def test_forwarded_client_identity_cannot_assert_local_access(tmp_path, monkeypatch) -> None:
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    converter_not_qualified(monkeypatch)
+    app = make_app(tmp_path, unsandboxed_converter=True)
+    with TestClient(ProxyHeadersMiddleware(app, trusted_hosts="*"), base_url="http://localhost", client=LAN) as client:
+        response = client.get("/settings", headers={"X-Forwarded-For": "127.0.0.1"})
+        assert response.status_code == 403
+        assert response.text == "The sandbox is off (config.json): only this machine can use Delibra"
+
+
+@pytest.mark.parametrize("variable", ["DELIBRA_ALLOWED_CLIENTS", "DELIBRA_ALLOWED_HOSTS"])
+def test_local_only_start_ignores_invalid_access_overrides(tmp_path, monkeypatch, variable) -> None:
+    monkeypatch.setenv("DELIBRA_HOME", str(tmp_path))
+    monkeypatch.setenv(variable, "bad entry /")
+    (tmp_path / "config.json").write_text('{"unsandboxed_providers":["codex"]}')
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "darwin")
+    with pytest.raises(ValueError):
+        Settings.from_env()  # ignored on macOS, normal validation still applies
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    converter_not_qualified(monkeypatch)
+    app = create_app()
+    assert app.state.settings.allowed_clients == ("127.0.0.1/32",)
+    assert app.state.settings.allowed_hosts == ()
 
 
 def test_converter_warning_precedes_pack_installation(tmp_path, monkeypatch) -> None:

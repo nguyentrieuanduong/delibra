@@ -1610,3 +1610,42 @@ async def test_no_wrapper_obeys_the_pdf_time_cap(tmp_path, no_wrapper) -> None:
     result = await convert_file(staged_pdf(tmp_path), display_path="f.pdf", source_sha256="a" * 64,
                                 scratch_root=tmp_path / "scratch", worker=worker, models_dir=tmp_path, max_seconds=1)
     assert result.state == "converted" and "timed out after 1 s" in result.reason
+
+
+@pytest.mark.asyncio
+async def test_pdf_cleanup_failure_does_not_launch_fallback(tmp_path, monkeypatch, no_wrapper) -> None:
+    from app import platform_support as ps
+
+    monkeypatch.setattr(ps, "_ocr_state", "ok")
+    sweeps = iter([[], [101], []])
+    monkeypatch.setattr(doc_convert, "_sweep_group", lambda pid: next(sweeps))
+    worker = stub_worker(tmp_path, "open(output, 'w').write('Enough text for either PDF path.')")
+    steps = []
+    result = await convert_file(staged_pdf(tmp_path), display_path="f.pdf", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", worker=worker, models_dir=tmp_path,
+                                python=sys.executable, on_step=steps.append)
+    assert (result.state, result.reason) == ("failed", "converter error: a worker child would not stop")
+    assert len([pid for pid in steps if pid]) == 2
+
+
+def test_a_zombie_leader_can_have_live_threads(monkeypatch) -> None:
+    from io import StringIO
+
+    monkeypatch.setattr(os, "listdir", lambda path: ["123", "124"])
+
+    def stat(path, **kwargs):
+        threads = 2 if "123" in path else 1
+        return StringIO("123 (name) Z 1 555 555 " + "0 " * 13 + str(threads))
+
+    monkeypatch.setattr("builtins.open", stat)
+    assert doc_convert._group_members(555) == [123]
+
+
+def test_group_cleanup_signals_before_a_racing_descendant_can_evade_the_scan(monkeypatch) -> None:
+    import signal
+
+    signals = []
+    monkeypatch.setattr(os, "killpg", lambda group, sig: signals.append((group, sig)))
+    monkeypatch.setattr(doc_convert, "_group_members", lambda group: [])
+    assert doc_convert._sweep_group(99999999) == []
+    assert (99999999, signal.SIGKILL) in signals

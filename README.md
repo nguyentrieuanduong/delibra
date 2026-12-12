@@ -459,7 +459,8 @@ The example turns both sandboxes off.
 * **Either setting restricts Delibra to this machine.** Startup replaces
   `allowed_clients` with `["127.0.0.1"]` and `allowed_hosts` with `[]`. The previous
   lists are logged in `logs/delibra.log` under the Delibra home. Access environment
-  variables cannot override this restriction. Non-loopback requests get HTTP 403.
+  variables cannot override this restriction. Non-loopback requests and requests
+  with an `X-Forwarded-For` header get HTTP 403. Use Uvicorn's `--no-proxy-headers`.
   Do not use SSH tunnels, reverse proxies or `tailscale serve`. They can appear to
   connect from loopback. To restore sandboxing remove the fields and restart.
   Restore the old lists manually if needed and check any environment overrides.

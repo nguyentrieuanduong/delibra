@@ -287,6 +287,16 @@ class AccessPolicy:
             restrict_clients=bool(clients) and not allow_any_client,
         )
 
+    def local_only(self) -> bool:
+        """Blank clients leave access unrestricted. Host entries must be loopback authorities."""
+        return (
+            self.restrict_clients
+            and all(network.is_loopback for network in self.allowed_client_networks)
+            and not self.allow_any_host
+            and not self.allowed_host_networks
+            and all(name == LOCALHOST or _is_loopback(_address(name)) for name, _ in self.allowed_authorities)
+        )
+
 
 class AccessHolder:
     """The live access policy. Global settings replaces `policy` in one
@@ -339,7 +349,10 @@ class LocalSecurityMiddleware:
 
         # Sandbox-off design D9 (review SO-2): read per request from the same process-wide
         # flag the Codex argv and the converter wrapper read; no policy or Settings change undoes it.
-        if platform_support.any_sandbox_off() and not _is_loopback(_peer_address(scope)):
+        # Uvicorn may already have replaced the transport peer when it trusts proxy headers.
+        if platform_support.any_sandbox_off() and (
+            not _is_loopback(_peer_address(scope)) or _header(scope, b"x-forwarded-for") is not None
+        ):
             await _plain_response(send, HTTPStatus.FORBIDDEN, LOCAL_ONLY_REFUSAL)
             return
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 from dataclasses import replace
 import logging
 import os
@@ -431,23 +430,6 @@ def _access_field(form, key: str, label: str) -> list[str]:
     return _lines(value)
 
 
-_LOOPBACK_HOSTS = frozenset(normalize_allowed_host(name) for name in ("localhost", "127.0.0.1", "[::1]"))
-
-
-def _local_only_lists(clients: tuple[str, ...], hosts: tuple[str, ...]) -> bool:
-    """Review SO-3: at least one client entry, every one loopback ("*", LAN ranges and blank
-    do not count: blank means no restriction); hosts blank or loopback names only."""
-
-    def loopback(item: str) -> bool:
-        try:  # normalize first (re-review SO-3): "127.0.0.1" and "127.0.0.1/32" are the same entry
-            network = ipaddress.ip_network(normalize_allowed_client(item), strict=False)
-        except ValueError:  # "*" and garbage
-            return False
-        return network.network_address.is_loopback and network.broadcast_address.is_loopback
-
-    return bool(clients) and all(loopback(item) for item in clients) and all(host in _LOOPBACK_HOSTS for host in hosts)
-
-
 @router.post("/settings/access")
 async def save_access(request: Request):
     _require_local(request)
@@ -493,7 +475,7 @@ async def save_access(request: Request):
             policy = AccessPolicy.build(hosts, clients)
         except ValueError as exc:
             return refused(_sentence(str(exc)))
-        if platform_support.any_sandbox_off() and not _local_only_lists(clients, hosts):
+        if platform_support.any_sandbox_off() and not policy.local_only():
             return refused("the sandbox is off (config.json), so only this machine can use Delibra")
         if not clients_env:
             data["allowed_clients"] = list(clients)

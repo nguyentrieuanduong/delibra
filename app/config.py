@@ -517,13 +517,19 @@ class Settings:
         home = Path(
             os.environ.get("DELIBRA_HOME", str(Path.home() / ".delibra"))
         ).expanduser()
+        from app import platform_support
+
+        providers = unsandboxed_providers(home)
+        converter = unsandboxed_converter(home)
+        # Superseded access lists and environment overrides must not prevent local-only startup.
+        local_only = (bool(providers) or converter) and platform_support.current_system().startswith("linux")
         return cls(
             home=home,
-            allowed_hosts=_allowed_hosts(home),
-            allowed_clients=_allowed_clients(home),
+            allowed_hosts=() if local_only else _allowed_hosts(home),
+            allowed_clients=("127.0.0.1/32",) if local_only else _allowed_clients(home),
             guidance_presets=_guidance_presets(home),
-            unsandboxed_providers=unsandboxed_providers(home),
-            unsandboxed_converter=unsandboxed_converter(home),
+            unsandboxed_providers=providers,
+            unsandboxed_converter=converter,
             log_level=os.environ.get("DELIBRA_LOG_LEVEL") or None,
             run_timeout=_integer("DELIBRA_RUN_TIMEOUT", 900),
             max_run_timeout=_integer("DELIBRA_MAX_RUN_TIMEOUT", 14_400),
