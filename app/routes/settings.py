@@ -11,7 +11,7 @@ from pathlib import Path
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
-from app import converter_env, converter_models
+from app import converter_env, converter_install, converter_models
 from app.code_execution import (
     CONFIG_KEY as CODE_ROOTS_KEY,
     global_code_roots_view,
@@ -319,7 +319,7 @@ def _settings_page(
             "agent_rows": (
                 agent_rows if agent_rows is not None else _agent_rows(read_agent_defaults(request.app.state.settings.home))
             ),
-            **(_converter_context(request.app.state.settings.home, converter_typed or {},
+            **(_converter_context(request, converter_typed or {},
                                   request.app.state.converter_models_lock.locked()) if tab == "converter" else {}),
             **(prompts_view or {}),
             **(_code_roots_context(request.app.state.settings.home, code_roots_typed) if tab == "agents" else {}),
@@ -583,9 +583,11 @@ async def _start_models_download(request: Request, revisions: dict[str, str] | N
     request.app.state.converter_models_task = asyncio.create_task(run(), name="delibra-converter-models")
 
 
-def _converter_context(home, typed: dict[str, str], busy: bool) -> dict[str, object]:
+def _converter_context(request: Request, typed: dict[str, str], busy: bool) -> dict[str, object]:
     """Installed models, the last check and, per repo, what the check found."""
 
+    home = request.app.state.settings.home
+    pack = converter_env.refresh(home)
     check = load_check(home)
     installed = {row.repo_id: row for row in installed_models(home)}
     repos = []
@@ -602,6 +604,11 @@ def _converter_context(home, typed: dict[str, str], busy: bool) -> dict[str, obj
         "converter_models": models_state(home), "converter_check": check, "converter_repos": repos,
         "converter_non_default": any(row.default is False for row in installed.values()),
         "converter_busy": busy,
+        "converter_remove_busy": busy or request.app.state.download_manager.converting(),
+        "converter_pack": pack,
+        "converter_outdated": converter_env.OUT_OF_DATE,
+        "converter_pack_status": converter_install.read_status(home),
+        "converter_pack_running": _pack_job(request) is not None,
         "converter_ocr_warning": ocr_warning(),  # Linux without Tesseract (U3 A1.4)
         "converter_minutes": typed.get("minutes", str(read_longest_conversion_minutes(home))),
         "converter_device": read_converter_device(home),
@@ -1057,3 +1064,62 @@ async def global_settings_tab(request: Request, tab: str):
         _require_local(request)
         raise HTTPException(status_code=404, detail="Unknown settings tab")
     return await _global_tab(request, tab)
+
+
+def _pack_job(request: Request) -> converter_install.InstallJob | None:
+    job = request.app.state.converter_pack_job
+    return job if job is not None and job.running() else None
+
+
+@router.post("/settings/converter-pack/install")
+async def install_converter_pack(request: Request):
+    """Install or Update. Allowed while conversions run: they hold the old generation."""
+
+    _require_local(request)
+    if _pack_job(request) is not None:
+        return _models_refusal(request, converter_env.BUSY, 409, download=False)
+    home = request.app.state.settings.home
+    if (home / "envs").is_symlink():
+        return _models_refusal(request, converter_env.UNSAFE, 409, download=False)
+    job = converter_install.InstallJob(home)
+    request.app.state.converter_pack_job = job  # reserved before any await (review PK-3)
+
+    async def run() -> None:
+        try:
+            await job.run()
+        except OSError as exc:
+            try:
+                converter_install.write_status(home, "failed", str(exc))
+            except OSError:
+                LOGGER.exception("Could not record converter installation failure: %s", exc)
+        finally:
+            converter_env.refresh(home)
+
+    request.app.state.converter_pack_task = asyncio.create_task(run(), name="delibra-converter-pack")
+    return RedirectResponse("/settings/converter", status_code=303)
+
+
+@router.post("/settings/converter-pack/cancel")
+async def cancel_converter_pack(request: Request):
+    _require_local(request)
+    job = _pack_job(request)
+    if job is not None:
+        await job.cancel()
+    return RedirectResponse("/settings/converter", status_code=303)
+
+
+@router.post("/settings/converter-pack/remove")
+async def remove_converter_pack(request: Request):
+    _require_local(request)
+    busy = _models_busy(request) or (converter_env.BUSY if _pack_job(request) is not None else None)
+    if busy is not None:
+        return _models_refusal(request, busy, 409, download=False)
+    home = request.app.state.settings.home
+    # Like model removal: no new conversion or models action starts while the pack goes.
+    try:
+        async with request.app.state.converter_models_lock, request.app.state.download_manager.conversion_slot():
+            await asyncio.to_thread(converter_env.remove, home)
+    except (converter_env.InstallBusy, converter_env.InstallFailed) as exc:
+        return _models_refusal(request, str(exc), 409, download=False)
+    converter_env.refresh(home)
+    return RedirectResponse("/settings/converter", status_code=303)

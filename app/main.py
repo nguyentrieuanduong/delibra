@@ -17,7 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from app import converter_env
+from app import converter_env, converter_install
 from app.agent_defaults import defaults_json, read_agent_defaults
 from app.agents.claude import ClaudeAdapter
 from app.agents.codex import CodexAdapter
@@ -225,6 +225,7 @@ def create_app(
             docker_controller = docker_controller_override or DockerController(app_settings)
             await converter_env.probe_main_env()
             converter_env.cleanup(app_settings.home)
+            converter_install.mark_interrupted(app_settings.home)
             mark_interrupted(app_settings.home)  # a models download cut by the last stop
             download_manager = DownloadManager(app_settings, commands, events=events)
             manager.downloads = download_manager  # chat replies request downloads too
@@ -332,6 +333,11 @@ def create_app(
                 for task in docker_tasks:
                     task.cancel()
                 await asyncio.gather(*docker_tasks, return_exceptions=True)
+                pack_task = app.state.converter_pack_task
+                if pack_task is not None:
+                    await app.state.converter_pack_job.cancel()
+                    await asyncio.gather(pack_task, return_exceptions=True)
+                    app.state.converter_pack_job = app.state.converter_pack_task = None
                 models_task = app.state.converter_models_task
                 if models_task is not None:
                     models_task.cancel()  # the next start marks it interrupted
@@ -374,6 +380,7 @@ def create_app(
     app.state.manager = None
     app.state.auto_manager = None
     app.state.download_manager = None
+    app.state.converter_pack_job = app.state.converter_pack_task = None
     app.state.converter_models_task = None
     # Every converter models action (check, update, choose, remove) takes this lock.
     app.state.converter_models_lock = asyncio.Lock()

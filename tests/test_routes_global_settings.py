@@ -1225,3 +1225,57 @@ def test_only_this_machine_may_change_the_device(tmp_path) -> None:
     with TestClient(app, base_url="http://localhost", client=LAN) as client:
         assert client.post("/settings/converter-device", data={"device": "gpu"}).status_code == 403
     assert not (tmp_path / "home" / "config.json").exists()
+
+
+def test_pack_install_reservation_and_busy_removal(tmp_path, monkeypatch):
+    import sys
+    from app import converter_install
+
+    monkeypatch.setattr(converter_install.InstallJob, "argv_default",
+                        staticmethod(lambda home: [sys.executable, "-c", "import time; time.sleep(90)"]))
+    app = make_app(tmp_path)
+    path = "/settings/converter-pack/"
+    with TestClient(app, base_url="http://localhost", client=LOCAL, follow_redirects=False) as client:
+        monkeypatch.setattr(app.state.download_manager, "converting", lambda: True)
+        assert client.post(path + "remove").status_code == 409
+        assert client.post(path + "install").status_code == 303
+        again = client.post(path + "install")
+        assert again.status_code == 409 and "a converter install is already running" in again.text.lower()
+        monkeypatch.setattr(app.state.download_manager, "converting", lambda: False)
+        assert client.post(path + "remove").status_code == 409
+        assert client.post(path + "cancel").status_code == 303
+    with TestClient(app, base_url="http://localhost", client=LAN) as client:
+        for action in ("install", "cancel", "remove"):
+            assert client.post(path + action).status_code == 403
+
+
+def test_pack_removal_holds_the_models_lock_and_conversion_slot(tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    entered = threading.Event()
+    finish = threading.Event()
+    started = threading.Event()
+
+    def remove(home):
+        assert app.state.converter_models_lock.locked()
+        entered.set()
+        assert finish.wait(5)
+
+    async def conversion():
+        async with app.state.download_manager.conversion_slot():
+            started.set()
+
+    monkeypatch.setattr("app.converter_env.remove", remove)
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client, ThreadPoolExecutor() as pool:
+        response = pool.submit(client.post, "/settings/converter-pack/remove", follow_redirects=False)
+        assert entered.wait(5)
+        task = client.portal.start_task_soon(conversion)
+        try:
+            assert not started.wait(0.1)
+        finally:
+            finish.set()
+        assert response.result().status_code == 303
+        task.result(timeout=5)
+        assert started.is_set()
