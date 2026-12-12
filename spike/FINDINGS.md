@@ -1390,3 +1390,50 @@ unqualified Linux from the suite's own host, and makes the memory-cap stubs keep
 resident): VM at 9fe650dd with no working-tree edit — Ubuntu suite **exit 0**, 3752 passed, 82
 skipped (`macOS sandbox-exec`, and the known case-sensitive-volume skip); a plain Delibra start
 shows Settings → Converter available, "Ready · 669 MB", the device field CPU only (disabled).
+
+## Sandbox off by config (2026-12-12)
+
+* macOS arm64, model-free Tier 1 before and after the change passed for Claude 2.1.345
+  and codex-cli 0.177.1. The latter listed danger-full-access and accepted the fresh and
+  resumed variants under strict-config. No CLI qualification tables changed.
+* Ubuntu 24.04.5 aarch64, 4 CPUs and 8 GiB, local VM clone at `0fd007f4`, Python 3.12.3,
+  converter pack installed. 3,936 passed, 82 skipped. The Linux tests include timeout,
+  cancellation, failure, crashes, unresponsive children, memory and file limits.
+  With both switches on in a separate home, startup recorded the old lists, wrote
+  `["127.0.0.1"]` and `[]`, and logged both risks. Uvicorn on a temporary wildcard
+  port returned 200 to loopback and 403 to the VM's non-loopback interface on / and
+  /events with the expected body. The host Mac could not route to the guest's NAT
+  address, so these non-loopback requests originated inside the guest.
+* User-approved live checks used the VM's existing Delibra login, isolated project,
+  codex-cli 0.174.0 and catalog-selected gpt-6-luna. Chat and native resume completed
+  on one thread with usage recorded and full access in the argv, no permissions profile.
+  Two Codex agents completed one Auto cycle (limit reached). After removing both fields
+  and restarting, round 3 resumed the same thread with the profile and no full access.
+  The read-only download checker allowed a W3C dummy PDF whose server then returned 403
+  (also with curl). The approved retry allowed arXiv 1706.03762 and downloaded a
+  2,215,244-byte PDF. Blocked bubblewrap was simulated separately in the tests.
+* Boox Note Air 6C, Termux with Ubuntu under PRoot. User reports Core installed with
+  Ubuntu Python and one Claude research turn. No device evidence yet for Codex,
+  document conversion, cleanup, memory or CPU. Android remains unverified.
+
+Converter measurements on the VM, warm installed models, one conversion at a time,
+100 ms process-tree samples. Total includes the Python driver. CPU is the sum of last
+observed user and system times per child, a lower bound. GNU time around the driver
+misses most descendant CPU with bwrap (0.60 s), so use the sampled values for comparison.
+
+| Input | Wrapper | Wall s | Sampled CPU s | Tree / total peak MiB | Peak processes / threads / FDs | Sweep ms per step |
+|---|---|---:|---:|---:|---:|---|
+| One scanned page, 106,112 bytes | bwrap | 13.74 | 16.74 | 1216 / 1241.5 | 4 / 32 / 17 | none |
+| Same scan | none | 10.85 | 13.78 | 1217.6 / 1243.1 | 2 / 30 / 9 | 1.90, 1.75 |
+| Three copies of that page | none | 15.42 | 24.82 | 1261.5 / 1287 | 2 / 33 / 10 | 1.90, 1.84 |
+| Sample DOCX | none | 2.52 | 3.28 | 378.9 / 404.4 | 1 / 10 / 7 | 1.91, 1.70 |
+
+Single samples do not establish a speed improvement. GNU time CPU without the wrapper
+was 14.45, 25.87 and 3.69 s respectively. The same scan produced identical Markdown
+hashes with both wrappers. Tesseract also read the English OCR self-test. The PDF
+footprint matches U3's accepted Docling, torch, layout and table model cost with batches
+of one. No new model, supervisor, cache, port or download for conversion. No Internet
+sockets observed at sample times. One staged input, transient step outputs and one
+extra log entry per unwrapped step. Scratch was empty after each run. Cleanup uses
+the existing executor and scans /proc only after unwrapped steps, bounded at 5 s
+for remaining group members. A child that leaves the process group can escape.
