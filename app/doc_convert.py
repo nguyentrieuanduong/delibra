@@ -940,7 +940,7 @@ async def convert_file(
                     return ConvertResult("unsupported", converter_env.current_state().reason)
                 return await convert_file(
                     staged, display_path=display_path, source_sha256=source_sha256, scratch_root=scratch_root,
-                    models_dir=models_dir, python=selected.python, worker=worker, sandbox=sandbox,
+                    models_dir=models_dir, python=selected.python, formats=selected.formats, worker=worker, sandbox=sandbox,
                     timeout=timeout, private_root=private_root, file_limit=file_limit, scratch_limit=scratch_limit,
                     poll=poll, on_limit=on_limit, max_seconds=max_seconds, memory_limit=memory_limit,
                     device=device, on_step=on_step)

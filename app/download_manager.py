@@ -422,9 +422,15 @@ class DownloadManager:
                     return _Conversion(sha256=source.sha256, reused=earlier)
                 try:
                     async with converter_env.use(self.settings.home) as selected:
+                        if selected is None and self.converter is convert_file:
+                            return _Conversion(sha256=source.sha256, result=ConvertResult(
+                                "unsupported", converter_env.current_state().reason))
+                        formats = selected.formats if selected is not None else None
+                        models = ready_models_dir(self.settings.home) if formats is None else None
+                        extra = {} if formats is None else {"formats": formats}
                         result = await self.converter(
                             staged, display_path=path, source_sha256=source.sha256, scratch_root=scratch,
-                            models_dir=ready_models_dir(self.settings.home),
+                            models_dir=models, **extra,
                             python=selected.python if selected is not None else None,
                             on_limit=partial(self._queue.set_limit, job),
                             max_seconds=longest_conversion_seconds(self.settings.home),  # Settings, U3 A1.5

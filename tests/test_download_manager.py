@@ -1167,3 +1167,45 @@ async def test_codex_model_check_still_requires_bwrap(tmp_path, monkeypatch, blo
     reason = status(turn)[0]["reason"]
     assert reason.startswith("model check unavailable: ") and blocked_codex.BWRAP_BLOCKED in reason
     await manager.stop_watch(turn)
+
+
+@pytest.mark.asyncio
+async def test_queued_job_leases_formats_at_start(tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
+    from app import converter_env as ce
+    from app.doc_convert import ConvertResult
+
+    selected = ce.Selected("first", None, "home", ("pdf",))
+    held, calls = [], []
+    release = asyncio.Event()
+
+    @asynccontextmanager
+    async def lease(home):
+        held.append(selected)
+        try:
+            yield selected
+        finally:
+            held.pop()
+
+    async def convert(staged, **kw):
+        assert kw["models_dir"] is None
+        calls.append((kw["python"], kw["formats"]))
+        await release.wait()
+        assert calls[-1] == (held[-1].python, held[-1].formats)
+        return ConvertResult("converted", None, b"out", "pdf")
+
+    monkeypatch.setattr(ce, "use", lease)
+    convert_project(tmp_path, "a.pdf", "b.pdf")
+    manager = DownloadManager(settings_for(tmp_path), {}, converter=convert)
+    turn = chat_turn(tmp_path, session="g" * 32, round_n=1, convert=True)
+    manager.begin_turn(turn)
+    request_conversions(turn, "a.pdf", "b.pdf")
+    manager.harvest(turn, final=True)
+    await until(lambda: bool(calls))
+    selected = ce.Selected("next", None, "home", ("pdf", "excel"))
+    release.set()
+    await manager.idle()
+    assert calls == [("first", ("pdf",)), ("next", ("pdf", "excel"))]
+    assert not held
+    await manager.stop_watch(turn)
+    manager.end_turn(turn)

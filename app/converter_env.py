@@ -29,6 +29,9 @@ import sys
 import tempfile
 import uuid
 
+from app import converter_formats as cf
+
+Formats = tuple[str, ...] | None
 REPO = Path(__file__).resolve().parents[1]
 LOCK_NAME = "requirements-converter.lock"
 CHECKOUT_DIR = "envs-converter"
@@ -42,7 +45,7 @@ OWNER_TEXT = "delibra-converter-pack\n"
 PACK_JSON = "pack.json"
 FORMAT = "delibra-converter-pack/1"
 GEN_PREFIX = "gen-"
-NOT_INSTALLED = ("The converter pack is not installed: run scripts/setup_env.sh --pack converter, "
+NOT_INSTALLED = ("The converter pack is not installed. For Full run scripts/setup_env.sh --pack converter, "
                  "or Settings → Converter → Install")
 OUT_OF_DATE = ("The converter pack is out of date: run scripts/setup_env.sh --pack converter, "
                "or Settings → Converter → Update")
@@ -80,12 +83,15 @@ class Selected:
     python: str
     generation: Path | None  # None: the main environment (PK-D5 fallback)
     location: str  # "checkout", "home", "override" or "main environment"
+    formats: Formats = None
 
 
 @dataclass(frozen=True)
 class PackState:
     selected: Selected | None
-    reason: str | None  # NOT_INSTALLED or OUT_OF_DATE when nothing is selected
+    reason: str | None
+    stale: bool = False
+    preferred_formats: Formats = None
 
 
 def _python_minor() -> str:
@@ -227,7 +233,30 @@ def _manifest(generation: Path) -> dict | None:
 
 _state: PackState | None = None
 _main_env_ok = False
-_main_pin: str | None = None
+_main_pin: tuple[str, ...] | None = None
+
+
+def full_pins(lock: Path) -> tuple[str, ...] | None:
+    names = ("docling", "pypdf", "pycryptodome")
+    try:
+        pins = dict(re.findall(r"^([a-z0-9-]+)==([^;\s]+)$",
+                           lock.read_text(encoding="utf-8"), re.MULTILINE))
+    except OSError:
+        return None
+    return tuple(pins[n] for n in names) if all(n in pins for n in names) else None
+
+
+
+def manifest_formats(data: dict) -> Formats:
+    if "formats" not in data:
+        return None
+    value = data["formats"]
+    if not isinstance(value, list) or not all(isinstance(k, str) for k in value):
+        raise ValueError("Invalid converter formats")
+    ordered = cf.parse(",".join(value))
+    if list(ordered) != value:
+        raise ValueError("Invalid converter format list")
+    return ordered
 
 
 def refresh(home: Path, *, repo: Path | None = None, main_env_ok: bool | None = None) -> PackState:
@@ -241,29 +270,43 @@ def refresh(home: Path, *, repo: Path | None = None, main_env_ok: bool | None = 
     except OSError:
         sha = None
     stale = False
+    preferred = None
     for label, location in _labelled(home, repo):
         generation = _current_generation(location)
         if generation is None:
             continue
         data = _manifest(generation)
         python = generation / "bin" / "python"
-        if (sha and data and data.get("lock_sha256") == sha and data.get("python") == _python_minor()
+        try:
+            formats = manifest_formats(data or {})
+            if data and not stale:
+                preferred = formats
+            expected = sha if formats is None else hashlib.sha256(cf.snapshot(repo, formats)).hexdigest()
+        except (OSError, ValueError):
+            stale = True
+            continue
+        if (expected and data and data.get("lock_sha256") == expected and data.get("python") == _python_minor()
                 and python.is_file() and os.access(python, os.X_OK)):
             try:
                 os.close(_regular(generation / IN_USE))
             except OSError:
                 stale = True
                 continue
-            _state = PackState(Selected(str(python), generation, label), None)
+            _state = PackState(Selected(str(python), generation, label, formats), None)
             return _state
         stale = stale or data is not None
     ok = _main_env_ok if main_env_ok is None else main_env_ok
     if main_env_ok is None and _main_pin is not None:
-        ok = bool(sha) and docling_pin(lock) == _main_pin
+        ok = bool(sha) and full_pins(lock) == _main_pin
+        stale = stale or (not ok and bool(_main_pin) and docling_pin(lock) == _main_pin[0])
     if ok:
         _state = PackState(Selected(sys.executable, None, "main environment"), None)
     else:
-        _state = PackState(None, OUT_OF_DATE if stale else NOT_INSTALLED)
+        reason = OUT_OF_DATE if stale else NOT_INSTALLED
+        if preferred:
+            reason = ("The converter pack is out of date. Run scripts/setup_env.sh --pack converter --formats "
+                      + ",".join(preferred))
+        _state = PackState(None, reason, stale, preferred)
     return _state
 
 
@@ -298,12 +341,16 @@ async def probe_main_env(python: str | None = None, *, repo: Path | None = None)
 
     global _main_env_ok, _main_pin
     lock = (REPO if repo is None else repo) / LOCK_NAME
-    pin = docling_pin(lock) if lock.is_file() else None
+    pin = full_pins(lock)
     _main_env_ok = False
     _main_pin = None
     if pin is None:
         return False
-    code = "import importlib.metadata as m\ntry: print(m.version('docling'))\nexcept Exception: print('')\n"
+    code = ("import importlib.metadata as m\n"
+            "try: print(m.version('docling'))\n"
+            "except m.PackageNotFoundError: exit()\n"
+            "try:\n import Crypto.Cipher.AES\n print(m.version('pypdf'), m.version('pycryptodome'))\n"
+            "except Exception: pass\n")
     try:
         process = await asyncio.create_subprocess_exec(
             python or sys.executable, "-I", "-c", code, stdout=asyncio.subprocess.PIPE,
@@ -316,7 +363,7 @@ async def probe_main_env(python: str | None = None, *, repo: Path | None = None)
         return False
     except OSError:
         return False
-    _main_pin = stdout.decode("utf-8", "replace").strip()
+    _main_pin = tuple(stdout.decode("utf-8", "replace").split()) if process.returncode == 0 else None
     _main_env_ok = _main_pin == pin
     return _main_env_ok
 
@@ -505,7 +552,7 @@ async def use(home: Path | None = None) -> AsyncIterator[Selected | None]:
         yield selected
 
 
-IMPORT_CHECK = "import docling, magika, pypdf, xlrd"
+IMPORT_CHECK = "import docling, magika, pypdf, xlrd, Crypto.Cipher.AES"
 READINESS_DOCX = Path(__file__).with_name("converter") / "selftest.docx"
 READINESS_PDF = Path(__file__).with_name("converter") / "selftest.pdf"
 READINESS_DOCX_MARK = b"Delibra readiness check"
@@ -540,17 +587,18 @@ def _record_step(pid: int | None) -> None:
         write_at(_step_parent, _step_file.name, data)
 
 
-def import_problem(python: str) -> str | None:
+def import_problem(python: str, *, formats: Formats = None) -> str | None:
     """The pack's packages import (a child; HOME and TMPDIR in a temp folder because
     Docling's import writes Hugging Face files under HOME)."""
 
     import subprocess
 
+    check = IMPORT_CHECK if formats is None else "import " + ",".join(cf.IMPORTS[k] for k in formats)
     with tempfile.TemporaryDirectory(prefix="delibra-readiness-") as scratch:
         env = {"PATH": "/usr/bin:/bin", "HOME": scratch, "TMPDIR": scratch,
                "HF_HUB_OFFLINE": "1", "PYTHONDONTWRITEBYTECODE": "1"}
         try:
-            result = subprocess.run([python, "-I", "-c", IMPORT_CHECK], env=env, capture_output=True,
+            result = subprocess.run([python, "-I", "-c", check], env=env, capture_output=True,
                                     text=True, timeout=IMPORT_SECONDS, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return f"the converter pack could not start: {exc}"
@@ -560,7 +608,23 @@ def import_problem(python: str) -> str | None:
     return None
 
 
-async def fixture_problem(python: str, home: Path) -> str | None:
+MARKS = {"pdf": READINESS_PDF_MARK, "docx": READINESS_DOCX_MARK,
+         "xls": b"Delibra converter fixture", "xlsx": b"Delibra smoke sample",
+         "pptx": b"Revenue grew in every region"}
+def fixtures(formats):
+    if formats is None:
+        return ((READINESS_DOCX, READINESS_DOCX_MARK), (READINESS_PDF, READINESS_PDF_MARK))
+    return tuple((READINESS_PDF.with_suffix("." + kind), MARKS[kind])
+                 for key in formats for kind in cf.KINDS[key])
+
+def readiness_cases(formats):
+    for fixture, mark in fixtures(formats):
+        yield fixture, mark, formats
+    if formats is None or "pdf" in formats:
+        yield READINESS_PDF.with_name("selftest-aes.pdf"), READINESS_PDF_MARK, ("pdf",)
+
+
+async def fixture_problem(python: str, home: Path, *, formats: Formats = None) -> str | None:
     """Where the converter can run here, convert a Word file (Docling, no models) and a PDF
     with no models (the pypdf path) with this interpreter. Elsewhere, the import check only.
     Cancelled (Ctrl-C, Settings Cancel), convert_file kills its worker group first."""
@@ -577,26 +641,27 @@ async def fixture_problem(python: str, home: Path) -> str | None:
     home.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="converter-readiness-", dir=home))
     try:
-        for fixture, mark in ((READINESS_DOCX, READINESS_DOCX_MARK), (READINESS_PDF, READINESS_PDF_MARK)):
+        for fixture, mark, case_formats in readiness_cases(formats):
             source = work / fixture.name
             shutil.copyfile(fixture, source)
             result = await doc_convert.convert_file(
                 source, display_path=fixture.name, source_sha256=sha256(source.read_bytes()).hexdigest(),
-                scratch_root=work / "scratch", models_dir=None, python=python, on_step=_record_step)
+                scratch_root=work / "scratch", models_dir=None, python=python, on_step=_record_step, formats=case_formats)
             if (result.state != "converted" or mark not in (result.markdown or b"")
-                    or (fixture == READINESS_PDF and doc_convert.NO_MODELS not in (result.reason or ""))):
+                    or (fixture.suffix == ".pdf" and (doc_convert.NO_MODELS if case_formats is None else "no OCR")
+                        not in (result.reason or ""))):
                 return f"readiness check failed on {fixture.name}: {result.reason or 'no expected text'}"
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return None
 
 
-def _check_ready(python: str, home: Path) -> str | None:
-    return import_problem(python) or asyncio.run(fixture_problem(python, home))
+def _check_ready(python: str, home: Path, *, formats: Formats = None) -> str | None:
+    return import_problem(python, formats=formats) or asyncio.run(fixture_problem(python, home, formats=formats))
 
 
 def install(home: Path, *, tool: str, base_python: str | None = None, repo: Path = REPO,
-            run=None, readiness=None) -> Path:
+            run=None, readiness=None, formats: Formats = None) -> Path:
     """Reserve, build in place, check, publish. Until `current` names the new generation, any
     failure or interrupt removes it and leaves `current` as it was."""
 
@@ -607,10 +672,17 @@ def install(home: Path, *, tool: str, base_python: str | None = None, repo: Path
     if os.environ.get(OVERRIDE_ENV):
         raise InstallFailed(READ_ONLY)
     run = run or subprocess.run
-    readiness = readiness or _check_ready
+    readiness = readiness or (lambda py, root: _check_ready(py, root, formats=formats))
     base_python = base_python or getattr(sys, "_base_executable", sys.executable)
     lock = repo / LOCK_NAME
-    contents = lock.read_bytes()
+
+    def read_contents() -> bytes:
+        try:
+            return lock.read_bytes() if formats is None else cf.snapshot(repo, formats)
+        except ValueError as exc:
+            raise InstallFailed(str(exc)) from exc
+
+    contents = read_contents()
     sha = hashlib.sha256(contents).hexdigest()
     location = install_location(home, repo)
     with install_lock(location) as parent, contextlib.ExitStack() as stack:
@@ -654,16 +726,23 @@ def install(home: Path, *, tool: str, base_python: str | None = None, repo: Path
             version = run([str(python), "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
                           check=True, capture_output=True, text=True)
             check()
-            if lock.read_bytes() != contents:
+            if read_contents() != contents:
                 raise InstallFailed("the converter lock changed during installation; try again")
             data = {"format": FORMAT, "lock_sha256": sha, "python": version.stdout.strip(),
                     "ready_at": utc_now()}
+            if formats is not None:
+                data["formats"] = list(formats)
             # Unpublished until the pointer switches. Never follow an existing manifest.
             fd = os.open(PACK_JSON, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 json.dump(data, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
+            check()
+            if location != repo / CHECKOUT_DIR:
+                selected = refresh(home, repo=repo, main_env_ok=False).selected
+                if selected and selected.location == "checkout":
+                    raise InstallFailed("A checkout converter would override this home installation")
             check()
             switch(location, generation, parent=parent)
             if unchanged():
