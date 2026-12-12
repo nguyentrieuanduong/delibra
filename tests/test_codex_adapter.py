@@ -812,3 +812,22 @@ def test_an_integer_past_pythons_digit_limit_is_malformed_jsonl_not_a_crash() ->
     events = CodexAdapter().parse_line(line)
 
     assert [event.kind for event in events] == ["error"]
+
+
+@pytest.mark.parametrize("resume", [None, "thread"])
+@pytest.mark.parametrize("system,enabled", [("linux", True), ("linux", False), ("darwin", True)])
+def test_chat_uses_full_access_only_with_a_linux_opt_out(monkeypatch, resume, system, enabled) -> None:
+    from app import platform_support as ps
+
+    monkeypatch.setattr(ps, "current_system", lambda: system)
+    ps.configure_sandbox_off(("codex",) if enabled else (), False)
+    argv = CodexAdapter().build_command(config(), context("Research", resume_id=resume)).argv
+    assert ("resume" in argv) == bool(resume)
+    assert argv[argv.index("--ask-for-approval") + 1] == "never"
+    assert "--ignore-user-config" in argv and "--strict-config" in argv
+    if system == "linux" and enabled:
+        assert argv[argv.index("--sandbox") + 1] == "danger-full-access"
+        assert not any(arg.startswith(("default_permissions=", "permissions=")) for arg in argv)
+        assert any(".delibra" in arg for arg in argv)
+    else:
+        assert "--sandbox" not in argv and any(arg.startswith("default_permissions=") for arg in argv)

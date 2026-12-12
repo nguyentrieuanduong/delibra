@@ -432,3 +432,15 @@ def test_a_turn_with_an_error_event_fails_like_the_runner_fails_it() -> None:
                                if c.name.endswith("exit and result"))
     assert status(clean).status == "PASS"
     assert status(warned).status == "FAIL" and "uses `**`" in status(warned).detail
+
+
+def test_tier_one_validates_fresh_and_resumed_full_access_chat(tmp_path) -> None:
+    from app import platform_support as ps
+
+    original = ps.sandbox_policy_json()
+    variants = v.research_variants(v.argv_variants("codex", "codex", tmp_path))
+    for name in ("chat, sandbox off", "chat resume, sandbox off"):
+        assert "danger-full-access" in variants[name]
+        assert ("resume" in variants[name]) == ("resume" in name)
+    assert ps.sandbox_policy_json() == original
+    assert "danger-full-access" not in variants["model check"]

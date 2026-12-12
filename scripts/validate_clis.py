@@ -34,11 +34,13 @@ import subprocess
 import sys
 import time
 from typing import Any, Callable, Literal
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from app import platform_support  # noqa: E402
 from app.agents.base import AgentEvent, CodingContext, DockerAccess, RunContext  # noqa: E402
 from app.agents.claude import ClaudeAdapter  # noqa: E402
 from app.agents.codex import CodexAdapter  # noqa: E402
@@ -359,6 +361,12 @@ def argv_variants(provider: str, executable: str, root: Path) -> dict[str, list[
         "code execution with Docker": adapter.build_command(session, _code(root, docker=True)).argv,
         "code execution resume": adapter.build_command(session, _code(root, resume=resume)).argv,
     }
+    if provider == "codex":
+        with patch.object(platform_support, "current_system", return_value="linux"), \
+                patch.object(platform_support, "_sandbox_policy", None):
+            platform_support.configure_sandbox_off(("codex",), False)
+            variants["chat, sandbox off"] = adapter.build_command(session, _chat(root)).argv
+            variants["chat resume, sandbox off"] = adapter.build_command(session, _chat(root, resume=resume)).argv
     variants["model check"] = (
         claude_argv(executable, "m") if provider == "claude" else codex_argv(executable, "m", root / "check")
     )
