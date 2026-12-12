@@ -11,7 +11,7 @@ from pathlib import Path
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
-from app import converter_env, converter_install, converter_models
+from app import converter_env, converter_install, converter_models, platform_support
 from app.code_execution import (
     CONFIG_KEY as CODE_ROOTS_KEY,
     global_code_roots_view,
@@ -54,7 +54,7 @@ from app.config import (
     save_longest_conversion_minutes,
     write_config_file,
 )
-from app.doc_convert import PDF_SECONDS_PER_PAGE, PDF_SECONDS_PER_PAGE_LINUX, sandbox_backend
+from app.doc_convert import PDF_SECONDS_PER_PAGE, PDF_SECONDS_PER_PAGE_LINUX, converter_os
 from app.global_instruction import (
     GlobalInstructionError,
     read_global_instruction,
@@ -303,6 +303,7 @@ def _settings_page(
         name="settings.html",
         status_code=status_code,
         context={
+            "access_local_only": platform_support.any_sandbox_off(),
             "allowed_clients": clients,
             "allowed_hosts": hosts,
             "clients_from_env": CLIENTS_ENV in os.environ,
@@ -474,6 +475,8 @@ async def save_access(request: Request):
             policy = AccessPolicy.build(hosts, clients)
         except ValueError as exc:
             return refused(_sentence(str(exc)))
+        if platform_support.any_sandbox_off() and not policy.local_only():
+            return refused("the sandbox is off (config.json), so only this machine can use Delibra")
         if not clients_env:
             data["allowed_clients"] = list(clients)
         if not hosts_env:
@@ -620,9 +623,9 @@ def _converter_context(request: Request, typed: dict[str, str], busy: bool) -> d
         "converter_ocr_warning": ocr_warning(),  # Linux without Tesseract (U3 A1.4)
         "converter_minutes": typed.get("minutes", str(read_longest_conversion_minutes(home))),
         "converter_device": read_converter_device(home),
-        "converter_gpu_offered": sandbox_backend() == "seatbelt",  # Linux's torch is CPU-only (U3 A2.3)
+        "converter_gpu_offered": converter_os() == "darwin",  # Linux's torch is CPU-only (U3 A2.3)
         "platform_pdf_seconds_per_page": (
-            PDF_SECONDS_PER_PAGE_LINUX if sandbox_backend() == "bwrap" else PDF_SECONDS_PER_PAGE
+            PDF_SECONDS_PER_PAGE_LINUX if converter_os() == "linux" else PDF_SECONDS_PER_PAGE
         ),
     }
 
@@ -664,7 +667,7 @@ async def save_converter_device_route(request: Request, device: str = Form("")):
     _require_local(request)
     async with request.app.state.global_settings_lock:
         settings = request.app.state.settings
-        if device == "gpu" and sandbox_backend() == "bwrap":
+        if device == "gpu" and converter_os() == "linux":
             error: str | None = LINUX_CPU_ONLY
         else:
             try:

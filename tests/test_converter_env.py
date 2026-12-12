@@ -560,7 +560,7 @@ def test_implicit_conversion_holds_selected_pack(tmp_path, monkeypatch):
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return "seatbelt"
 
-    monkeypatch.setattr(doc_convert, "sandbox_backend", sandbox)
+    monkeypatch.setattr(doc_convert, "wrapper", sandbox)
     asyncio.run(doc_convert.convert_file(tmp_path / "source", display_path="file", source_sha256="0" * 64,
                                          scratch_root=tmp_path, sandbox=str(tmp_path / "missing")))
 
@@ -591,3 +591,33 @@ def test_legacy_mismatch_becomes_eligible(tmp_path, monkeypatch):
     monkeypatch.setattr(ce, "_main_env_ok", False)
     monkeypatch.setattr(ce, "_main_pin", "2.150.1")
     assert ce.refresh(tmp_path, repo=repo).selected is not None
+
+
+@pytest.mark.parametrize("settings", [False, True])
+def test_install_uses_launch_policy_even_after_config_edit(tmp_path, monkeypatch, settings) -> None:
+    from app import converter_install, platform_support as ps
+
+    monkeypatch.setenv("DELIBRA_HOME", str(tmp_path))
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    ps.configure_sandbox_off((), False)
+    (tmp_path / "config.json").write_text('{"unsandboxed_converter":true}')
+    argv = converter_install.InstallJob.argv_default(tmp_path)[3:] if settings else ["install"]
+    if settings:
+        assert json.loads(argv[argv.index("--sandbox-policy") + 1]) == {"providers": [], "converter": False}
+    monkeypatch.setattr(ps, "_sandbox_policy", None)
+    monkeypatch.setattr(ce, "_step_file", None)
+    observed = []
+    monkeypatch.setattr(ce, "install", lambda home, tool: observed.append(ps.converter_sandbox_off()))
+    assert ce.main(argv) == 0
+    assert observed == [not settings]
+
+
+def test_install_rejects_invalid_sandbox_switches(tmp_path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("DELIBRA_HOME", str(tmp_path))
+    monkeypatch.setattr(ce, "install", lambda *a, **kw: pytest.fail("invalid policy reached install"))
+    (tmp_path / "config.json").write_text('{"unsandboxed_converter":"false"}')
+    assert ce.main(["install"]) == 1
+    assert "unsandboxed_converter must be true or false" in capsys.readouterr().err
+    for policy in ('{"providers":[],"converter":"false"}', 'null', '{}', '["codex"]', '{'):
+        assert ce.main(["install", "--sandbox-policy", policy]) == 1
+        assert "converter_env:" in capsys.readouterr().err

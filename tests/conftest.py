@@ -169,3 +169,20 @@ def converter_python() -> str:
     if state.selected is None:
         pytest.fail(f"the converter pack is not installed: scripts/setup_env.sh --pack all ({state.reason})")
     return state.selected.python
+
+
+@pytest.fixture(autouse=True)
+def fresh_sandbox_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("app.platform_support._sandbox_policy", None)
+
+
+@pytest.fixture
+def blocked_codex(monkeypatch: pytest.MonkeyPatch):
+    from app import platform_support as ps
+    from tests.platform_marks import converter_not_qualified
+
+    converter_not_qualified(monkeypatch)
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    monkeypatch.setattr(ps, "read_host", lambda: ps.Host("ubuntu", "24.04", "aarch64"))
+    monkeypatch.setattr(ps, "_sandbox_state", ps.BWRAP_BLOCKED)
+    return ps

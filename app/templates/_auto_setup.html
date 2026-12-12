@@ -7,6 +7,7 @@
     method="post"
     action="{{ project_url(project.name, '/auto-runs') }}"
     hx-post="{{ project_url(project.name, '/auto-runs') }}"
+    data-refusal-popup
     hx-target="#auto-status-host"
     hx-swap="innerHTML"
     {% if code_local_only(request, sessions|selectattr('code_execution')|list) %}data-code-local-only="true"{% endif %}

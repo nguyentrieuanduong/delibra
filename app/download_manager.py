@@ -534,7 +534,9 @@ class DownloadManager:
             if admission_needed():
                 # Ubuntu U1: this CLI runs outside the runner, so it passes the same admission.
                 refusal = await research_admission(
-                    policy.check_provider, await probe_build_version(policy.check_provider, command))
+                    policy.check_provider, await probe_build_version(policy.check_provider, command),
+                    purpose="model_check",
+                )
                 if refusal is not None:
                     raise CheckError(f"model check unavailable: {refusal}")
             items = [(rid, store.get(rid).url) for rid in chunk]

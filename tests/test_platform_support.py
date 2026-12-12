@@ -130,7 +130,7 @@ def test_macos_needs_no_admission_and_other_systems_are_refused(monkeypatch) -> 
 
 
 def test_on_linux_the_admission_is_the_linux_one(monkeypatch) -> None:
-    async def linux(provider, version, *, host=None):
+    async def linux(provider, version, *, host=None, purpose="research"):
         return f"linux:{provider}:{version}"
 
     monkeypatch.setattr(ps, "linux_research_admission", linux)
@@ -325,3 +325,79 @@ def test_turn_policy_tracks_cli_changes_without_settings(tmp_path, monkeypatch):
     assert ps.turn_download_policy(policy).convert
     shutil.rmtree(generation)
     assert not ps.turn_download_policy(policy).convert
+
+
+def test_the_switch_is_effective_only_on_linux(monkeypatch) -> None:
+    ps.configure_sandbox_off(("codex",), True)
+    monkeypatch.setattr(ps, "current_system", lambda: "darwin")
+    assert not ps.provider_sandbox_off("codex") and not ps.converter_sandbox_off()
+    assert not ps.any_sandbox_off()
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    assert ps.provider_sandbox_off("codex") and ps.converter_sandbox_off() and ps.any_sandbox_off()
+    assert not ps.provider_sandbox_off("claude")
+
+
+def test_the_policy_is_bound_once_per_process(monkeypatch) -> None:
+    """Re-review SO-2: a second, different policy is refused before anything changes."""
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    ps.configure_sandbox_off((), True)
+    ps.configure_sandbox_off((), True)  # the same policy again: fine
+    with pytest.raises(RuntimeError, match="already set differently"):
+        ps.configure_sandbox_off(("codex",), False)
+    assert ps.converter_sandbox_off() and not ps.provider_sandbox_off("codex")
+
+
+def test_research_admission_applies_the_switch_and_the_model_check_does_not(monkeypatch) -> None:
+    host = ps.Host("ubuntu", "24.04", "aarch64")
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    monkeypatch.setattr(ps, "read_host", lambda: host)
+    monkeypatch.setattr(ps, "_sandbox_state", ps.BWRAP_BLOCKED)
+
+    def admit(**kw):
+        return asyncio.run(ps.research_admission("codex", "codex-cli 0.175.0", **kw))
+    assert ps.BWRAP_BLOCKED in admit()
+    ps.configure_sandbox_off(("codex",), False)
+    assert admit() is None
+    assert ps.BWRAP_BLOCKED in admit(purpose="model_check")
+    assert "unsandboxed_providers" not in admit(purpose="model_check")
+    monkeypatch.setattr(ps, "read_host", lambda: ps.Host("ubuntu", "22.04", "aarch64"))
+    assert "no evidence for Ubuntu 22.04" in admit()
+
+
+def test_codex_creation_warning_ends_after_opt_out(monkeypatch) -> None:
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    qualified_linux(monkeypatch, state=ps.BWRAP_BLOCKED)
+    assert "unsandboxed_providers" in ps.codex_creation_warning()
+    ps.configure_sandbox_off(("codex",), False)
+    assert not ps.codex_creation_warning()
+
+
+def test_opt_out_only_replaces_the_converter_sandbox_requirement(monkeypatch) -> None:
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    qualified_linux(monkeypatch, state=ps.BWRAP_BLOCKED)
+    monkeypatch.setattr(ps, "converter_bwrap_present", lambda: False)
+    ps.configure_sandbox_off((), True)
+    assert ps.capabilities().document_converter
+    assert ps.converter_sentence() == (
+        "Documents are converted without a sandbox (config.json unsandboxed_converter): no network or file restrictions."
+    )
+    monkeypatch.setattr(ps, "LINUX_CONVERTER_QUALIFIED", frozenset())
+    assert not ps.capabilities().document_converter
+    assert ps.converter_sentence() == "The document converter is not available on Linux yet"
+
+
+@pytest.mark.parametrize("state", ["ok", ps.BWRAP_BLOCKED])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_no_switch_can_replace_the_converter_pack(monkeypatch, enabled, state) -> None:
+    from app import converter_env
+
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    ready = converter_env.ready
+    qualified_linux(monkeypatch, state=state)
+    monkeypatch.setattr(converter_env, "ready", ready)
+    missing = converter_env.PackState(None, converter_env.NOT_INSTALLED)
+    monkeypatch.setattr(converter_env, "current_state", lambda: missing)
+    ps.configure_sandbox_off((), enabled)
+    assert not ps.capabilities().document_converter
+    if enabled or state == "ok":
+        assert ps.converter_sentence() == converter_env.NOT_INSTALLED

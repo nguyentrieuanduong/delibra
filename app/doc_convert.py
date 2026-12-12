@@ -1,6 +1,6 @@
 """Delibra-side document conversion to Markdown (design 2026-11-15/16, Part B).
 
-Untrusted binaries are parsed only in a sandboxed subprocess: no network, no
+By default, untrusted binaries are parsed in a sandboxed subprocess: no network, no
 reads of file contents under the user's home except what the worker needs, and
 writes only to a fresh scratch directory under a per-file and a total size
 limit. The source is copied in first through a no-follow descriptor, so a later
@@ -16,12 +16,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
 import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -38,6 +40,8 @@ from app.storage import (
     open_project_directory,
     project_path_parts,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 SUPPORTED_KINDS = frozenset({"pdf", "docx", "xlsx", "pptx", "doc", "xls"})  # Magika labels
 LABEL = re.compile(r"[a-z0-9_]{1,40}")
@@ -232,25 +236,33 @@ class _SipsRuns:
 _SIPS_RUNS = _SipsRuns()
 
 
-def sandbox_backend() -> str:
-    """The real OS's sandbox, never the simulated policy seam (tests run "as macOS")."""
+def converter_os() -> str:
+    """The real OS: chooses OCR, PDF budgets, the .doc refusal, the device mapping."""
 
-    return "bwrap" if sys.platform.startswith("linux") else "seatbelt"
+    return "linux" if sys.platform.startswith("linux") else "darwin"
 
 
-def worker_device(backend: str, device: str) -> str:
+def wrapper() -> str:
+    """How a step is started: bubblewrap, sandbox-exec, or (sandbox-off design) nothing."""
+
+    if converter_os() == "linux":
+        return "none" if platform_support.converter_sandbox_off() else "bwrap"
+    return "seatbelt"
+
+
+def worker_device(device: str) -> str:
     """Settings' device as the worker's DELIBRA_CONVERTER_DEVICE: "gpu" lets Docling pick
     the GPU (MPS) on macOS; Linux's torch is CPU-only (U3 A2.3)."""
 
-    return "auto" if device == "gpu" and backend == "seatbelt" else "cpu"
+    return "auto" if device == "gpu" and converter_os() == "darwin" else "cpu"
 
 
 def default_sandbox() -> str:
-    return converter_bwrap.BWRAP if sandbox_backend() == "bwrap" else SANDBOX_EXEC
+    return {"bwrap": converter_bwrap.BWRAP, "seatbelt": SANDBOX_EXEC, "none": ""}[wrapper()]
 
 
 def ocr_engine() -> str:
-    return "tesseract" if sandbox_backend() == "bwrap" else "ocrmac"
+    return "tesseract" if converter_os() == "linux" else "ocrmac"
 
 
 def profile_for(kind: str) -> str:
@@ -340,7 +352,7 @@ class ConvertResult:
 
 @dataclass(frozen=True)
 class _Run:
-    backend: str  # "seatbelt" (macOS) or "bwrap" (Linux): which sandbox `sandbox` is
+    backend: str  # seatbelt on macOS, bwrap or explicitly none on Linux
     sandbox: str
     python: str
     worker: Path
@@ -396,13 +408,95 @@ def _tree_size(root: Path) -> int:
     return total
 
 
-def _kill_group(process: asyncio.subprocess.Process) -> None:
+SWEEP_SECONDS = 5.0
+CHILD_STILL_RUNNING = "converter error: a worker child would not stop"
+
+
+def _group_members(group: int) -> list[int]:
+    """Live (not zombie) processes in this process group, from /proc (Linux)."""
+
+    found = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", encoding="ascii", errors="replace") as handle:
+                fields = handle.read().rpartition(")")[2].split()
+        except OSError:
+            continue
+        # /proc stat starts here at field 3 (state). A zombie leader can have live threads.
+        if len(fields) > 17 and int(fields[2]) == group and (fields[0] != "Z" or int(fields[17]) > 1):
+            found.append(int(name))
+    return found
+
+
+def _sweep_group(group: int) -> list[int]:
+    """Signal only while the worker is unreaped and its group ID cannot be recycled.
+    Return live members at the bound. A child that starts its own session escapes cleanup."""
+
+    deadline = time.monotonic() + SWEEP_SECONDS
+    while True:
+        try:
+            # Signal before enumerating. Otherwise a forking child could exit between
+            # listdir and stat, leaving only a descendant missing from that snapshot.
+            os.killpg(group, signal.SIGKILL)
+        except ProcessLookupError:
+            return []
+        except PermissionError:
+            return [group]
+        members = _group_members(group)
+        if not members or time.monotonic() >= deadline:
+            return members
+        time.sleep(0.01)
+
+
+_Process = asyncio.subprocess.Process | subprocess.Popen
+
+
+def _wait_unreaped(pid: int) -> None:
+    """Linux only. Observe exit without releasing the worker's PID."""
+    os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+
+
+def _sweep_and_reap(process: subprocess.Popen) -> list[int]:
+    try:
+        return _sweep_group(process.pid)
+    finally:
+        process.wait()
+
+
+async def _finish_unwrapped(process: subprocess.Popen, exited: asyncio.Future) -> list[int]:
+    """Keep scratch and the conversion slot until the worker group is gone or cleanup fails."""
+    cancelled = None
+
+    async def settle(future: asyncio.Future):
+        nonlocal cancelled
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError as exc:
+                # Cancellation may arrive again during shutdown. Neither executor
+                # job may be abandoned, even while queued behind other work.
+                cancelled = exc
+        return future.result()
+
+    await settle(exited)
+    left = await settle(asyncio.get_running_loop().run_in_executor(None, _sweep_and_reap, process))
+    if left:
+        LOGGER.error("worker group %s: children would not stop: %s", process.pid, left)
+    if cancelled is not None:
+        raise cancelled
+    return left
+
+
+def _kill_group(process: _Process) -> None:
     """Kill the worker's group while the worker is still unreaped.
 
     Once reaped, its id may name another process group (EPERM, or worse, a
     stranger's group). The sandbox denies process-fork, so after an exit there
     is nothing left in the group to kill. On Linux the group is bwrap's:
     --die-with-parent and the PID namespace take the worker and its children with it.
+    Without a wrapper, _sweep_group removes what is left after the worker exits.
     """
 
     if process.returncode is not None:
@@ -413,7 +507,7 @@ def _kill_group(process: asyncio.subprocess.Process) -> None:
         pass
 
 
-async def _memory_problem(process: asyncio.subprocess.Process, limit: int) -> str | None:
+async def _memory_problem(process: _Process, limit: int) -> str | None:
     """Why the step must stop for memory, or None (also when it has just exited)."""
 
     try:
@@ -427,7 +521,9 @@ async def _memory_problem(process: asyncio.subprocess.Process, limit: int) -> st
     return None
 
 
-async def _watch(process: asyncio.subprocess.Process, scratch: Path, run: _Run, limit: float) -> str | None:
+async def _watch(
+    process: _Process, exited: asyncio.Future, scratch: Path, run: _Run, limit: float,
+) -> str | None:
     """Wait for the worker; returns why it must be killed, or None when it exited."""
 
     loop = asyncio.get_running_loop()
@@ -438,11 +534,10 @@ async def _watch(process: asyncio.subprocess.Process, scratch: Path, run: _Run, 
         remaining = deadline - loop.time()
         if remaining <= 0:
             return f"timed out after {limit:g} s"
-        try:
-            await asyncio.wait_for(process.wait(), min(interval, remaining))
+        done, _ = await asyncio.wait((exited,), timeout=min(interval, remaining))
+        if done:
+            exited.result()
             return None
-        except TimeoutError:
-            pass
         if run.memory_limit is not None and (problem := await _memory_problem(process, run.memory_limit)):
             return problem
         if loop.time() >= next_scratch:
@@ -496,7 +591,7 @@ async def _step_bytes(
     run: _Run, staged: Path, kind: str, limit: float, max_bytes: int, *,
     args: tuple[str, ...] = (), output_name: str = "out.md",
 ) -> _Output:
-    """Run one sandboxed step; at most max_bytes of its output, or why it failed."""
+    """Run one step; at most max_bytes of its output, or why it failed."""
 
     run.scratch_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix="convert-", dir=run.scratch_root)).resolve()
@@ -529,31 +624,53 @@ async def _step_bytes(
                 out=scratch, source=params["SOURCE"], prefix=params["PREFIX"],
                 base_prefix=params["BASE_PREFIX"], worker_dir=params["WORKER_DIR"], models=params["MODELS"])
             sandboxed = converter_bwrap.argv(run.sandbox, binds, argv)
-        else:
+        elif run.backend == "seatbelt":
             defines = [arg for name, value in params.items() for arg in ("-D", f"{name}={value}")]
             sandboxed = [run.sandbox, *defines, "-p", profile_for(kind), *argv]
-        process = await asyncio.create_subprocess_exec(
-            run.python, "-I", "-B", "-c", LIMIT_SHIM, str(run.file_limit), *sandboxed,
+        elif run.backend == "none":
+            LOGGER.info("converter step %s runs without a sandbox (config.json unsandboxed_converter)", kind)
+            sandboxed = argv
+        else:
+            raise ValueError(f"unknown converter wrapper {run.backend!r}")
+        command = [run.python, "-I", "-B", "-c", LIMIT_SHIM, str(run.file_limit), *sandboxed]
+        options = dict(
             stdin=asyncio.subprocess.DEVNULL,
             stdout=stdout if stdout is not None else asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL, start_new_session=True, env=env,
             # getcwd() needs a readable cwd; the server's own is under the denied home (Task 1).
             cwd=scratch,
         )
+        if run.backend == "none":
+            # asyncio's child watcher would reap on exit, allowing the group ID to
+            # be reused before cleanup. Own this Linux child's wait through the sweep.
+            if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+                raise RuntimeError("unsandboxed conversion requires waitable child processes")
+            process = subprocess.Popen(command, **options)
+            exited = asyncio.get_running_loop().run_in_executor(None, _wait_unreaped, process.pid)
+        else:
+            process = await asyncio.create_subprocess_exec(*command, **options)
+            exited = asyncio.create_task(process.wait())
         if stdout is not None:
             os.close(stdout)
             stdout = None
+        left: list[int] = []
         try:
             if run.on_step:
                 run.on_step(process.pid)
-            failure = await _watch(process, scratch, run, limit)
+            failure = await _watch(process, exited, scratch, run, limit)
         finally:
-            # Timeout, scratch overuse or cancellation (review B5). After an exit the
-            # group is empty: the sandbox denies the worker any fork (review round 1).
-            _kill_group(process)
-            await process.wait()
-            if run.on_step:
-                run.on_step(None)
+            try:
+                if not exited.done():
+                    _kill_group(process)
+                if isinstance(process, subprocess.Popen):
+                    left = await _finish_unwrapped(process, exited)
+                else:
+                    await asyncio.shield(exited)
+            finally:
+                if run.on_step:
+                    run.on_step(None)
+        if left:
+            return _Output(None, CHILD_STILL_RUNNING)
         if failure is not None:
             return _Output(None, failure)
         try:
@@ -749,7 +866,7 @@ def _step_limit(kind: str, pages: int, timeout: float | None, cap: float = MAX_S
         return timeout
     if kind != "pdf":
         return OFFICE_SECONDS
-    per_page = PDF_SECONDS_PER_PAGE_LINUX if sandbox_backend() == "bwrap" else PDF_SECONDS_PER_PAGE
+    per_page = PDF_SECONDS_PER_PAGE_LINUX if converter_os() == "linux" else PDF_SECONDS_PER_PAGE
     return min(PDF_BASE_SECONDS + per_page * pages, cap)
 
 
@@ -780,6 +897,8 @@ async def _convert(
         step = await _step(run, staged, "pdf", limit)
         if step.text is not None:
             return _result(step, display_path, source_sha256, kind)
+        if step.reason == CHILD_STILL_RUNNING:
+            return ConvertResult("failed", step.reason, kind=kind)
         docling_reason = step.reason
     fallback = await _step(run, staged, "pdf-text", FALLBACK_SECONDS)
     if fallback.text is None:
@@ -825,18 +944,18 @@ async def convert_file(
                     device=device, on_step=on_step)
         except converter_env.PackGone as exc:
             return ConvertResult("failed", str(exc))
-    backend = sandbox_backend()
+    backend = wrapper()
     sandbox = default_sandbox() if sandbox is None else sandbox
-    if not Path(sandbox).is_file():
+    if backend != "none" and not Path(sandbox).is_file():
         return ConvertResult("unsupported", NO_SANDBOX[backend])  # design Non-goals: skipped
     if backend == "bwrap" and (problem := await platform_support.sandbox_problem()) is not None:
         return ConvertResult("unsupported", problem)
     ocr = ocr_engine()
-    if backend == "bwrap" and await platform_support.ocr_problem() is not None:
+    if converter_os() == "linux" and await platform_support.ocr_problem() is not None:
         ocr = "none"  # the converter still runs: Docling without OCR (U3 A1.4, user decision)
     run = _Run(backend, sandbox, python, worker, scratch_root, models_dir,
                private_root or Path.home(), file_limit, scratch_limit, poll, ocr, memory_limit,
-               on_step=on_step, device=worker_device(backend, device))
+               on_step=on_step, device=worker_device(device))
     identify = await _step(run, staged, "identify", IDENTIFY_SECONDS)
     if identify.text is None:
         return ConvertResult("failed", f"could not identify the file type: {identify.reason}")
@@ -851,7 +970,7 @@ async def convert_file(
         return ConvertResult(
             "failed", f"file type checks disagree (Magika: {kind}, bytes: {found})", kind=kind
         )
-    if kind == "doc" and backend == "bwrap":
+    if kind == "doc" and converter_os() == "linux":
         return ConvertResult("unsupported", DOC_ON_LINUX, kind=kind)
     if on_limit is not None:
         on_limit(total_limit(kind, pages, timeout, run.models_dir is not None, max_seconds))

@@ -4,16 +4,18 @@ macOS is the main platform and has every capability. Linux starts with none of t
 platform-bound features; each Ubuntu phase (U2-U5) turns one on after its own evidence.
 Research turns off macOS pass `research_admission` before a round is allocated: on Linux the
 evidence qualifies one Ubuntu release, machine and CLI version range; Codex also needs a
-working bubblewrap sandbox (Claude uses one only for code execution, not on Linux yet).
+working bubblewrap sandbox unless explicitly opted out for research (Claude uses one only for code execution, not on Linux yet).
 """
 
 from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import platform
 import shutil
 import sys
+import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -86,6 +88,48 @@ def current_system() -> str:
     return sys.platform
 
 
+_policy_lock = threading.Lock()
+_sandbox_policy: tuple[frozenset[str], bool] | None = None  # (providers, converter), bound once
+POLICY_CONFLICT = "the sandbox policy is already set differently in this process; restart Delibra"
+
+
+def configure_sandbox_off(providers: tuple[str, ...], converter: bool) -> None:
+    """From config.json at startup (sandbox-off design). Process-wide and bound once (review
+    SO-2 and its re-review): the argv, the converter wrapper and the local-only middleware read
+    the same policy, and nothing in this process can change it while work is admitted."""
+
+    global _sandbox_policy
+    policy = (frozenset(providers), converter)
+    with _policy_lock:
+        if _sandbox_policy is not None and _sandbox_policy != policy:
+            raise RuntimeError(POLICY_CONFLICT)
+        _sandbox_policy = policy
+
+
+def _policy() -> tuple[frozenset[str], bool]:
+    return _sandbox_policy if _sandbox_policy is not None else (frozenset(), False)
+
+
+def provider_sandbox_off(provider: str) -> bool:
+    return current_system().startswith("linux") and provider in _policy()[0]
+
+
+def converter_sandbox_off() -> bool:
+    return current_system().startswith("linux") and _policy()[1]
+
+
+def any_sandbox_off() -> bool:
+    providers, converter = _policy()
+    return current_system().startswith("linux") and (bool(providers) or converter)
+
+
+def sandbox_policy_json() -> str:
+    """For the Settings pack installer (re-review SO-2): the policy this server runs under."""
+
+    providers, converter = _policy()
+    return json.dumps({"providers": sorted(providers), "converter": converter})
+
+
 def capabilities(system: str | None = None) -> Capabilities:
     system = current_system() if system is None else system
     if system == "darwin":
@@ -125,6 +169,9 @@ def converter_sentence() -> str:
     refusal = converter_refusal()
     if refusal is not None:
         return refusal
+    if converter_sandbox_off():
+        return ("Documents are converted without a sandbox (config.json unsandboxed_converter): "
+                "no network or file restrictions.")
     return "Documents are converted in a sandbox with no network."
 
 
@@ -174,6 +221,28 @@ def linux_converter_qualified(host: Host | None = None) -> bool:
 
 
 _sandbox_state: str | None = None  # "ok" or the refusal; None until probed
+
+
+CODEX_SANDBOX_HELP = (
+    "Use Claude or fix bubblewrap (README, Platforms). To run Codex without a sandbox, "
+    "add or update this field in ~/.delibra/config.json (or $DELIBRA_HOME/config.json), "
+    "then restart Delibra.\n\n"
+    '"unsandboxed_providers": ["codex"]\n\n'
+    "Codex will have full access to your files and network. Delibra will replace the access lists "
+    "and allow connections only from this machine."
+)
+
+
+def codex_creation_warning() -> str:
+    """Use the startup probe. Creation never runs a CLI or changes admission."""
+    if not current_system().startswith("linux") or _sandbox_state not in (BWRAP_BLOCKED, BWRAP_WEAK):
+        return ""
+    if provider_sandbox_off("codex"):
+        return ""
+    host = _cached_host()
+    if host.os_id != "ubuntu" or ("codex", host.version_id, host.machine) not in LINUX_RESEARCH_QUALIFIED:
+        return ""
+    return "You can create this agent, but Codex cannot run because the sandbox check failed.\n\n" + CODEX_SANDBOX_HELP
 
 
 def sandbox_ready() -> bool:
@@ -282,14 +351,16 @@ def admission_needed() -> bool:
     return current_system() != "darwin"
 
 
-async def research_admission(provider: str, cli_version: str | None) -> str | None:
+async def research_admission(provider: str, cli_version: str | None, *, purpose: str = "research") -> str | None:
     """None when this provider may run a research turn on this system, else the reason."""
 
     system = current_system()
     if system == "darwin":
         return None
     if system.startswith("linux"):
-        return await linux_research_admission(provider, cli_version)
+        return await linux_research_admission(
+            provider, cli_version, purpose=purpose
+        )
     return (f"{_label(provider)} is not qualified on this system: Delibra runs on macOS and Ubuntu "
             f"(found {capabilities().os_name})")
 
@@ -298,7 +369,9 @@ def _label(provider: str) -> str:
     return "Claude" if provider == "claude" else "Codex" if provider == "codex" else provider
 
 
-async def linux_research_admission(provider: str, cli_version: str | None, *, host: Host | None = None) -> str | None:
+async def linux_research_admission(
+    provider: str, cli_version: str | None, *, host: Host | None = None, purpose: str = "research",
+) -> str | None:
     """None when this provider may run a research turn on this Linux host, else the reason."""
 
     host = read_host() if host is None else host
@@ -312,18 +385,21 @@ async def linux_research_admission(provider: str, cli_version: str | None, *, ho
         return prefix + f"CLI {cli_version or '(version probe failed)'} is not {verified} or a newer release of that major"
     # Codex sandboxes even research turns with bubblewrap. Claude uses bwrap (and socat)
     # only for code execution, which Linux does not have yet (user decision 2026-12-09).
-    if provider != "claude" and (problem := await sandbox_problem()) is not None:
-        return prefix + problem
+    sandbox_off = purpose == "research" and provider_sandbox_off(provider)
+    if provider != "claude" and not sandbox_off and (problem := await sandbox_problem()) is not None:
+        return prefix + problem + ("\n\n" + CODEX_SANDBOX_HELP if provider == "codex" and purpose == "research" else "")
     return None
 
 
 def converter_host_ready(system: str | None = None) -> bool:
     """Everything the converter needs except the pack: macOS, or a qualified Linux host with a
-    passed bwrap probe and /usr/bin/bwrap."""
+    working bubblewrap sandbox or the explicit converter opt-out."""
 
     system = current_system() if system is None else system
     if system == "darwin":
         return True
     if system.startswith("linux"):
-        return linux_converter_qualified() and sandbox_ready() and converter_bwrap_present()
+        return linux_converter_qualified() and (
+            converter_sandbox_off() or (sandbox_ready() and converter_bwrap_present())
+        )
     return False

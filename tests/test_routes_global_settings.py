@@ -1177,7 +1177,7 @@ DEVICE_SELECT = re.compile(r'<select name="device"( disabled)?>(.*?)</select>', 
 
 
 def test_the_converter_tab_shows_and_saves_the_device(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr("app.routes.settings.sandbox_backend", lambda: "seatbelt")
+    monkeypatch.setattr("app.routes.settings.converter_os", lambda: "darwin")
     app = make_app(tmp_path)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
         disabled, options = DEVICE_SELECT.search(client.get("/settings/converter").text).groups()
@@ -1194,7 +1194,7 @@ def test_the_converter_tab_shows_and_saves_the_device(tmp_path, monkeypatch) -> 
 
 @pytest.mark.parametrize("typed", ["tpu", "", "GPU"])
 def test_a_refused_device_pops_up_and_saves_nothing(tmp_path, monkeypatch, typed) -> None:
-    monkeypatch.setattr("app.routes.settings.sandbox_backend", lambda: "seatbelt")
+    monkeypatch.setattr("app.routes.settings.converter_os", lambda: "darwin")
     app = make_app(tmp_path)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
         response = client.post("/settings/converter-device", data={"device": typed})
@@ -1204,7 +1204,7 @@ def test_a_refused_device_pops_up_and_saves_nothing(tmp_path, monkeypatch, typed
 
 
 def test_on_linux_the_device_is_the_cpu_only(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr("app.routes.settings.sandbox_backend", lambda: "bwrap")
+    monkeypatch.setattr("app.routes.settings.converter_os", lambda: "linux")
     app = make_app(tmp_path)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
         page = client.get("/settings/converter").text
@@ -1357,3 +1357,204 @@ def test_settings_identifies_linked_install_status_directory(tmp_path):
         assert result.status_code == 409
         assert "$DELIBRA_HOME/envs is a link" in result.text
         assert "scripts/setup_env.sh --pack converter" in result.text
+
+
+@pytest.mark.parametrize("switch", [{"unsandboxed_providers": ("codex",)}, {"unsandboxed_converter": True}])
+def test_either_opt_out_blocks_remote_requests_even_after_policy_replacement(tmp_path, monkeypatch, switch) -> None:
+    from app.security import AccessPolicy
+
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    converter_not_qualified(monkeypatch)
+    app = make_app(tmp_path, **switch)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as local:
+        assert local.get("/settings").status_code == 200
+        lan = TestClient(app, base_url="http://localhost", client=LAN)
+        for clients in [("192.168.1.0/24",), ()]:
+            app.state.access.policy = AccessPolicy.build((), clients)
+            for path in ["/", "/events", "/settings"]:
+                response = lan.get(path)
+                assert response.status_code == 403
+                assert response.text == "The sandbox is off (config.json): only this machine can use Delibra"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_conflicting_app_cannot_change_the_running_policy(tmp_path, monkeypatch, enabled) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from app import doc_convert, platform_support as ps
+
+    monkeypatch.setattr(doc_convert, "converter_os", lambda: "linux")
+
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    converter_not_qualified(monkeypatch)
+    first = make_app(tmp_path, unsandboxed_converter=enabled)
+    other = tmp_path / "other"
+    path = other / "home" / "config.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("{}")
+    original = path.stat().st_mtime_ns
+    barrier = Barrier(2, timeout=10)
+
+    def conflict() -> None:
+        barrier.wait()
+        with pytest.raises(RuntimeError, match="already set differently"):
+            make_app(other, unsandboxed_converter=not enabled)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        attempt = pool.submit(conflict)
+        queued = pool.submit(doc_convert.wrapper)
+        barrier.wait()
+        if enabled:
+            assert TestClient(first, base_url="http://localhost", client=LAN).get("/").status_code == 403
+        attempt.result()
+        assert queued.result() == ("none" if enabled else "bwrap")
+    assert path.stat().st_mtime_ns == original
+    make_app(tmp_path, unsandboxed_converter=enabled)
+
+
+def test_local_only_rewrite_survives_restart_and_logs_old_lists(tmp_path, monkeypatch) -> None:
+    from app.log_setup import LOG_DIRNAME, LOG_FILENAME
+
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    converter_not_qualified(monkeypatch)
+    monkeypatch.setenv("DELIBRA_HOME", str(tmp_path))
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(dict(allowed_clients=["192.168.1.0/24"], allowed_hosts=["my.local"],
+                                    unsandboxed_converter=True, x=1)))
+    log = tmp_path / LOG_DIRNAME / LOG_FILENAME
+    for index in range(2):
+        app = create_app(provider_commands={"claude": "/missing/claude", "codex": "/missing/codex"})
+        with TestClient(app, base_url="http://localhost", client=LOCAL):
+            assert app.state.settings.allowed_clients == ("127.0.0.1/32",)
+            assert app.state.settings.allowed_hosts == ()
+        assert json.loads(path.read_text()) == dict(allowed_clients=["127.0.0.1"], allowed_hosts=[],
+                                                    unsandboxed_converter=True, x=1)
+        messages = log.read_text()
+        assert "192.168.1.0/24" in messages and "my.local" in messages
+        assert messages.count("only this machine can use Delibra") == index + 1
+        if index:
+            assert path.stat().st_mtime_ns == changed
+        changed = path.stat().st_mtime_ns
+    data = json.loads(path.read_text())
+    del data["unsandboxed_converter"]
+    path.write_text(json.dumps(data))
+    monkeypatch.setattr("app.platform_support._sandbox_policy", None)
+    restarted = create_app()
+    assert restarted.state.settings.allowed_clients == ("127.0.0.1/32",)
+    assert TestClient(restarted, base_url="http://localhost", client=LAN).get("/").text == "Forbidden Client"
+
+
+@pytest.mark.parametrize("clients,hosts,accepted", [
+    ("192.168.1.0/24", "", False), ("", "", False), ("*", "", False),
+    ("127.0.0.1", "my.local", False), ("127.0.0.1", "", True), ("127.0.0.1/32", "", True),
+    ("127.0.0.1\n::1", "localhost", True), ("127.0.0.1/7", "", False),
+    ("127.0.0.1", "localhost:8000\n[::1]:8000\n127.0.0.2", True),
+])
+def test_local_only_access_save(tmp_path, monkeypatch, clients, hosts, accepted) -> None:
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    converter_not_qualified(monkeypatch)
+    app = make_app(tmp_path, unsandboxed_converter=True)
+    original = config(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        response = client.post("/settings/access", data=form(allowed_clients=clients, allowed_hosts=hosts),
+                               follow_redirects=False)
+    if accepted:
+        assert response.status_code == 303
+    else:
+        assert response.status_code == 422
+        assert "Nothing was saved: the sandbox is off (config.json), so only this machine can use Delibra" in response.text
+        assert config(tmp_path) == original
+
+
+def test_overridden_clients_do_not_prevent_a_hosts_only_save(tmp_path, monkeypatch) -> None:
+    from app.log_setup import LOG_DIRNAME, LOG_FILENAME
+
+    monkeypatch.setenv("DELIBRA_ALLOWED_CLIENTS", "192.168.1.0/24")
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    converter_not_qualified(monkeypatch)
+    app = make_app(tmp_path, unsandboxed_converter=True)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        assert app.state.settings.allowed_clients == ("127.0.0.1/32",)
+        response = client.post("/settings/access", data={"allowed_hosts": "localhost"}, follow_redirects=False)
+        assert response.status_code == 303
+    assert "DELIBRA_ALLOWED_CLIENTS is overridden" in (tmp_path / "home" / LOG_DIRNAME / LOG_FILENAME).read_text()
+
+
+def test_macos_ignores_both_switches(tmp_path) -> None:
+    from app.log_setup import LOG_DIRNAME, LOG_FILENAME
+
+    app = make_app(tmp_path, unsandboxed_providers=("codex",), unsandboxed_converter=True,
+                   allowed_clients=("192.168.1.0/24",))
+    with TestClient(app, base_url="http://localhost", client=LAN) as client:
+        assert client.get("/").status_code == 200
+    assert app.state.settings.allowed_clients == ("192.168.1.0/24",)
+    assert not (tmp_path / "home" / "config.json").exists()
+    assert "ignored on macOS" in (tmp_path / "home" / LOG_DIRNAME / LOG_FILENAME).read_text()
+
+
+@pytest.mark.parametrize("codex,converter", [(True, False), (False, True), (True, True), (False, False)])
+def test_notices_follow_only_the_effective_sandbox_switches(tmp_path, monkeypatch, codex, converter) -> None:
+    from app.storage import RegistryStore
+
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    qualified_linux(monkeypatch)
+    app = make_app(tmp_path, unsandboxed_providers=("codex",) if codex else (), unsandboxed_converter=converter)
+    project = tmp_path / "project"
+    project.mkdir()
+    RegistryStore(app.state.settings.home).register("Example", project)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        for provider in ("claude", "codex"):
+            response = client.post("/projects/Example/sessions", data={
+                "name": provider, "agent": provider, "model": "", "effort": "low", "role_instructions": "",
+            }, follow_redirects=False)
+            assert response.status_code == 303
+        chat = client.get("/projects/Example/chat").text
+        access = client.get("/settings").text
+        settings = client.get("/settings/converter").text
+        general = client.get("/projects/Example/settings").text
+    assert chat.count("Sandbox off (config.json)") == int(codex)
+    assert ("only this machine can use Delibra" in access) == (codex or converter)
+    for page in (settings, general):
+        assert ("Documents are converted without a sandbox" in page) == converter
+        assert ("Documents are converted in a sandbox" in page) != converter
+
+
+def test_forwarded_client_identity_cannot_assert_local_access(tmp_path, monkeypatch) -> None:
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    converter_not_qualified(monkeypatch)
+    app = make_app(tmp_path, unsandboxed_converter=True)
+    with TestClient(ProxyHeadersMiddleware(app, trusted_hosts="*"), base_url="http://localhost", client=LAN) as client:
+        response = client.get("/settings", headers={"X-Forwarded-For": "127.0.0.1"})
+        assert response.status_code == 403
+        assert response.text == "The sandbox is off (config.json): only this machine can use Delibra"
+
+
+@pytest.mark.parametrize("variable", ["DELIBRA_ALLOWED_CLIENTS", "DELIBRA_ALLOWED_HOSTS"])
+def test_local_only_start_ignores_invalid_access_overrides(tmp_path, monkeypatch, variable) -> None:
+    monkeypatch.setenv("DELIBRA_HOME", str(tmp_path))
+    monkeypatch.setenv(variable, "bad entry /")
+    (tmp_path / "config.json").write_text('{"unsandboxed_providers":["codex"]}')
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "darwin")
+    with pytest.raises(ValueError):
+        Settings.from_env()  # ignored on macOS, normal validation still applies
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    converter_not_qualified(monkeypatch)
+    app = create_app()
+    assert app.state.settings.allowed_clients == ("127.0.0.1/32",)
+    assert app.state.settings.allowed_hosts == ()
+
+
+def test_converter_warning_precedes_pack_installation(tmp_path, monkeypatch) -> None:
+    from app import converter_env as ce
+
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    qualified_linux(monkeypatch, state="blocked")
+    monkeypatch.setattr(ce, "ready", lambda: False)
+    monkeypatch.setattr(ce, "refresh", lambda home: ce.PackState(None, ce.NOT_INSTALLED))
+    app = make_app(tmp_path, unsandboxed_converter=True)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get("/settings/converter")
+        assert page.status_code == 200 and "Install converter pack" in page.text
+        assert "Converter sandbox off (config.json)" in page.text

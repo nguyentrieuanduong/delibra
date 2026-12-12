@@ -1144,3 +1144,26 @@ async def test_a_conversion_runs_with_the_newest_selected_pack(tmp_path, monkeyp
         manager = DownloadManager(settings_for(root), {}, fetcher=pdf_fetcher(), converter=fake_convert)
         await download_one(manager, root, convert=True)
     assert calls == ["/pack/bin/python", "/pack2/bin/python"]
+
+
+@pytest.mark.asyncio
+async def test_codex_model_check_still_requires_bwrap(tmp_path, monkeypatch, blocked_codex) -> None:
+    async def probe(provider, executable):
+        return "codex-cli 0.175.0"
+
+    async def never(*args, **kwargs):
+        pytest.fail("The model check should have been refused")
+
+    blocked_codex.configure_sandbox_off(("codex",), False)
+    monkeypatch.setattr("app.download_manager.probe_build_version", probe)
+    monkeypatch.setattr("app.download_manager.BATCH_WINDOW_SECONDS", 0)
+    manager, turn = setup(tmp_path, approval="automatic", model_check=True, check=never)
+    turn.policy = replace(turn.policy, check_provider="codex")
+    manager.begin_turn(turn)
+    drop(turn, "a", url="https://a.org/x.pdf")
+    manager.harvest(turn, final=True)
+    await manager.settle(turn)
+    await drain(manager)
+    reason = status(turn)[0]["reason"]
+    assert reason.startswith("model check unavailable: ") and blocked_codex.BWRAP_BLOCKED in reason
+    await manager.stop_watch(turn)

@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
 
+from app import platform_support
 from app.pass_prompts import PASS_PROMPT_TEMPLATE_MAX_CHARS
 from app.prompts import PromptError, checked_template
 from app.storage import normalize_agent_name, sanitize_name
@@ -93,10 +94,17 @@ def _is_loopback(address: Address | None) -> bool:
     return address is not None and address.is_loopback
 
 
-def is_loopback_client(request: Request) -> bool:
-    client = request.scope.get("client")
+LOCAL_ONLY_REFUSAL = "The sandbox is off (config.json): only this machine can use Delibra"
+
+
+def _peer_address(scope: Scope) -> Address | None:
+    client = scope.get("client")
     peer = client[0] if client else None
-    return _is_loopback(_address(peer) if peer else None)
+    return _address(peer) if peer else None
+
+
+def is_loopback_client(request: Request) -> bool:
+    return _is_loopback(_peer_address(request.scope))
 
 
 CODING_ONLY_HERE = "Only this machine may change code execution settings"
@@ -279,6 +287,16 @@ class AccessPolicy:
             restrict_clients=bool(clients) and not allow_any_client,
         )
 
+    def local_only(self) -> bool:
+        """Blank clients leave access unrestricted. Host entries must be loopback authorities."""
+        return (
+            self.restrict_clients
+            and all(network.is_loopback for network in self.allowed_client_networks)
+            and not self.allow_any_host
+            and not self.allowed_host_networks
+            and all(name == LOCALHOST or _is_loopback(_address(name)) for name, _ in self.allowed_authorities)
+        )
+
 
 class AccessHolder:
     """The live access policy. Global settings replaces `policy` in one
@@ -297,9 +315,7 @@ class LocalSecurityMiddleware:
     def _client_allowed(self, policy: AccessPolicy, scope: Scope) -> bool:
         if not policy.restrict_clients:
             return True
-        client = scope.get("client")
-        peer = client[0] if client else None
-        address = _address(peer) if peer else None
+        address = _peer_address(scope)
         if _is_loopback(address):
             return True
         # A transport with no IP peer cannot be shown to be inside the range, so
@@ -329,6 +345,15 @@ class LocalSecurityMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
+            return
+
+        # Sandbox-off design D9 (review SO-2): read per request from the same process-wide
+        # flag the Codex argv and the converter wrapper read; no policy or Settings change undoes it.
+        # Uvicorn may already have replaced the transport peer when it trusts proxy headers.
+        if platform_support.any_sandbox_off() and (
+            not _is_loopback(_peer_address(scope)) or _header(scope, b"x-forwarded-for") is not None
+        ):
+            await _plain_response(send, HTTPStatus.FORBIDDEN, LOCAL_ONLY_REFUSAL)
             return
 
         policy = self.access.policy

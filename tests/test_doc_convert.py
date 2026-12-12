@@ -169,7 +169,7 @@ async def test_the_sandbox_blocks_network_and_writes_outside_scratch(tmp_path) -
 @pytest.mark.parametrize("backend, reason", [("seatbelt", "conversion needs macOS sandbox-exec"),
                                              ("bwrap", "conversion needs bubblewrap (README, Platforms)")])
 async def test_without_sandbox_exec_conversion_is_skipped(tmp_path, monkeypatch, backend, reason) -> None:
-    monkeypatch.setattr(doc_convert, "sandbox_backend", lambda: backend)
+    monkeypatch.setattr(doc_convert, "wrapper", lambda: backend)
     result = await convert_file(staged_pdf(tmp_path), display_path="a.pdf",
                                 source_sha256="a" * 64, scratch_root=tmp_path / "scratch",
                                 sandbox=str(tmp_path / "none"))
@@ -304,7 +304,7 @@ async def test_the_sandbox_blocks_reads_under_the_private_root(tmp_path) -> None
         )
 
     # Seatbelt denies the read; bubblewrap never mounts the private root, so the file is absent.
-    error = b"FileNotFoundError" if doc_convert.sandbox_backend() == "bwrap" else b"PermissionError"
+    error = b"FileNotFoundError" if doc_convert.wrapper() == "bwrap" else b"PermissionError"
     assert b"blocked by the sandbox, as it must be: " + error in results["secret"].markdown
     assert b"SECRET-TOKEN" not in results["secret"].markdown
     assert results["allowed"].state == "converted", results["allowed"].reason
@@ -313,7 +313,10 @@ async def test_the_sandbox_blocks_reads_under_the_private_root(tmp_path) -> None
 
 @CONVERTER
 @pytest.mark.asyncio
-async def test_a_worker_cannot_write_a_file_over_the_file_limit(tmp_path) -> None:
+@pytest.mark.parametrize("wrapper_mode", ["sandbox", pytest.param("none", marks=LINUX)])
+async def test_a_worker_cannot_write_a_file_over_the_file_limit(tmp_path, wrapper_mode, request) -> None:
+    if wrapper_mode == "none":
+        request.getfixturevalue("no_wrapper")
     worker = stub_worker(tmp_path, "open(output, 'wb').write(b'x' * (2 * 1024 * 1024))\n", label="docx")
     staged = tmp_path / "in.bin"
     staged.write_bytes(b"PK\x03\x04")
@@ -393,7 +396,10 @@ HOLD = ("end = time.monotonic() + 30\n"
 
 @CONVERTER
 @pytest.mark.asyncio
-async def test_a_worker_over_the_memory_cap_is_killed(tmp_path) -> None:
+@pytest.mark.parametrize("wrapper_mode", ["sandbox", pytest.param("none", marks=LINUX)])
+async def test_a_worker_over_the_memory_cap_is_killed(tmp_path, wrapper_mode, request) -> None:
+    if wrapper_mode == "none":
+        request.getfixturevalue("no_wrapper")
     """U3 A2.2 (M4): the parent sums the step's process-tree RSS and kills it over the cap."""
     worker = stub_worker(tmp_path, HOG + HOLD, label="docx")
     staged = tmp_path / "in.bin"
@@ -788,7 +794,7 @@ async def test_a_worker_that_swaps_its_scratch_for_a_symlink_gets_a_clear_reason
     result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
                                 scratch_root=tmp_path / "scratch", worker=worker)
     # bubblewrap mounts scratch, so the swap itself fails (EBUSY) and the stub exits 1.
-    expected = "converter exited with 1" if doc_convert.sandbox_backend() == "bwrap" else doc_convert.NOT_REGULAR
+    expected = "converter exited with 1" if doc_convert.wrapper() == "bwrap" else doc_convert.NOT_REGULAR
     assert (result.state, result.reason) == ("failed", expected)
     assert list((tmp_path / "scratch").iterdir()) == []
 
@@ -817,7 +823,7 @@ async def test_an_aborted_worker_is_a_normal_converter_error(tmp_path) -> None:
     result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
                                 scratch_root=tmp_path / "scratch", worker=worker)
     # bwrap reports a child killed by signal N as its own exit status 128 + N.
-    expected = "converter exited with 134" if doc_convert.sandbox_backend() == "bwrap" else "converter error: stopped by signal 6"
+    expected = "converter exited with 134" if doc_convert.wrapper() == "bwrap" else "converter error: stopped by signal 6"
     assert (result.state, result.reason) == ("failed", expected)
 
 
@@ -1311,7 +1317,10 @@ async def test_host_processes_are_invisible(tmp_path) -> None:
 
 @LINUX
 @pytest.mark.asyncio
-async def test_a_dot_doc_is_unsupported_on_linux_and_nothing_converts_it(tmp_path) -> None:
+@pytest.mark.parametrize("wrapper_mode", ["sandbox", pytest.param("none", marks=LINUX)])
+async def test_a_dot_doc_is_unsupported_on_linux_and_nothing_converts_it(tmp_path, wrapper_mode, request) -> None:
+    if wrapper_mode == "none":
+        request.getfixturevalue("no_wrapper")
     worker = stub_worker(tmp_path, "raise SystemExit('no step may run for .doc on Linux')\n", label="doc")
     staged = tmp_path / "in.bin"
     staged.write_bytes(doc_convert.OLE_MAGIC + b"\0" * 64)
@@ -1335,10 +1344,10 @@ async def test_a_blocked_bubblewrap_makes_conversion_unsupported(tmp_path, monke
     assert (result.state, result.reason) == ("unsupported", ps.BWRAP_BLOCKED)
 
 
-def test_the_ocr_engine_follows_the_sandbox(monkeypatch) -> None:
-    monkeypatch.setattr(doc_convert, "sandbox_backend", lambda: "bwrap")
+def test_the_ocr_engine_follows_the_os(monkeypatch) -> None:
+    monkeypatch.setattr(doc_convert, "converter_os", lambda: "linux")
     assert doc_convert.ocr_engine() == "tesseract"
-    monkeypatch.setattr(doc_convert, "sandbox_backend", lambda: "seatbelt")
+    monkeypatch.setattr(doc_convert, "converter_os", lambda: "darwin")
     assert doc_convert.ocr_engine() == "ocrmac"
 
 
@@ -1400,7 +1409,7 @@ async def test_the_worker_gets_the_chosen_device(tmp_path, device) -> None:
     staged.write_bytes(b"PK\x03\x04")
     result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
                                 scratch_root=tmp_path / "scratch", worker=worker, device=device)
-    expected = "auto" if device == "gpu" and doc_convert.sandbox_backend() == "seatbelt" else "cpu"
+    expected = "auto" if device == "gpu" and doc_convert.converter_os() == "darwin" else "cpu"
     assert f"device {expected} and words".encode() in result.markdown
 
 
@@ -1441,7 +1450,10 @@ finally:
 @LINUX
 @pytest.mark.asyncio
 @pytest.mark.parametrize("label, noted", [("pdf", True), ("docx", False)])
-async def test_without_tesseract_pdfs_convert_without_ocr_and_say_so(tmp_path, monkeypatch, label, noted) -> None:
+@pytest.mark.parametrize("wrapper_mode", ["sandbox", pytest.param("none", marks=LINUX)])
+async def test_without_tesseract_pdfs_convert_without_ocr_and_say_so(tmp_path, monkeypatch, label, noted, wrapper_mode, request) -> None:
+    if wrapper_mode == "none":
+        request.getfixturevalue("no_wrapper")
     """A1.4 (user decision): the converter stays on; Docling runs with OCR off and each PDF
     says scanned pages were not read. Office files need no OCR and carry no note."""
     import app.platform_support as ps
@@ -1476,3 +1488,229 @@ async def test_with_tesseract_the_worker_is_told_to_use_it(tmp_path, monkeypatch
     result = await convert_file(staged_pdf(tmp_path), display_path="a.pdf", source_sha256="a" * 64,
                                 scratch_root=tmp_path / "scratch", models_dir=tmp_path, worker=worker)
     assert (result.state, result.reason) == ("converted", None) and b"engine=tesseract" in result.markdown
+
+
+@pytest.mark.parametrize("platform, os_name", [("linux", "linux"), ("darwin", "darwin")])
+def test_the_converter_os_follows_the_real_platform(monkeypatch, platform, os_name) -> None:
+    monkeypatch.setattr(doc_convert.sys, "platform", platform)
+    assert doc_convert.converter_os() == os_name
+
+
+@pytest.fixture
+def no_wrapper(monkeypatch):
+    from app import platform_support as ps
+    from tests.platform_marks import qualified_linux
+
+    qualified_linux(monkeypatch, state=ps.BWRAP_BLOCKED)
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    ps.configure_sandbox_off((), True)
+    monkeypatch.setattr(doc_convert, "converter_os", lambda: "linux")
+    assert doc_convert.wrapper() == "none"
+
+
+def test_no_wrapper_keeps_linux_ocr_and_device(no_wrapper) -> None:
+    from app.converter_models import _ocr_needed
+
+    assert _ocr_needed()
+    assert doc_convert.ocr_engine() == "tesseract"
+    assert doc_convert.worker_device("gpu") == "cpu"
+
+
+@LINUX
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "exit", "segv", "kill", "cancel", "timeout", "stuck"])
+async def test_no_wrapper_cleans_up_worker_children(tmp_path, monkeypatch, no_wrapper, outcome) -> None:
+    import signal
+
+    pid_file = tmp_path / "child"
+    writes = tmp_path / "writes"
+    child = (
+        "import os, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "with open('activity', 'wb', buffering=0) as f:\n"
+        f"    os.link('activity', {str(writes)!r})\n"
+        f"    with open({str(pid_file)!r}, 'w') as pid: pid.write(str(os.getpid()))\n"
+        "    for _ in range(1500):\n"
+        "        f.write(b'.')\n"
+        "        time.sleep(.01)\n"
+    )
+    action = {
+        "exit": "sys.exit(3)",
+        "segv": "os.kill(os.getpid(), signal.SIGSEGV)",
+        "success": "open(output, 'w').write('Successful worker output.')",
+        "stuck": "open(output, 'w').write('Successful worker output.')",
+    }.get(outcome, "time.sleep(15)")
+    worker = stub_worker(tmp_path, (
+        "import os, signal, subprocess, time, resource\n"
+        "resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n"
+        f"subprocess.Popen([sys.executable, '-c', {child!r}])\n"
+        f"while not os.path.exists({str(pid_file)!r}): time.sleep(.01)\n"
+        + action
+    ), label="docx")
+    if outcome == "stuck":
+        monkeypatch.setattr(doc_convert, "SWEEP_SECONDS", .2)
+        monkeypatch.setattr(os, "killpg", lambda *args: None)
+    source = tmp_path / "in.bin"
+    source.write_bytes(b"PK\x03\x04")
+    steps = []
+    task = asyncio.create_task(convert_file(
+        source, display_path="a.docx", source_sha256="a" * 64, scratch_root=tmp_path / "scratch",
+        worker=worker, python=sys.executable, timeout=2 if outcome == "timeout" else 10, on_step=steps.append,
+    ))
+    for _ in range(500):
+        if task.done() or (pid_file.exists() and pid_file.stat().st_size):
+            break
+        await asyncio.sleep(.01)
+    if not pid_file.exists():
+        pytest.fail(str(await task))
+    pid = int(pid_file.read_text())
+
+    def alive() -> bool:
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+        except FileNotFoundError:
+            return False
+
+    try:
+        if outcome == "kill":
+            os.kill(steps[-1], signal.SIGKILL)
+        if outcome == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            result = await task
+            expected = {
+                "success": None, "exit": "converter exited with 3", "segv": "converter error: stopped by signal 11",
+                "kill": "converter error: stopped by signal 9", "timeout": "timed out after 2 s",
+                "stuck": "converter error: a worker child would not stop",
+            }
+            assert result.reason == expected[outcome]
+            assert result.state == ("converted" if outcome == "success" else "failed")
+        assert steps[-1] is None
+        if outcome != "stuck":
+            assert not alive()
+            size = writes.stat().st_size
+            await asyncio.sleep(.05)
+            assert writes.stat().st_size == size
+        assert not list((tmp_path / "scratch").iterdir())
+    finally:
+        if alive():
+            os.kill(pid, signal.SIGKILL)
+
+
+@LINUX
+@pytest.mark.asyncio
+async def test_no_wrapper_obeys_the_pdf_time_cap(tmp_path, no_wrapper) -> None:
+    worker = stub_worker(tmp_path, (
+        "import time\n"
+        "if kind == 'pdf': time.sleep(10)\n"
+        "open(output, 'w').write('Sufficient text from fallback')\n"
+    ))
+    result = await convert_file(staged_pdf(tmp_path), display_path="f.pdf", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", worker=worker, models_dir=tmp_path, max_seconds=1)
+    assert result.state == "converted" and "timed out after 1 s" in result.reason
+
+
+@pytest.mark.asyncio
+async def test_pdf_cleanup_failure_does_not_launch_fallback(tmp_path, monkeypatch, no_wrapper) -> None:
+    from app import platform_support as ps
+
+    monkeypatch.setattr(ps, "_ocr_state", "ok")
+    steps = []
+
+    async def failed_step(run, staged, kind, limit):
+        steps.append(kind)
+        if kind == "identify":
+            return doc_convert._Text(json.dumps({"label": "pdf", "score": 1, "pages": 1, "is_text": False}))
+        return doc_convert._Text(None, doc_convert.CHILD_STILL_RUNNING)
+
+    monkeypatch.setattr(doc_convert, "_step", failed_step)
+    result = await convert_file(staged_pdf(tmp_path), display_path="f.pdf", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", models_dir=tmp_path, python=sys.executable)
+    assert (result.state, result.reason) == ("failed", "converter error: a worker child would not stop")
+    assert steps == ["identify", "pdf"]
+
+
+def test_a_zombie_leader_can_have_live_threads(monkeypatch) -> None:
+    from io import StringIO
+
+    monkeypatch.setattr(os, "listdir", lambda path: ["123", "124"])
+
+    def stat(path, **kwargs):
+        threads = 2 if "123" in path else 1
+        return StringIO("123 (name) Z 1 555 555 " + "0 " * 13 + str(threads))
+
+    monkeypatch.setattr("builtins.open", stat)
+    assert doc_convert._group_members(555) == [123]
+
+
+def test_group_cleanup_signals_before_a_racing_descendant_can_evade_the_scan(monkeypatch) -> None:
+    import signal
+
+    signals = []
+    monkeypatch.setattr(os, "killpg", lambda group, sig: signals.append((group, sig)))
+    monkeypatch.setattr(doc_convert, "_group_members", lambda group: [])
+    assert doc_convert._sweep_group(99999999) == []
+    assert (99999999, signal.SIGKILL) in signals
+
+
+@LINUX
+@pytest.mark.asyncio
+async def test_unwrapped_group_is_only_signalled_while_its_leader_is_reserved(tmp_path, monkeypatch, no_wrapper):
+    original = os.killpg
+    signals = []
+
+    def check_leader(group, sig):
+        # WNOWAIT succeeds only for our own unreaped child. Never signal a recycled ID.
+        status = os.waitid(os.P_PID, group, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        signals.append((group, status is not None))
+        original(group, sig)
+
+    monkeypatch.setattr(os, "killpg", check_leader)
+    worker = stub_worker(tmp_path, "open(output, 'w').write('Successful worker output.')", label="docx")
+    source = tmp_path / "in.bin"
+    source.write_bytes(b"PK\x03\x04")
+    result = await convert_file(source, display_path="a.docx", source_sha256="a" * 64,
+                                scratch_root=tmp_path / "scratch", worker=worker, python=sys.executable)
+    assert result.state == "converted"
+    assert len({pid for pid, exited in signals if exited}) == 2
+    for pid, _ in signals:
+        with pytest.raises(ChildProcessError):
+            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+
+
+@LINUX
+@pytest.mark.asyncio
+async def test_cancel_during_unwrapped_sweep_waits_for_cleanup(tmp_path, monkeypatch, no_wrapper):
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+    sweep = doc_convert._sweep_group
+
+    def paused_sweep(pid):
+        started.set()
+        assert release.wait(5)
+        return sweep(pid)
+
+    monkeypatch.setattr(doc_convert, "_sweep_group", paused_sweep)
+    steps = []
+    task = asyncio.create_task(convert_file(
+        staged_pdf(tmp_path), display_path="x.pdf", source_sha256="a" * 64, scratch_root=tmp_path / "scratch",
+        worker=stub_worker(tmp_path, "pass"), python=sys.executable, on_step=steps.append,
+    ))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        pid = steps[0]
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(.02)
+            assert steps == [pid] and not task.done()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert steps == [pid, None]
+    with pytest.raises(ChildProcessError):
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)

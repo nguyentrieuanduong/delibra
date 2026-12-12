@@ -272,8 +272,8 @@ pack installation or removal finds it idle.
 
 ## Platforms
 
-**Termux** is unqualified. Try core first. The converter pack needs compatible wheels
-and a supported sandbox. Installing the pack alone does not enable conversion there.
+For Android, see [Termux + Ubuntu](#termux--ubuntu-android) below. The Ubuntu
+sandbox guarantees on this page assume the two Linux opt-outs are unset.
 
 **macOS** is the main platform: every feature, and every change is tested there.
 
@@ -348,7 +348,7 @@ Then install and log in to the CLIs as in [Setup](#setup).
 
 **Codex needs one system step, once per machine.** Ubuntu 24.04 stops programs from
 creating user namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`), and
-bubblewrap, the sandbox Codex runs every turn in, needs them. Without this step Codex is
+bubblewrap, the default sandbox for Codex turns, needs them. Without this step Codex is normally
 refused with "bubblewrap cannot create a sandbox". The step enables Ubuntu's own AppArmor
 profile for bubblewrap, `bwrap-userns-restrict` (shipped in `apparmor-profiles`, off by
 default): bubblewrap may create namespaces, and everything it runs gets no capabilities,
@@ -372,7 +372,7 @@ neither bubblewrap nor this step.
 
 **The document converter on Ubuntu** requires the optional pack. Install it with
 `scripts/setup_env.sh --pack converter` or **Settings → Converter → Install converter pack**.
-Each conversion step runs in bubblewrap and needs the same system setup as Codex (above). Scanned PDF pages are read by Tesseract (Vietnamese and
+By default each conversion step runs in bubblewrap and needs the same system setup as Codex (above). Scanned PDF pages are read by Tesseract (Vietnamese and
 English), installed once per machine:
 
 ```sh
@@ -388,7 +388,7 @@ conversion" in Settings → Converter (default 30 minutes). Linux runs Docling o
 1.2 GiB for a one-page PDF, 1.6 GiB for a 132-page text PDF (2.5 minutes), 2.3 GiB for 20
 scanned pages with OCR, under the converter's 4 GiB cap (see Document conversion, Limits). The converter is qualified on
 Ubuntu 24.04 arm64 only (evidence in `spike/FINDINGS.md`, "Ubuntu U3 converter"); other
-Linux hosts, or a bubblewrap that cannot create its sandbox, keep it off. One difference
+Linux hosts keep it off. A failed bubblewrap check also keeps it off by default. One difference
 from macOS is an accepted risk: macOS forbids the worker to start other programs, while on
 Linux it can start the programs under `/usr` (Tesseract is one). They run inside the same
 sandbox: no network, no home folder, writes only to scratch. Nothing caps how many
@@ -398,6 +398,79 @@ step. A system-call filter and a process limit that narrow this are planned.
 
 **x86_64** is refused until it is verified ("no evidence for Ubuntu 24.04 on x86_64").
 **Windows** is not supported yet (WSL2 is planned first).
+
+### Termux + Ubuntu (Android)
+
+**Unverified on Android.** A Boox Note Air 6C user installed Core and ran a Claude
+research turn in Ubuntu under Termux. Start with Claude. Its research turns have no
+shell and need no sandbox switch. Codex and conversion still need device checks.
+
+Inside Ubuntu 24.04 arm64, use Ubuntu Python. Check the actual interpreter in the
+environment you select, especially if a previous install failed at `psutil`.
+
+```sh
+/usr/bin/python3 -c 'import sys; print(sys.platform, sys.executable, sys.base_prefix)'
+# For an existing environment, substitute its actual path.
+envs/bin/python -c 'import sys; print(sys.platform, sys.executable, sys.base_prefix)'
+```
+
+Expect `linux`. If you see `android`, leave native Termux Python behind. Enter Ubuntu
+with `proot-distro login ubuntu` from Termux, install `python3-venv` inside Ubuntu
+if needed and create a fresh environment using `/usr/bin/python3`. Keep the old
+environment until the replacement works. In a fresh checkout without an existing
+`envs` directory or link, run these commands inside Ubuntu.
+
+```sh
+/usr/bin/python3 -m venv envs
+scripts/setup_env.sh --tool pip --pack core envs
+envs/bin/python -m pip check
+```
+
+Then follow [Setup](#setup) for CLI login and startup. Keep the server bound to
+`127.0.0.1`. A Linux interpreter does not establish sandbox support.
+[PRoot lacks the kernel namespaces](https://github.com/termux/proot-distro/blob/master/README.md#limitations)
+that bubblewrap needs. Delibra never falls back automatically.
+
+**Optional Linux settings with substantial risk.** To run only Codex without
+bubblewrap, add the first field below to `~/.delibra/config.json` (or
+`$DELIBRA_HOME/config.json`). The second field independently disables the converter
+sandbox. Keep only the fields you need, preserve existing keys and restart Delibra.
+The example turns both sandboxes off.
+
+```json
+{
+  "unsandboxed_providers": ["codex"],
+  "unsandboxed_converter": true
+}
+```
+
+* These switches apply on Linux even if bubblewrap works. macOS ignores them with
+  a warning. Only `codex` is accepted, once. Host and CLI version checks still apply.
+  Code execution and Docker remain unavailable on Linux.
+* Codex chat and Auto use `--sandbox danger-full-access`. Both restricted modes
+  need bubblewrap and the legacy Landlock mode failed in testing. The download URL
+  checker still needs a sandbox. A failed sandbox probe triggers a warning when you
+  create a Codex agent and a pop-up if Auto cannot start.
+* To add conversion after Core, run `scripts/setup_env.sh --tool pip --pack converter envs`.
+  You still need the pack, compatible wheels, and Tesseract and the PDF models for
+  OCR. Without the pack, agents get original files. File size, memory, scratch,
+  cancellation and time limits remain. Delibra kills children left in a worker's
+  process group. A child that starts a new session can escape this cleanup.
+* **Either setting restricts Delibra to this machine.** Startup replaces
+  `allowed_clients` with `["127.0.0.1"]` and `allowed_hosts` with `[]`. The previous
+  lists are logged in `logs/delibra.log` under the Delibra home. Access environment
+  variables cannot override this restriction. Non-loopback requests and requests
+  with an `X-Forwarded-For` header get HTTP 403. Use Uvicorn's `--no-proxy-headers`.
+  Do not use SSH tunnels, reverse proxies or `tailscale serve`. They can appear to
+  connect from loopback. To restore sandboxing remove the fields and restart.
+  Restore the old lists manually if needed and check any environment overrides.
+
+A malicious document or prompt can cause an unsandboxed process to read, send,
+modify or delete anything the Termux user can access, including tokens, SSH keys,
+other projects and shared storage. It can also reach the local network. Keep unrelated
+secrets outside Termux, avoid `termux-setup-storage` and Termux:API permissions,
+and back up your projects.
+
 
 ## Project settings
 
@@ -1786,8 +1859,8 @@ Delibra converts documents to Markdown itself, so agents without a shell
   the sandbox reports with `/usr/bin/log show`; no sudo needed). The source is first copied in
   through a no-follow descriptor, and the server reads the worker's output
   without following links. Without `sandbox-exec` conversion is skipped with
-  `conversion needs macOS sandbox-exec`; it never runs unsandboxed. On Ubuntu
-  each step runs under bubblewrap instead: no network (a private loopback),
+  `conversion needs macOS sandbox-exec`; macOS always requires this sandbox. On Ubuntu
+  each step runs under bubblewrap by default (see [Linux opt-outs](#termux--ubuntu-android)): no network (a private loopback),
   only `/usr`, the Python install, the worker, the models and the staged copy
   are visible (read-only), scratch is the only writable folder, the sandbox
   root and `/dev` are read-only, its own process tree dies with it, and no
@@ -1869,7 +1942,9 @@ Delibra converts documents to Markdown itself, so agents without a shell
 
 ## Isolation and security boundary
 
-Delibra provides write isolation, not read confidentiality:
+By default Delibra isolates writes. Agents can still read sensitive material.
+The [Linux opt-outs](#termux--ubuntu-android) remove write and network restrictions
+for the selected component. The following describes the defaults.
 
 - Agent cwd is the session `workspace/`, with private temp at `workspace/.tmp/`.
   Write access starts there and may include the explicitly granted writable

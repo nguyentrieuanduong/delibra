@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,8 @@ from app.agents.errors import (
 )
 from app.models import ContextReading, SessionConfig, TurnUsage
 from app import platform_support
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _tokens(container: Any, key: str) -> int | None:
@@ -268,6 +271,17 @@ def _disabled_shell_features() -> list[str]:
     ]
 
 
+def _chat_sandbox_args(context: RunContext) -> list[str]:
+    """The chat profile, or (sandbox-off design) full access for a listed provider on Linux,
+    where only danger-full-access runs without bwrap (D8)."""
+
+    if platform_support.provider_sandbox_off("codex"):
+        LOGGER.warning("Codex runs this turn without a sandbox (config.json unsandboxed_providers)")
+        return ["--sandbox", "danger-full-access"]
+    return [token for override in codex_chat_overrides(context.writable_roots, context.workspace)
+            for token in ("--config", override)]
+
+
 class CodexAdapter:
     EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh"]
     RESUME_AFTER_CONFIG_CHANGE = True
@@ -302,10 +316,7 @@ class CodexAdapter:
             "project_root_markers=[]",
             "--config",
             "project_doc_max_bytes=0",
-            *(
-                token for override in codex_chat_overrides(context.writable_roots, context.workspace)
-                for token in ("--config", override)
-            ),
+            *_chat_sandbox_args(context),
             "--config",
             'shell_environment_policy.inherit="all"',
             "--config",

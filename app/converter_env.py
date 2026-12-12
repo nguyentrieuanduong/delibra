@@ -700,6 +700,20 @@ def remove(home: Path, repo: Path = REPO) -> None:
             remove_old(location, parent)
 
 
+def _bind_sandbox_policy(home: Path, policy: str | None) -> None:
+    from app import config, platform_support
+
+    # Settings passes a snapshot so an edit to config.json only takes effect after restart.
+    if policy is None:
+        platform_support.configure_sandbox_off(config.unsandboxed_providers(home), config.unsandboxed_converter(home))
+        return
+    data = json.loads(policy)
+    if (not isinstance(data, dict) or data.get("providers") not in ([], ["codex"])
+            or type(data.get("converter")) is not bool):
+        raise ValueError("invalid installer sandbox policy")
+    platform_support.configure_sandbox_off(tuple(data["providers"]), data["converter"])
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
     import subprocess
@@ -711,9 +725,15 @@ def main(argv: list[str] | None = None) -> int:
     install_cmd.add_argument("--home", type=Path)  # the Settings job passes the server's home
     install_cmd.add_argument("--step-file", type=Path)  # the Settings job: where readiness records its step
     install_cmd.add_argument("--step-dir-fd", type=int, help=argparse.SUPPRESS)
+    install_cmd.add_argument("--sandbox-policy", help=argparse.SUPPRESS)
     commands.add_parser("status")
     args = parser.parse_args(argv)
     home = (getattr(args, "home", None) or default_home()).resolve()
+    try:
+        _bind_sandbox_policy(home, getattr(args, "sandbox_policy", None))
+    except ValueError as exc:
+        print(f"converter_env: {exc}", file=sys.stderr)
+        return 1
     global _step_file, _step_parent
     _step_parent = getattr(args, "step_dir_fd", None)
     _step_file = getattr(args, "step_file", None)

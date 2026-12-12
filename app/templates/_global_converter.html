@@ -4,8 +4,11 @@
   {% set can_convert = platform().document_converter %}
   {{ takes_effect("now") }}
   <p class="hint">The optional converter pack turns PDFs, Word, Excel and PowerPoint files into Markdown.
-    {% if can_convert %}{{ converter_sentence() }}{% endif %}
+    {% if can_convert %}<span{% if converter_sandbox_off() %} class="warning"{% endif %}>{{ converter_sentence() }}</span>{% endif %}
     Enable conversion for each project under General → Document conversion.</p>
+  {% if converter_sandbox_off() and not can_convert %}
+    <p class="warning">Converter sandbox off (config.json). This also applies to conversion checks during installation.</p>
+  {% endif %}
   {% set pack = converter_pack %}{% set pack_status = converter_pack_status %}
   <p class="converter-pack">Converter pack (Docling, about 400 MB download):
     {% if converter_pack_running %}Installing… Reload this page to check progress.{% if pack.selected %} Conversions keep using the current pack until the new one passes its check.{% endif %}

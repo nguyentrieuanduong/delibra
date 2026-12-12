@@ -8,7 +8,7 @@
   {% set c_agent = c.get('agent', 'claude') %}
   <details{% if c %} open{% endif %}>
     <summary>Create session</summary>
-    <form method="post" action="{{ project_url(project.name, '/sessions') }}" data-session-config-form data-agent="{{ c_agent }}" data-agent-defaults="{{ agent_defaults_json() }}">
+    <form method="post" action="{{ project_url(project.name, '/sessions') }}" data-session-config-form data-agent="{{ c_agent }}" data-agent-defaults="{{ agent_defaults_json() }}" data-codex-warning="{{ codex_creation_warning() }}">
       <input type="hidden" name="return_to" value="settings">
       <label>Name
         <input name="name" maxlength="200" value="{{ c.get('name', '') }}" required>

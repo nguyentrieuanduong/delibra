@@ -6880,3 +6880,32 @@ async def test_a_discussion_turn_that_fails_before_it_registers_releases_its_lea
     assert docker.events[:1] == ["lease"]
     assert docker.held == set()
     assert not manager.runner._active
+
+
+@pytest.mark.asyncio
+async def test_codex_auto_start_and_resume_with_blocked_bwrap(tmp_path, monkeypatch, blocked_codex) -> None:
+    manager, factory, project, sessions, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", "continue"), PlannedOutput("B", "continue"),
+                   PlannedOutput("C", "agree"), PlannedOutput("D", "agree")],
+    )
+    for session in sessions:
+        config = store.load_session(session)
+        config.agent = "codex"
+        store.save_session(config)
+
+    async def version(agent: str) -> str:
+        return "codex-cli 0.175.0"
+
+    monkeypatch.setattr(manager, "_build_version", version)
+    monkeypatch.setattr(manager.runner, "_cli_version", version)
+    with pytest.raises(StorageError) as error:
+        await start_discussion(manager, project, sessions)
+    assert blocked_codex.BWRAP_BLOCKED in str(error.value)
+    blocked_codex.configure_sandbox_off(("codex",), False)
+    manager.settings.codex_home.mkdir(mode=0o700)
+    (manager.settings.codex_home / "auth.json").write_text("{}")
+    created = await start_discussion(manager, project, sessions)
+    assert (await wait_for_auto_terminal(manager, project, created.id)).status == "limit_reached"
+    await manager.resume(project, created.id, max_cycles=2, turn_timeout_seconds=120)
+    assert (await wait_for_auto_terminal(manager, project, created.id)).status == "converged"
+    assert factory.created == 4

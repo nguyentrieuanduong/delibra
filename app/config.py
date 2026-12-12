@@ -275,6 +275,37 @@ def _config_file_list(home: Path, key: str) -> list[str]:
     return entries
 
 
+UNSANDBOXED_PROVIDERS_KEY = "unsandboxed_providers"
+UNSANDBOXED_CONVERTER_KEY = "unsandboxed_converter"
+SANDBOX_SWITCH_PROVIDERS = ("codex",)  # Claude's research turns have no shell (design D6)
+
+
+def unsandboxed_providers(home: Path) -> tuple[str, ...]:
+    """Providers whose sandbox is off on Linux (sandbox-off design); empty by default."""
+
+    where = f"{home / CONFIG_FILENAME} {UNSANDBOXED_PROVIDERS_KEY}"
+    value = read_config_file(home).get(UNSANDBOXED_PROVIDERS_KEY, [])
+    if not isinstance(value, list) or any(type(item) is not str for item in value):
+        raise ValueError(f"{where} must be a list of provider names")
+    seen: list[str] = []
+    for name in value:
+        if name == "claude":
+            raise ValueError(f"{where}: 'claude' needs no sandbox switch (its research turns have no shell)")
+        if name not in SANDBOX_SWITCH_PROVIDERS:
+            raise ValueError(f"{where}: unknown provider {name!r} (use codex)")
+        if name in seen:
+            raise ValueError(f"{where} lists {name!r} twice")
+        seen.append(name)
+    return tuple(seen)
+
+
+def unsandboxed_converter(home: Path) -> bool:
+    value = read_config_file(home).get(UNSANDBOXED_CONVERTER_KEY, False)
+    if type(value) is not bool:
+        raise ValueError(f"{home / CONFIG_FILENAME} {UNSANDBOXED_CONVERTER_KEY} must be true or false")
+    return value
+
+
 def _guidance_presets(home: Path) -> tuple[GuidancePreset, ...]:
     data = read_config_file(home)
     if "guidance_presets" not in data:
@@ -343,6 +374,8 @@ class Settings:
     allowed_clients: tuple[str, ...] = ()
     # Named guidance sets for Settings -> Coding; config.json or the Settings page only.
     guidance_presets: tuple[GuidancePreset, ...] = ()
+    unsandboxed_providers: tuple[str, ...] = ()
+    unsandboxed_converter: bool = False
     # DELIBRA_LOG_LEVEL as given; app/log_setup.py resolves it, falling back to INFO.
     log_level: str | None = None
     file_view_limit: int = 512 * 1024
@@ -484,11 +517,19 @@ class Settings:
         home = Path(
             os.environ.get("DELIBRA_HOME", str(Path.home() / ".delibra"))
         ).expanduser()
+        from app import platform_support
+
+        providers = unsandboxed_providers(home)
+        converter = unsandboxed_converter(home)
+        # Superseded access lists and environment overrides must not prevent local-only startup.
+        local_only = (bool(providers) or converter) and platform_support.current_system().startswith("linux")
         return cls(
             home=home,
-            allowed_hosts=_allowed_hosts(home),
-            allowed_clients=_allowed_clients(home),
+            allowed_hosts=() if local_only else _allowed_hosts(home),
+            allowed_clients=("127.0.0.1/32",) if local_only else _allowed_clients(home),
             guidance_presets=_guidance_presets(home),
+            unsandboxed_providers=providers,
+            unsandboxed_converter=converter,
             log_level=os.environ.get("DELIBRA_LOG_LEVEL") or None,
             run_timeout=_integer("DELIBRA_RUN_TIMEOUT", 900),
             max_run_timeout=_integer("DELIBRA_MAX_RUN_TIMEOUT", 14_400),
