@@ -1678,3 +1678,39 @@ async def test_unwrapped_group_is_only_signalled_while_its_leader_is_reserved(tm
     for pid, _ in signals:
         with pytest.raises(ChildProcessError):
             os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+
+
+@LINUX
+@pytest.mark.asyncio
+async def test_cancel_during_unwrapped_sweep_waits_for_cleanup(tmp_path, monkeypatch, no_wrapper):
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+    sweep = doc_convert._sweep_group
+
+    def paused_sweep(pid):
+        started.set()
+        assert release.wait(5)
+        return sweep(pid)
+
+    monkeypatch.setattr(doc_convert, "_sweep_group", paused_sweep)
+    steps = []
+    task = asyncio.create_task(convert_file(
+        staged_pdf(tmp_path), display_path="x.pdf", source_sha256="a" * 64, scratch_root=tmp_path / "scratch",
+        worker=stub_worker(tmp_path, "pass"), python=sys.executable, on_step=steps.append,
+    ))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        pid = steps[0]
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(.02)
+            assert steps == [pid] and not task.done()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert steps == [pid, None]
+    with pytest.raises(ChildProcessError):
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)

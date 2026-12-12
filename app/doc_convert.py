@@ -465,6 +465,30 @@ def _sweep_and_reap(process: subprocess.Popen) -> list[int]:
         process.wait()
 
 
+async def _finish_unwrapped(process: subprocess.Popen, exited: asyncio.Future) -> list[int]:
+    """Keep scratch and the conversion slot until the worker group is gone or cleanup fails."""
+    cancelled = None
+
+    async def settle(future: asyncio.Future):
+        nonlocal cancelled
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError as exc:
+                # Cancellation may arrive again during shutdown. Neither executor
+                # job may be abandoned, even while queued behind other work.
+                cancelled = exc
+        return future.result()
+
+    await settle(exited)
+    left = await settle(asyncio.get_running_loop().run_in_executor(None, _sweep_and_reap, process))
+    if left:
+        LOGGER.error("worker group %s: children would not stop: %s", process.pid, left)
+    if cancelled is not None:
+        raise cancelled
+    return left
+
+
 def _kill_group(process: _Process) -> None:
     """Kill the worker's group while the worker is still unreaped.
 
@@ -638,11 +662,10 @@ async def _step_bytes(
             try:
                 if not exited.done():
                     _kill_group(process)
-                await asyncio.shield(exited)
                 if isinstance(process, subprocess.Popen):
-                    left = await asyncio.to_thread(_sweep_and_reap, process)
-                    if left:
-                        LOGGER.error("converter step %s: worker children would not stop: %s", kind, left)
+                    left = await _finish_unwrapped(process, exited)
+                else:
+                    await asyncio.shield(exited)
             finally:
                 if run.on_step:
                     run.on_step(None)
