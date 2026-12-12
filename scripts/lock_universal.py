@@ -42,6 +42,14 @@ HEADER = (
 )
 
 PACKS = ("core", "converter", "dev")
+LIGHT = {
+    "converter-pdf": {"pypdf", "pycryptodome"},
+    "converter-word": {"python-docx", "lxml", "typing-extensions"},
+    "converter-excel": {"openpyxl", "et-xmlfile", "defusedxml", "xlrd"},
+    "converter-pptx": {"python-pptx", "lxml", "typing-extensions", "xlsxwriter", "pillow"},
+}
+ALL_PACKS = (*PACKS, *LIGHT)
+
 CPU_PACK = "converter"  # the only pack that may hold torch/torchvision
 TARGETS = tuple(
     (system, machine, python)
@@ -79,11 +87,23 @@ def _active_pins(text: str, target: tuple[str, str, str]) -> set[str]:
     return found
 
 
+def check_light(texts: dict[str, str]) -> None:
+    for target in TARGETS:
+        full = _active_pins(texts["converter"], target)
+        for key, expected in LIGHT.items():
+            active = _active_pins(texts[key], target)
+            names = {_norm(p.split("==")[0]) for p in active}
+            if (names != expected or len(active) != len(names) or not active <= full
+                    or any(";" in line for line in texts[key].splitlines()
+                           if line and not line.startswith("#"))):
+                raise SystemExit(f"unexpected {key} dependencies for {target}")
+
+
 def check_split(full: str, packs: dict[str, str]) -> None:
     """On every supported target: each pack installs only pins of the shared resolution, and
     together they install all of it; torch/torchvision only in the converter pack."""
 
-    for pack in PACKS:
+    for pack in packs:
         lines = [line for line in packs[pack].split("\n") if line.strip() and not line.startswith("#")]
         if not lines:
             raise SystemExit(f"lock_universal: the {pack} lock is empty")
@@ -93,7 +113,7 @@ def check_split(full: str, packs: dict[str, str]) -> None:
         label = "/".join(target)
         whole = _active_pins(full, target)
         union: set[str] = set()
-        for pack in PACKS:
+        for pack in packs:
             found = _active_pins(packs[pack], target)
             stray = sorted(found - whole)
             if stray:
@@ -276,7 +296,7 @@ def main() -> int:
     args = parser.parse_args()
     if args.release and not args.keep_current:
         parser.error("--release only makes sense with --keep-current")
-    inputs = {pack: REPO / f"requirements-{pack}.txt" for pack in PACKS}
+    inputs = {pack: REPO / f"requirements-{pack}.txt" for pack in ALL_PACKS}
     with tempfile.TemporaryDirectory(dir=REPO / "tmp" if (REPO / "tmp").is_dir() else None) as scratch:
         constraints = None
         if args.keep_current:
@@ -287,11 +307,12 @@ def main() -> int:
         shared = Path(scratch) / "shared.txt"
         shared.write_text(constraints_without(full, set()))
         texts = {pack: rewrite(compile_raw([inputs[pack]], shared), fetch_links, header_for(pack))
-                 for pack in PACKS}
+                 for pack in ALL_PACKS}
         for pack, text in texts.items():
             validate(text, cpu=pack == CPU_PACK)
         check_split(full, texts)
-        staged = {pack: args.output_dir / f"requirements-{pack}.lock.new" for pack in PACKS}
+        check_light(texts)
+        staged = {pack: args.output_dir / f"requirements-{pack}.lock.new" for pack in ALL_PACKS}
         for pack, path in staged.items():
             path.write_text(texts[pack], encoding="utf-8")
         for pack, path in staged.items():  # only validated locks replace the old ones
