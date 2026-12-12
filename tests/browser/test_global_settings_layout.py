@@ -42,3 +42,18 @@ def test_preset_checkboxes_share_a_line_with_their_text(
     for row in rows:
         assert row["textMiddle"] is not None, row
         assert abs(row["textMiddle"] - row["boxMiddle"]) <= 6, row
+
+@pytest.mark.browser
+@pytest.mark.parametrize("width", [390, 1280])
+def test_lightweight_estimate(live_server, page, tmp_path, width):
+    app = live_server(["success"], tmp_path)
+    page.set_viewport_size({"width": width, "height": 844})
+    page.goto(f"{app['base_url']}/settings/converter")
+    form = page.locator("[data-converter-install]")
+    form.locator('[value="light"]').check()
+    for key in ("pdf", "word", "excel", "pptx"):
+        form.locator(f'[name="formats"][value="{key}"]').set_checked(key != "pptx")
+    assert "8.97 MB" in form.locator("output").inner_text()
+    assert form.evaluate("f => f.scrollWidth <= f.clientWidth + 1")
+    form.locator('[value="full"]').check()
+    assert form.locator('[name="formats"]:enabled').count() == 0

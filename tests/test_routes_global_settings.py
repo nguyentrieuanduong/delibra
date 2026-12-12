@@ -1310,8 +1310,7 @@ def test_converter_pack_actions_follow_disk_and_job_state(tmp_path, monkeypatch,
         if state == "installing":
             app.state.converter_pack_job = SimpleNamespace(running=lambda: True)
         page = client.get("/settings/converter").text
-        assert ("Install converter pack</button>" in page) == (state == "missing")
-        assert ("Update converter pack</button>" in page) == (state not in ("missing", "installing"))
+        assert ("Apply changes</button>" in page) == (state != "installing")
         assert ("Remove converter pack</button>" in page) == (state in ("stale", "ready", "legacy-stale"))
         assert ("Cancel install</button>" in page) == (state == "installing")
         if state == "missing":
@@ -1556,7 +1555,7 @@ def test_converter_warning_precedes_pack_installation(tmp_path, monkeypatch) -> 
     app = make_app(tmp_path, unsandboxed_converter=True)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
         page = client.get("/settings/converter")
-        assert page.status_code == 200 and "Install converter pack" in page.text
+        assert page.status_code == 200 and "Apply changes" in page.text
         assert "Converter sandbox off (config.json)" in page.text
 
 

@@ -1806,8 +1806,31 @@ function confirmOngoingChats(form, submitter, ask) {
   return (ask || window.confirm.bind(window))(ONGOING_CHATS_MESSAGE);
 }
 
+function converterBytes(groups, keys) {
+  return groups.reduce((n, [members, size]) =>
+    n + (members.some(key => keys.includes(key)) ? size : 0), 0);
+}
+function bindConverter(root) {
+  const form = root.querySelector("[data-converter-install]");
+  if (!form) return;
+  const groups = JSON.parse(form.dataset.groups);
+  function update() {
+    const light = form.elements.mode.value === "light";
+    const boxes = Array.from(form.querySelectorAll('[name="formats"]'));
+    boxes.forEach(box => { box.disabled = !light; });
+    const keys = boxes.filter(box => box.checked).map(box => box.value);
+    const mb = (converterBytes(groups, keys) / 1000000).toFixed(2);
+    form.querySelector("output").textContent = !light ? "About 400 MB before models" :
+      keys.length ? mb + " MB" : "Choose at least one format";
+    form.querySelector("button").disabled = light && !keys.length;
+  }
+  form.addEventListener("change", update);
+  update();
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
+    converterBytes,
     syncAutoStartAvailability,
     ONGOING_CHATS_MESSAGE,
     confirmOngoingChats,
@@ -1933,6 +1956,7 @@ if (typeof document !== "undefined") {
   );
 
   if (document.body && document.body.classList.contains("settings-page")) {
+    bindConverter(document);
     const settingsForms = document.querySelectorAll("main form[method='post']");
     const settingsSnapshots = new Map();
     settingsForms.forEach(function (form) {

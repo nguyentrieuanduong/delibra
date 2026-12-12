@@ -632,7 +632,10 @@ def _converter_context(request: Request, typed: dict[str, str], busy: bool) -> d
         "converter_remove_busy": busy or request.app.state.download_manager.converting(),
         "converter_pack": pack,
         "converter_pack_managed": converter_env.has_managed_pack(home),
-        "converter_outdated": converter_env.OUT_OF_DATE,
+        "converter_choices": cf.LABELS,
+        "converter_groups": cf.GROUPS,
+        "converter_formats": pack.selected.formats if pack.selected else pack.preferred_formats,
+        "converter_active": cf.label(pack.selected.formats) if pack.selected else None,
         "converter_pack_status": converter_install.read_status(home),
         "converter_pack_running": _pack_job(request) is not None,
         "converter_ocr_warning": ocr_warning(),  # Linux without Tesseract (U3 A1.4)
