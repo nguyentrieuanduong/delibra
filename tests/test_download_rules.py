@@ -271,3 +271,12 @@ def test_a_convert_path_with_a_lone_surrogate_is_refused() -> None:
 
     with pytest.raises(RequestError, match="path must be valid text"):
         parse_convert_request(b'{"path": "x\\ud800.pdf"}')
+
+def test_only_enabled_formats_are_advertised():
+    from pathlib import Path
+    from app import converter_formats as cf
+    note = convert_prompt(Path("/w/status"), Path("/w/requests"), "raw/converted",
+                          shell=True, formats=("excel",))
+    assert "from an Excel (.xls, .xlsx) file" in note and "Word" not in note and "PDF" not in note
+    assert cf.label(("pdf", "excel")) == "PDF or Excel (.xls, .xlsx)"
+    assert "/w/status" in note and "untrusted" in note

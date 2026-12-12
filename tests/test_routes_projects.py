@@ -4795,3 +4795,14 @@ def test_a_failed_vm_deletion_stores_no_stop_command(tmp_path, monkeypatch) -> N
     docker = ProjectStore(project).coding_policy().docker
     assert response.status_code == 500 and "LIMA_HOME" in _alert(response.text)  # the requester is this machine
     assert docker.error == "Docker VM deletion failed: the VM did not stop, so it was not deleted"
+
+
+def test_general_lists_only_enabled_formats(tmp_path, monkeypatch):
+    from app import converter_env as ce
+    app, _, _, prefix = coding_project(tmp_path, monkeypatch)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        state = ce.PackState(ce.Selected("test", None, "home", ("excel",)), None)
+        monkeypatch.setattr(ce, "current_state", lambda: state)
+        section = client.get(f"{prefix}/settings").text.split('id="conversion-heading"')[1].split("</section>")[0]
+        assert "Excel" in section and "without OCR" in section
+        assert not any(name in section for name in ("Magika", "Word", "PDF", "Converter models"))

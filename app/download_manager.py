@@ -80,10 +80,12 @@ def turn_spool_notes(
         notes.append(downloads_prompt(directory / STATUS_NAME, directory / DOWNLOAD_SPOOL,
                                       manual=policy.approval == "manual", shell=shell, prompts=prompts))
     if policy.convert:
+        selected = converter_env.current_state().selected
         directory = temp_root / CONVERT_DIR
         prepare_spool(temp_root, CONVERT_DIR, CONVERT_SPOOL, extra_names=(STATUS_NAME,))
         notes.append(convert_prompt(directory / STATUS_NAME, directory / CONVERT_SPOOL,
-                                    f"{policy.folder}/converted", shell=shell, prompts=prompts))
+                                    f"{policy.folder}/converted", shell=shell, prompts=prompts,
+                                    formats=selected.formats if selected else None))
     return tuple(notes)
 
 
