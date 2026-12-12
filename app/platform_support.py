@@ -4,7 +4,7 @@ macOS is the main platform and has every capability. Linux starts with none of t
 platform-bound features; each Ubuntu phase (U2-U5) turns one on after its own evidence.
 Research turns off macOS pass `research_admission` before a round is allocated: on Linux the
 evidence qualifies one Ubuntu release, machine and CLI version range; Codex also needs a
-working bubblewrap sandbox (Claude uses one only for code execution, not on Linux yet).
+working bubblewrap sandbox unless explicitly opted out for research (Claude uses one only for code execution, not on Linux yet).
 """
 
 from __future__ import annotations
@@ -12,10 +12,10 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
-import threading
 import platform
 import shutil
 import sys
+import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -326,14 +326,16 @@ def admission_needed() -> bool:
     return current_system() != "darwin"
 
 
-async def research_admission(provider: str, cli_version: str | None) -> str | None:
+async def research_admission(provider: str, cli_version: str | None, *, purpose: str = "research") -> str | None:
     """None when this provider may run a research turn on this system, else the reason."""
 
     system = current_system()
     if system == "darwin":
         return None
     if system.startswith("linux"):
-        return await linux_research_admission(provider, cli_version)
+        return await linux_research_admission(
+            provider, cli_version, sandbox_off=purpose == "research" and provider_sandbox_off(provider)
+        )
     return (f"{_label(provider)} is not qualified on this system: Delibra runs on macOS and Ubuntu "
             f"(found {capabilities().os_name})")
 
@@ -342,7 +344,9 @@ def _label(provider: str) -> str:
     return "Claude" if provider == "claude" else "Codex" if provider == "codex" else provider
 
 
-async def linux_research_admission(provider: str, cli_version: str | None, *, host: Host | None = None) -> str | None:
+async def linux_research_admission(
+    provider: str, cli_version: str | None, *, host: Host | None = None, sandbox_off: bool = False,
+) -> str | None:
     """None when this provider may run a research turn on this Linux host, else the reason."""
 
     host = read_host() if host is None else host
@@ -356,7 +360,7 @@ async def linux_research_admission(provider: str, cli_version: str | None, *, ho
         return prefix + f"CLI {cli_version or '(version probe failed)'} is not {verified} or a newer release of that major"
     # Codex sandboxes even research turns with bubblewrap. Claude uses bwrap (and socat)
     # only for code execution, which Linux does not have yet (user decision 2026-12-09).
-    if provider != "claude" and (problem := await sandbox_problem()) is not None:
+    if provider != "claude" and not sandbox_off and (problem := await sandbox_problem()) is not None:
         return prefix + problem
     return None
 

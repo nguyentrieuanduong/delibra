@@ -130,7 +130,7 @@ def test_macos_needs_no_admission_and_other_systems_are_refused(monkeypatch) -> 
 
 
 def test_on_linux_the_admission_is_the_linux_one(monkeypatch) -> None:
-    async def linux(provider, version, *, host=None):
+    async def linux(provider, version, *, host=None, sandbox_off=False):
         return f"linux:{provider}:{version}"
 
     monkeypatch.setattr(ps, "linux_research_admission", linux)
@@ -345,3 +345,19 @@ def test_the_policy_is_bound_once_per_process(monkeypatch) -> None:
     with pytest.raises(RuntimeError, match="already set differently"):
         ps.configure_sandbox_off(("codex",), False)
     assert ps.converter_sandbox_off() and not ps.provider_sandbox_off("codex")
+
+
+def test_research_admission_applies_the_switch_and_the_model_check_does_not(monkeypatch) -> None:
+    host = ps.Host("ubuntu", "24.04", "aarch64")
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    monkeypatch.setattr(ps, "read_host", lambda: host)
+    monkeypatch.setattr(ps, "_sandbox_state", ps.BWRAP_BLOCKED)
+
+    def admit(**kw):
+        return asyncio.run(ps.research_admission("codex", "codex-cli 0.175.0", **kw))
+    assert ps.BWRAP_BLOCKED in admit()
+    ps.configure_sandbox_off(("codex",), False)
+    assert admit() is None
+    assert ps.BWRAP_BLOCKED in admit(purpose="model_check")
+    monkeypatch.setattr(ps, "read_host", lambda: ps.Host("ubuntu", "22.04", "aarch64"))
+    assert "no evidence for Ubuntu 22.04" in admit()

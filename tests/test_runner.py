@@ -3838,3 +3838,20 @@ async def test_a_project_rebound_during_the_lease_runs_without_that_vm(tmp_path,
     assert contexts[0].coding is not None and contexts[0].coding.docker is None
     assert "Docker unavailable: the project moved while its Docker VM was starting" in record.warnings
     assert leases.owners == set()
+
+
+@pytest.mark.asyncio
+async def test_codex_chat_with_blocked_bwrap_needs_opt_out(tmp_path, monkeypatch, blocked_codex) -> None:
+    manager, project, session, store, contexts = code_project(tmp_path, monkeypatch, version="codex-cli 0.175.0")
+    config = store.load_session(session)
+    config.agent = "codex"
+    config.code_execution = False
+    store.save_session(config)
+    with pytest.raises(StorageError) as error:
+        await manager.start(project, session, "Hi")
+    assert blocked_codex.BWRAP_BLOCKED in str(error.value)
+    blocked_codex.configure_sandbox_off(("codex",), False)
+    manager.settings.codex_home.mkdir(mode=0o700)
+    (manager.settings.codex_home / "auth.json").write_text("{}")
+    await manager.wait(await manager.start(project, session, "Hi"))
+    assert len(contexts) == 1 and contexts[0].coding is None
