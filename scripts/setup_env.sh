@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Build or update Delibra's Python environment from requirements.lock.
+# Build or update Delibra's Python environment from requirements-core.lock.
 #
-# Usage: scripts/setup_env.sh [--tool conda|pip|uv] [--python 3.12|3.13|3.14] [ENV_PATH]
+# Usage: scripts/setup_env.sh [--tool conda|pip|uv] [--python 3.12|3.13|3.14] [--pack core|converter|dev|all] [ENV_PATH]
+#   --pack    core (default), dev (core + test tools), converter (core + converter in a separate environment), all.
 #   --tool    conda, pip or uv. Default: the found environment's kind (conda; for a
 #             venv, uv when installed, else pip); for a new environment, pip.
 #   --python  3.12, 3.13 or 3.14. Default: the found environment's version; else 3.12.
@@ -9,7 +10,7 @@
 #             .venv/ and venv/, then the active one ($VIRTUAL_ENV, or $CONDA_PREFIX
 #             unless it is conda's base); else a new envs/.
 # An existing environment is updated in place: nothing is removed, its Python
-# version and kind never change, but the packages requirements.lock pins are set
+# version and kind never change, but the packages requirements-core.lock pins are set
 # to exactly the locked versions (an installed newer version is replaced).
 # The base environment of the conda on PATH is never used (another installation's
 # base is not detected). When a found environment is not envs/, envs becomes a
@@ -18,6 +19,7 @@
 set -euo pipefail
 
 tool=""
+pack="core"
 python=""
 env_path=""
 script="${BASH_SOURCE[0]}"
@@ -26,7 +28,7 @@ case "$script" in
     *) script_dir="." ;;
 esac
 repo="$(cd "$script_dir/.." && pwd)"
-usage='Usage: scripts/setup_env.sh [--tool conda|pip|uv] [--python 3.12|3.13|3.14] [ENV_PATH]'
+usage='Usage: scripts/setup_env.sh [--tool conda|pip|uv] [--python 3.12|3.13|3.14] [--pack core|converter|dev|all] [ENV_PATH]'
 
 fail() {
     printf 'setup_env: %s\n' "$1" >&2
@@ -42,6 +44,15 @@ while [ "$#" -gt 0 ]; do
             ;;
         --tool=*)
             tool="${1#--tool=}"
+            shift
+            ;;
+        --pack)
+            [ "$#" -ge 2 ] || fail "--pack needs a value (core, converter, dev or all)"
+            pack="$2"
+            shift 2
+            ;;
+        --pack=*)
+            pack="${1#--pack=}"
             shift
             ;;
         --python)
@@ -66,6 +77,11 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+case "$pack" in
+    core|converter|dev|all) ;;
+    *) fail "unknown pack '$pack' (use core, converter, dev or all)" ;;
+esac
 
 case "$tool" in
     ""|conda|pip|uv) ;;
@@ -203,10 +219,15 @@ ensure_pip() {
         || fail "$env_path has no pip and ensurepip is unavailable; install pip into it first"
 }
 
-[ -z "$kind" ] || printf 'setup_env: updating %s in place with the exact versions in requirements.lock\n' "$env_path"
+[ -z "$kind" ] || printf 'setup_env: updating %s in place with the exact versions in requirements-core.lock\n' "$env_path"
 
-lock="$repo/requirements.lock"
-[ -f "$lock" ] || fail "requirements.lock not found in $repo"
+locks=("$repo/requirements-core.lock")
+case "$pack" in dev|all) locks+=("$repo/requirements-dev.lock") ;; esac
+for lock in "${locks[@]}"; do
+    [ -f "$lock" ] || fail "${lock##*/} not found in $repo"
+done
+requirement_args=()
+for lock in "${locks[@]}"; do requirement_args+=(-r "$lock"); done
 
 case "$tool" in
     conda)
@@ -216,6 +237,9 @@ case "$tool" in
             else
                 conda env create -p "$env_path" -f "$repo/environment.yml"
             fi
+            if [ "${#locks[@]}" -eq 2 ]; then
+                conda run -p "$env_path" python -m pip install -r "$repo/requirements-dev.lock"
+            fi
         else
             # environment.yml pins 3.12; other versions: conda's Python and pip, same lock.
             if [ -n "$kind" ]; then
@@ -223,7 +247,7 @@ case "$tool" in
             else
                 conda create -y -p "$env_path" "python=$python" pip
             fi
-            conda run -p "$env_path" python -m pip install -r "$lock"
+            conda run -p "$env_path" python -m pip install "${requirement_args[@]}"
         fi
         ;;
     pip)
@@ -233,15 +257,26 @@ case "$tool" in
         else
             ensure_pip
         fi
-        "$env_path/bin/python" -m pip install -r "$lock"
+        "$env_path/bin/python" -m pip install "${requirement_args[@]}"
         ;;
     uv)
         if [ -z "$kind" ]; then
             uv venv "$env_path" --python "$python"
-            uv pip sync --python "$env_path/bin/python" "$lock"
+            uv pip sync --python "$env_path/bin/python" "${locks[@]}"
         else
-            uv pip install --python "$env_path/bin/python" -r "$lock"  # adds, never removes
+            uv pip install --python "$env_path/bin/python" "${requirement_args[@]}"  # adds, never removes
         fi
+        ;;
+esac
+
+case "$pack" in
+    converter|all)
+        converter_tool="pip"
+        [ "$tool" != "uv" ] || converter_tool="uv"
+        env_abs="$(cd "$env_path" && pwd)"  # before cd "$repo": a relative ENV_PATH stays the same env
+        printf 'setup_env: installing the converter pack (about 400 MB download)\n'
+        (cd "$repo" && "$env_abs/bin/python" -m app.converter_env install --tool "$converter_tool") \
+            || fail "the converter pack was not installed; the core environment is ready"
         ;;
 esac
 
