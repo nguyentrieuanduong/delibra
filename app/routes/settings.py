@@ -560,6 +560,13 @@ def _models_refusal(
     )
 
 
+def _full_only(request: Request):
+    selected = converter_env.refresh(request.app.state.settings.home).selected
+    if reason := light_reason(selected):
+        return _models_refusal(request, reason, 409, download=False)
+    return None
+
+
 def _models_busy(request: Request) -> str | None:
     """Why a models action must wait: a conversion uses them, or another action runs."""
 
@@ -654,8 +661,8 @@ async def save_converter_limit(request: Request, minutes: str = Form("")):
     Read per conversion, so it applies to the next one without a restart."""
 
     _require_local(request)
-    if reason := light_reason(converter_env.refresh(request.app.state.settings.home).selected):
-        return _models_refusal(request, reason, 409, download=False)
+    if refusal := _full_only(request):
+        return refusal
     async with request.app.state.global_settings_lock:
         settings = request.app.state.settings
         try:
@@ -685,8 +692,8 @@ async def save_converter_device_route(request: Request, device: str = Form("")):
     conversion, so it applies to the next one without a restart."""
 
     _require_local(request)
-    if reason := light_reason(converter_env.refresh(request.app.state.settings.home).selected):
-        return _models_refusal(request, reason, 409, download=False)
+    if refusal := _full_only(request):
+        return refusal
     async with request.app.state.global_settings_lock:
         settings = request.app.state.settings
         if device == "gpu" and converter_os() == "linux":
@@ -710,8 +717,8 @@ async def download_converter_models(request: Request, force: str = Form("")):
     """Download Docling's default revisions (first download, or Update when forced)."""
 
     _require_local(request)
-    if reason := light_reason(converter_env.refresh(request.app.state.settings.home).selected):
-        return _models_refusal(request, reason, 409, download=False)
+    if refusal := _full_only(request):
+        return refusal
     refusal = converter_refusal()
     if refusal is not None:
         return _models_refusal(request, refusal, 409)
@@ -730,8 +737,8 @@ async def check_converter_models(request: Request):
     """List each model repo's versions; nothing is downloaded."""
 
     _require_local(request)
-    if reason := light_reason(converter_env.refresh(request.app.state.settings.home).selected):
-        return _models_refusal(request, reason, 409, download=False)
+    if refusal := _full_only(request):
+        return refusal
     busy = _models_busy(request)
     if busy is not None:
         return _models_refusal(request, busy, 409, download=False)
@@ -754,8 +761,8 @@ async def choose_converter_models(request: Request):
     """Download the versions picked from the last check (or typed commits)."""
 
     _require_local(request)
-    if reason := light_reason(converter_env.refresh(request.app.state.settings.home).selected):
-        return _models_refusal(request, reason, 409, download=False)
+    if refusal := _full_only(request):
+        return refusal
     form = await request.form()
     typed = {key: str(value) for key, value in form.items() if key.startswith(("revision_", "sha_"))}
     refusal = converter_refusal()
@@ -1144,8 +1151,9 @@ async def install_converter_pack(request: Request):
         return _models_refusal(request, converter_env.BUSY, 409, download=False)
     home = request.app.state.settings.home
     if (home / "envs").is_symlink():
+        flags = " --formats " + ",".join(formats) if formats else ""
         reason = ("$DELIBRA_HOME/envs is a link. Settings cannot record the install there. "
-                  "Run scripts/setup_env.sh --pack converter instead.")
+                  f"Run scripts/setup_env.sh --pack converter{flags} instead.")
         return _models_refusal(request, reason, 409, download=False)
     job = converter_install.InstallJob(home, formats=formats)
     request.app.state.converter_pack_job = job  # reserved before any await (review PK-3)

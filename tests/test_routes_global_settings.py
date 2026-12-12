@@ -1589,3 +1589,15 @@ def test_converter_format_posts(tmp_path, monkeypatch):
         assert client.post(path).status_code == 422
     with TestClient(app, base_url="http://localhost", client=LAN) as client:
         assert client.post(path, data={"mode": "light", "formats": "pdf"}).status_code == 403
+
+
+def test_converter_warning_outside_radio_and_light_recovery(tmp_path, monkeypatch):
+    from tests.platform_marks import converter_not_qualified
+    converter_not_qualified(monkeypatch)
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get("/settings/converter").text
+        assert "<p" not in page.split('name="mode" value="full"')[1].split("</label>")[0]
+        (app.state.settings.home / "envs").symlink_to(tmp_path / "external")
+        result = client.post("/settings/converter-pack/install", data={"mode":"light", "formats":["excel","pdf"]})
+        assert result.status_code == 409 and "--pack converter --formats pdf,excel" in result.text

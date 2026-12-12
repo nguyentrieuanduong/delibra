@@ -20,6 +20,7 @@
   <p class="hint">Lightweight extracts text and basic tables without OCR. Full adds Docling and optional PDF models.
     Applying changes replaces the current pack and may download packages again. Existing Markdown stays in place.
     Delibra can reuse it for unchanged files, even after you switch packs. Start a new chat for updated format guidance.</p>
+  {% if not can_convert and converter_sentence() != pack.reason %}<p class="warning">{{ converter_sentence() }}</p>{% endif %}
   <div class="converter-actions">
     {% if converter_pack_running %}
       <form method="post" action="/settings/converter-pack/cancel"><button type="submit">Cancel install</button></form>
@@ -35,8 +36,7 @@
               {% if key in (converter_formats or ()) %}checked{% endif %}> {{ label }}</label>
           {% endfor %}
           <label><input type="radio" name="mode" value="full"
-            {% if not can_convert and converter_sentence() != pack.reason %}<p class="warning">{{ converter_sentence() }}</p>{% endif %}
-  {% if not converter_formats %}checked{% endif %}> Full</label>
+            {% if not converter_formats %}checked{% endif %}> Full</label>
         </fieldset>
         <p>Estimated wheel download on Ubuntu ARM64, Python 3.12
           <output aria-live="polite"></output></p>
