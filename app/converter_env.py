@@ -1,0 +1,407 @@
+"""Where the converter's Python lives (install packs design 2026-12-11, PK-D4/D5/D6).
+
+The converter pack (Docling, torch, Magika, pypdf, xlrd) is its own venv, never Delibra's.
+An install reserves a new generation (exclusive mkdir, ownership marker first), builds it in
+place, checks it, writes pack.json, then points `current` at it (an atomic symlink swap).
+Locations: the checkout's envs-converter/, then $DELIBRA_HOME/envs/converter/. Only real
+directories marked as Delibra's are ever followed or removed; a symlinked location and the
+matrix's DELIBRA_CONVERTER_ENV are read-only. Steps hold their generation's `.in-use` shared,
+so an update never removes a generation a conversion still runs from. Stdlib plus
+app.storage: the server never imports a converter package (acceptance 8).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Iterator
+import contextlib
+from dataclasses import dataclass
+import fcntl
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import sys
+import uuid
+
+REPO = Path(__file__).resolve().parents[1]
+LOCK_NAME = "requirements-converter.lock"
+CHECKOUT_DIR = "envs-converter"
+HOME_DIR = ("envs", "converter")
+OVERRIDE_ENV = "DELIBRA_CONVERTER_ENV"
+CURRENT = "current"
+INSTALL_LOCK = ".install.lock"
+IN_USE = ".in-use"
+OWNER = ".delibra-owned"
+OWNER_TEXT = "delibra-converter-pack\n"
+PACK_JSON = "pack.json"
+FORMAT = "delibra-converter-pack/1"
+GEN_PREFIX = "gen-"
+NOT_INSTALLED = ("The converter pack is not installed: run scripts/setup_env.sh --pack converter, "
+                 "or Settings → Converter → Install")
+OUT_OF_DATE = ("The converter pack is out of date: run scripts/setup_env.sh --pack converter, "
+               "or Settings → Converter → Update")
+BUSY = "a converter install is already running"
+READ_ONLY = "DELIBRA_CONVERTER_ENV is set: that converter pack is read-only here"
+UNSAFE = ("no safe place for the converter pack: envs-converter/ and $DELIBRA_HOME/envs/converter/ "
+          "are linked or hold a 'current' that is not Delibra's")
+_DOCLING_PIN = re.compile(r"^docling==([0-9][0-9A-Za-z.!+-]*)(?:\s*;.*)?$", re.MULTILINE)
+HOLD_RETRY_SECONDS = 0.2
+LOGGER = logging.getLogger(__name__)
+
+
+class InstallBusy(Exception):
+    pass
+
+
+class InstallFailed(Exception):
+    pass
+
+
+class PackGone(Exception):
+    """The generation was removed between selection and use."""
+
+
+class Interrupted(KeyboardInterrupt):
+    """Ctrl-C or Cancel during an install; `published` says whether the new pack went live."""
+
+    def __init__(self, published: bool) -> None:
+        super().__init__(published)
+        self.published = published
+
+
+@dataclass(frozen=True)
+class Selected:
+    python: str
+    generation: Path | None  # None: the main environment (PK-D5 fallback)
+    location: str  # "checkout", "home", "override" or "main environment"
+
+
+@dataclass(frozen=True)
+class PackState:
+    selected: Selected | None
+    reason: str | None  # NOT_INSTALLED or OUT_OF_DATE when nothing is selected
+
+
+def _python_minor() -> str:
+    return "%d.%d" % sys.version_info[:2]
+
+
+def locations(home: Path, repo: Path = REPO) -> tuple[Path, Path]:
+    return repo / CHECKOUT_DIR, home.joinpath(*HOME_DIR)
+
+
+def _labelled(home: Path, repo: Path) -> list[tuple[str, Path]]:
+    override = os.environ.get(OVERRIDE_ENV)
+    if override:
+        return [("override", Path(override))]
+    checkout, home_location = locations(home, repo)
+    return [("checkout", checkout), ("home", home_location)]
+
+
+def _no_link_below(base: Path, location: Path) -> bool:
+    """No component from below `base` down to `location` is a symlink (missing ones are fine)."""
+
+    path = base
+    for part in location.relative_to(base).parts:
+        path = path / part
+        try:
+            if stat.S_ISLNK(os.lstat(path).st_mode):
+                return False
+        except FileNotFoundError:
+            return True
+    return True
+
+
+def _pointer_ok(location: Path) -> bool:
+    """`current` is absent, or a symlink to a bare gen-* name (Delibra's pointer)."""
+
+    try:
+        mode = os.lstat(location / CURRENT).st_mode
+    except FileNotFoundError:
+        return True
+    if not stat.S_ISLNK(mode):
+        return False
+    name = os.readlink(location / CURRENT)
+    return "/" not in name and name.startswith(GEN_PREFIX)
+
+
+def _safe(base: Path, location: Path) -> bool:
+    """The one check before any write (re-review PK-1)."""
+
+    return _no_link_below(base, location) and _pointer_ok(location)
+
+
+def _mutable(home: Path, repo: Path) -> list[Path]:
+    """Locations Delibra may change: never the override, never a linked or foreign one."""
+
+    if os.environ.get(OVERRIDE_ENV):
+        return []
+    checkout, home_location = locations(home, repo)
+    return [location for base, location in ((repo, checkout), (home, home_location)) if _safe(base, location)]
+
+
+_sha_cache: dict[Path, tuple[int, int, str]] = {}
+
+
+def lock_sha256(lock: Path) -> str:
+    """Cached by (mtime_ns, size): refresh runs on every converter question."""
+
+    info = os.stat(lock)
+    cached = _sha_cache.get(lock)
+    if cached is not None and cached[:2] == (info.st_mtime_ns, info.st_size):
+        return cached[2]
+    digest = hashlib.sha256(lock.read_bytes()).hexdigest()
+    _sha_cache[lock] = (info.st_mtime_ns, info.st_size, digest)
+    return digest
+
+
+def docling_pin(lock: Path) -> str | None:
+    match = _DOCLING_PIN.search(lock.read_text(encoding="utf-8"))
+    return match.group(1) if match else None
+
+
+def _owned(generation: Path) -> bool:
+    """A real directory (not a link) with Delibra's marker as a regular file."""
+
+    try:
+        if not stat.S_ISDIR(os.lstat(generation).st_mode):
+            return False
+        return stat.S_ISREG(os.lstat(generation / OWNER).st_mode)
+    except OSError:
+        return False
+
+
+def _current_generation(location: Path) -> Path | None:
+    """`current`'s target when it is an owned generation directly inside this location."""
+
+    try:
+        name = os.readlink(location / CURRENT)
+    except OSError:
+        return None
+    if "/" in name or not name.startswith(GEN_PREFIX):
+        return None
+    target = location / name
+    return target if _owned(target) else None
+
+
+def _manifest(generation: Path) -> dict | None:
+    try:
+        data = json.loads((generation / PACK_JSON).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and data.get("format") == FORMAT else None
+
+
+_state: PackState | None = None
+_main_env_ok = False  # PK-D5: set by probe_main_env()
+
+
+def refresh(home: Path, *, repo: Path | None = None, main_env_ok: bool | None = None) -> PackState:
+    """Select the converter interpreter now (cheap: readlinks and small reads)."""
+
+    global _state
+    repo = REPO if repo is None else repo
+    lock = repo / LOCK_NAME
+    sha = lock_sha256(lock) if lock.is_file() else None
+    stale = False
+    for label, location in _labelled(home, repo):
+        generation = _current_generation(location)
+        if generation is None:
+            continue
+        data = _manifest(generation)
+        python = generation / "bin" / "python"
+        if (data is not None and data.get("lock_sha256") == sha and data.get("python") == _python_minor()
+                and os.path.lexists(python)):
+            _state = PackState(Selected(str(python), generation, label), None)
+            return _state
+        stale = stale or data is not None
+    ok = _main_env_ok if main_env_ok is None else main_env_ok
+    if ok:
+        _state = PackState(Selected(sys.executable, None, "main environment"), None)
+    else:
+        _state = PackState(None, OUT_OF_DATE if stale else NOT_INSTALLED)
+    return _state
+
+
+def default_home() -> Path:
+    return Path(os.environ.get("DELIBRA_HOME", str(Path.home() / ".delibra"))).expanduser()
+
+
+_home: Path | None = None
+
+
+def configure(home: Path) -> None:
+    """The server's home, set once in create_app (re-review PK-4)."""
+
+    global _home
+    _home = home
+
+
+def current_state() -> PackState:
+    """Selected afresh on every question (re-review PK-4): a CLI install or removal is seen by
+    the next capability check, turn policy or step without a visit to Settings."""
+
+    return refresh(_home if _home is not None else default_home())
+
+
+def ready() -> bool:
+    return current_state().selected is not None
+
+
+async def probe_main_env(python: str | None = None, *, repo: Path | None = None) -> bool:
+    """PK-D5: the main environment still holds the pinned Docling (installs made before the
+    split). Asked in a child so this process never imports it. Server start and CLI status."""
+
+    global _main_env_ok
+    lock = (REPO if repo is None else repo) / LOCK_NAME
+    pin = docling_pin(lock) if lock.is_file() else None
+    _main_env_ok = False
+    if pin is None:
+        return False
+    code = "import importlib.metadata as m\ntry: print(m.version('docling'))\nexcept Exception: print('')\n"
+    try:
+        process = await asyncio.create_subprocess_exec(
+            python or sys.executable, "-I", "-c", code, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, stdin=asyncio.subprocess.DEVNULL)
+        stdout, _ = await asyncio.wait_for(process.communicate(), 30)
+    except (OSError, TimeoutError):
+        return False
+    _main_env_ok = stdout.decode("utf-8", "replace").strip() == pin
+    return _main_env_ok
+
+
+def install_location(home: Path, repo: Path = REPO) -> Path:
+    """PK-D4: the checkout when it is safe and writable, else home when safe, else refuse."""
+
+    checkout, home_location = locations(home, repo)
+    if _safe(repo, checkout) and os.access(checkout if checkout.exists() else repo, os.W_OK | os.X_OK):
+        return checkout
+    if _safe(home, home_location):
+        return home_location
+    raise InstallFailed(UNSAFE)
+
+
+@contextlib.contextmanager
+def install_lock(location: Path) -> Iterator[None]:
+    """One install or removal at a time per location, across the script and the button."""
+
+    location.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(location / INSTALL_LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise InstallBusy(BUSY) from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def reserve(location: Path, sha: str) -> Path:
+    """A new, never-reused generation directory, marked as Delibra's before anything else."""
+
+    from datetime import UTC, datetime
+
+    while True:
+        generation = location / f"{GEN_PREFIX}{sha[:8]}-{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
+        try:
+            os.mkdir(generation, 0o700)
+            break
+        except FileExistsError:
+            continue
+    (generation / OWNER).write_text(OWNER_TEXT, encoding="utf-8")
+    os.close(os.open(generation / IN_USE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600))
+    return generation
+
+
+def switch(location: Path, generation: Path) -> None:
+    if not _pointer_ok(location):  # checked again here: never replace a foreign `current`
+        raise InstallFailed(UNSAFE)
+    temp = location / f".current-{uuid.uuid4().hex}"
+    os.symlink(generation.name, temp)
+    os.replace(temp, location / CURRENT)
+
+
+def remove_old(location: Path) -> None:
+    """Remove every owned generation but `current` that no step holds. Under install_lock."""
+
+    keep = _current_generation(location)
+    for entry in sorted(os.scandir(location), key=lambda item: item.name):
+        generation = Path(entry.path)
+        if not entry.name.startswith(GEN_PREFIX) or generation == keep or not _owned(generation):
+            continue
+        try:
+            fd = os.open(generation / IN_USE, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except FileNotFoundError:  # cut before .in-use existed: nothing can hold it
+            fd = None
+        try:
+            if fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue  # a step still runs from it; removed by a later install or start
+            (generation / PACK_JSON).unlink(missing_ok=True)  # hold() refuses it from here on
+            shutil.rmtree(generation, ignore_errors=True)
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+
+def cleanup(home: Path, repo: Path = REPO) -> None:
+    """Startup: remove unused and unfinished owned generations where no install runs."""
+
+    for location in _mutable(home, repo):
+        if not location.is_dir():
+            continue
+        try:
+            with install_lock(location):
+                remove_old(location)
+        except InstallBusy:
+            continue
+        except OSError:
+            LOGGER.warning("could not clean the converter packs in %s", location, exc_info=True)
+
+
+@contextlib.asynccontextmanager
+async def hold(selected: Selected | None) -> AsyncIterator[None]:
+    """Keep this generation from cleanup while a step runs from it."""
+
+    if selected is None or selected.generation is None:
+        yield
+        return
+    try:  # created at reservation: never created here (review PK-4)
+        fd = os.open(selected.generation / IN_USE, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        raise PackGone(NOT_INSTALLED) from None
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:  # cleanup is removing it right now
+                await asyncio.sleep(HOLD_RETRY_SECONDS)
+        if not (selected.generation / PACK_JSON).is_file():
+            raise PackGone(NOT_INSTALLED)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextlib.asynccontextmanager
+async def use(home: Path) -> AsyncIterator[Selected | None]:
+    """Select now and hold it; if cleanup took it meanwhile, select once more."""
+
+    stack = contextlib.AsyncExitStack()
+    selected = refresh(home).selected
+    try:
+        await stack.enter_async_context(hold(selected))
+    except PackGone:
+        selected = refresh(home).selected
+        await stack.enter_async_context(hold(selected))
+    async with stack:
+        yield selected

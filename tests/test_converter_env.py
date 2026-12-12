@@ -1,0 +1,264 @@
+"""Converter pack generations (install packs design 2026-12-11). No real venv is built here."""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from app import converter_env as ce
+
+PY = "%d.%d" % sys.version_info[:2]
+
+
+@pytest.fixture(autouse=True)
+def no_matrix_override(monkeypatch):
+    """Review PK-5: the matrix's DELIBRA_CONVERTER_ENV must not leak into these tests."""
+    monkeypatch.delenv("DELIBRA_CONVERTER_ENV", raising=False)
+
+
+def make_repo(tmp_path: Path, lock: str = "docling==2.150.1\n") -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ce.LOCK_NAME).write_text(lock)
+    return repo
+
+
+def sha_of(repo: Path) -> str:
+    return ce.lock_sha256(repo / ce.LOCK_NAME)
+
+
+def make_generation(location: Path, name: str, sha: str | None, *, current: bool = True,
+                    owned: bool = True, python: str = PY) -> Path:
+    gen = location / name
+    (gen / "bin").mkdir(parents=True)
+    (gen / "bin" / "python").write_text("")
+    (gen / ce.IN_USE).write_text("")
+    if owned:
+        (gen / ce.OWNER).write_text(ce.OWNER_TEXT)
+    if sha is not None:
+        (gen / ce.PACK_JSON).write_text(json.dumps({"format": ce.FORMAT, "lock_sha256": sha,
+                                                    "python": python, "ready_at": "t"}))
+    if current:
+        link = location / ce.CURRENT
+        link.unlink(missing_ok=True)
+        link.symlink_to(name)
+    return gen
+
+
+def test_the_checkout_pack_wins_when_it_matches(tmp_path) -> None:
+    repo, home = make_repo(tmp_path), tmp_path / "home"
+    checkout, home_loc = ce.locations(home, repo)
+    make_generation(checkout, "gen-1", sha_of(repo))
+    make_generation(home_loc, "gen-2", sha_of(repo))
+    state = ce.refresh(home, repo=repo, main_env_ok=False)
+    assert state.selected.generation == checkout / "gen-1" and state.selected.location == "checkout"
+
+
+def test_a_stale_checkout_pack_is_passed_over_for_a_matching_home_pack(tmp_path) -> None:
+    repo, home = make_repo(tmp_path), tmp_path / "home"
+    checkout, home_loc = ce.locations(home, repo)
+    make_generation(checkout, "gen-old", "b" * 64)
+    assert ce.refresh(home, repo=repo, main_env_ok=False).reason == ce.OUT_OF_DATE
+    make_generation(home_loc, "gen-new", sha_of(repo))
+    assert ce.refresh(home, repo=repo, main_env_ok=False).selected.location == "home"
+
+
+def test_a_pack_built_for_another_python_is_out_of_date(tmp_path) -> None:
+    repo, home = make_repo(tmp_path), tmp_path / "home"
+    checkout, _ = ce.locations(home, repo)
+    make_generation(checkout, "gen-1", sha_of(repo), python="3.9")
+    assert ce.refresh(home, repo=repo, main_env_ok=False).reason == ce.OUT_OF_DATE
+
+
+def test_nothing_installed_and_the_main_env_fallback(tmp_path) -> None:
+    repo, home = make_repo(tmp_path), tmp_path / "home"
+    assert ce.refresh(home, repo=repo, main_env_ok=False).reason == ce.NOT_INSTALLED
+    state = ce.refresh(home, repo=repo, main_env_ok=True)
+    assert state.selected.generation is None and state.selected.location == "main environment"
+
+
+@pytest.mark.parametrize("target", ["../elsewhere", "/tmp", "not-a-gen"])
+def test_a_pointer_outside_its_location_is_never_followed(tmp_path, target) -> None:
+    repo, home = make_repo(tmp_path), tmp_path / "home"
+    checkout, _ = ce.locations(home, repo)
+    checkout.mkdir(parents=True)
+    (checkout / ce.CURRENT).symlink_to(target)
+    assert ce.refresh(home, repo=repo, main_env_ok=False).selected is None
+
+
+def test_a_linked_generation_is_never_followed_or_touched(tmp_path) -> None:
+    """Review PK-1: `current` names gen-x, and gen-x is a link to a directory elsewhere."""
+    repo, home = make_repo(tmp_path), tmp_path / "home"
+    checkout, _ = ce.locations(home, repo)
+    outside = make_generation(tmp_path / "outside", "gen-x", sha_of(repo), current=False)
+    checkout.mkdir(parents=True)
+    (checkout / "gen-x").symlink_to(outside)
+    (checkout / ce.CURRENT).symlink_to("gen-x")
+    assert ce.refresh(home, repo=repo, main_env_ok=False).selected is None
+    with ce.install_lock(checkout):
+        ce.remove_old(checkout)
+    assert (outside / ce.PACK_JSON).exists() and (checkout / "gen-x").is_symlink()
+
+
+def test_cleanup_removes_only_owned_generations(tmp_path) -> None:
+    location = tmp_path / "loc"
+    stranger = make_generation(location, "gen-stranger", None, current=False, owned=False)
+    cut = make_generation(location, "gen-cut", None, current=False)  # owned, unfinished
+    busy = make_generation(location, "gen-busy", "a" * 64, current=False)
+    make_generation(location, "gen-now", "a" * 64)
+    fd = os.open(busy / ce.IN_USE, os.O_RDONLY)
+    fcntl.flock(fd, fcntl.LOCK_SH)
+    try:
+        with ce.install_lock(location):
+            ce.remove_old(location)
+    finally:
+        os.close(fd)
+    assert stranger.exists() and busy.exists() and (location / "gen-now").exists()
+    assert not cut.exists()
+    with ce.install_lock(location):
+        ce.remove_old(location)
+    assert not busy.exists() and stranger.exists()
+
+
+def test_the_matrix_override_is_selected_but_never_changed(tmp_path, monkeypatch) -> None:
+    repo, home = make_repo(tmp_path), tmp_path / "home"
+    override = tmp_path / "matrix"
+    make_generation(override, "gen-m", sha_of(repo))
+    unrelated = make_generation(override, "gen-other", None, current=False)
+    monkeypatch.setenv("DELIBRA_CONVERTER_ENV", str(override))
+    assert ce.refresh(home, repo=repo, main_env_ok=False).selected.location == "override"
+    ce.cleanup(home, repo)
+    ce.remove(home, repo)
+    assert unrelated.exists() and (override / ce.CURRENT).is_symlink()
+    with pytest.raises(ce.InstallFailed, match="read-only"):
+        ce.install(home, tool="pip", repo=repo, run=lambda *a, **k: None, readiness=lambda p, h: None)
+
+
+@pytest.mark.parametrize("linked", ["checkout", "home", "both"])
+def test_no_write_ever_goes_through_a_linked_location(tmp_path, linked) -> None:
+    """Re-review PK-1: a linked fallback (home) too; the link targets stay byte for byte."""
+    repo, home = make_repo(tmp_path), tmp_path / "home"
+    checkout, home_loc = ce.locations(home, repo)
+    targets = {}
+    for name, location in (("checkout", checkout), ("home", home_loc)):
+        if linked in (name, "both"):
+            real = tmp_path / f"real-{name}"
+            (real / "keep.txt").parent.mkdir(parents=True)
+            (real / "keep.txt").write_text("mine")
+            location.parent.mkdir(parents=True, exist_ok=True)
+            location.symlink_to(real)
+            targets[name] = real
+    run = recorded_run([])
+    if linked == "both":
+        with pytest.raises(ce.InstallFailed, match="no safe place"):
+            ce.install(home, tool="pip", base_python="/b", repo=repo, run=run, readiness=lambda p, h: None)
+    else:
+        gen = ce.install(home, tool="pip", base_python="/b", repo=repo, run=run, readiness=lambda p, h: None)
+        assert not any(str(gen).startswith(str(real)) for real in targets.values())
+    ce.cleanup(home, repo)
+    ce.remove(home, repo)
+    for real in targets.values():
+        assert sorted(p.name for p in real.iterdir()) == ["keep.txt"]
+
+
+@pytest.mark.parametrize("where", ["checkout", "home"])
+def test_a_current_that_is_not_delibra_s_pointer_is_never_replaced_or_deleted(tmp_path, where) -> None:
+    repo, home = make_repo(tmp_path), tmp_path / "home"
+    location = dict(zip(("checkout", "home"), ce.locations(home, repo)))[where]
+    location.mkdir(parents=True)
+    (location / ce.CURRENT).write_text("someone's notes")
+    ce.cleanup(home, repo)
+    ce.remove(home, repo)
+    if where == "checkout":  # install falls back to home and leaves the checkout alone
+        ce.install(home, tool="pip", base_python="/b", repo=repo, run=recorded_run([]), readiness=lambda p, h: None)
+    assert (location / ce.CURRENT).read_text() == "someone's notes"
+    with pytest.raises(ce.InstallFailed, match="not Delibra's"):
+        ce.switch(location, location / "gen-x")
+
+
+def test_a_symlinked_location_is_read_but_never_changed(tmp_path) -> None:
+    repo, home = make_repo(tmp_path), tmp_path / "home"
+    real = tmp_path / "real"
+    make_generation(real, "gen-1", sha_of(repo))
+    stale = make_generation(real, "gen-0", None, current=False)
+    (repo / ce.CHECKOUT_DIR).symlink_to(real)
+    assert ce.refresh(home, repo=repo, main_env_ok=False).selected.location == "checkout"
+    ce.cleanup(home, repo)
+    assert stale.exists()
+    assert ce.install_location(home, repo) == ce.locations(home, repo)[1]
+
+
+def test_the_docling_pin_comes_from_the_converter_lock(tmp_path) -> None:
+    repo = make_repo(tmp_path, "x==1\ndocling==2.150.1 ; sys_platform == 'darwin'\n")
+    assert ce.docling_pin(repo / ce.LOCK_NAME) == "2.150.1"
+
+
+def test_a_second_install_is_refused_while_one_holds_the_lock(tmp_path) -> None:
+    location = tmp_path / "loc"
+    with ce.install_lock(location):
+        with pytest.raises(ce.InstallBusy), ce.install_lock(location):
+            pass
+
+
+def test_reserve_never_reuses_a_name_and_marks_ownership_first(tmp_path) -> None:
+    location = tmp_path / "loc"
+    location.mkdir()
+    first, second = ce.reserve(location, "a" * 64), ce.reserve(location, "a" * 64)
+    assert first != second
+    assert (first / ce.OWNER).read_text() == ce.OWNER_TEXT and (first / ce.IN_USE).is_file()
+
+
+def test_switch_points_current_at_the_new_generation_atomically(tmp_path) -> None:
+    location = tmp_path / "loc"
+    old = make_generation(location, "gen-old", "a" * 64)
+    new = make_generation(location, "gen-new", "a" * 64, current=False)
+    ce.switch(location, new)
+    assert os.readlink(location / ce.CURRENT) == "gen-new"
+    assert not list(location.glob(".current-*")) and old.exists()
+
+
+def test_use_holds_the_generation_and_reselects_once_after_a_race(tmp_path, monkeypatch) -> None:
+    """Review PK-4: a CLI update removed the cached generation; the next job reselects."""
+    repo, home = make_repo(tmp_path), tmp_path / "home"
+    checkout, _ = ce.locations(home, repo)
+    gone = make_generation(checkout, "gen-a", sha_of(repo))
+    ce.refresh(home, repo=repo, main_env_ok=False)
+    new = make_generation(checkout, "gen-b", sha_of(repo))  # the CLI switched current to gen-b
+    (gone / ce.PACK_JSON).unlink()  # and cleanup took gen-a
+    monkeypatch.setattr(ce, "REPO", repo)
+
+    async def run() -> ce.Selected:
+        async with ce.use(home) as selected:
+            with pytest.raises(BlockingIOError):  # held: cleanup's exclusive try fails
+                fd = os.open(new / ce.IN_USE, os.O_RDONLY)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(fd)
+            return selected
+
+    assert asyncio.run(run()).generation == new
+
+
+def test_the_install_location_is_the_checkout_when_writable_else_home(tmp_path, monkeypatch) -> None:
+    repo, home = make_repo(tmp_path), tmp_path / "home"
+    checkout, home_loc = ce.locations(home, repo)
+    assert ce.install_location(home, repo) == checkout
+    monkeypatch.setattr(ce.os, "access", lambda path, mode: False)
+    assert ce.install_location(home, repo) == home_loc
+
+
+def test_the_server_modules_import_no_converter_package() -> None:
+    """Acceptance 8, in a fresh interpreter."""
+    code = ("import sys, app.converter_env, app.platform_support, app.doc_convert, app.converter_models; "
+            "print(sorted(m for m in ('docling', 'torch', 'magika', 'pypdf', 'huggingface_hub') if m in sys.modules))")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                         cwd=Path(__file__).resolve().parents[1])
+    assert out.stdout.strip() == "[]"
