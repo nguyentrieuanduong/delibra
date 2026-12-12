@@ -217,6 +217,8 @@ def create_app(
     templates.env.globals["converter_sentence"] = converter_sentence
     templates.env.globals["codex_creation_warning"] = codex_creation_warning
     templates.env.globals["platform"] = capabilities
+    templates.env.globals["sandbox_off"] = platform_support.provider_sandbox_off
+    templates.env.globals["converter_sandbox_off"] = platform_support.converter_sandbox_off
     templates.env.globals["is_loopback_client"] = is_loopback_client
     templates.env.globals["code_local_only"] = code_local_only
     templates.env.globals["agent_grants_view"] = agent_grants_view

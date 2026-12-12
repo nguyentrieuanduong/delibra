@@ -1489,3 +1489,44 @@ def test_macos_ignores_both_switches(tmp_path) -> None:
     assert app.state.settings.allowed_clients == ("192.168.1.0/24",)
     assert not (tmp_path / "home" / "config.json").exists()
     assert "ignored on macOS" in (tmp_path / "home" / LOG_DIRNAME / LOG_FILENAME).read_text()
+
+
+@pytest.mark.parametrize("codex,converter", [(True, False), (False, True), (True, True), (False, False)])
+def test_notices_follow_only_the_effective_sandbox_switches(tmp_path, monkeypatch, codex, converter) -> None:
+    from app.storage import RegistryStore
+
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    qualified_linux(monkeypatch)
+    app = make_app(tmp_path, unsandboxed_providers=("codex",) if codex else (), unsandboxed_converter=converter)
+    project = tmp_path / "project"
+    project.mkdir()
+    RegistryStore(app.state.settings.home).register("Example", project)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        for provider in ("claude", "codex"):
+            response = client.post("/projects/Example/sessions", data={
+                "name": provider, "agent": provider, "model": "", "effort": "low", "role_instructions": "",
+            }, follow_redirects=False)
+            assert response.status_code == 303
+        chat = client.get("/projects/Example/chat").text
+        access = client.get("/settings").text
+        settings = client.get("/settings/converter").text
+        general = client.get("/projects/Example/settings").text
+    assert chat.count("Sandbox off (config.json)") == int(codex)
+    assert ("only this machine can use Delibra" in access) == (codex or converter)
+    for page in (settings, general):
+        assert ("Documents are converted without a sandbox" in page) == converter
+        assert ("Documents are converted in a sandbox" in page) != converter
+
+
+def test_converter_warning_precedes_pack_installation(tmp_path, monkeypatch) -> None:
+    from app import converter_env as ce
+
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    qualified_linux(monkeypatch, state="blocked")
+    monkeypatch.setattr(ce, "ready", lambda: False)
+    monkeypatch.setattr(ce, "refresh", lambda home: ce.PackState(None, ce.NOT_INSTALLED))
+    app = make_app(tmp_path, unsandboxed_converter=True)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get("/settings/converter")
+        assert page.status_code == 200 and "Install converter pack" in page.text
+        assert "Converter sandbox off (config.json)" in page.text
