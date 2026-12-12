@@ -293,3 +293,151 @@ def test_readiness_runs_both_fixtures_when_the_converter_can_run(tmp_path, monke
 def test_readiness_skips_conversion_where_the_converter_cannot_run(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr("app.platform_support.converter_host_ready", lambda: False)
     assert asyncio.run(ce.fixture_problem("/x/python", tmp_path)) is None
+
+
+def recorded_run(calls, fail_on=None, interrupt_on=None):
+    def run(argv, **kwargs):
+        calls.append(argv)
+        joined = " ".join(map(str, argv))
+        if fail_on and fail_on in joined:
+            raise subprocess.CalledProcessError(1, argv)
+        if interrupt_on and interrupt_on in joined:
+            raise KeyboardInterrupt  # install() turns it into Interrupted(published=False)
+        if "venv" in argv:
+            target = Path(argv[-1])
+            (target / "bin").mkdir(parents=True, exist_ok=True)
+            (target / "bin" / "python").write_text("")
+        if argv[-1:] == ["import sys; print('%d.%d' % sys.version_info[:2])"]:
+            return subprocess.CompletedProcess(argv, 0, stdout=PY + "\n")
+        return subprocess.CompletedProcess(argv, 0, stdout="")
+    return run
+
+
+def test_install_builds_in_place_writes_pack_json_and_switches(tmp_path) -> None:
+    repo, home, calls = make_repo(tmp_path), tmp_path / "home", []
+    gen = ce.install(home, tool="pip", base_python="/base/python3.12", repo=repo,
+                     run=recorded_run(calls), readiness=lambda python, home: None)
+    checkout, _ = ce.locations(home, repo)
+    assert gen.parent == checkout and os.readlink(checkout / ce.CURRENT) == gen.name
+    assert calls[0] == ["/base/python3.12", "-m", "venv", str(gen)]
+    assert calls[1][:4] == [str(gen / "bin" / "python"), "-m", "pip", "install"]
+    data = json.loads((gen / ce.PACK_JSON).read_text())
+    assert data["lock_sha256"] == sha_of(repo) and data["python"] == PY
+    assert (gen / ce.OWNER).is_file() and (gen / ce.IN_USE).is_file()
+
+
+def test_install_with_uv_keeps_the_reserved_directory(tmp_path) -> None:
+    repo, home, calls = make_repo(tmp_path), tmp_path / "home", []
+    gen = ce.install(home, tool="uv", base_python="/base/python3.12", repo=repo,
+                     run=recorded_run(calls), readiness=lambda python, home: None)
+    assert calls[0] == ["uv", "venv", "--allow-existing", "--python", "/base/python3.12", str(gen)]
+    assert calls[1] == ["uv", "pip", "sync", "--python", str(gen / "bin" / "python"), str(repo / ce.LOCK_NAME)]
+
+
+@pytest.mark.parametrize("failure", ["pip", "readiness", "interrupt"])
+def test_a_failed_or_interrupted_install_keeps_current_and_removes_only_its_own_build(tmp_path, failure) -> None:
+    repo, home = make_repo(tmp_path), tmp_path / "home"
+    checkout, _ = ce.locations(home, repo)
+    old = make_generation(checkout, "gen-old", sha_of(repo))
+    run = recorded_run([], fail_on="pip" if failure == "pip" else None,
+                       interrupt_on="pip" if failure == "interrupt" else None)
+    with pytest.raises((subprocess.CalledProcessError, ce.InstallFailed, ce.Interrupted)):
+        ce.install(home, tool="pip", base_python="/b", repo=repo, run=run,
+                   readiness=(lambda p, h: "broken") if failure == "readiness" else (lambda p, h: None))
+    assert os.readlink(checkout / ce.CURRENT) == "gen-old" and old.exists()
+    assert [p.name for p in checkout.glob("gen-*")] == ["gen-old"]
+
+
+def test_an_interrupt_right_after_publishing_keeps_the_new_generation(tmp_path, monkeypatch) -> None:
+    """Review PK-2: the pointer already names the new generation; rollback must not delete it."""
+    repo, home = make_repo(tmp_path), tmp_path / "home"
+    real_switch = ce.switch
+
+    def switch_then_interrupt(location, generation):
+        real_switch(location, generation)
+        raise KeyboardInterrupt  # install() reports Interrupted(published=True)
+
+    monkeypatch.setattr(ce, "switch", switch_then_interrupt)
+    with pytest.raises(ce.Interrupted) as stop:
+        ce.install(home, tool="pip", base_python="/b", repo=repo, run=recorded_run([]),
+                   readiness=lambda p, h: None)
+    checkout, _ = ce.locations(home, repo)
+    assert stop.value.published
+    assert (checkout / os.readlink(checkout / ce.CURRENT) / ce.PACK_JSON).is_file()
+
+
+def test_the_cli_says_whether_an_interrupted_install_went_live(tmp_path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("DELIBRA_HOME", str(tmp_path))
+    for published, code, words in ((True, 0, "went live"), (False, 130, "unchanged")):
+        def stop(*args, **kwargs):
+            raise ce.Interrupted(published)
+        monkeypatch.setattr(ce, "install", stop)
+        assert ce.main(["install"]) == code
+        assert words in capsys.readouterr().err
+
+
+def test_remove_takes_every_lock_before_changing_anything(tmp_path) -> None:
+    """Review PK-2: the home lock is busy, so the checkout pack must still be there."""
+    repo, home = make_repo(tmp_path), tmp_path / "home"
+    checkout, home_loc = ce.locations(home, repo)
+    make_generation(checkout, "gen-1", sha_of(repo))
+    make_generation(home_loc, "gen-2", sha_of(repo))
+    with ce.install_lock(home_loc):
+        with pytest.raises(ce.InstallBusy):
+            ce.remove(home, repo)
+    assert os.readlink(checkout / ce.CURRENT) == "gen-1"
+    ce.remove(home, repo)
+    assert not (checkout / ce.CURRENT).exists() and not (checkout / "gen-1").exists()
+
+
+def test_status_uses_the_same_selection_as_the_server(tmp_path, monkeypatch, capsys) -> None:
+    """Review PK-5: a legacy main env with the pinned Docling is ready for the CLI too."""
+    monkeypatch.setenv("DELIBRA_HOME", str(tmp_path))
+
+    async def legacy(*args, **kwargs):
+        ce._main_env_ok = True
+        return True
+
+    monkeypatch.setattr(ce, "probe_main_env", legacy)
+    monkeypatch.setattr(ce, "REPO", make_repo(tmp_path))
+    assert ce.main(["status"]) == 0
+    assert "main environment" in capsys.readouterr().out
+
+
+def test_the_cli_reports_a_busy_install(tmp_path, monkeypatch, capsys) -> None:
+    def busy(*args, **kwargs):
+        raise ce.InstallBusy(ce.BUSY)
+    monkeypatch.setattr(ce, "install", busy)
+    monkeypatch.setenv("DELIBRA_HOME", str(tmp_path))
+    assert ce.main(["install"]) == 1
+    assert ce.BUSY in capsys.readouterr().err
+
+
+def test_sigint_during_readiness_leaves_no_worker_behind(tmp_path) -> None:
+    """Review PK-3: the installer cancels its fixture conversion before it exits."""
+    marker = tmp_path / "worker.pid"
+    script = tmp_path / "installer.py"
+    script.write_text(
+        "import asyncio, os, subprocess, sys\n"
+        "async def fixture():\n"
+        "    proc = await asyncio.create_subprocess_exec(sys.executable, '-c', 'import time; time.sleep(120)',\n"
+        "                                                start_new_session=True)\n"
+        f"    open({str(marker)!r}, 'w').write(str(proc.pid))\n"
+        "    try:\n"
+        "        await proc.wait()\n"
+        "    finally:\n"
+        "        if proc.returncode is None:\n"
+        "            os.killpg(proc.pid, 9); await proc.wait()\n"
+        "try:\n"
+        "    asyncio.run(fixture())\n"
+        "except KeyboardInterrupt:\n"
+        "    sys.exit(130)\n")
+    installer = subprocess.Popen([sys.executable, str(script)])
+    for _ in range(100):
+        if marker.exists() and marker.read_text():
+            break
+        import time; time.sleep(0.05)
+    installer.send_signal(2)
+    assert installer.wait(10) == 130
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(marker.read_text()), 0)

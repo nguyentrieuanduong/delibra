@@ -486,3 +486,116 @@ async def fixture_problem(python: str, home: Path) -> str | None:
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return None
+
+
+def _check_ready(python: str, home: Path) -> str | None:
+    return import_problem(python) or asyncio.run(fixture_problem(python, home))
+
+
+def install(home: Path, *, tool: str, base_python: str | None = None, repo: Path = REPO,
+            run=None, readiness=None) -> Path:
+    """Reserve, build in place, check, publish. Until `current` names the new generation, any
+    failure or interrupt removes it and leaves `current` as it was."""
+
+    import subprocess
+
+    from app.storage import atomic_write_bytes, utc_now
+
+    if os.environ.get(OVERRIDE_ENV):
+        raise InstallFailed(READ_ONLY)
+    run = run or subprocess.run
+    readiness = readiness or _check_ready
+    base_python = base_python or getattr(sys, "_base_executable", sys.executable)
+    lock = repo / LOCK_NAME
+    sha = lock_sha256(lock)
+    location = install_location(home, repo)
+    with install_lock(location):
+        if location not in _mutable(home, repo):  # changed between the choice and the lock
+            raise InstallFailed(UNSAFE)
+        remove_old(location)
+        generation = reserve(location, sha)
+        python = generation / "bin" / "python"
+        try:
+            if tool == "uv":
+                run(["uv", "venv", "--allow-existing", "--python", base_python, str(generation)], check=True)
+                run(["uv", "pip", "sync", "--python", str(python), str(lock)], check=True)
+            else:
+                run([base_python, "-m", "venv", str(generation)], check=True)
+                run([str(python), "-m", "pip", "install", "--disable-pip-version-check", "-r", str(lock)],
+                    check=True)
+            problem = readiness(str(python), home)
+            if problem is not None:
+                raise InstallFailed(problem)
+            version = run([str(python), "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
+                          check=True, capture_output=True, text=True)
+            data = {"format": FORMAT, "lock_sha256": sha, "python": version.stdout.strip(),
+                    "ready_at": utc_now()}
+            atomic_write_bytes(generation / PACK_JSON, json.dumps(data).encode("utf-8"))
+            switch(location, generation)
+        except KeyboardInterrupt:
+            published = _current_generation(location) == generation
+            if not published:
+                shutil.rmtree(generation, ignore_errors=True)
+            raise Interrupted(published) from None
+        except BaseException:
+            if _current_generation(location) != generation:
+                shutil.rmtree(generation, ignore_errors=True)
+            raise
+        remove_old(location)
+    return generation
+
+
+def remove(home: Path, repo: Path = REPO) -> None:
+    """Settings → Converter → Remove: every lock first, then unpoint and remove."""
+
+    targets = [location for location in _mutable(home, repo) if location.is_dir()]
+    with contextlib.ExitStack() as stack:
+        for location in targets:
+            stack.enter_context(install_lock(location))  # InstallBusy before any change
+        if set(targets) - set(_mutable(home, repo)):  # re-checked under every lock
+            raise InstallFailed(UNSAFE)
+        for location in targets:
+            (location / CURRENT).unlink(missing_ok=True)  # a symlink: _pointer_ok held
+            remove_old(location)
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    import subprocess
+
+    parser = argparse.ArgumentParser(prog="python -m app.converter_env")
+    commands = parser.add_subparsers(dest="command", required=True)
+    install_cmd = commands.add_parser("install")
+    install_cmd.add_argument("--tool", choices=("pip", "uv"), default="pip")
+    install_cmd.add_argument("--home", type=Path)  # the Settings job passes the server's home
+    install_cmd.add_argument("--step-file", type=Path)  # the Settings job: where readiness records its step
+    commands.add_parser("status")
+    args = parser.parse_args(argv)
+    home = (getattr(args, "home", None) or default_home()).resolve()
+    global _step_file
+    _step_file = getattr(args, "step_file", None)
+    if args.command == "status":
+        asyncio.run(probe_main_env())
+        state = refresh(home)
+        print(f"{state.selected.location}: {state.selected.python}" if state.selected else state.reason)
+        return 0 if state.selected else 1
+    try:
+        generation = install(home, tool=args.tool)
+    except InstallBusy:
+        print(f"converter_env: {BUSY}", file=sys.stderr)
+        return 1
+    except Interrupted as stop:
+        if stop.published:
+            print("converter_env: interrupted after the new converter pack went live; it is in use", file=sys.stderr)
+            return 0
+        print("converter_env: install cancelled; the previous converter pack is unchanged", file=sys.stderr)
+        return 130
+    except (InstallFailed, subprocess.CalledProcessError, OSError) as exc:
+        print(f"converter_env: install failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"converter_env: converter pack ready at {generation}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
