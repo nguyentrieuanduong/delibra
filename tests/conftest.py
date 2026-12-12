@@ -168,6 +168,8 @@ def converter_python() -> str:
     state = converter_env.refresh(converter_env.default_home())
     if state.selected is None:
         pytest.fail(f"the converter pack is not installed: scripts/setup_env.sh --pack all ({state.reason})")
+    if state.selected.formats is not None:
+        pytest.fail("Use a separate Full development checkout with --pack all")
     return state.selected.python
 
 

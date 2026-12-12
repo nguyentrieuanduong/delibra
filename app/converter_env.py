@@ -805,8 +805,13 @@ def main(argv: list[str] | None = None) -> int:
     install_cmd.add_argument("--step-file", type=Path)  # the Settings job: where readiness records its step
     install_cmd.add_argument("--step-dir-fd", type=int, help=argparse.SUPPRESS)
     install_cmd.add_argument("--sandbox-policy", help=argparse.SUPPRESS)
+    install_cmd.add_argument("--formats", action="append", type=cf.parse)
     commands.add_parser("status")
     args = parser.parse_args(argv)
+    if args.command == "install":
+        if args.formats and len(args.formats) > 1:
+            parser.error("Pass --formats once")
+        formats = args.formats[0] if args.formats else None
     home = (getattr(args, "home", None) or default_home()).resolve()
     try:
         _bind_sandbox_policy(home, getattr(args, "sandbox_policy", None))
@@ -819,10 +824,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "status":
         asyncio.run(probe_main_env())
         state = refresh(home)
-        print(f"{state.selected.location}: {state.selected.python}" if state.selected else state.reason)
+        suffix = ""
+        if state.selected and state.selected.formats:
+            suffix = f" [lightweight={','.join(state.selected.formats)}]"
+        print(f"{state.selected.location}: {state.selected.python}{suffix}" if state.selected else state.reason)
         return 0 if state.selected else 1
     try:
-        generation = install(home, tool=args.tool)
+        generation = install(home, tool=args.tool, formats=formats)
     except InstallBusy:
         print(f"converter_env: {BUSY}", file=sys.stderr)
         return 1

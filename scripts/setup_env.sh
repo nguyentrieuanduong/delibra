@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build or update Delibra's Python environment from the selected pack locks.
 #
-# Usage: scripts/setup_env.sh [--tool conda|pip|uv] [--python 3.12|3.13|3.14] [--pack core|converter|dev|all] [ENV_PATH]
+# Usage: scripts/setup_env.sh [--tool conda|pip|uv] [--python 3.12|3.13|3.14] [--pack core|converter|dev|all] [--formats pdf,word,excel,pptx] [ENV_PATH]
 #   --pack    core (default), dev (core + test tools), converter (core + converter in a separate environment), all.
 #   --tool    conda, pip or uv. Default: the found environment's kind (conda; for a
 #             venv, uv when installed, else pip); for a new environment, pip.
@@ -20,6 +20,8 @@ set -euo pipefail
 
 tool=""
 pack="core"
+formats=""
+formats_seen=0
 python=""
 env_path=""
 script="${BASH_SOURCE[0]}"
@@ -28,7 +30,7 @@ case "$script" in
     *) script_dir="." ;;
 esac
 repo="$(cd "$script_dir/.." && pwd)"
-usage='Usage: scripts/setup_env.sh [--tool conda|pip|uv] [--python 3.12|3.13|3.14] [--pack core|converter|dev|all] [ENV_PATH]'
+usage='Usage: scripts/setup_env.sh [--tool conda|pip|uv] [--python 3.12|3.13|3.14] [--pack core|converter|dev|all] [--formats pdf,word,excel,pptx] [ENV_PATH]'
 
 fail() {
     printf 'setup_env: %s\n' "$1" >&2
@@ -45,6 +47,18 @@ while [ "$#" -gt 0 ]; do
         --tool=*)
             tool="${1#--tool=}"
             shift
+            ;;
+        --formats|--formats=*)
+            [ "$formats_seen" = 0 ] || fail "pass --formats only once"
+            formats_seen=1
+            if [ "$1" = --formats ]; then
+                [ "$#" -ge 2 ] || fail "--formats needs a value"
+                formats="$2"
+                shift 2
+            else
+                formats="${1#--formats=}"
+                shift
+            fi
             ;;
         --pack)
             [ "$#" -ge 2 ] || fail "--pack needs a value (core, converter, dev or all)"
@@ -78,6 +92,13 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+if [ "$formats_seen" = 1 ]; then
+    [ "$pack" = converter ] || fail "--formats requires --pack converter"
+    [[ "$formats" =~ ^(pdf|word|excel|pptx)(,(pdf|word|excel|pptx))*$ ]] || fail "invalid formats"
+    for key in pdf word excel pptx; do
+        case ",$formats," in *",$key,$key,"*|*",$key,"*",$key,"*) fail "duplicate format" ;; esac
+    done
+fi
 case "$pack" in
     core|converter|dev|all) ;;
     *) fail "unknown pack '$pack' (use core, converter, dev or all)" ;;
@@ -276,9 +297,14 @@ case "$pack" in
         converter_tool="pip"
         [ "$tool" != "uv" ] || converter_tool="uv"
         env_abs="$(cd "$env_path" && pwd)"  # before cd "$repo": a relative ENV_PATH stays the same env
-        printf 'setup_env: installing the converter pack (about 400 MB download)\n'
-        (cd "$repo" && "$env_abs/bin/python" -m app.converter_env install --tool "$converter_tool") \
-            || fail "the converter pack was not installed; the core environment is ready"
+        if [ "$formats_seen" = 0 ]; then
+            printf 'setup_env: installing the converter pack (about 400 MB download)\n'
+        fi
+        cmd=("$env_abs/bin/python" -m app.converter_env install --tool "$converter_tool")
+        if [ "$formats_seen" = 1 ]; then
+            cmd+=(--formats "$formats")
+        fi
+        (cd "$repo" && "${cmd[@]}") || fail "the converter pack was not installed but the core environment is ready"
         ;;
 esac
 

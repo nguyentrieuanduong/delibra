@@ -607,7 +607,7 @@ def test_install_uses_launch_policy_even_after_config_edit(tmp_path, monkeypatch
     monkeypatch.setattr(ps, "_sandbox_policy", None)
     monkeypatch.setattr(ce, "_step_file", None)
     observed = []
-    monkeypatch.setattr(ce, "install", lambda home, tool: observed.append(ps.converter_sandbox_off()))
+    monkeypatch.setattr(ce, "install", lambda home, tool, formats: observed.append(ps.converter_sandbox_off()))
     assert ce.main(argv) == 0
     assert observed == [not settings]
 
