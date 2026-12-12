@@ -58,6 +58,9 @@ class ConversionQueue:
         if self._on_change is not None:
             self._on_change()
 
+    def registered(self, key: JobKey) -> bool:
+        return key in self._jobs
+
     def enqueue(self, key: JobKey, project_id: str) -> QueueJob:
         """Register a job now, before its task runs, so a Cancel can never miss it."""
 

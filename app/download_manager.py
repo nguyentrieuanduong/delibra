@@ -640,8 +640,11 @@ class DownloadManager:
         record = records.add(path, request="", auto_run=0, round_n=None, agent="", manual=True)
         job = self._queue.enqueue(_job_key(store_root, record.id), project_id)
         changed = partial(self._publish, project_id)
-        if not self._start(self._convert_request(project_root, store_root, folder,
-                                                  record, job, changed)):
+        try:
+            started = self._start(self._convert_request(project_root, store_root, folder, record, job, changed))
+        except Exception:
+            started = False
+        if not started:
             self._queue.discard(job)
             records.update(record.id, state="failed", reason="Server stopping")
             raise StorageError("Server stopping")
@@ -864,6 +867,8 @@ class DownloadManager:
     ) -> tuple[DownloadRecord, QueueJob]:
         """Mark a download's conversion queued and register its job, at once."""
 
+        if self._queue.registered(_job_key(store.root, rid)):
+            raise StorageError("Conversion already in progress")
         record = store.update(rid, convert_state="queued", convert_reason=None, convert_source_sha256=None)
         return record, self._queue.enqueue(_job_key(store.root, rid), project_id)
 

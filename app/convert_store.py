@@ -138,10 +138,10 @@ class ConversionStore:
         return len(stopped)
 
     def latest_converted(self, path: str, source_sha256: str) -> ConversionRecord | None:
-        for record in reversed(self.load()):
-            if record.path == path and record.state == "converted" and record.source_sha256 == source_sha256:
-                return record
-        return None
+        # Unlocking an older record can make it the newest writer of this output.
+        candidates = (r for r in self.load() if r.path == path and r.state == "converted")
+        last = max(candidates, key=lambda r: r.updated_at, default=None)
+        return last if last and last.source_sha256 == source_sha256 else None
 
 
 def agent_conversion_reason(reason):

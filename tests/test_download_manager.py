@@ -1228,3 +1228,33 @@ async def test_manual_file_needs_no_live_chat(tmp_path):
     assert saved.manual and saved.state == "converted"
     assert (turn.project_root / saved.output).read_bytes() == b"Sample report"
     assert not manager._turns and not manager._turn_owns(turn, saved)
+
+
+@pytest.mark.asyncio
+async def test_manual_schedule_failure_and_reverted_source(tmp_path, monkeypatch):
+    from app.convert_store import ConversionStore
+    from app.doc_convert import ConvertResult
+    from app.storage import StorageError
+    manager, turn = setup(tmp_path)
+    source = turn.project_root / "report.pdf"
+    records = ConversionStore(turn.store_root)
+    args = turn.project_root, turn.store_root, turn.project_id, "raw", source.name
+
+    async def fake(staged, **kwargs):
+        return ConvertResult("converted", None, staged.read_bytes(), "pdf")
+
+    manager.converter = fake
+    for data in (b"first", b"second", b"first"):
+        source.write_bytes(data)
+        manager.convert_manual(*args)
+        await manager.idle()
+        assert (turn.project_root / records.load()[-1].output).read_bytes() == data
+
+    def fail(coro):
+        coro.close()
+        raise RuntimeError
+
+    monkeypatch.setattr(manager, "_start", fail)
+    with pytest.raises(StorageError):
+        manager.convert_manual(*args)
+    assert records.load()[-1].state == "failed" and not manager.conversion_jobs(turn.store_root)
