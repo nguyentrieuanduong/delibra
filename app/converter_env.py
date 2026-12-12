@@ -26,6 +26,7 @@ import re
 import shutil
 import stat
 import sys
+import tempfile
 import uuid
 
 REPO = Path(__file__).resolve().parents[1]
@@ -110,7 +111,7 @@ def _no_link_below(base: Path, location: Path) -> bool:
     for part in location.relative_to(base).parts:
         path = path / part
         try:
-            if stat.S_ISLNK(os.lstat(path).st_mode):
+            if not stat.S_ISDIR(os.lstat(path).st_mode):
                 return False
         except FileNotFoundError:
             return True
@@ -133,7 +134,10 @@ def _pointer_ok(location: Path) -> bool:
 def _safe(base: Path, location: Path) -> bool:
     """The one check before any write (re-review PK-1)."""
 
-    return _no_link_below(base, location) and _pointer_ok(location)
+    try:
+        return _no_link_below(base, location) and _pointer_ok(location)
+    except OSError:
+        return False
 
 
 def _mutable(home: Path, repo: Path) -> list[Path]:
@@ -161,8 +165,27 @@ def lock_sha256(lock: Path) -> str:
 
 
 def docling_pin(lock: Path) -> str | None:
-    match = _DOCLING_PIN.search(lock.read_text(encoding="utf-8"))
+    try:
+        match = _DOCLING_PIN.search(lock.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError):
+        return None
     return match.group(1) if match else None
+
+
+def _regular(path: Path) -> int:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError(f"expected regular file: {path}")
+    return fd
+
+
+def _small_file(path: Path, limit: int = 4096) -> bytes:
+    with os.fdopen(_regular(path), "rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise OSError(f"oversized pack metadata: {path}")
+    return data
 
 
 def _owned(generation: Path) -> bool:
@@ -171,7 +194,7 @@ def _owned(generation: Path) -> bool:
     try:
         if not stat.S_ISDIR(os.lstat(generation).st_mode):
             return False
-        return stat.S_ISREG(os.lstat(generation / OWNER).st_mode)
+        return _small_file(generation / OWNER) == OWNER_TEXT.encode()
     except OSError:
         return False
 
@@ -191,14 +214,15 @@ def _current_generation(location: Path) -> Path | None:
 
 def _manifest(generation: Path) -> dict | None:
     try:
-        data = json.loads((generation / PACK_JSON).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(_small_file(generation / PACK_JSON))
+    except (OSError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) and data.get("format") == FORMAT else None
 
 
 _state: PackState | None = None
-_main_env_ok = False  # PK-D5: set by probe_main_env()
+_main_env_ok = False
+_main_pin: str | None = None
 
 
 def refresh(home: Path, *, repo: Path | None = None, main_env_ok: bool | None = None) -> PackState:
@@ -207,7 +231,10 @@ def refresh(home: Path, *, repo: Path | None = None, main_env_ok: bool | None = 
     global _state
     repo = REPO if repo is None else repo
     lock = repo / LOCK_NAME
-    sha = lock_sha256(lock) if lock.is_file() else None
+    try:
+        sha = lock_sha256(lock) if lock.is_file() else None
+    except OSError:
+        sha = None
     stale = False
     for label, location in _labelled(home, repo):
         generation = _current_generation(location)
@@ -215,12 +242,19 @@ def refresh(home: Path, *, repo: Path | None = None, main_env_ok: bool | None = 
             continue
         data = _manifest(generation)
         python = generation / "bin" / "python"
-        if (data is not None and data.get("lock_sha256") == sha and data.get("python") == _python_minor()
-                and os.path.lexists(python)):
+        if (sha and data and data.get("lock_sha256") == sha and data.get("python") == _python_minor()
+                and python.is_file() and os.access(python, os.X_OK)):
+            try:
+                os.close(_regular(generation / IN_USE))
+            except OSError:
+                stale = True
+                continue
             _state = PackState(Selected(str(python), generation, label), None)
             return _state
         stale = stale or data is not None
     ok = _main_env_ok if main_env_ok is None else main_env_ok
+    if ok and main_env_ok is None and _main_pin is not None:
+        ok = bool(sha) and docling_pin(lock) == _main_pin
     if ok:
         _state = PackState(Selected(sys.executable, None, "main environment"), None)
     else:
@@ -257,7 +291,7 @@ async def probe_main_env(python: str | None = None, *, repo: Path | None = None)
     """PK-D5: the main environment still holds the pinned Docling (installs made before the
     split). Asked in a child so this process never imports it. Server start and CLI status."""
 
-    global _main_env_ok
+    global _main_env_ok, _main_pin
     lock = (REPO if repo is None else repo) / LOCK_NAME
     pin = docling_pin(lock) if lock.is_file() else None
     _main_env_ok = False
@@ -269,9 +303,15 @@ async def probe_main_env(python: str | None = None, *, repo: Path | None = None)
             python or sys.executable, "-I", "-c", code, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL, stdin=asyncio.subprocess.DEVNULL)
         stdout, _ = await asyncio.wait_for(process.communicate(), 30)
-    except (OSError, TimeoutError):
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+        await process.wait()
         return False
-    _main_env_ok = stdout.decode("utf-8", "replace").strip() == pin
+    except OSError:
+        return False
+    _main_pin = stdout.decode("utf-8", "replace").strip()
+    _main_env_ok = _main_pin == pin
     return _main_env_ok
 
 
@@ -319,12 +359,29 @@ def reserve(location: Path, sha: str) -> Path:
     return generation
 
 
-def switch(location: Path, generation: Path) -> None:
-    if not _pointer_ok(location):  # checked again here: never replace a foreign `current`
+@contextlib.contextmanager
+def _directory(path: Path) -> Iterator[int]:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def switch(location: Path, generation: Path, *, parent: int | None = None) -> None:
+    if not _pointer_ok(location):
         raise InstallFailed(UNSAFE)
-    temp = location / f".current-{uuid.uuid4().hex}"
-    os.symlink(generation.name, temp)
-    os.replace(temp, location / CURRENT)
+    if parent is None:
+        with _directory(location) as fd:
+            switch(location, generation, parent=fd)
+        return
+    temp = f".current-{uuid.uuid4().hex}"
+    os.symlink(generation.name, temp, dir_fd=parent)
+    try:
+        os.replace(temp, CURRENT, src_dir_fd=parent, dst_dir_fd=parent)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp, dir_fd=parent)
 
 
 def remove_old(location: Path) -> None:
@@ -336,9 +393,11 @@ def remove_old(location: Path) -> None:
         if not entry.name.startswith(GEN_PREFIX) or generation == keep or not _owned(generation):
             continue
         try:
-            fd = os.open(generation / IN_USE, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+            fd = _regular(generation / IN_USE)
         except FileNotFoundError:  # cut before .in-use existed: nothing can hold it
             fd = None
+        except OSError:
+            continue
         try:
             if fd is not None:
                 try:
@@ -375,7 +434,7 @@ async def hold(selected: Selected | None) -> AsyncIterator[None]:
         yield
         return
     try:  # created at reservation: never created here (review PK-4)
-        fd = os.open(selected.generation / IN_USE, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        fd = _regular(selected.generation / IN_USE)
     except OSError:
         raise PackGone(NOT_INSTALLED) from None
     try:
@@ -393,9 +452,13 @@ async def hold(selected: Selected | None) -> AsyncIterator[None]:
 
 
 @contextlib.asynccontextmanager
-async def use(home: Path) -> AsyncIterator[Selected | None]:
+async def use(home: Path | None = None) -> AsyncIterator[Selected | None]:
     """Select now and hold it; if cleanup took it meanwhile, select once more."""
 
+    if home is None:
+        home = _home or default_home()
+        if _home is None and refresh(home).selected is None:
+            await probe_main_env()
     stack = contextlib.AsyncExitStack()
     selected = refresh(home).selected
     try:
@@ -441,7 +504,6 @@ def import_problem(python: str) -> str | None:
     Docling's import writes Hugging Face files under HOME)."""
 
     import subprocess
-    import tempfile
 
     with tempfile.TemporaryDirectory(prefix="delibra-readiness-") as scratch:
         env = {"PATH": "/usr/bin:/bin", "HOME": scratch, "TMPDIR": scratch,
@@ -462,7 +524,6 @@ async def fixture_problem(python: str, home: Path) -> str | None:
     with no models (the pypdf path) with this interpreter. Elsewhere, the import check only.
     Cancelled (Ctrl-C, Settings Cancel), convert_file kills its worker group first."""
 
-    import tempfile
     from hashlib import sha256
 
     from app import doc_convert, platform_support
@@ -481,7 +542,8 @@ async def fixture_problem(python: str, home: Path) -> str | None:
             result = await doc_convert.convert_file(
                 source, display_path=fixture.name, source_sha256=sha256(source.read_bytes()).hexdigest(),
                 scratch_root=work / "scratch", models_dir=None, python=python, on_step=_record_step)
-            if result.state != "converted" or mark not in (result.markdown or b""):
+            if (result.state != "converted" or mark not in (result.markdown or b"")
+                    or (fixture == READINESS_PDF and doc_convert.NO_MODELS not in (result.reason or ""))):
                 return f"readiness check failed on {fixture.name}: {result.reason or 'no expected text'}"
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -499,7 +561,7 @@ def install(home: Path, *, tool: str, base_python: str | None = None, repo: Path
 
     import subprocess
 
-    from app.storage import atomic_write_bytes, utc_now
+    from app.storage import utc_now
 
     if os.environ.get(OVERRIDE_ENV):
         raise InstallFailed(READ_ONLY)
@@ -507,48 +569,84 @@ def install(home: Path, *, tool: str, base_python: str | None = None, repo: Path
     readiness = readiness or _check_ready
     base_python = base_python or getattr(sys, "_base_executable", sys.executable)
     lock = repo / LOCK_NAME
-    sha = lock_sha256(lock)
+    contents = lock.read_bytes()
+    sha = hashlib.sha256(contents).hexdigest()
     location = install_location(home, repo)
-    with install_lock(location):
-        if location not in _mutable(home, repo):  # changed between the choice and the lock
+    with install_lock(location), _directory(location) as parent, contextlib.ExitStack() as stack:
+        if location not in _mutable(home, repo):
             raise InstallFailed(UNSAFE)
         remove_old(location)
         generation = reserve(location, sha)
+        directory = stack.enter_context(_directory(generation))
         python = generation / "bin" / "python"
+
+        def unchanged() -> bool:
+            try:
+                return (location in _mutable(home, repo) and os.path.samefile(location, parent)
+                        and os.path.samefile(generation, directory) and _owned(generation))
+            except OSError:
+                return False
+
+        def check() -> None:
+            if not unchanged():
+                raise InstallFailed(UNSAFE)
+
         try:
-            if tool == "uv":
-                run(["uv", "venv", "--allow-existing", "--python", base_python, str(generation)], check=True)
-                run(["uv", "pip", "sync", "--python", str(python), str(lock)], check=True)
-            else:
-                run([base_python, "-m", "venv", str(generation)], check=True)
-                run([str(python), "-m", "pip", "install", "--disable-pip-version-check", "-r", str(lock)],
-                    check=True)
+            with tempfile.TemporaryDirectory(prefix="delibra-lock-") as scratch:
+                snapshot = Path(scratch) / LOCK_NAME
+                snapshot.write_bytes(contents)
+                check()
+                if tool == "uv":
+                    run(["uv", "venv", "--allow-existing", "--python", base_python, str(generation)], check=True)
+                    check()
+                    run(["uv", "pip", "sync", "--python", str(python), str(snapshot)], check=True)
+                else:
+                    run([base_python, "-m", "venv", str(generation)], check=True)
+                    check()
+                    run([str(python), "-m", "pip", "install", "--disable-pip-version-check", "-r", str(snapshot)],
+                        check=True)
+            check()
             problem = readiness(str(python), home)
             if problem is not None:
                 raise InstallFailed(problem)
+            check()
             version = run([str(python), "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
                           check=True, capture_output=True, text=True)
+            check()
+            if lock.read_bytes() != contents:
+                raise InstallFailed("the converter lock changed during installation; try again")
             data = {"format": FORMAT, "lock_sha256": sha, "python": version.stdout.strip(),
                     "ready_at": utc_now()}
-            atomic_write_bytes(generation / PACK_JSON, json.dumps(data).encode("utf-8"))
-            switch(location, generation)
-        except KeyboardInterrupt:
-            published = _current_generation(location) == generation
-            if not published:
-                shutil.rmtree(generation, ignore_errors=True)
-            raise Interrupted(published) from None
-        except BaseException:
-            if _current_generation(location) != generation:
-                shutil.rmtree(generation, ignore_errors=True)
+            # Unpublished until the pointer switches. Never follow an existing manifest.
+            fd = os.open(PACK_JSON, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(data, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            check()
+            switch(location, generation, parent=parent)
+            if unchanged():
+                remove_old(location)
+        except BaseException as exc:
+            published = False
+            try:
+                published = os.readlink(CURRENT, dir_fd=parent) == generation.name
+            except FileNotFoundError:
+                pass
+            except OSError:
+                raise InstallFailed(UNSAFE) from exc
+            if not published and unchanged():
+                shutil.rmtree(generation.name, dir_fd=parent, ignore_errors=True)
+            if isinstance(exc, KeyboardInterrupt):
+                raise Interrupted(published) from None
             raise
-        remove_old(location)
     return generation
 
 
 def remove(home: Path, repo: Path = REPO) -> None:
     """Settings → Converter → Remove: every lock first, then unpoint and remove."""
 
-    targets = [location for location in _mutable(home, repo) if location.is_dir()]
+    targets = [location for location in _mutable(home, repo) if location.is_dir() and os.access(location, os.W_OK | os.X_OK)]
     with contextlib.ExitStack() as stack:
         for location in targets:
             stack.enter_context(install_lock(location))  # InstallBusy before any change

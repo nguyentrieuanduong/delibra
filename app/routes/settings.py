@@ -574,7 +574,14 @@ async def _start_models_download(request: Request, revisions: dict[str, str] | N
                 if selected is None:
                     converter_models._write_status(home, "failed", converter_env.current_state().reason)
                     return
-                await download_models(home, revisions, python=selected.python, slot=manager.conversion_slot)
+                async def test_current_pack(home, staging, _python):
+                    async with converter_env.use(home) as current:
+                        if current is None:
+                            return converter_env.current_state().reason or converter_env.NOT_INSTALLED
+                        return await converter_models.run_self_test(home, staging, current.python)
+
+                await download_models(home, revisions, python=selected.python, slot=manager.conversion_slot,
+                                      self_test=test_current_pack)
         except converter_env.PackGone as exc:
             converter_models._write_status(home, "failed", str(exc))
         finally:
@@ -1087,10 +1094,10 @@ async def install_converter_pack(request: Request):
     async def run() -> None:
         try:
             await job.run()
-        except OSError as exc:
+        except (OSError, StorageError) as exc:
             try:
                 converter_install.write_status(home, "failed", str(exc))
-            except OSError:
+            except (OSError, StorageError):
                 LOGGER.exception("Could not record converter installation failure: %s", exc)
         finally:
             converter_env.refresh(home)
@@ -1119,7 +1126,7 @@ async def remove_converter_pack(request: Request):
     try:
         async with request.app.state.converter_models_lock, request.app.state.download_manager.conversion_slot():
             await asyncio.to_thread(converter_env.remove, home)
-    except (converter_env.InstallBusy, converter_env.InstallFailed) as exc:
+    except (converter_env.InstallBusy, converter_env.InstallFailed, OSError) as exc:
         return _models_refusal(request, str(exc), 409, download=False)
     converter_env.refresh(home)
     return RedirectResponse("/settings/converter", status_code=303)

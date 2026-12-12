@@ -6,6 +6,8 @@ runs in its own session), rolls back and exits; after CANCEL_GRACE_SECONDS its g
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import uuid
 import json
 import os
 import shutil
@@ -13,8 +15,7 @@ import signal
 import sys
 from pathlib import Path
 
-from app.converter_env import REPO
-from app.health import terminate_process_group
+from app.converter_env import REPO, _small_file
 from app.storage import atomic_write_bytes, utc_now
 
 STATUS_NAME = "converter-install.json"
@@ -41,7 +42,7 @@ def read_status(home: Path) -> dict | None:
     if (home / "envs").is_symlink():
         return None
     try:
-        data = json.loads((home / "envs" / STATUS_NAME).read_text(encoding="utf-8"))
+        data = json.loads(_small_file(home / "envs" / STATUS_NAME))
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
@@ -51,14 +52,15 @@ def step_path(home: Path) -> Path:
     return home / "envs" / STEP_NAME
 
 
-async def kill_recorded_step(home: Path) -> None:
+async def kill_recorded_step(home: Path, record_path: Path | None = None) -> None:
     """After the grace: the readiness step the installer recorded, only if that exact process
     (pid and create time) still exists; its pid is its group id (start_new_session)."""
 
     import psutil
 
+    path = record_path or step_path(home)
     try:
-        record = json.loads(step_path(home).read_text(encoding="utf-8"))
+        record = json.loads(_small_file(path))
         process = psutil.Process(int(record["pid"]))
         if process.create_time() != record["create_time"]:
             return
@@ -67,7 +69,7 @@ async def kill_recorded_step(home: Path) -> None:
     except (OSError, ValueError, KeyError, TypeError, psutil.Error):
         return
     finally:
-        step_path(home).unlink(missing_ok=True)
+        path.unlink(missing_ok=True)
 
 
 def mark_interrupted(home: Path) -> None:
@@ -86,6 +88,11 @@ class InstallJob:
     def __init__(self, home: Path, *, argv: list[str] | None = None) -> None:
         self.home = home
         self.argv = argv or self.argv_default(home)
+        self.step = step_path(home)
+        if argv is None and "--step-file" in self.argv:
+            self.step = self.step.with_suffix(f".{uuid.uuid4().hex}.step")
+            self.argv[self.argv.index("--step-file") + 1] = str(self.step.absolute())
+        self.shutdown_requested = False
         self.process: asyncio.subprocess.Process | None = None
         self.cancel_requested = False
         self.finished = False
@@ -94,16 +101,22 @@ class InstallJob:
     def running(self) -> bool:
         return not self.finished
 
+    def _cancelled(self) -> None:
+        if self.shutdown_requested:
+            write_status(self.home, "interrupted", "the install was stopped when Delibra stopped")
+        else:
+            write_status(self.home, "failed", "cancelled")
+
     async def run(self) -> None:
         try:  # everything, the first status write too, inside the cleanup scope (re-review PK-3)
             log = _dir(self.home) / LOG_NAME
             if log.is_symlink():
                 raise OSError("the converter install log is a symbolic link")
             atomic_write_bytes(log, b"")
-            step_path(self.home).unlink(missing_ok=True)
+            self.step.unlink(missing_ok=True)
             write_status(self.home, "installing")
             if self.cancel_requested:
-                write_status(self.home, "failed", "cancelled")
+                self._cancelled()
                 return
             with os.fdopen(os.open(log, os.O_WRONLY | os.O_NOFOLLOW), "wb") as handle:
                 self.process = await asyncio.create_subprocess_exec(
@@ -119,12 +132,17 @@ class InstallJob:
             if code == 0:
                 (self.home / "envs" / STATUS_NAME).unlink(missing_ok=True)
             elif self.cancel_requested:
-                write_status(self.home, "failed", "cancelled")
+                self._cancelled()
             else:
-                lines = log.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+                with log.open("rb") as stream:
+                    stream.seek(max(0, os.fstat(stream.fileno()).st_size - 4096))
+                    lines = stream.read(4096).decode("utf-8", "replace").strip().splitlines()
                 write_status(self.home, "failed", (lines[-1] if lines else f"exit {code}")[:300])
         finally:
-            self.finished = True
+            async with self._stopping:
+                self.finished = True
+                if self.process is not None:
+                    self.step.unlink(missing_ok=True)
 
     async def _stop(self) -> None:
         async with self._stopping:
@@ -135,9 +153,12 @@ class InstallJob:
                 os.kill(process.pid, signal.SIGINT)  # the installer only, not its group
                 await asyncio.wait_for(asyncio.shield(process.wait()), CANCEL_GRACE_SECONDS)
             except (ProcessLookupError, TimeoutError):
-                await terminate_process_group(process)
-                await kill_recorded_step(self.home)  # its worker runs in its own session
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                await process.wait()
+                await kill_recorded_step(self.home, self.step)  # its worker runs in its own session
 
-    async def cancel(self) -> None:
+    async def cancel(self, *, shutdown: bool = False) -> None:
+        self.shutdown_requested |= shutdown
         self.cancel_requested = True
         await self._stop()

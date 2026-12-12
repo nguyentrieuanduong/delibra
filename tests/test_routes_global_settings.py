@@ -954,7 +954,7 @@ def test_downloads_hold_the_conversion_slot_for_the_self_test(tmp_path, monkeypa
 
     seen = []
 
-    async def fake_download(home, revisions=None, *, python, slot=None):
+    async def fake_download(home, revisions=None, *, python, self_test, slot=None):
         async with slot():
             seen.append(app.state.download_manager.converting())
 

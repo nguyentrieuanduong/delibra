@@ -39,6 +39,7 @@ def make_generation(location: Path, name: str, sha: str | None, *, current: bool
     gen = location / name
     (gen / "bin").mkdir(parents=True)
     (gen / "bin" / "python").write_text("")
+    (gen / "bin/python").chmod(0o700)
     (gen / ce.IN_USE).write_text("")
     if owned:
         (gen / ce.OWNER).write_text(ce.OWNER_TEXT)
@@ -230,8 +231,16 @@ def test_use_holds_the_generation_and_reselects_once_after_a_race(tmp_path, monk
     checkout, _ = ce.locations(home, repo)
     gone = make_generation(checkout, "gen-a", sha_of(repo))
     ce.refresh(home, repo=repo, main_env_ok=False)
-    new = make_generation(checkout, "gen-b", sha_of(repo))  # the CLI switched current to gen-b
-    (gone / ce.PACK_JSON).unlink()  # and cleanup took gen-a
+    new = make_generation(checkout, "gen-b", sha_of(repo), current=False)
+    original = ce.hold
+
+    def race(selected):
+        if selected.generation == gone:
+            ce.switch(checkout, new)
+            (gone / ce.PACK_JSON).unlink()
+        return original(selected)
+
+    monkeypatch.setattr(ce, "hold", race)
     monkeypatch.setattr(ce, "REPO", repo)
 
     async def run() -> ce.Selected:
@@ -331,7 +340,9 @@ def test_install_with_uv_keeps_the_reserved_directory(tmp_path) -> None:
     gen = ce.install(home, tool="uv", base_python="/base/python3.12", repo=repo,
                      run=recorded_run(calls), readiness=lambda python, home: None)
     assert calls[0] == ["uv", "venv", "--allow-existing", "--python", "/base/python3.12", str(gen)]
-    assert calls[1] == ["uv", "pip", "sync", "--python", str(gen / "bin" / "python"), str(repo / ce.LOCK_NAME)]
+    assert calls[1][:-1] == ["uv", "pip", "sync", "--python", str(gen / "bin" / "python")]
+    snapshot = Path(calls[1][-1])
+    assert snapshot.name == ce.LOCK_NAME and snapshot != repo / ce.LOCK_NAME and not snapshot.exists()
 
 
 @pytest.mark.parametrize("failure", ["pip", "readiness", "interrupt"])
@@ -353,8 +364,8 @@ def test_an_interrupt_right_after_publishing_keeps_the_new_generation(tmp_path, 
     repo, home = make_repo(tmp_path), tmp_path / "home"
     real_switch = ce.switch
 
-    def switch_then_interrupt(location, generation):
-        real_switch(location, generation)
+    def switch_then_interrupt(location, generation, **kwargs):
+        real_switch(location, generation, **kwargs)
         raise KeyboardInterrupt  # install() reports Interrupted(published=True)
 
     monkeypatch.setattr(ce, "switch", switch_then_interrupt)
@@ -394,8 +405,10 @@ def test_status_uses_the_same_selection_as_the_server(tmp_path, monkeypatch, cap
     """Review PK-5: a legacy main env with the pinned Docling is ready for the CLI too."""
     monkeypatch.setenv("DELIBRA_HOME", str(tmp_path))
 
+    monkeypatch.setattr(ce, "_main_env_ok", True)
+    monkeypatch.setattr(ce, "_main_pin", "2.150.1")
+
     async def legacy(*args, **kwargs):
-        ce._main_env_ok = True
         return True
 
     monkeypatch.setattr(ce, "probe_main_env", legacy)
@@ -416,10 +429,14 @@ def test_the_cli_reports_a_busy_install(tmp_path, monkeypatch, capsys) -> None:
 def test_sigint_during_readiness_leaves_no_worker_behind(tmp_path) -> None:
     """Review PK-3: the installer cancels its fixture conversion before it exits."""
     marker = tmp_path / "worker.pid"
+    repo = make_repo(tmp_path)
     script = tmp_path / "installer.py"
     script.write_text(
         "import asyncio, os, subprocess, sys\n"
-        "async def fixture():\n"
+        f"sys.path.insert(0, {str(Path.cwd())!r})\n"
+        "from pathlib import Path\n"
+        "from app import converter_env as ce\n"
+        "async def fixture(python, home):\n"
         "    proc = await asyncio.create_subprocess_exec(sys.executable, '-c', 'import time; time.sleep(120)',\n"
         "                                                start_new_session=True)\n"
         f"    open({str(marker)!r}, 'w').write(str(proc.pid))\n"
@@ -428,9 +445,12 @@ def test_sigint_during_readiness_leaves_no_worker_behind(tmp_path) -> None:
         "    finally:\n"
         "        if proc.returncode is None:\n"
         "            os.killpg(proc.pid, 9); await proc.wait()\n"
+        "ce.fixture_problem = fixture\n"
+        "ce.import_problem = lambda p: None\n"
         "try:\n"
-        "    asyncio.run(fixture())\n"
-        "except KeyboardInterrupt:\n"
+        f"    ce.install(Path({str(tmp_path)!r}), tool='pip', repo=Path({str(repo)!r}), run=lambda *a, **k: None)\n"
+        "except ce.Interrupted as exc:\n"
+        "    assert not exc.published\n"
         "    sys.exit(130)\n")
     installer = subprocess.Popen([sys.executable, str(script)])
     for _ in range(100):
@@ -439,5 +459,107 @@ def test_sigint_during_readiness_leaves_no_worker_behind(tmp_path) -> None:
         import time; time.sleep(0.05)
     installer.send_signal(2)
     assert installer.wait(10) == 130
+    assert not list((repo / ce.CHECKOUT_DIR).glob("gen-*"))
     with pytest.raises(ProcessLookupError):
         os.kill(int(marker.read_text()), 0)
+
+
+@pytest.mark.parametrize("broken", ["python", "hold", "manifest", "owner"])
+def test_invalid_checkout_cannot_mask_a_working_home_pack(tmp_path, broken):
+    repo, home = make_repo(tmp_path), tmp_path / "home"
+    checkout, fallback = ce.locations(home, repo)
+    bad = make_generation(checkout, "gen-bad", sha_of(repo))
+    good = make_generation(fallback, "gen-good", sha_of(repo))
+    if broken == "python":
+        (bad / "bin/python").chmod(0o600)
+    elif broken == "hold":
+        (bad / ce.IN_USE).unlink()
+        os.mkfifo(bad / ce.IN_USE)
+    elif broken == "manifest":
+        (bad / ce.PACK_JSON).rename(tmp_path / "other")
+        (bad / ce.PACK_JSON).symlink_to(tmp_path / "other")
+    else:
+        (bad / ce.OWNER).write_text("unrelated")
+    assert ce.refresh(home, repo=repo).selected.generation == good
+
+
+def test_missing_lock_does_not_match_missing_manifest_digest(tmp_path):
+    repo = make_repo(tmp_path)
+    gen = make_generation(repo / ce.CHECKOUT_DIR, "gen-a", sha_of(repo))
+    (repo / ce.LOCK_NAME).unlink()
+    (gen / ce.PACK_JSON).write_text(json.dumps({"format": ce.FORMAT, "python": PY}))
+    assert ce.refresh(tmp_path, repo=repo, main_env_ok=False).selected is None
+
+
+def test_location_blocked_by_file_is_skipped(tmp_path):
+    repo = make_repo(tmp_path)
+    checkout, fallback = ce.locations(tmp_path, repo)
+    checkout.write_text("unrelated")
+    ce.cleanup(tmp_path, repo)
+    assert ce.install_location(tmp_path, repo) == fallback
+
+
+@pytest.mark.parametrize("replace", ["location", "generation", "lock"])
+def test_changes_during_readiness_never_publish_or_delete_a_replacement(tmp_path, replace):
+    repo = make_repo(tmp_path)
+    checkout, _ = ce.locations(tmp_path, repo)
+    stranger = tmp_path / "stranger"
+    stranger.mkdir()
+
+    def replace_path(python, home):
+        gen = Path(python).parents[1]
+        if replace == "location":
+            checkout.rename(tmp_path / "old")
+            checkout.symlink_to(stranger)
+        elif replace == "generation":
+            gen.rename(tmp_path / "old")
+            gen.mkdir()
+            (gen / "keep").touch()
+            return "failed"
+        else:
+            (repo / ce.LOCK_NAME).write_text("docling==9.9.9")
+        return None
+
+    with pytest.raises(ce.InstallFailed):
+        ce.install(tmp_path, tool="pip", repo=repo, run=recorded_run([]), readiness=replace_path)
+    assert not list(stranger.iterdir())
+    if replace == "generation":
+        assert list(checkout.glob("gen-*/keep"))
+    assert not (checkout / ce.CURRENT).is_symlink()
+
+
+def test_interrupt_in_post_publish_cleanup_is_reported_as_live(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    def interrupt(location):
+        if (location / ce.CURRENT).is_symlink():
+            raise KeyboardInterrupt
+    monkeypatch.setattr(ce, "remove_old", interrupt)
+    with pytest.raises(ce.Interrupted) as exc:
+        ce.install(tmp_path, tool="pip", repo=repo, run=recorded_run([]), readiness=lambda *args: None)
+    assert exc.value.published
+
+
+def test_legacy_selection_tracks_a_changed_lock(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    monkeypatch.setattr(ce, "_main_env_ok", True)
+    monkeypatch.setattr(ce, "_main_pin", "2.150.1")
+    assert ce.refresh(tmp_path, repo=repo).selected
+    (repo / ce.LOCK_NAME).write_text("docling==3.0.0")
+    assert ce.refresh(tmp_path, repo=repo).selected is None
+
+
+def test_implicit_conversion_holds_selected_pack(tmp_path, monkeypatch):
+    from app import doc_convert
+    repo = make_repo(tmp_path)
+    gen = make_generation(repo / ce.CHECKOUT_DIR, "gen-a", sha_of(repo))
+    monkeypatch.setattr(ce, "REPO", repo)
+    monkeypatch.setattr(ce, "_home", tmp_path)
+
+    def sandbox():
+        with (gen / ce.IN_USE).open() as handle, pytest.raises(BlockingIOError):
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return "seatbelt"
+
+    monkeypatch.setattr(doc_convert, "sandbox_backend", sandbox)
+    asyncio.run(doc_convert.convert_file(tmp_path / "source", display_path="file", source_sha256="0" * 64,
+                                         scratch_root=tmp_path, sandbox=str(tmp_path / "missing")))

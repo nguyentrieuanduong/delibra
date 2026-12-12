@@ -335,7 +335,7 @@ def create_app(
                 await asyncio.gather(*docker_tasks, return_exceptions=True)
                 pack_task = app.state.converter_pack_task
                 if pack_task is not None:
-                    await app.state.converter_pack_job.cancel()
+                    await app.state.converter_pack_job.cancel(shutdown=True)
                     await asyncio.gather(pack_task, return_exceptions=True)
                     app.state.converter_pack_job = app.state.converter_pack_task = None
                 models_task = app.state.converter_models_task

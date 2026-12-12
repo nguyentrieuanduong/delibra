@@ -813,10 +813,18 @@ async def convert_file(
     if python is None:
         from app import converter_env
 
-        state = converter_env.current_state()
-        if state.selected is None:
-            return ConvertResult("unsupported", state.reason)
-        python = state.selected.python
+        try:
+            async with converter_env.use() as selected:
+                if selected is None:
+                    return ConvertResult("unsupported", converter_env.current_state().reason)
+                return await convert_file(
+                    staged, display_path=display_path, source_sha256=source_sha256, scratch_root=scratch_root,
+                    models_dir=models_dir, python=selected.python, worker=worker, sandbox=sandbox,
+                    timeout=timeout, private_root=private_root, file_limit=file_limit, scratch_limit=scratch_limit,
+                    poll=poll, on_limit=on_limit, max_seconds=max_seconds, memory_limit=memory_limit,
+                    device=device, on_step=on_step)
+        except converter_env.PackGone as exc:
+            return ConvertResult("failed", str(exc))
     backend = sandbox_backend()
     sandbox = default_sandbox() if sandbox is None else sandbox
     if not Path(sandbox).is_file():

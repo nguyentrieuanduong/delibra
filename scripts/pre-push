@@ -54,8 +54,12 @@ else
   exit 1
 fi
 
-if ! envs/bin/python -m app.converter_env status >/dev/null 2>&1; then
+if ! pack_status=$(envs/bin/python -m app.converter_env status); then
   echo "pre-push: the converter pack is missing. Run: scripts/setup_env.sh --pack all" >&2
   exit 1
 fi
+# The suite isolates DELIBRA_HOME. Expose only the selected pack, read-only.
+case "$pack_status" in
+  "home: "*) export DELIBRA_CONVERTER_ENV="${DELIBRA_HOME:-$HOME/.delibra}/envs/converter" ;;
+esac
 exec envs/bin/python -m pytest -q

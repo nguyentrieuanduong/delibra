@@ -187,3 +187,51 @@ def test_job_never_writes_through_links(tmp_path, link):
         asyncio.run(job.run())
     assert not list(target.iterdir())
     assert not job.running()
+
+
+def test_shutdown_records_interruption(tmp_path):
+    job = ci.InstallJob(tmp_path, argv=script(tmp_path, "slow.py", "import time; time.sleep(120)"))
+
+    async def go():
+        task = asyncio.create_task(job.run())
+        while job.process is None:
+            await asyncio.sleep(0.01)
+        await job.cancel(shutdown=True)
+        await task
+
+    asyncio.run(go())
+    assert ci.read_status(tmp_path)["status"] == "interrupted"
+
+
+def test_forced_cleanup_keeps_reservation_and_kills_entire_group(tmp_path, monkeypatch):
+    import psutil
+    pid_file = tmp_path / "child"
+    body = """import sys, signal, time, subprocess
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+child = subprocess.Popen([sys.executable, '-c',
+    "import signal,time,os,sys;signal.signal(signal.SIGTERM,signal.SIG_IGN);open(sys.argv[1],'w').write(str(os.getpid()));time.sleep(30)",sys.argv[1]])
+time.sleep(30)
+"""
+    job = ci.InstallJob(tmp_path, argv=[*script(tmp_path, "group.py", body), str(pid_file)])
+    monkeypatch.setattr(ci, "CANCEL_GRACE_SECONDS", 0.1)
+    checked = []
+
+    async def cleanup(*args):
+        await asyncio.sleep(0.1)
+        checked.append(job.running())
+
+    monkeypatch.setattr(ci, "kill_recorded_step", cleanup)
+
+    async def go():
+        task = asyncio.create_task(job.run())
+        child = psutil.Process(await asyncio.to_thread(wait_for, pid_file))
+        try:
+            await job.cancel()
+            await task
+            assert checked == [True]
+            child.wait(3)
+        finally:
+            if child.is_running():
+                child.kill()
+
+    asyncio.run(go())
