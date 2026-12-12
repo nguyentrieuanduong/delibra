@@ -1437,3 +1437,24 @@ sockets observed at sample times. One staged input, transient step outputs and o
 extra log entry per unwrapped step. Scratch was empty after each run. Cleanup uses
 the existing executor and scans /proc only after unwrapped steps, bounded at 5 s
 for remaining group members. A child that leaves the process group can escape.
+
+### Cleanup verification after review
+
+The final implementation reserves the Linux worker ID until every group signal has
+finished. It observes exit with `waitid(WNOWAIT)` on an executor thread and reaps
+after cleanup. Repeated cancellation waits for both operations before scratch and
+the conversion slot are released. A child that leaves the process group remains
+outside this cleanup. No supervisor or native helper was added.
+
+A second run on ubuntu-dev at `cedcf69b` used the same inputs and sampling method.
+
+| Input | Wrapper | Wall s | Sampled CPU s | Tree / total peak MiB | Peak processes / threads / FDs | Sweep ms per step |
+|---|---|---:|---:|---:|---:|---|
+| One scanned page | bwrap | 14.48 | 17.59 | 1187.4 / 1213.7 | 4 / 32 / 17 | none |
+| Same scan | none | 10.41 | 12.90 | 1186.0 / 1211.6 | 2 / 30 / 9 | 1.79, 1.82 |
+| Three copies of that page | none | 17.19 | 28.09 | 1288.9 / 1314.5 | 2 / 33 / 11 | 2.13, 2.01 |
+| Sample DOCX | none | 2.48 | 3.24 | 380.7 / 406.3 | 1 / 10 / 6 | 1.80, 1.74 |
+
+The scan hashes matched again. No Internet sockets were observed. Scratch was
+empty after every conversion. A separate run under competing test load took
+longer, so these timings should not be extrapolated to the tablet.
