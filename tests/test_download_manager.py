@@ -1125,3 +1125,22 @@ async def test_the_download_check_cli_runs_only_where_its_provider_is_admitted(t
     assert status(turn)[0]["reason"] == reason
     assert seen == ([] if system == "darwin" else [("claude", "claude 2.1.322")])
     assert calls == ([] if answer is not None and system == "linux" else ["claude"])
+
+
+@pytest.mark.asyncio
+async def test_a_conversion_runs_with_the_newest_selected_pack(tmp_path, monkeypatch):
+    from app import converter_env as ce
+    calls = []
+
+    async def fake_convert(staged, **kwargs):
+        calls.append(kwargs["python"])
+        return ConvertResult("converted", None, b"# converted\n", "pdf")
+
+    for name in ("pack", "pack2"):
+        state = ce.PackState(ce.Selected(f"/{name}/bin/python", None, "checkout"), None)
+        monkeypatch.setattr(ce, "refresh", lambda home: state)
+        root = tmp_path / name
+        root.mkdir()
+        manager = DownloadManager(settings_for(root), {}, fetcher=pdf_fetcher(), converter=fake_convert)
+        await download_one(manager, root, convert=True)
+    assert calls == ["/pack/bin/python", "/pack2/bin/python"]

@@ -1,0 +1,5 @@
+# Pack converter (install packs design 2026-12-11). Locked by scripts/lock_universal.py.
+magika==1.0.3
+docling[ocrmac]==2.150.1
+pypdf==7.1.0
+xlrd==2.0.2

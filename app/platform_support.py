@@ -17,6 +17,7 @@ import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from app import converter_env
 from app.coding import DownloadPolicy, cli_version_compatible
 from app.converter_bwrap import BWRAP
 from app.health import terminate_process_group
@@ -88,10 +89,10 @@ def current_system() -> str:
 def capabilities(system: str | None = None) -> Capabilities:
     system = current_system() if system is None else system
     if system == "darwin":
-        return MACOS
+        return replace(MACOS, document_converter=converter_env.ready())
     if system.startswith("linux"):
         providers = frozenset(provider for provider, _release, _machine in LINUX_RESEARCH_QUALIFIED)
-        return Capabilities("Linux", False, linux_converter_qualified() and sandbox_ready() and converter_bwrap_present(),
+        return Capabilities("Linux", False, converter_host_ready(system) and converter_env.ready(),
                             False, False, False, providers)
     return Capabilities(platform.system() or system, False, False, False, False, False, frozenset())
 
@@ -113,7 +114,18 @@ def code_execution_refusal() -> str | None:
 
 
 def converter_refusal() -> str | None:
-    return _refusal(capabilities().document_converter, "The document converter")
+    if not converter_host_ready():
+        return _refusal(False, "The document converter")
+    return None if converter_env.ready() else converter_env.current_state().reason
+
+
+def converter_sentence() -> str:
+    """Settings → Converter and project General: why conversion is off, or how it runs."""
+
+    refusal = converter_refusal()
+    if refusal is not None:
+        return refusal
+    return "Documents are converted in a sandbox with no network."
 
 
 def docker_refusal() -> str | None:
@@ -303,3 +315,15 @@ async def linux_research_admission(provider: str, cli_version: str | None, *, ho
     if provider != "claude" and (problem := await sandbox_problem()) is not None:
         return prefix + problem
     return None
+
+
+def converter_host_ready(system: str | None = None) -> bool:
+    """Everything the converter needs except the pack: macOS, or a qualified Linux host with a
+    passed bwrap probe and /usr/bin/bwrap."""
+
+    system = current_system() if system is None else system
+    if system == "darwin":
+        return True
+    if system.startswith("linux"):
+        return linux_converter_qualified() and sandbox_ready() and converter_bwrap_present()
+    return False

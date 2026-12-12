@@ -443,6 +443,7 @@ tmp/
 # Python environment
 envs/
 /envs
+/envs-converter/
 .venv/
 
 # AI assisted

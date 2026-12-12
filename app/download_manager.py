@@ -16,6 +16,7 @@ from typing import Any, TypeVar
 
 from watchfiles import awatch
 
+from app import converter_env
 from app.coding import DownloadPolicy
 from app.config import (
     Settings,
@@ -420,14 +421,18 @@ class DownloadManager:
                 if (earlier := reusable(source.sha256)) is not None:
                     return _Conversion(sha256=source.sha256, reused=earlier)
                 try:
-                    result = await self.converter(
-                        staged, display_path=path, source_sha256=source.sha256, scratch_root=scratch,
-                        models_dir=ready_models_dir(self.settings.home),
-                        on_limit=partial(self._queue.set_limit, job),
-                        max_seconds=longest_conversion_seconds(self.settings.home),  # Settings, U3 A1.5
-                        memory_limit=read_converter_memory_limit_bytes(self.settings.home),  # config.json, U3 A2.2
-                        device=read_converter_device(self.settings.home),  # Settings, U3 A2.3
-                    )
+                    async with converter_env.use(self.settings.home) as selected:
+                        result = await self.converter(
+                            staged, display_path=path, source_sha256=source.sha256, scratch_root=scratch,
+                            models_dir=ready_models_dir(self.settings.home),
+                            python=selected.python if selected is not None else None,
+                            on_limit=partial(self._queue.set_limit, job),
+                            max_seconds=longest_conversion_seconds(self.settings.home),  # Settings, U3 A1.5
+                            memory_limit=read_converter_memory_limit_bytes(self.settings.home),  # config.json, U3 A2.2
+                            device=read_converter_device(self.settings.home),  # Settings, U3 A2.3
+                        )
+                except converter_env.PackGone as exc:
+                    result = ConvertResult("failed", str(exc))
                 except asyncio.CancelledError:
                     raise
                 except Exception:

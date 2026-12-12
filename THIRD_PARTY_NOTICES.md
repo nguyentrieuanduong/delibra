@@ -2,8 +2,9 @@
 
 Delibra uses the open-source software below. Each project keeps its own copyright and
 licence; the licence texts ship inside each installed package (its `*.dist-info` folder) and
-on the project pages linked here. Versions are the pins in `requirements.txt`; their own
-dependencies are pinned in `requirements.lock`.
+on the project pages linked here. Direct dependencies are pinned in `requirements-<pack>.txt`.
+Each `requirements-<pack>.lock` includes the transitive dependencies for that pack
+(`core`, `converter` or `dev`).
 
 ## Direct dependencies
 
@@ -13,6 +14,9 @@ dependencies are pinned in `requirements.lock`.
 | HTTPX | 0.28.1 | BSD-3-Clause | Encode OSS Ltd | https://github.com/encode/httpx |
 | Jinja2 | 3.1.6 | BSD-3-Clause | Pallets | https://github.com/pallets/jinja |
 | markdown-it-py (with linkify-it-py and mdit-py-plugins) | 4.2.0 | MIT | Vitaly Puzrin, Alex Kocharin; tsutsu3; ExecutableBookProject | https://github.com/executablebooks/markdown-it-py |
+| Pillow | 13.0.0 | MIT-CMU | Secret Labs AB, Fredrik Lundh, Jeffrey A. Clark and contributors | https://github.com/python-pillow/Pillow |
+| psutil | 7.2.2 | BSD-3-Clause | Jay Loden, Dave Daeschler, Giampaolo Rodola | https://github.com/giampaolo/psutil |
+| pytest-xdist | 3.8.0 | MIT | Holger Krekel and contributors | https://github.com/pytest-dev/pytest-xdist |
 | pytest | 9.1.1 | MIT | Holger Krekel and others | https://github.com/pytest-dev/pytest |
 | pytest-asyncio | 1.4.0 | Apache-2.0 | pytest-asyncio contributors | https://github.com/pytest-dev/pytest-asyncio |
 | python-multipart | 0.0.32 | Apache-2.0 | Andrew Dunham and contributors | https://github.com/Kludex/python-multipart |

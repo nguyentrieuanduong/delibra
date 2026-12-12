@@ -111,7 +111,7 @@
   <h2 id="conversion-heading">Document conversion</h2>
   {{ takes_effect("new_session") }}
   {% if not platform().document_converter %}
-  {{ unavailable_here("The document converter") }}
+  <p class="warning">{{ converter_sentence() }}</p>
   {% else %}
   {% if not coding_local %}<p class="hint">Only this machine can change document conversion.</p>{% endif %}
   <form method="post" action="{{ project_url(project.name, '/conversion-settings') }}"{{ confirm_ongoing_chats(ongoing_chats, "downloads_convert", 'downloads_convert' in typed) }}>
@@ -121,7 +121,7 @@
       <p><strong>What:</strong> PDF, Word ({% if platform().os_name == "macOS" %}.doc, {% endif %}.docx), Excel (.xls, .xlsx) and PowerPoint (.pptx) files. The type is read from the content (Magika), never from the file name. Text files and other content are not converted: a download's conversion is marked skipped, a requested file's is refused, each with the reason.</p>
       <p><strong>When:</strong> automatically after each downloaded document, while Downloads above are on; and when an agent asks for a project file in a chat reply or an Auto discussion turn.</p>
       <p><strong>Where:</strong> a download's Markdown copy goes beside it (<code>&lt;file&gt;.md</code>); a requested file's goes to <code>{{ coding.downloads.folder }}/converted/</code> under its project path, and a requested file that has not changed is not converted again.</p>
-      <p><strong>How:</strong> one at a time for the whole server (the others wait in the queue shown in the chat's Conversions panel, where this machine can cancel them), in a sandbox with no network. PDFs use the models from Settings → Converter; without them a PDF becomes plain text with pypdf. Word, Excel and PowerPoint files need no models.</p>
+      <p><strong>How:</strong> one at a time for the whole server (the others wait in the queue shown in the chat's Conversions panel, where this machine can cancel them). {{ converter_sentence() }} PDFs use the models from Settings → Converter; without them a PDF becomes plain text with pypdf. Word, Excel and PowerPoint files need no models.</p>
     </div>
     {% set models = converter_models %}
     <p class="converter-models">Converter models: {% if models.status == "ready" %}Ready · {{ (models.size_bytes / 1048576)|round|int }} MB{% elif models.status == "downloading" %}Downloading…{% elif models.status == "failed" %}Failed{% else %}Not downloaded{% endif %}{% if coding_local %} · <a href="/settings/converter">Settings → Converter</a>{% endif %}</p>

@@ -352,6 +352,7 @@ class _Run:
     poll: float
     ocr: str = "ocrmac"  # DELIBRA_OCR_ENGINE for the worker: ocrmac, tesseract or none
     memory_limit: int | None = None  # bytes; None: no memory watch (image viewer steps)
+    on_step: Callable[[int | None], None] | None = None
     device: str = "cpu"  # DELIBRA_CONVERTER_DEVICE for the worker: cpu or auto
 
 
@@ -543,12 +544,16 @@ async def _step_bytes(
             os.close(stdout)
             stdout = None
         try:
+            if run.on_step:
+                run.on_step(process.pid)
             failure = await _watch(process, scratch, run, limit)
         finally:
             # Timeout, scratch overuse or cancellation (review B5). After an exit the
             # group is empty: the sandbox denies the worker any fork (review round 1).
             _kill_group(process)
             await process.wait()
+            if run.on_step:
+                run.on_step(None)
         if failure is not None:
             return _Output(None, failure)
         try:
@@ -791,7 +796,7 @@ async def convert_file(
     source_sha256: str,
     scratch_root: Path,
     models_dir: Path | None = None,
-    python: str = sys.executable,
+    python: str | None = None,
     worker: Path = WORKER,
     sandbox: str | None = None,
     timeout: float | None = None,
@@ -803,7 +808,23 @@ async def convert_file(
     max_seconds: float = MAX_SECONDS,
     memory_limit: int = MEMORY_LIMIT_BYTES,
     device: str = "cpu",
+    on_step: Callable[[int | None], None] | None = None,
 ) -> ConvertResult:
+    if python is None:
+        from app import converter_env
+
+        try:
+            async with converter_env.use() as selected:
+                if selected is None:
+                    return ConvertResult("unsupported", converter_env.current_state().reason)
+                return await convert_file(
+                    staged, display_path=display_path, source_sha256=source_sha256, scratch_root=scratch_root,
+                    models_dir=models_dir, python=selected.python, worker=worker, sandbox=sandbox,
+                    timeout=timeout, private_root=private_root, file_limit=file_limit, scratch_limit=scratch_limit,
+                    poll=poll, on_limit=on_limit, max_seconds=max_seconds, memory_limit=memory_limit,
+                    device=device, on_step=on_step)
+        except converter_env.PackGone as exc:
+            return ConvertResult("failed", str(exc))
     backend = sandbox_backend()
     sandbox = default_sandbox() if sandbox is None else sandbox
     if not Path(sandbox).is_file():
@@ -815,7 +836,7 @@ async def convert_file(
         ocr = "none"  # the converter still runs: Docling without OCR (U3 A1.4, user decision)
     run = _Run(backend, sandbox, python, worker, scratch_root, models_dir,
                private_root or Path.home(), file_limit, scratch_limit, poll, ocr, memory_limit,
-               worker_device(backend, device))
+               on_step=on_step, device=worker_device(backend, device))
     identify = await _step(run, staged, "identify", IDENTIFY_SECONDS)
     if identify.text is None:
         return ConvertResult("failed", f"could not identify the file type: {identify.reason}")

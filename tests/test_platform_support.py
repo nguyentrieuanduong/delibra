@@ -287,3 +287,41 @@ def test_an_unreadable_os_release_names_no_host(tmp_path) -> None:
     bad.write_bytes(b'ID=ubuntu\nVERSION_ID="24.04\xff"\n')
     host = ps.read_host(bad)
     assert (host.os_id, host.version_id) == ("", "")
+
+
+def test_the_converter_needs_the_pack_on_macos(monkeypatch) -> None:
+    from app import converter_env
+    monkeypatch.setattr(converter_env, "_state", converter_env.PackState(None, converter_env.NOT_INSTALLED))
+    monkeypatch.setattr(converter_env, "refresh", lambda *a, **k: converter_env._state)
+    assert not ps.capabilities("darwin").document_converter
+    monkeypatch.setattr(ps, "current_system", lambda: "darwin")
+    assert ps.converter_refusal() == converter_env.NOT_INSTALLED
+
+
+def test_an_unqualified_host_keeps_its_own_refusal_before_the_pack(monkeypatch) -> None:
+    from app import converter_env
+    monkeypatch.setattr(converter_env, "_state", converter_env.PackState(None, converter_env.NOT_INSTALLED))
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    monkeypatch.setattr(ps, "_cached_host", lambda: ps.Host("debian", "12", "aarch64"))
+    assert ps.converter_refusal() == "The document converter is not available on Linux yet"
+
+
+def test_turn_policy_tracks_cli_changes_without_settings(tmp_path, monkeypatch):
+    import shutil
+    from app import converter_env as ce
+    from tests.test_converter_env import make_repo, make_generation, sha_of
+
+    repo = make_repo(tmp_path)
+    monkeypatch.delenv(ce.OVERRIDE_ENV, raising=False)
+    monkeypatch.setattr(ce, "REPO", repo)
+    monkeypatch.setattr(ce, "_main_env_ok", False)
+    monkeypatch.setattr(ce, "_main_pin", None)
+    monkeypatch.setattr(ce, "_home", None)
+    monkeypatch.setattr(ps, "current_system", lambda: "darwin")
+    ce.configure(tmp_path)
+    policy = ps.DownloadPolicy(enabled=True, convert=True)
+    assert not ps.turn_download_policy(policy).convert
+    generation = make_generation(ce.locations(tmp_path, repo)[0], "gen-cli", sha_of(repo))
+    assert ps.turn_download_policy(policy).convert
+    shutil.rmtree(generation)
+    assert not ps.turn_download_policy(policy).convert

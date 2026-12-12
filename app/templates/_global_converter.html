@@ -1,8 +1,27 @@
-{% from "_form_macros.html" import takes_effect, unavailable_here %}
+{% from "_form_macros.html" import takes_effect %}
 <section aria-labelledby="converter-heading" class="global-settings">
   <h2 id="converter-heading">Document converter</h2>
+  {% set can_convert = platform().document_converter %}
   {{ takes_effect("now") }}
-  <p class="hint">Delibra converts PDFs, Word, Excel and PowerPoint files to Markdown in a sandbox with no network; each project turns it on or off under General → Downloads and documents. The PDF layout and table models are downloaded once for this machine into <code>$DELIBRA_HOME/models/docling</code>. Until then PDFs are converted to plain text with pypdf (no tables or headings); Office files do not need the models.</p>
+  <p class="hint">The optional converter pack turns PDFs, Word, Excel and PowerPoint files into Markdown.
+    {% if can_convert %}{{ converter_sentence() }}{% endif %}
+    Enable conversion for each project under General → Document conversion.</p>
+  {% set pack = converter_pack %}{% set pack_status = converter_pack_status %}
+  <p class="converter-pack">Converter pack (Docling, about 400 MB download):
+    {% if converter_pack_running %}Installing… Reload this page to check progress.{% if pack.selected %} Conversions keep using the current pack until the new one passes its check.{% endif %}
+    {% elif pack.selected %}Ready · {{ pack.selected.location }}
+    {% else %}<span class="warning">{{ pack.reason }}</span>{% endif %}
+  </p>
+  {% if pack.selected %}<p class="hint">You can also install the pack with <code>scripts/setup_env.sh --pack converter</code>.</p>{% endif %}
+  {% if pack_status and pack_status.status in ("failed", "interrupted") %}<p class="warning">The last install did not finish: {{ pack_status.error }}</p>{% endif %}
+  <div class="converter-actions">
+    {% if converter_pack_running %}
+      <form method="post" action="/settings/converter-pack/cancel"><button type="submit">Cancel install</button></form>
+    {% else %}
+      <form method="post" action="/settings/converter-pack/install"><button type="submit">{% if pack.selected or pack.reason == converter_outdated %}Update converter pack{% else %}Install converter pack{% endif %}</button></form>
+      {% if converter_pack_managed %}<form method="post" action="/settings/converter-pack/remove" onsubmit="return confirm('Remove the managed converter pack?')"><button type="submit"{{ " disabled" if converter_remove_busy else "" }}>Remove converter pack</button></form>{% endif %}
+    {% endif %}
+  </div>
   <form method="post" action="/settings/converter-limit" class="converter-limit">
     <label>Longest conversion (minutes)
       <input type="number" name="minutes" min="5" max="480" step="1" required value="{{ converter_minutes }}">
@@ -26,6 +45,8 @@
     <p class="hint">Linux uses the CPU only (Delibra installs CPU-only torch).</p>
     {% endif %}
   </form>
+  <p class="hint">PDF layout and table models are stored in <code>$DELIBRA_HOME/models/docling</code>.
+    Without them, pypdf extracts plain text. Office files need no models.</p>
   {% set models = converter_models %}
   <p class="converter-models">Converter models (PDF layout and tables):
     {% if models.status == "ready" %}Ready · {{ (models.size_bytes / 1048576)|round|int }} MB
@@ -37,8 +58,7 @@
   {% set off = " disabled" if converter_busy else "" %}
   {% if converter_busy %}<p class="hint">A models action is running; the buttons come back when it ends (reload the page).</p>{% endif %}
   {% if converter_non_default %}<p class="warning">Not the version this Docling release expects; conversions may fail or differ.</p>{% endif %}
-  {% set can_convert = platform().document_converter %}
-  {% if not can_convert %}{{ unavailable_here("The document converter") }}{% endif %}
+  {% if not can_convert and converter_sentence() != pack.reason %}<p class="warning">{{ converter_sentence() }}</p>{% endif %}
   {% if can_convert and converter_ocr_warning %}<p class="warning">{{ converter_ocr_warning }}</p>{% endif %}
   {% if can_convert and models.status in ("absent", "failed") and not converter_repos[0].installed %}
     <form method="post" action="/settings/converter-models">

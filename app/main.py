@@ -17,6 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+from app import converter_env, converter_install
 from app.agent_defaults import defaults_json, read_agent_defaults
 from app.agents.claude import ClaudeAdapter
 from app.agents.codex import CodexAdapter
@@ -26,7 +27,7 @@ from app.download_manager import DownloadManager
 from app.coding import CodingEnvState, build_capable, cli_newer_than_verified
 from app.config import Settings
 from app.docker_backend import DockerController
-from app.platform_support import capabilities, ocr_problem, sandbox_problem
+from app.platform_support import capabilities, converter_sentence, ocr_problem, sandbox_problem
 from app.health import checking_health, probe_all
 from app.image_view import ImageService
 from app.log_setup import LOG_DIRNAME, LOG_FILENAME, install_logging
@@ -147,6 +148,7 @@ def create_app(
     # must fail the server that would have used it, not every import of this
     # package.
     app_settings = settings_override or Settings.from_env()
+    converter_env.configure(app_settings.home)
     commands = resolve_commands(provider_commands or {"claude": "claude", "codex": "codex"})
 
     def built_in_adapter(config):
@@ -174,6 +176,7 @@ def create_app(
     templates.env.filters["model_label"] = lambda model: model or "CLI default"
     templates.env.globals["static_url"] = static_url
     # Ubuntu U1: a callable, so each render reads the OS (tests switch it).
+    templates.env.globals["converter_sentence"] = converter_sentence
     templates.env.globals["platform"] = capabilities
     templates.env.globals["is_loopback_client"] = is_loopback_client
     templates.env.globals["code_local_only"] = code_local_only
@@ -220,6 +223,9 @@ def create_app(
                 provider_commands=commands,
             )
             docker_controller = docker_controller_override or DockerController(app_settings)
+            await converter_env.probe_main_env()
+            converter_env.cleanup(app_settings.home)
+            converter_install.mark_interrupted(app_settings.home)
             mark_interrupted(app_settings.home)  # a models download cut by the last stop
             download_manager = DownloadManager(app_settings, commands, events=events)
             manager.downloads = download_manager  # chat replies request downloads too
@@ -327,6 +333,11 @@ def create_app(
                 for task in docker_tasks:
                     task.cancel()
                 await asyncio.gather(*docker_tasks, return_exceptions=True)
+                pack_task = app.state.converter_pack_task
+                if pack_task is not None:
+                    await app.state.converter_pack_job.cancel(shutdown=True)
+                    await asyncio.gather(pack_task, return_exceptions=True)
+                    app.state.converter_pack_job = app.state.converter_pack_task = None
                 models_task = app.state.converter_models_task
                 if models_task is not None:
                     models_task.cancel()  # the next start marks it interrupted
@@ -369,6 +380,7 @@ def create_app(
     app.state.manager = None
     app.state.auto_manager = None
     app.state.download_manager = None
+    app.state.converter_pack_job = app.state.converter_pack_task = None
     app.state.converter_models_task = None
     # Every converter models action (check, update, choose, remove) takes this lock.
     app.state.converter_models_lock = asyncio.Lock()

@@ -19,8 +19,8 @@ def fake_uv(tmp_path: Path) -> Path:
     python = tmp_path / "fake-python"
     python.write_text(
         "#!/bin/sh\n"
-        f'echo "python $0 $*" >> "{calls}"\n'
-        'case "$0" in *"venv-$FAIL_VERSION/"*) exit 1 ;; esac\n'
+        f'echo "python $0 $* DELIBRA_CONVERTER_ENV=$DELIBRA_CONVERTER_ENV" >> "{calls}"\n'
+        '[ "$1" = -m ] || exit 0\ncase "$0" in *"venv-$FAIL_VERSION/"*) exit 1 ;; esac\n'
     )
     python.chmod(0o755)
     uv = bin_dir / "uv"
@@ -56,7 +56,12 @@ def test_every_supported_python_runs_in_its_own_venv_without_touching_home(tmp_p
     for version in ("3.12", "3.13", "3.14"):
         assert f"uv python install --no-bin {version} cache={matrix}/cache pythons={matrix}/pythons" in calls
         assert f"uv venv --clear --python {version} {matrix}/venv-{version}" in calls
-        assert f"uv pip sync --python {matrix}/venv-{version}/bin/python {REPO}/requirements.lock" in calls
+        assert f"uv pip sync --python {matrix}/venv-{version}/bin/python {REPO}/requirements-core.lock {REPO}/requirements-dev.lock" in calls
+        prefix = f"{matrix}/converter-{version}."
+        conv = next(line.split("DELIBRA_CONVERTER_ENV=")[1] for line in calls.splitlines()
+                    if f"-m pytest -q DELIBRA_CONVERTER_ENV={prefix}" in line)
+        assert f"uv pip sync --python {conv}/gen-matrix/bin/python {REPO}/requirements-converter.lock" in calls
+        assert not Path(conv).exists()
         assert f"python {matrix}/venv-{version}/bin/python -m pytest -q" in calls
         assert f"test_matrix: {version}: PASS" in result.stdout
     assert not (tmp_path / ".local").exists()
@@ -101,3 +106,11 @@ def test_a_relative_matrix_dir_is_resolved_where_the_script_was_started(tmp_path
                             env=env, cwd=caller, timeout=60)
     assert result.returncode == 0, result.stderr
     assert f"python {caller}/rel/venv-3.12/bin/python -m pytest -q" in (tmp_path / "calls.txt").read_text()
+
+def test_matrix_leaves_existing_converter_alone(tmp_path):
+    keep = tmp_path / "matrix" / "converter-3.12" / "keep.txt"
+    keep.parent.mkdir(parents=True)
+    keep.write_text("keep")
+    result = run(tmp_path, "3.12")
+    assert result.returncode == 0, result.stderr
+    assert keep.read_text() == "keep"

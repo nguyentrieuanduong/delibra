@@ -1,0 +1,7 @@
+# Pack dev (install packs design 2026-12-11). Locked by scripts/lock_universal.py.
+pytest==9.1.1
+pytest-asyncio==1.4.0
+pytest-xdist==3.8.0
+playwright==1.62.0
+pillow==13.0.0
+pypdf==7.1.0

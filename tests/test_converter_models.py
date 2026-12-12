@@ -51,7 +51,7 @@ def fake_hub(tmp_path: Path, *, fail: str = "", body: str = "") -> Path:
     return script
 
 
-async def passes(home: Path, staged: Path) -> str | None:
+async def passes(home: Path, staged: Path, python: str) -> str | None:
     return None
 
 
@@ -91,7 +91,7 @@ def test_download_uses_docling_tools_folder_names_and_records_the_commit(tmp_pat
     assert result == {"models": [{"repo_id": "docling-project/docling-models", "revision": "v2.3.0", "commit": SHA}]}
 
 
-def test_the_default_repos_are_docling_s(tmp_path) -> None:
+def test_the_default_repos_are_docling_s(tmp_path, converter_python) -> None:
     # In a child process with HOME in tmp: importing Docling writes caches under HOME.
     probe = (
         "import inspect\n"
@@ -103,10 +103,9 @@ def test_the_default_repos_are_docling_s(tmp_path) -> None:
         "rev = src.split('revision=\"')[1].split('\"')[0]\n"
         "print(repr(repos + [('docling-project/docling-models', rev)]))\n"
     )
-    found = subprocess.run([sys.executable, "-I", "-c", probe], capture_output=True, text=True,
+    found = subprocess.run([converter_python, "-I", "-c", probe], capture_output=True, text=True,
                            env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "HF_HUB_OFFLINE": "1"})
-    if found.returncode != 0:
-        pytest.skip("docling is not importable here")
+    assert found.returncode == 0, found.stderr
     assert eval(found.stdout.strip()) == list(MODEL_REPOS)
 
 
@@ -116,7 +115,7 @@ async def test_a_download_lands_in_place_with_a_manifest(tmp_path) -> None:
     home = tmp_path / "home"
     assert models_state(home).status == "absent"
 
-    await download_models(home, hub=fake_hub(tmp_path), self_test=passes)
+    await download_models(home, python=sys.executable, hub=fake_hub(tmp_path), self_test=passes)
 
     assert ready_models_dir(home) == models_dir(home)
     assert models_state(home).status == "ready"
@@ -135,11 +134,11 @@ async def test_a_failed_self_test_keeps_the_old_models(tmp_path) -> None:
     home = tmp_path / "home"
     target = old_install(home)
 
-    async def fails(home: Path, staged: Path) -> str | None:
+    async def fails(home: Path, staged: Path, python: str) -> str | None:
         assert (staged / MODEL_REPOS[0][0].replace("/", "--") / "weights.bin").exists()
         return "self-test failed: converter error: RuntimeError"
 
-    await download_models(home, hub=fake_hub(tmp_path), self_test=fails)
+    await download_models(home, python=sys.executable, hub=fake_hub(tmp_path), self_test=fails)
 
     assert (target / "old.bin").read_text() == "old models" and ready_models_dir(home) == target
     state = models_state(home)
@@ -153,7 +152,7 @@ async def test_a_failed_self_test_keeps_the_old_models(tmp_path) -> None:
 async def test_a_failed_download_keeps_the_old_models_and_nothing_half_written(tmp_path) -> None:
     home = tmp_path / "home"
     target = old_install(home)
-    await download_models(home, hub=fake_hub(tmp_path, fail="no network"), self_test=passes)
+    await download_models(home, python=sys.executable, hub=fake_hub(tmp_path, fail="no network"), self_test=passes)
     assert (target / "old.bin").exists()
     assert "no network" in json.loads((home / "models" / "docling-status.json").read_text())["error"]
     assert not [p for p in (home / "models").iterdir() if ".staging" in p.name]
@@ -163,7 +162,7 @@ async def test_a_failed_download_keeps_the_old_models_and_nothing_half_written(t
 async def test_a_chosen_version_is_recorded_as_not_default(tmp_path) -> None:
     home = tmp_path / "home"
     chosen = {MODEL_REPOS[2][0]: "c" * 40}
-    await download_models(home, chosen, hub=fake_hub(tmp_path), self_test=passes)
+    await download_models(home, chosen, python=sys.executable, hub=fake_hub(tmp_path), self_test=passes)
     by_repo = {r.repo_id: r for r in installed_models(home)}
     assert (by_repo[MODEL_REPOS[2][0]].revision, by_repo[MODEL_REPOS[2][0]].default) == ("c" * 40, False)
     assert by_repo[MODEL_REPOS[0][0]].default is True
@@ -185,13 +184,13 @@ def test_an_install_without_a_manifest_reads_the_snapshot_metadata(tmp_path) -> 
 @pytest.mark.asyncio
 async def test_a_check_is_stored_and_a_failure_changes_nothing(tmp_path) -> None:
     home = tmp_path / "home"
-    await check_updates(home, hub=fake_hub(tmp_path))
+    await check_updates(home, python=sys.executable, hub=fake_hub(tmp_path))
     stored = load_check(home)
     assert set(stored["repos"]) == {repo for repo, _rev in MODEL_REPOS} and stored["checked_at"]
 
     offline = tmp_path / "offline"
     offline.mkdir()
-    await check_updates(home, hub=fake_hub(offline, fail="ConnectionError: offline"))
+    await check_updates(home, python=sys.executable, hub=fake_hub(offline, fail="ConnectionError: offline"))
     failed = load_check(home)
     assert failed["error"] == "ConnectionError: offline"
     assert ready_models_dir(home) is None
@@ -249,7 +248,7 @@ async def test_a_cancelled_download_stops_the_tool_and_keeps_the_old_models(tmp_
     target = old_install(home)
     pid_file = tmp_path / "pid"
     hub_script = fake_hub(tmp_path, body=f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\nimport time\ntime.sleep(30)\n")
-    task = asyncio.create_task(download_models(home, hub=hub_script, self_test=passes))
+    task = asyncio.create_task(download_models(home, python=sys.executable, hub=hub_script, self_test=passes))
     for _ in range(300):
         if pid_file.exists() and pid_file.read_text():
             break
@@ -264,15 +263,15 @@ async def test_a_cancelled_download_stops_the_tool_and_keeps_the_old_models(tmp_
 
 @MAC
 @pytest.mark.asyncio
-async def test_the_real_self_test_needs_working_models(tmp_path) -> None:
+async def test_the_real_self_test_needs_working_models(tmp_path, converter_python) -> None:
     from app.converter_models import run_self_test
 
     models = os.environ.get("DELIBRA_TEST_DOCLING_MODELS")
     if not models:
         pytest.skip("set DELIBRA_TEST_DOCLING_MODELS to a downloaded models folder")
-    assert await run_self_test(tmp_path, Path(models)) is None
+    assert await run_self_test(tmp_path, Path(models), converter_python) is None
     (tmp_path / "empty").mkdir()
-    assert (await run_self_test(tmp_path, tmp_path / "empty")).startswith("self-test failed: structure lost")
+    assert (await run_self_test(tmp_path, tmp_path / "empty", converter_python)).startswith("self-test failed: structure lost")
 
 
 # ----- Task 14 review round 1
@@ -285,7 +284,7 @@ async def test_each_run_has_its_own_cache_and_survives_another_runs_cleanup(tmp_
         "if sys.argv[1] == 'download':\n    time.sleep(1.0)\n"
         "    assert (mine / 'blob').exists(), 'another run deleted my cache'\n"
     ).replace("import time\n", "import time, pathlib\n"))
-    await asyncio.gather(download_models(home, hub=slow, self_test=passes), check_updates(home, hub=slow))
+    await asyncio.gather(download_models(home, python=sys.executable, hub=slow, self_test=passes), check_updates(home, python=sys.executable, hub=slow))
     assert models_state(home).status == "ready"
     homes = [line.split("|")[1] for line in (tmp_path / "hub-calls.txt").read_text().splitlines()]
     assert len(set(homes)) == 2 and all("docling.hf-cache-" in path for path in homes)
@@ -299,7 +298,7 @@ async def test_a_conversion_waits_for_the_self_test_and_swap(tmp_path) -> None:
     order: list[str] = []
     entered = asyncio.Event()
 
-    async def slow_test(home: Path, staged: Path) -> str | None:
+    async def slow_test(home: Path, staged: Path, python: str) -> str | None:
         entered.set()
         await asyncio.sleep(0.2)
         order.append("self-test")
@@ -310,7 +309,7 @@ async def test_a_conversion_waits_for_the_self_test_and_swap(tmp_path) -> None:
         async with slot:
             order.append("conversion sees " + ("new" if (models_dir(home) / MANIFEST_NAME).exists() else "old"))
 
-    await asyncio.gather(download_models(home, hub=fake_hub(tmp_path), self_test=slow_test, slot=lambda: slot),
+    await asyncio.gather(download_models(home, python=sys.executable, hub=fake_hub(tmp_path), self_test=slow_test, slot=lambda: slot),
                          conversion())
     assert order == ["self-test", "conversion sees new"]
 
@@ -351,7 +350,7 @@ async def test_a_tool_without_an_answer_fails_the_download(tmp_path, stdout) -> 
     home = tmp_path / "home"
     script = tmp_path / "quiet.py"
     script.write_text(f"print({stdout!r})\n")
-    await download_models(home, hub=script, self_test=passes)
+    await download_models(home, python=sys.executable, hub=script, self_test=passes)
     data = json.loads((home / "models" / "docling-status.json").read_text())
     assert (data["status"], data["error"]) == ("failed", "the model tool gave no answer")
 
@@ -360,10 +359,10 @@ async def test_a_tool_without_an_answer_fails_the_download(tmp_path, stdout) -> 
 async def test_any_error_ends_in_failed_never_downloading(tmp_path) -> None:
     home = tmp_path / "home"
 
-    async def breaks(home: Path, staged: Path) -> str | None:
+    async def breaks(home: Path, staged: Path, python: str) -> str | None:
         raise ValueError("unexpected")
 
-    await download_models(home, hub=fake_hub(tmp_path), self_test=breaks)
+    await download_models(home, python=sys.executable, hub=fake_hub(tmp_path), self_test=breaks)
     assert json.loads((home / "models" / "docling-status.json").read_text())["status"] == "failed"
     assert models_state(home).status == "failed"
 
@@ -382,7 +381,7 @@ async def test_a_failed_swap_puts_the_old_models_back(tmp_path, monkeypatch) -> 
         return real_replace(src, dst)
 
     monkeypatch.setattr(cm.os, "replace", failing)
-    await download_models(home, hub=fake_hub(tmp_path), self_test=passes)
+    await download_models(home, python=sys.executable, hub=fake_hub(tmp_path), self_test=passes)
     assert (target / "old.bin").exists() and ready_models_dir(home) == target
 
 
@@ -392,7 +391,7 @@ async def test_a_chosen_commit_equal_to_the_default_is_default(tmp_path) -> None
     (home / "models").mkdir(parents=True)
     (home / "models" / "docling-check.json").write_text(json.dumps({"repos": {
         MODEL_REPOS[0][0]: {"refs": [{"name": "main", "kind": "branch", "commit": "b" * 40}], "commits": []}}}))
-    await download_models(home, {MODEL_REPOS[0][0]: "b" * 40}, hub=fake_hub(tmp_path), self_test=passes)
+    await download_models(home, {MODEL_REPOS[0][0]: "b" * 40}, python=sys.executable, hub=fake_hub(tmp_path), self_test=passes)
     assert {r.repo_id: r.default for r in installed_models(home)}[MODEL_REPOS[0][0]] is True
 
 
@@ -422,7 +421,7 @@ async def test_the_self_test_verdict(tmp_path, monkeypatch, result, verdict) -> 
         return dc.ConvertResult(result[0], result[1], result[2], "pdf")
 
     monkeypatch.setattr(dc, "convert_file", fake_convert)
-    assert await run_self_test(tmp_path, tmp_path / "models") == verdict
+    assert await run_self_test(tmp_path, tmp_path / "models", sys.executable) == verdict
 
 
 def test_check_fetches_at_most_twenty_commits_lazily() -> None:
@@ -472,7 +471,7 @@ async def test_a_status_write_after_the_swap_keeps_the_new_models(tmp_path, monk
         return real_write(home_, status, error)
 
     monkeypatch.setattr(cm, "_write_status", write)
-    await download_models(home, hub=fake_hub(tmp_path), self_test=passes)
+    await download_models(home, python=sys.executable, hub=fake_hub(tmp_path), self_test=passes)
     assert (models_dir(home) / MANIFEST_NAME).exists()  # the new set stays in place
     assert models_state(home).status == "ready"  # not "downloading", not "failed"
     assert "disk full" in caplog.text
@@ -506,7 +505,7 @@ async def test_on_linux_the_self_test_needs_the_ocr_page_read(tmp_path, monkeypa
         return dc.ConvertResult("converted", None, b"checks that the PDF models load | Alpha |", "pdf")
 
     monkeypatch.setattr(dc, "convert_file", fake_convert)
-    assert await cm.run_self_test(tmp_path, tmp_path / "models") == verdict
+    assert await cm.run_self_test(tmp_path, tmp_path / "models", sys.executable) == verdict
     assert seen == ["selftest.pdf", "selftest-ocr.pdf"]
 
 
@@ -522,7 +521,7 @@ async def test_on_macos_the_self_test_converts_only_the_table_page(tmp_path, mon
         return dc.ConvertResult("converted", None, b"checks that the PDF models load | Alpha |", "pdf")
 
     monkeypatch.setattr(dc, "convert_file", fake_convert)
-    assert await cm.run_self_test(tmp_path, tmp_path / "models") is None
+    assert await cm.run_self_test(tmp_path, tmp_path / "models", sys.executable) is None
     assert seen == ["selftest.pdf"]
 
 
@@ -545,7 +544,7 @@ async def test_on_linux_without_tesseract_the_self_test_accepts_the_ocr_off_note
         return dc.ConvertResult("converted", dc.OCR_OFF, b"checks that the PDF models load | Alpha |", "pdf")
 
     monkeypatch.setattr(dc, "convert_file", fake_convert)
-    assert await cm.run_self_test(tmp_path, tmp_path / "models") is None
+    assert await cm.run_self_test(tmp_path, tmp_path / "models", sys.executable) is None
     assert seen == ["selftest.pdf"]  # no OCR page while OCR is off
 
 
@@ -570,5 +569,25 @@ async def test_the_self_test_converts_under_the_saved_converter_settings(tmp_pat
         return dc.ConvertResult("converted", None, b"checks that the PDF models load | Alpha |", "pdf")
 
     monkeypatch.setattr(dc, "convert_file", fake_convert)
-    assert await cm.run_self_test(tmp_path, tmp_path / "models") is None
+    assert await cm.run_self_test(tmp_path, tmp_path / "models", sys.executable) is None
     assert seen == [expected]
+
+
+@pytest.mark.asyncio
+async def test_model_actions_use_pack_python(tmp_path, monkeypatch):
+    calls = []
+
+    async def record(home, command, *args, **kwargs):
+        calls.append((command, kwargs["python"]))
+        if command == "download":
+            Path(args[0]).mkdir(parents=True, exist_ok=True)
+        return {"models": []}
+
+    async def check(home, staging, python):
+        calls.append(("test", python))
+
+    monkeypatch.setattr(cm, "_hub", record)
+    python = "/pack/bin/python"
+    await download_models(tmp_path, python=python, self_test=check)
+    await check_updates(tmp_path, python=python)
+    assert calls == [("download", python), ("test", python), ("check", python)]

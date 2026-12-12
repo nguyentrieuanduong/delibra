@@ -18,12 +18,12 @@ fi
 # reports green while the coverage it exists to protect is not running --
 # and those are the only tests exercising real htmx swaps at all.
 if ! envs/bin/python -c "import playwright" >/dev/null 2>&1; then
-  echo "pre-push: playwright missing. Run: envs/bin/pip install -r requirements.lock" >&2
+  echo "pre-push: playwright missing. Run: scripts/setup_env.sh --pack all" >&2
   exit 1
 fi
 # pytest.ini passes `-n auto`, which pytest rejects without the plugin.
 if ! envs/bin/python -c "import xdist" >/dev/null 2>&1; then
-  echo "pre-push: pytest-xdist missing. Run: envs/bin/pip install -r requirements.lock" >&2
+  echo "pre-push: pytest-xdist missing. Run: scripts/setup_env.sh --pack all" >&2
   exit 1
 fi
 # Launch and close a browser. `playwright install --dry-run` only prints
@@ -54,4 +54,12 @@ else
   exit 1
 fi
 
+if ! pack_status=$(envs/bin/python -m app.converter_env status); then
+  echo "pre-push: the converter pack is missing. Run: scripts/setup_env.sh --pack all" >&2
+  exit 1
+fi
+# The suite isolates DELIBRA_HOME. Expose only the selected pack, read-only.
+case "$pack_status" in
+  "home: "*) export DELIBRA_CONVERTER_ENV="${DELIBRA_HOME:-$HOME/.delibra}/envs/converter" ;;
+esac
 exec envs/bin/python -m pytest -q

@@ -21,7 +21,7 @@ def run(*args: str, path: str = "/usr/bin:/bin", cwd: Path = REPO) -> subprocess
 def test_the_conda_environment_installs_the_locked_pins() -> None:
     text = (REPO / "environment.yml").read_text(encoding="utf-8")
     assert "python=3.12" in text and "- pip" in text
-    assert "-r requirements.lock" in text
+    assert "-r requirements-core.lock" in text
     assert "OpenMP" in text  # why conda NumPy and pip PyTorch need care
 
 
@@ -104,7 +104,7 @@ def make_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     (repo / "scripts").mkdir(parents=True)
     shutil.copy2(SCRIPT, repo / "scripts" / "setup_env.sh")
-    for name in ("requirements.lock", "environment.yml"):
+    for name in ("requirements-core.lock", "requirements-dev.lock", "environment.yml"):
         shutil.copy2(REPO / name, repo / name)
     return repo
 
@@ -169,7 +169,7 @@ def test_conda_with_another_python_uses_conda_python_and_the_lock(tmp_path) -> N
     calls = (tmp_path / "calls.txt").read_text()
     assert result.returncode == 0, result.stderr
     assert f"conda create -y -p {env} python=3.13 pip" in calls
-    assert f"conda run -p {env} python -m pip install -r {REPO / 'requirements.lock'}" in calls
+    assert f"conda run -p {env} python -m pip install -r {REPO / 'requirements-core.lock'}" in calls
     assert "environment.yml" not in calls  # it pins 3.12
 
 
@@ -208,7 +208,7 @@ def test_a_users_dot_venv_is_found_kept_and_linked_as_envs(tmp_path) -> None:
     assert result.returncode == 0, result.stderr
     assert f"found the environment at {venv}" in result.stdout
     # uv is installed, so the venv is updated with uv; packages are only added, never synced away.
-    assert f"uv pip install --python {venv}/bin/python -r {repo / 'requirements.lock'}" in calls
+    assert f"uv pip install --python {venv}/bin/python -r {repo / 'requirements-core.lock'}" in calls
     assert "uv venv" not in calls and "uv pip sync" not in calls
     assert (repo / "envs").is_symlink() and os.readlink(repo / "envs") == ".venv"
     assert "Python 3.13" in result.stdout
@@ -222,7 +222,7 @@ def test_an_existing_venv_without_uv_is_updated_with_its_own_pip(tmp_path) -> No
     result = run_repo(repo, path=tools, cwd=tmp_path)
     calls = (tmp_path / "calls.txt").read_text()
     assert result.returncode == 0, result.stderr
-    assert f"envpython {venv}/bin/python -m pip install -r {repo / 'requirements.lock'}" in calls
+    assert f"envpython {venv}/bin/python -m pip install -r {repo / 'requirements-core.lock'}" in calls
     assert "-m venv" not in calls
 
 
@@ -319,7 +319,7 @@ def test_a_venv_without_pip_gets_pip_from_ensurepip_when_uv_is_missing(tmp_path)
     calls = installer_calls(tmp_path)
     assert result.returncode == 0, result.stderr
     assert calls[:2] == [f"envpython {venv}/bin/python -m ensurepip --upgrade",
-                         f"envpython {venv}/bin/python -m pip install -r {REPO / 'requirements.lock'}"]
+                         f"envpython {venv}/bin/python -m pip install -r {REPO / 'requirements-core.lock'}"]
 
 
 def test_an_existing_conda_313_env_without_pip_gets_pip_first(tmp_path) -> None:
@@ -331,14 +331,14 @@ def test_an_existing_conda_313_env_without_pip_gets_pip_first(tmp_path) -> None:
     calls = installer_calls(tmp_path)
     assert result.returncode == 0, result.stderr
     assert calls == [f"envpython {env}/bin/python -m ensurepip --upgrade",
-                     f"conda run -p {env} python -m pip install -r {REPO / 'requirements.lock'}"]
+                     f"conda run -p {env} python -m pip install -r {REPO / 'requirements-core.lock'}"]
 
 
 def test_an_existing_env_is_told_that_locked_versions_replace_installed_ones(tmp_path) -> None:
     venv = make_venv(tmp_path / "env", "3.13", tmp_path)
     result = run("--tool", "uv", str(venv), path=fake_tools(tmp_path), cwd=tmp_path)
     assert result.returncode == 0, result.stderr
-    assert f"updating {venv} in place with the exact versions in requirements.lock" in result.stdout
+    assert f"updating {venv} in place with the exact versions in requirements-core.lock" in result.stdout
 
 
 def test_conda_base_spelled_with_other_capitals_is_refused(tmp_path) -> None:
@@ -414,3 +414,106 @@ def test_a_dangling_env_path_is_refused_however_it_is_spelled(tmp_path, spelling
     assert f"{link} is a link to a missing environment; remove it or recreate its target" in result.stderr
     assert installer_calls(tmp_path) == []
     assert not (tmp_path / "gone").exists()
+
+
+def fake_venv(tmp_path: Path) -> Path:
+    env = tmp_path / "env"
+    (env / "bin").mkdir(parents=True)
+    (env / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    python = env / "bin" / "python"
+    python.write_text(f'#!/bin/sh\n[ "$1" = "-c" ] && {{ echo 3.12; exit 0; }}\necho "envpython $0 $*" >> "{tmp_path}/calls.txt"\n')
+    python.chmod(0o755)
+    return env
+
+
+def test_the_default_installs_the_core_lock_only(tmp_path) -> None:
+    env = fake_venv(tmp_path)
+    result = run("--tool", "pip", str(env), path=fake_tools(tmp_path), cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    calls = (tmp_path / "calls.txt").read_text()
+    assert "requirements-core.lock" in calls and "requirements-dev.lock" not in calls
+    assert "app.converter_env" not in calls
+
+
+@pytest.mark.parametrize("pack, dev, converter", [("dev", True, False), ("converter", False, True), ("all", True, True)])
+def test_each_pack_option_installs_its_parts(tmp_path, pack, dev, converter) -> None:
+    env = fake_venv(tmp_path)
+    result = run("--tool", "pip", "--pack", pack, str(env), path=fake_tools(tmp_path), cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    calls = (tmp_path / "calls.txt").read_text()
+    assert "requirements-core.lock" in calls
+    assert ("requirements-dev.lock" in calls) is dev
+    assert ("-m app.converter_env install --tool pip" in calls) is converter
+
+
+def test_a_relative_env_path_still_names_that_env_for_the_converter_step(tmp_path) -> None:
+    fake_venv(tmp_path)
+    result = run("--tool", "pip", "--pack", "converter", "env", path=fake_tools(tmp_path), cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert f"envpython {tmp_path}/env/bin/python -m app.converter_env install" in (tmp_path / "calls.txt").read_text()
+
+
+def test_conda_with_the_dev_pack_also_installs_the_dev_lock(tmp_path) -> None:
+    result = run("--tool", "conda", "--pack", "dev", str(tmp_path / "env"), path=fake_tools(tmp_path), cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    calls = (tmp_path / "calls.txt").read_text()
+    assert "conda env create" in calls and "requirements-dev.lock" in calls
+
+
+def test_an_unknown_pack_is_refused(tmp_path) -> None:
+    result = run("--pack", "gpu", str(tmp_path / "env"))
+    assert result.returncode != 0 and "unknown pack 'gpu' (use core, converter, dev or all)" in result.stderr
+
+
+def test_converter_failure_preserves_the_new_core_link(tmp_path):
+    repo = make_repo(tmp_path)
+    venv = make_venv(repo / ".venv", "3.12", tmp_path)
+    python = venv / "bin/python"
+    with python.open("a") as script:
+        script.write('[ "$2" != app.converter_env ] || exit 1\n')
+    result = run_repo(repo, "--tool", "uv", "--pack=converter", path=fake_tools(tmp_path), cwd=tmp_path)
+    assert result.returncode == 1
+    assert "the core environment is ready" in result.stderr
+    assert "-m app.converter_env install --tool uv" in (tmp_path / "calls.txt").read_text()
+    assert (repo / "envs/bin/python").samefile(python)
+
+
+@pytest.mark.parametrize("source", ["missing", "home", "checkout"])
+def test_pre_push_passes_a_home_pack_to_isolated_pytest(tmp_path, source):
+    import sys
+
+    from tests.test_converter_env import make_generation, make_repo as pack_repo, sha_of
+
+    repo = pack_repo(tmp_path, lock="pypdf==7.1.0\n")  # no legacy Docling fallback
+    git = tmp_path / "git"
+    git.write_text("#!/bin/sh\npwd\n")
+    git.chmod(0o755)
+    home = tmp_path / "custom home"
+    pack = home / "envs" / "converter"
+    if source != "missing":
+        make_generation(pack if source == "home" else repo / "envs-converter", "gen-test", sha_of(repo))
+    python = repo / "envs/bin/python"
+    python.parent.mkdir(parents=True)
+    # Run the real status command against the disposable checkout. Stub the browser and pytest.
+    python.write_text("""#!/bin/sh
+case "$*" in
+  '-m app.converter_env status')
+    exec "$TEST_PYTHON" -c 'from pathlib import Path
+from app import converter_env as ce
+ce.REPO = Path.cwd()
+raise SystemExit(ce.main(["status"]))' ;;
+  '-m pytest -q') echo "${DELIBRA_CONVERTER_ENV-unset}" > called ;;
+esac
+""")
+    python.chmod(0o755)
+    env = dict(os.environ, DELIBRA_HOME=str(home), TEST_PYTHON=sys.executable, PYTHONPATH=str(REPO))
+    env["PATH"] = f"{tmp_path}:{env['PATH']}"
+    env.pop("DELIBRA_CONVERTER_ENV", None)
+    result = subprocess.run(["/bin/sh", str(REPO / "scripts/pre-push")], cwd=repo, env=env,
+                            capture_output=True, text=True, timeout=30)
+    if source == "missing":
+        assert result.returncode == 1 and "--pack all" in result.stderr
+        assert not (repo / "called").exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert (repo / "called").read_text().strip() == (str(pack) if source == "home" else "unset")

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -21,12 +20,11 @@ from app.storage import ProjectFileSecurityError
 from tests.platform_marks import CONVERTER, LINUX, MAC
 
 
-def needs(package: str) -> None:
-    """Skip without the engine. Never import it here: Docling's import writes
-    Hugging Face logs under the real home; only the sandboxed worker imports it."""
+def needs(package: str, converter_python: str) -> None:
+    """The engine must be in the converter pack (a missing pack fails in the fixture)."""
 
-    if importlib.util.find_spec(package) is None:
-        pytest.skip(f"{package} is not installed")
+    code = f"import importlib.util, sys; sys.exit(importlib.util.find_spec({package!r}) is None)"
+    assert subprocess.run([converter_python, "-I", "-c", code]).returncode == 0, f"{package} is not in the converter pack"
 
 
 def test_stage_source_refuses_symlinks_reserved_roots_and_escapes(tmp_path) -> None:
@@ -74,9 +72,13 @@ def staged_pdf(tmp_path: Path) -> Path:
 @pytest.mark.asyncio
 async def test_convert_file_adds_the_header_and_cleans_scratch(tmp_path) -> None:
     worker = stub_worker(tmp_path, "open(output, 'w').write('# Title\\n\\nBody text here for the test.')\n")
+    steps = []
     result = await convert_file(staged_pdf(tmp_path), display_path="docs/a.pdf",
                                 source_sha256="a" * 64, scratch_root=tmp_path / "scratch",
-                                models_dir=tmp_path, worker=worker)
+                                models_dir=tmp_path, worker=worker, on_step=steps.append)
+    assert len(steps) >= 4 and len(steps) % 2 == 0
+    assert all(isinstance(pid, int) and pid > 0 for pid in steps[::2])
+    assert all(end is None for end in steps[1::2])
 
     assert (result.state, result.reason, result.kind) == ("converted", None, "pdf")
     assert result.markdown.startswith(
@@ -201,8 +203,8 @@ async def test_a_malformed_identify_answer_fails_closed(tmp_path, identity) -> N
 
 @CONVERTER
 @pytest.mark.asyncio
-async def test_the_real_engine_converts_a_small_docx(tmp_path) -> None:
-    needs("docling")
+async def test_the_real_engine_converts_a_small_docx(tmp_path, converter_python) -> None:
+    needs("docling", converter_python)
     fixture = Path(__file__).with_name("fixtures") / "convert" / "small.docx"
     staged = tmp_path / "in.bin"  # no extension: Magika must recognise the content
     staged.write_bytes(fixture.read_bytes())
@@ -214,8 +216,8 @@ async def test_the_real_engine_converts_a_small_docx(tmp_path) -> None:
 
 @CONVERTER
 @pytest.mark.asyncio
-async def test_the_real_engine_leaves_plain_text_unconverted(tmp_path) -> None:
-    needs("magika")
+async def test_the_real_engine_leaves_plain_text_unconverted(tmp_path, converter_python) -> None:
+    needs("magika", converter_python)
     staged = tmp_path / "notes.pdf"  # a misleading name must not matter
     staged.write_text("Plain meeting notes.\nNothing here is a PDF.\n" * 20, encoding="utf-8")
     result = await convert_file(staged, display_path="notes.pdf", source_sha256="a" * 64,
@@ -555,8 +557,8 @@ async def test_the_worker_runs_in_its_scratch_directory(tmp_path) -> None:
     assert f"cwd {(tmp_path / 'scratch').resolve()}/convert-".encode() in result.markdown
 
 
-async def _convert_fixture(tmp_path: Path, name: str):
-    needs("docling")
+async def _convert_fixture(tmp_path: Path, converter_python: str, name: str):
+    needs("docling", converter_python)
     fixture = Path(__file__).with_name("fixtures") / "convert" / name
     staged = tmp_path / "in.bin"
     staged.write_bytes(fixture.read_bytes())
@@ -566,16 +568,16 @@ async def _convert_fixture(tmp_path: Path, name: str):
 
 @CONVERTER
 @pytest.mark.asyncio
-async def test_the_real_engine_converts_legacy_office_files(tmp_path) -> None:
-    result = await _convert_fixture(tmp_path, "small.xls")
+async def test_the_real_engine_converts_legacy_office_files(tmp_path, converter_python) -> None:
+    result = await _convert_fixture(tmp_path, converter_python, "small.xls")
     assert (result.state, result.kind, result.reason) == ("converted", "xls", None)  # its text counts
     assert b"Delibra converter fixture" in result.markdown
 
 
 @MAC
 @pytest.mark.asyncio
-async def test_the_real_engine_converts_a_legacy_doc_through_textutil(tmp_path) -> None:
-    result = await _convert_fixture(tmp_path, "small.doc")
+async def test_the_real_engine_converts_a_legacy_doc_through_textutil(tmp_path, converter_python) -> None:
+    result = await _convert_fixture(tmp_path, converter_python, "small.doc")
     assert (result.state, result.kind, result.reason) == ("converted", "doc", None)  # its text counts
     assert b"Delibra converter fixture" in result.markdown
 
@@ -611,8 +613,8 @@ async def test_the_worker_cannot_run_other_programs(tmp_path, argv) -> None:
 
 @CONVERTER
 @pytest.mark.asyncio
-async def test_the_worker_cannot_signal_or_inspect_other_processes(tmp_path) -> None:
-    needs("psutil")
+async def test_the_worker_cannot_signal_or_inspect_other_processes(tmp_path, converter_python) -> None:
+    needs("psutil", converter_python)
     outside = subprocess.Popen(["/bin/sleep", "30"], env={"DELIBRA_PROBE_SECRET": "s3cr3t-value"})
     try:
         signal_worker = _probe(tmp_path, "signal", f"import os, signal\nos.kill({outside.pid}, signal.SIGTERM)\nreturn 'SENT'")
@@ -630,8 +632,8 @@ async def test_the_worker_cannot_signal_or_inspect_other_processes(tmp_path) -> 
 
 @MAC
 @pytest.mark.asyncio
-async def test_the_worker_cannot_use_the_pasteboard(tmp_path) -> None:
-    needs("AppKit")
+async def test_the_worker_cannot_use_the_pasteboard(tmp_path, converter_python) -> None:
+    needs("AppKit", converter_python)
     # A private pasteboard: the user's clipboard is never touched.
     worker = _probe(tmp_path, "pasteboard", (
         "from AppKit import NSPasteboard, NSPasteboardTypeString\n"
@@ -740,8 +742,8 @@ async def test_the_worker_cannot_open_a_terminal(tmp_path) -> None:
 
 @MAC
 @pytest.mark.asyncio
-async def test_the_worker_cannot_write_user_preferences(tmp_path) -> None:
-    needs("CoreFoundation")
+async def test_the_worker_cannot_write_user_preferences(tmp_path, converter_python) -> None:
+    needs("CoreFoundation", converter_python)
     domain = "delibra.sandbox-probe"
     plist = Path.home() / "Library" / "Preferences" / f"{domain}.plist"
     worker = _probe(tmp_path, "prefs", (
@@ -856,9 +858,9 @@ async def test_no_time_limit_is_reported_for_a_file_that_is_not_converted(tmp_pa
 
 @CONVERTER
 @pytest.mark.asyncio
-async def test_a_blank_scanned_pdf_says_no_text_was_found_through_the_pypdf_fallback(tmp_path) -> None:
-    needs("magika")
-    needs("pypdf")
+async def test_a_blank_scanned_pdf_says_no_text_was_found_through_the_pypdf_fallback(tmp_path, converter_python) -> None:
+    needs("magika", converter_python)
+    needs("pypdf", converter_python)
     from io import BytesIO
 
     from pypdf import PdfWriter
@@ -1364,14 +1366,20 @@ def test_the_worker_refuses_an_unknown_device(tmp_path, monkeypatch) -> None:
     assert worker.main(["worker.py", str(source), str(tmp_path / "out.md"), "pdf"]) == 2
 
 
+def _probe_pipeline(converter_python, tmp_path, engine, body, **environment):
+    repo = Path(__file__).resolve().parents[1]
+    probe = f"import sys\nsys.path.insert(0, {str(repo)!r})\nfrom app.converter import worker\n" + body
+    subprocess.run([converter_python, "-I", "-c", probe], cwd=repo, check=True, env={
+        "HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "HF_HUB_OFFLINE": "1",
+        "DELIBRA_OCR_ENGINE": engine, "DELIBRA_DOCLING_MODELS": str(tmp_path), **environment,
+    })
+
+
 @pytest.mark.parametrize("device", ["cpu", "auto"])
-def test_docling_s_pdf_models_run_on_the_device_the_parent_names(monkeypatch, tmp_path, device) -> None:
-    pytest.importorskip("docling")
-    from app.converter import worker
-    monkeypatch.setenv("DELIBRA_OCR_ENGINE", "ocrmac")
-    monkeypatch.setenv("DELIBRA_CONVERTER_DEVICE", device)
-    monkeypatch.setenv("DELIBRA_DOCLING_MODELS", str(tmp_path))
-    assert worker.pdf_pipeline_options().accelerator_options.device == device
+def test_docling_s_pdf_models_run_on_the_device_the_parent_names(converter_python, tmp_path, device) -> None:
+    _probe_pipeline(converter_python, tmp_path, "ocrmac",
+                    f"assert worker.pdf_pipeline_options().accelerator_options.device == {device!r}",
+                    DELIBRA_CONVERTER_DEVICE=device)
 
 
 def test_without_a_device_the_worker_uses_the_cpu(monkeypatch) -> None:
@@ -1397,39 +1405,37 @@ async def test_the_worker_gets_the_chosen_device(tmp_path, device) -> None:
 
 
 @pytest.mark.parametrize("engine", ["tesseract", "ocrmac", "none"])
-def test_docling_runs_pdf_pages_one_at_a_time_with_a_short_queue(monkeypatch, tmp_path, engine) -> None:
+def test_docling_runs_pdf_pages_one_at_a_time_with_a_short_queue(converter_python, tmp_path, engine) -> None:
     """U3 A2.1 (M1): Docling's default (batches of 4, 100 pages queued between stages) filled
     with page images: a 546-page scan passed 7 GiB and was killed; batches of 1 with a queue
     of 2 took user-a's 20 pages from 1.80 to 1.36 GiB at the same speed (macOS 3.35 to 2.18 GB
     on MPS). Checked on the stages Docling 2.150.1's StandardPdfPipeline builds from the
     options, not only on the options: revisit on a Docling upgrade."""
-    pytest.importorskip("docling")
-    import threading
+    _probe_pipeline(converter_python, tmp_path, engine, """
+import threading
 
-    from docling.document_converter import PdfFormatOption
-    from docling.pipeline.standard_pdf_pipeline import StandardPdfPipeline
+from docling.document_converter import PdfFormatOption
+from docling.pipeline.standard_pdf_pipeline import StandardPdfPipeline
 
-    from app.converter import worker
-    monkeypatch.setenv("DELIBRA_OCR_ENGINE", engine)
-    monkeypatch.setenv("DELIBRA_DOCLING_MODELS", str(tmp_path))
-    option = PdfFormatOption(pipeline_options=worker.pdf_pipeline_options())
-    assert option.pipeline_cls is StandardPdfPipeline
-    pipeline = object.__new__(StandardPdfPipeline)  # no model loading: only the stage wiring
-    pipeline.pipeline_options = option.pipeline_options
-    pipeline._idle_model_threads, pipeline._model_threads_lock = [], threading.Lock()
-    for name in ("preprocessing_model", "ocr_model", "layout_model", "layout_postprocessing_model",
-                 "table_model", "assemble_model", "form_field_model"):
-        setattr(pipeline, name, None)
-    context = pipeline._create_run_ctx()
-    try:
-        stages = {stage.name: stage for stage in context.stages}
-        assert {name: stages[name].batch_size for name in ("ocr", "layout", "table")} == {
-            "ocr": 1, "layout": 1, "table": 1}
-        assert {stage.input_queue._max for stage in context.stages} == {2}
-        assert context.output_queue._max == 2
-    finally:
-        for executor in (context.model_threads or {}).values():
-            executor.shutdown(wait=False)
+option = PdfFormatOption(pipeline_options=worker.pdf_pipeline_options())
+assert option.pipeline_cls is StandardPdfPipeline
+pipeline = object.__new__(StandardPdfPipeline)  # no model loading: only the stage wiring
+pipeline.pipeline_options = option.pipeline_options
+pipeline._idle_model_threads, pipeline._model_threads_lock = [], threading.Lock()
+for name in ("preprocessing_model", "ocr_model", "layout_model", "layout_postprocessing_model",
+             "table_model", "assemble_model", "form_field_model"):
+    setattr(pipeline, name, None)
+context = pipeline._create_run_ctx()
+try:
+    stages = {stage.name: stage for stage in context.stages}
+    assert {name: stages[name].batch_size for name in ("ocr", "layout", "table")} == {
+        "ocr": 1, "layout": 1, "table": 1}
+    assert {stage.input_queue._max for stage in context.stages} == {2}
+    assert context.output_queue._max == 2
+finally:
+    for executor in (context.model_threads or {}).values():
+        executor.shutdown(wait=False)
+""")
 
 
 @LINUX
