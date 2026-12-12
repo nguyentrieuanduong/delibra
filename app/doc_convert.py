@@ -467,8 +467,21 @@ def _sweep_and_reap(process: subprocess.Popen) -> list[int]:
         process.wait()
 
 
-async def _finish_unwrapped(process: subprocess.Popen, exited: asyncio.Future) -> list[int]:
+async def _finish_step(process: _Process, exited: asyncio.Future, backend: str) -> list[int]:
     """Keep scratch and the conversion slot until the worker group is gone or cleanup fails."""
+    children = []
+    if not exited.done():
+        # Bubblewrap's namespace init starts a new session. The outer launcher
+        # can exit first, so capture its child before it is reparented. Never
+        # signal a PID from this snapshot, only wait for namespace teardown.
+        if backend == "bwrap" and process.returncode is None:
+            try:
+                children = psutil.Process(process.pid).children()
+            except psutil.NoSuchProcess:
+                pass
+            except psutil.Error:
+                LOGGER.warning("Could not observe converter sandbox children")
+        _kill_group(process)
     cancelled = None
 
     async def settle(future: asyncio.Future):
@@ -483,7 +496,13 @@ async def _finish_unwrapped(process: subprocess.Popen, exited: asyncio.Future) -
         return future.result()
 
     await settle(exited)
-    left = await settle(asyncio.get_running_loop().run_in_executor(None, _sweep_and_reap, process))
+    left = []
+    if isinstance(process, subprocess.Popen):
+        left = await settle(asyncio.get_running_loop().run_in_executor(None, _sweep_and_reap, process))
+    elif children:
+        _, alive = await settle(asyncio.create_task(
+            asyncio.to_thread(psutil.wait_procs, children, timeout=SWEEP_SECONDS)))
+        left = [child.pid for child in alive]
     if left:
         LOGGER.error("worker group %s: children would not stop: %s", process.pid, left)
     if cancelled is not None:
@@ -683,12 +702,7 @@ async def _step_bytes(
             failure = await _watch(process, exited, scratch, run, limit)
         finally:
             try:
-                if not exited.done():
-                    _kill_group(process)
-                if isinstance(process, subprocess.Popen):
-                    left = await _finish_unwrapped(process, exited)
-                else:
-                    await asyncio.shield(exited)
+                left = await _finish_step(process, exited, run.backend)
             finally:
                 if run.on_step:
                     run.on_step(None)

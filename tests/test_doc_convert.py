@@ -1810,3 +1810,47 @@ async def test_password_gate_precedes_models(tmp_path, monkeypatch):
     locked = False
     assert (await dc.convert_file(source, **options)).state == "converted"
     assert calls[-1] == "pdf"
+
+
+@pytest.mark.asyncio
+async def test_bwrap_cleanup_settles_the_inner_process_before_propagating_cancellation(monkeypatch):
+    from types import SimpleNamespace
+    import threading
+    from app import doc_convert as dc
+
+    child = SimpleNamespace(pid=987)
+    launcher = SimpleNamespace(pid=123, returncode=None)
+    exited = asyncio.get_running_loop().create_future()
+    started, release = threading.Event(), threading.Event()
+
+    def kill(process):
+        assert process is launcher
+        launcher.returncode = -9
+        exited.set_result(-9)
+
+    def children():
+        assert launcher.returncode is None  # The namespace process is reparented on exit.
+        return [child]
+
+    def wait(procs, timeout):
+        assert procs == [child] and timeout == dc.SWEEP_SECONDS
+        assert exited.done()
+        started.set()
+        assert release.wait(10)
+        return [child], []
+
+    monkeypatch.setattr(dc.psutil, "Process", lambda pid: SimpleNamespace(children=children))
+    monkeypatch.setattr(dc.psutil, "wait_procs", wait)
+    monkeypatch.setattr(dc, "_kill_group", kill)
+    task = asyncio.create_task(dc._finish_step(launcher, exited, "bwrap"))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
