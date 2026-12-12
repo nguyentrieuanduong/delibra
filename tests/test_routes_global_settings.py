@@ -1177,7 +1177,7 @@ DEVICE_SELECT = re.compile(r'<select name="device"( disabled)?>(.*?)</select>', 
 
 
 def test_the_converter_tab_shows_and_saves_the_device(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr("app.routes.settings.sandbox_backend", lambda: "seatbelt")
+    monkeypatch.setattr("app.routes.settings.converter_os", lambda: "darwin")
     app = make_app(tmp_path)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
         disabled, options = DEVICE_SELECT.search(client.get("/settings/converter").text).groups()
@@ -1194,7 +1194,7 @@ def test_the_converter_tab_shows_and_saves_the_device(tmp_path, monkeypatch) -> 
 
 @pytest.mark.parametrize("typed", ["tpu", "", "GPU"])
 def test_a_refused_device_pops_up_and_saves_nothing(tmp_path, monkeypatch, typed) -> None:
-    monkeypatch.setattr("app.routes.settings.sandbox_backend", lambda: "seatbelt")
+    monkeypatch.setattr("app.routes.settings.converter_os", lambda: "darwin")
     app = make_app(tmp_path)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
         response = client.post("/settings/converter-device", data={"device": typed})
@@ -1204,7 +1204,7 @@ def test_a_refused_device_pops_up_and_saves_nothing(tmp_path, monkeypatch, typed
 
 
 def test_on_linux_the_device_is_the_cpu_only(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr("app.routes.settings.sandbox_backend", lambda: "bwrap")
+    monkeypatch.setattr("app.routes.settings.converter_os", lambda: "linux")
     app = make_app(tmp_path)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
         page = client.get("/settings/converter").text

@@ -62,7 +62,7 @@ def test_an_unreadable_config_falls_back_to_the_default(tmp_path) -> None:
 
 
 def test_the_pdf_step_is_capped_by_the_chosen_limit(monkeypatch) -> None:
-    monkeypatch.setattr(dc, "sandbox_backend", lambda: "seatbelt")
+    monkeypatch.setattr(dc, "converter_os", lambda: "darwin")
     assert dc._step_limit("pdf", 1000, None) == dc.MAX_SECONDS
     assert dc._step_limit("pdf", 1000, None, cap=7200) == dc.PDF_BASE_SECONDS + 2 * 1000
     assert dc._step_limit("pdf", 10_000, None, cap=7200) == 7200
@@ -74,19 +74,19 @@ def test_linux_pdf_pages_get_twelve_seconds(monkeypatch) -> None:
     """ceil(7.9 s/page measured with Tesseract in bwrap × 1.5), U3 A1.5."""
     assert dc.PDF_SECONDS_PER_PAGE == 2
     assert dc.PDF_SECONDS_PER_PAGE_LINUX == 12
-    monkeypatch.setattr(dc, "sandbox_backend", lambda: "bwrap")
+    monkeypatch.setattr(dc, "converter_os", lambda: "linux")
     assert dc._step_limit("pdf", 100, None) == dc.PDF_BASE_SECONDS + 1200
     assert dc._step_limit("pdf", 1000, None) == dc.MAX_SECONDS
 
 
 def test_the_total_limit_uses_the_same_cap(monkeypatch) -> None:
-    monkeypatch.setattr(dc, "sandbox_backend", lambda: "seatbelt")
+    monkeypatch.setattr(dc, "converter_os", lambda: "darwin")
     assert dc.total_limit("pdf", 10_000, None, True, cap=600) == dc.IDENTIFY_SECONDS + 600 + dc.FALLBACK_SECONDS
 
 
 @pytest.mark.asyncio
 async def test_convert_file_applies_the_chosen_limit_to_the_docling_step(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(dc, "sandbox_backend", lambda: "seatbelt")
+    monkeypatch.setattr(dc, "converter_os", lambda: "darwin")
     sandbox = tmp_path / "sandbox-exec"
     sandbox.write_text("")
     staged = tmp_path / "in.pdf"

@@ -232,25 +232,33 @@ class _SipsRuns:
 _SIPS_RUNS = _SipsRuns()
 
 
-def sandbox_backend() -> str:
-    """The real OS's sandbox, never the simulated policy seam (tests run "as macOS")."""
+def converter_os() -> str:
+    """The real OS: chooses OCR, PDF budgets, the .doc refusal, the device mapping."""
 
-    return "bwrap" if sys.platform.startswith("linux") else "seatbelt"
+    return "linux" if sys.platform.startswith("linux") else "darwin"
 
 
-def worker_device(backend: str, device: str) -> str:
+def wrapper() -> str:
+    """How a step is started: bubblewrap, sandbox-exec, or (sandbox-off design) nothing."""
+
+    if converter_os() == "linux":
+        return "none" if platform_support.converter_sandbox_off() else "bwrap"
+    return "seatbelt"
+
+
+def worker_device(device: str) -> str:
     """Settings' device as the worker's DELIBRA_CONVERTER_DEVICE: "gpu" lets Docling pick
     the GPU (MPS) on macOS; Linux's torch is CPU-only (U3 A2.3)."""
 
-    return "auto" if device == "gpu" and backend == "seatbelt" else "cpu"
+    return "auto" if device == "gpu" and converter_os() == "darwin" else "cpu"
 
 
 def default_sandbox() -> str:
-    return converter_bwrap.BWRAP if sandbox_backend() == "bwrap" else SANDBOX_EXEC
+    return converter_bwrap.BWRAP if wrapper() == "bwrap" else SANDBOX_EXEC
 
 
 def ocr_engine() -> str:
-    return "tesseract" if sandbox_backend() == "bwrap" else "ocrmac"
+    return "tesseract" if converter_os() == "linux" else "ocrmac"
 
 
 def profile_for(kind: str) -> str:
@@ -749,7 +757,7 @@ def _step_limit(kind: str, pages: int, timeout: float | None, cap: float = MAX_S
         return timeout
     if kind != "pdf":
         return OFFICE_SECONDS
-    per_page = PDF_SECONDS_PER_PAGE_LINUX if sandbox_backend() == "bwrap" else PDF_SECONDS_PER_PAGE
+    per_page = PDF_SECONDS_PER_PAGE_LINUX if converter_os() == "linux" else PDF_SECONDS_PER_PAGE
     return min(PDF_BASE_SECONDS + per_page * pages, cap)
 
 
@@ -825,18 +833,18 @@ async def convert_file(
                     device=device, on_step=on_step)
         except converter_env.PackGone as exc:
             return ConvertResult("failed", str(exc))
-    backend = sandbox_backend()
+    backend = wrapper()
     sandbox = default_sandbox() if sandbox is None else sandbox
     if not Path(sandbox).is_file():
         return ConvertResult("unsupported", NO_SANDBOX[backend])  # design Non-goals: skipped
     if backend == "bwrap" and (problem := await platform_support.sandbox_problem()) is not None:
         return ConvertResult("unsupported", problem)
     ocr = ocr_engine()
-    if backend == "bwrap" and await platform_support.ocr_problem() is not None:
+    if converter_os() == "linux" and await platform_support.ocr_problem() is not None:
         ocr = "none"  # the converter still runs: Docling without OCR (U3 A1.4, user decision)
     run = _Run(backend, sandbox, python, worker, scratch_root, models_dir,
                private_root or Path.home(), file_limit, scratch_limit, poll, ocr, memory_limit,
-               on_step=on_step, device=worker_device(backend, device))
+               on_step=on_step, device=worker_device(device))
     identify = await _step(run, staged, "identify", IDENTIFY_SECONDS)
     if identify.text is None:
         return ConvertResult("failed", f"could not identify the file type: {identify.reason}")
@@ -851,7 +859,7 @@ async def convert_file(
         return ConvertResult(
             "failed", f"file type checks disagree (Magika: {kind}, bytes: {found})", kind=kind
         )
-    if kind == "doc" and backend == "bwrap":
+    if kind == "doc" and converter_os() == "linux":
         return ConvertResult("unsupported", DOC_ON_LINUX, kind=kind)
     if on_limit is not None:
         on_limit(total_limit(kind, pages, timeout, run.models_dir is not None, max_seconds))

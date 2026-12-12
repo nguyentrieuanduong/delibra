@@ -169,7 +169,7 @@ async def test_the_sandbox_blocks_network_and_writes_outside_scratch(tmp_path) -
 @pytest.mark.parametrize("backend, reason", [("seatbelt", "conversion needs macOS sandbox-exec"),
                                              ("bwrap", "conversion needs bubblewrap (README, Platforms)")])
 async def test_without_sandbox_exec_conversion_is_skipped(tmp_path, monkeypatch, backend, reason) -> None:
-    monkeypatch.setattr(doc_convert, "sandbox_backend", lambda: backend)
+    monkeypatch.setattr(doc_convert, "wrapper", lambda: backend)
     result = await convert_file(staged_pdf(tmp_path), display_path="a.pdf",
                                 source_sha256="a" * 64, scratch_root=tmp_path / "scratch",
                                 sandbox=str(tmp_path / "none"))
@@ -304,7 +304,7 @@ async def test_the_sandbox_blocks_reads_under_the_private_root(tmp_path) -> None
         )
 
     # Seatbelt denies the read; bubblewrap never mounts the private root, so the file is absent.
-    error = b"FileNotFoundError" if doc_convert.sandbox_backend() == "bwrap" else b"PermissionError"
+    error = b"FileNotFoundError" if doc_convert.wrapper() == "bwrap" else b"PermissionError"
     assert b"blocked by the sandbox, as it must be: " + error in results["secret"].markdown
     assert b"SECRET-TOKEN" not in results["secret"].markdown
     assert results["allowed"].state == "converted", results["allowed"].reason
@@ -788,7 +788,7 @@ async def test_a_worker_that_swaps_its_scratch_for_a_symlink_gets_a_clear_reason
     result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
                                 scratch_root=tmp_path / "scratch", worker=worker)
     # bubblewrap mounts scratch, so the swap itself fails (EBUSY) and the stub exits 1.
-    expected = "converter exited with 1" if doc_convert.sandbox_backend() == "bwrap" else doc_convert.NOT_REGULAR
+    expected = "converter exited with 1" if doc_convert.wrapper() == "bwrap" else doc_convert.NOT_REGULAR
     assert (result.state, result.reason) == ("failed", expected)
     assert list((tmp_path / "scratch").iterdir()) == []
 
@@ -817,7 +817,7 @@ async def test_an_aborted_worker_is_a_normal_converter_error(tmp_path) -> None:
     result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
                                 scratch_root=tmp_path / "scratch", worker=worker)
     # bwrap reports a child killed by signal N as its own exit status 128 + N.
-    expected = "converter exited with 134" if doc_convert.sandbox_backend() == "bwrap" else "converter error: stopped by signal 6"
+    expected = "converter exited with 134" if doc_convert.wrapper() == "bwrap" else "converter error: stopped by signal 6"
     assert (result.state, result.reason) == ("failed", expected)
 
 
@@ -1335,10 +1335,10 @@ async def test_a_blocked_bubblewrap_makes_conversion_unsupported(tmp_path, monke
     assert (result.state, result.reason) == ("unsupported", ps.BWRAP_BLOCKED)
 
 
-def test_the_ocr_engine_follows_the_sandbox(monkeypatch) -> None:
-    monkeypatch.setattr(doc_convert, "sandbox_backend", lambda: "bwrap")
+def test_the_ocr_engine_follows_the_os(monkeypatch) -> None:
+    monkeypatch.setattr(doc_convert, "converter_os", lambda: "linux")
     assert doc_convert.ocr_engine() == "tesseract"
-    monkeypatch.setattr(doc_convert, "sandbox_backend", lambda: "seatbelt")
+    monkeypatch.setattr(doc_convert, "converter_os", lambda: "darwin")
     assert doc_convert.ocr_engine() == "ocrmac"
 
 
@@ -1400,7 +1400,7 @@ async def test_the_worker_gets_the_chosen_device(tmp_path, device) -> None:
     staged.write_bytes(b"PK\x03\x04")
     result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
                                 scratch_root=tmp_path / "scratch", worker=worker, device=device)
-    expected = "auto" if device == "gpu" and doc_convert.sandbox_backend() == "seatbelt" else "cpu"
+    expected = "auto" if device == "gpu" and doc_convert.converter_os() == "darwin" else "cpu"
     assert f"device {expected} and words".encode() in result.markdown
 
 
@@ -1476,3 +1476,9 @@ async def test_with_tesseract_the_worker_is_told_to_use_it(tmp_path, monkeypatch
     result = await convert_file(staged_pdf(tmp_path), display_path="a.pdf", source_sha256="a" * 64,
                                 scratch_root=tmp_path / "scratch", models_dir=tmp_path, worker=worker)
     assert (result.state, result.reason) == ("converted", None) and b"engine=tesseract" in result.markdown
+
+
+@pytest.mark.parametrize("platform, os_name", [("linux", "linux"), ("darwin", "darwin")])
+def test_the_converter_os_follows_the_real_platform(monkeypatch, platform, os_name) -> None:
+    monkeypatch.setattr(doc_convert.sys, "platform", platform)
+    assert doc_convert.converter_os() == os_name

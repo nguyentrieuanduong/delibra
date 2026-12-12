@@ -120,9 +120,9 @@ def _size(directory: Path) -> int:
 def _ocr_needed() -> bool:
     """Linux: the self-test also proves OCR (Tesseract), which macOS Vision needs no check for."""
 
-    from app.doc_convert import sandbox_backend  # the real OS, not the simulated one
+    from app.doc_convert import converter_os  # the real OS, not the simulated one
 
-    return sandbox_backend() == "bwrap"
+    return converter_os() == "linux"
 
 
 def ready_models_dir(home: Path) -> Path | None:

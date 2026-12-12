@@ -560,7 +560,7 @@ def test_implicit_conversion_holds_selected_pack(tmp_path, monkeypatch):
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return "seatbelt"
 
-    monkeypatch.setattr(doc_convert, "sandbox_backend", sandbox)
+    monkeypatch.setattr(doc_convert, "wrapper", sandbox)
     asyncio.run(doc_convert.convert_file(tmp_path / "source", display_path="file", source_sha256="0" * 64,
                                          scratch_root=tmp_path, sandbox=str(tmp_path / "missing")))
 
