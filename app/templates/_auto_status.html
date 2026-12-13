@@ -26,6 +26,13 @@
   {# A quota pause keeps its terminal status but never the failure tier. #}
   class="auto-status {{ auto.status }}{% if auto.quota_pause %} quota-paused{% endif %}"
   data-auto-id="{{ auto.id }}"
+  {% if auto.status == 'stopped' and (auto.quota_pause or (auto.terminal_reason or '').startswith('paused: provider quota exhausted during ')) %}
+    data-quota-pause="{{ auto.id }}:{{ auto.resumptions|length }}"
+    data-quota-message="Auto {{ auto.number }} {{ auto.terminal_reason }}."
+    {% if auto.quota_pause and auto.quota_pause.observation.resets_at %}
+      data-quota-reset="{{ auto.quota_pause.observation.resets_at.isoformat() }}"
+    {% endif %}
+  {% endif %}
   data-auto-active="{{ 'true' if auto_active else 'false' }}"
   data-auto-stop-after-turn="{{ 'true' if auto.stop_after_turn else 'false' }}"
   data-auto-notes-open="{{ 'true' if auto_notes_open|default(false) and not run_local_only|default(false) else 'false' }}"

@@ -2174,12 +2174,39 @@ if (typeof document !== "undefined") {
   }
   observeMessages();
 
+  // A resumed run can pause again. The server includes the resumption count
+  // so a replay or reload of the same pause stays quiet in this tab.
+  let lastQuotaPause = null;
+  function showQuotaNotice() {
+    const status = document.getElementById("auto-status");
+    const pause = status && status.dataset.quotaPause;
+    if (!pause || document.hidden || pause === lastQuotaPause) {
+      return;
+    }
+    lastQuotaPause = pause;
+    try {
+      const key = "delibra.autoQuotaPause." + status.dataset.autoId;
+      if (window.sessionStorage.getItem(key) === pause) {
+        return;
+      }
+      window.sessionStorage.setItem(key, pause);
+    } catch {
+      // Storage blocked. The in-memory guard still covers live updates.
+    }
+    const reset = status.dataset.quotaReset;
+    const when = reset ? formatLocalStamp(reset) : null;
+    window.alert(status.dataset.quotaMessage + (when ? "\nResets " + when + "." : ""));
+  }
+  document.addEventListener("visibilitychange", showQuotaNotice);
+  document.addEventListener("htmx:afterSettle", showQuotaNotice);
+
   window.addEventListener("load", function () {
     // After load, so the page is drawn behind the alert.
     window.setTimeout(function () {
       showPageAlert(document, function (message) {
         window.alert(message);
       });
+      showQuotaNotice();
     }, 0);
   });
 
