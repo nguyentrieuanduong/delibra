@@ -197,3 +197,142 @@ def test_a_refused_cancel_pops_up_once_and_only_as_a_pop_up(
     page.wait_for_timeout(500)  # a second pop-up or a chat error would come within this
     assert dialogs == ["C1 has nothing to cancel: it is queued"]
     assert page.locator("#chat-errors").inner_text().strip() == ""
+
+
+@pytest.mark.browser
+def test_manual_from_files(live_server, page, tmp_path):
+    app = live_server(["success"], tmp_path)
+    (app["store"].project_path / "report.docx").write_bytes(b"example")
+
+    async def fake(staged, **kwargs):
+        return ConvertResult("converted", None, b"Manual output", "docx")
+
+    app["app"].state.download_manager.converter = fake
+    page.goto(f"{app['base_url']}/projects/Verify/chat")
+    page.wait_for_function("""() => document.querySelector('[data-manual-convert]') &&
+        !document.querySelector('#file-browser-host .htmx-added, #file-browser-host .htmx-settling, #file-browser-host.htmx-settling')""")
+    page.locator(".file-entry").filter(has_text="report.docx").locator("[data-manual-convert]").click(timeout=5000)
+    expect(page.locator("#conversions-panel")).to_have_attribute("open", "")
+    expect(page.locator("#conversion-C1")).to_contain_text("Project file")
+    expect(page.locator("#conversion-C1 .conversion-state")).to_have_text("converted")
+
+
+@pytest.mark.browser
+@pytest.mark.parametrize("bits", [128, 256])
+@pytest.mark.parametrize("download", [False, True])
+def test_unlock_real_pdf(live_server, page, tmp_path, unlock_pack, bits, download):
+    import hashlib
+    import secrets
+    from app.convert_store import ConversionStore
+    from app.download_store import DownloadStore
+    from scripts.check_light_converter import pdf_fixture
+    from tests.test_routes_downloads import add
+
+    app = live_server(["success"], tmp_path)
+    store = app["store"]
+    relative = "raw/locked.pdf" if download else "locked.pdf"
+    source = store.project_path / relative
+    source.parent.mkdir(exist_ok=True)
+    original = pdf_fixture(bits, "locked").read_bytes()
+    source.write_bytes(original)
+    if download:
+        records = DownloadStore(store.root)
+        record = add(records, "https://example.org/doc")
+        records.update(record.id, state="downloaded", path=relative, convert=True,
+                       sha256="a"*64, convert_state="failed", convert_reason="previous attempt")
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.goto(f"{app['base_url']}/projects/Verify/chat")
+    panel = page.locator("#conversions-panel")
+    panel.evaluate("p => p.open = true")
+    row = page.locator("#conversion-D1" if download else "#conversion-C1")
+    if download:
+        row.get_by_role("button", name="Retry").click()
+    else:
+        page.wait_for_function("""() => document.querySelector('[data-manual-convert]') &&
+            !document.querySelector('#file-browser-host .htmx-added, #file-browser-host .htmx-settling')""")
+        page.locator(".file-entry").filter(has_text=source.name).locator("[data-manual-convert]").click()
+    expect(row).to_contain_text("Password required", timeout=20000)
+    dialog = page.locator("#pdf-unlock")
+    field = dialog.locator("input")
+    canary = secrets.token_hex(18)
+    for password, result in ((canary, "Incorrect password"), ("fixture only", "converted")):
+        settled(page)
+        row.locator("[data-pdf-unlock]").click()
+        expect(field).to_be_focused()
+        field.fill(password)
+        page.evaluate("htmx.trigger('#conversions-refresh', 'conversions-changed')")
+        dialog.locator("[data-submit]").click()
+        expect(dialog).not_to_be_visible()
+        assert not field.input_value()
+        expect(row).to_contain_text(result, timeout=20000)
+    if download:
+        saved = records.get("D1")
+        assert saved.sha256 == "a"*64
+        output = saved.converted_path
+    else:
+        saved = ConversionStore(store.root).load()[0]
+        assert saved.source_sha256 == hashlib.sha256(original).hexdigest()
+        output = saved.output
+    assert b"checks that the PDF models load" in (store.project_path / output).read_bytes()
+    assert source.read_bytes() == original
+    persisted = page.evaluate("JSON.stringify([localStorage,sessionStorage,history.state])")
+    assert not (canary in persisted or canary in page.content())
+    assert not any(canary.encode() in p.read_bytes() for p in tmp_path.rglob("*") if p.is_file() and not p.is_symlink())
+
+
+@pytest.mark.browser
+def test_unlock_dialog_refusals_and_navigation(live_server, page, tmp_path, unlock_pack):
+    from app.convert_store import ConversionStore
+    app = live_server(["success"], tmp_path)
+    records = ConversionStore(app["store"].root)
+    row = records.add("file.pdf", request="", agent="", auto_run=0, round_n=None, manual=True)
+    records.update(row.id, state="failed", reason="Password required", source_sha256="a"*64)
+    page.goto(f"{app['base_url']}/projects/Verify/chat")
+    page.locator("#conversions-panel").evaluate("p => p.open = true")
+    opener = page.locator("[data-pdf-unlock]")
+    dialog = page.locator("#pdf-unlock")
+    field = dialog.locator("input")
+    submit = dialog.locator("[data-submit]")
+    opener.click()
+    field.fill("unsent")
+    # The browser restores focus before the deferred dialog close event.
+    # Verify erasure in the same turn as cancellation, before that event.
+    assert dialog.evaluate("""dialog => {
+        dialog.querySelector('[data-cancel]').click();
+        return !dialog.open && !dialog.querySelector('input').value;
+    }""")
+    expect(opener).to_be_focused()
+    opener.click()
+    field.fill("unsent")
+    assert dialog.evaluate("""dialog => {
+        dialog.dispatchEvent(new Event('cancel'));
+        return !dialog.querySelector('input').value;
+    }""")
+    page.keyboard.press("Escape")
+    expect(dialog).not_to_be_visible()
+    expect(opener).to_be_focused()
+    opener.click()
+    held = []
+    page.route("**/conversions/C1/unlock", lambda route: held.append(route))
+    for status, body, message in [
+        (409, "busy", "Another conversion"), (409, "changed", "file changed"),
+        (409, "stale", "Reopen"), (409, "disabled", "unavailable"), (409, "pack", "active PDF"),
+        (409, "arbitrary body", "Check the conversion"), (403, "", "locally"),
+        (415, "", "format"), (422, "", "512"),
+    ]:
+        field.fill("fixture only")
+        submit.click()
+        expect(submit).to_be_disabled()
+        assert not field.input_value()
+        for _ in range(100):
+            if held:
+                break
+            page.wait_for_timeout(20)
+        held.pop().fulfill(status=status, body=body)
+        expect(dialog.locator('[role="status"]')).to_contain_text(message)
+        assert "arbitrary body" not in dialog.inner_text()
+        expect(submit).to_be_enabled()
+    field.fill("unsent")
+    page.goto(f"{app['base_url']}/settings/converter")
+    page.go_back()
+    assert not field.input_value()

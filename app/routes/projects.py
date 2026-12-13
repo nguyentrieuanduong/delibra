@@ -33,6 +33,7 @@ from app.coding import (
     private_resolution_warnings,
     version_at_least,
 )
+from app import converter_env, converter_formats as cf
 from app.converter_models import models_state
 from app.image_view import human_size
 from app.project_git import default_git_exclude, ensure_local_excludes
@@ -1585,6 +1586,8 @@ async def render_project_settings(
     auto_migration_issues = store.auto_migration_status().issues + store.build_removal_issues()
     configured_turn_timeout = store.configured_turn_timeout_seconds()
     coding = store.coding_policy()
+    selected = converter_env.current_state().selected
+    light_formats = cf.label(selected.formats) if selected and selected.formats else None
     docker_lima = (
         await request.app.state.docker_controller.lima_status()
         if coding.docker.enabled
@@ -1649,7 +1652,8 @@ async def render_project_settings(
             # execution, unless the LAN opt-in lets this client run them.
             "project_code_execution": code_local_only(request, project_has_code_execution(store)),
             "global_code_roots": _global_code_roots_or_none(request.app.state.settings.home),
-            "converter_models": models_state(request.app.state.settings.home),
+            "light_formats": light_formats,
+            "converter_models": None if light_formats else models_state(request.app.state.settings.home),
             "guidance_presets": request.app.state.settings.guidance_presets,
             "docker_lima": docker_lima,
             "docker_vm": docker_vm,

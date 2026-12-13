@@ -13,6 +13,7 @@ from app.storage import StorageError, atomic_write_bytes, read_owned_json, utc_n
 FORMAT = "delibra-conversions/1"
 STATUS_FORMAT = "delibra-conversions-status/1"
 # queued: waiting for the server's one conversion slot; converting: holding it.
+PASSWORD_REASONS = ("Password required", "Incorrect password")
 STATES = frozenset({"queued", "converting", "converted", "failed", "refused", "cancelled"})
 ACTIVE = frozenset({"queued", "converting"})
 
@@ -33,6 +34,7 @@ class ConversionRecord:
     output: str | None = None
     # `<download folder>/converted`, where `output` is; older records do not have it.
     converted_root: str | None = None
+    manual: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ConversionRecord":
@@ -98,12 +100,12 @@ class ConversionStore:
         return book.revision, book.epoch
 
     def add(self, path: str, *, request: str, auto_run: int, round_n: int | None,
-            agent: str) -> ConversionRecord:
+            agent: str, manual: bool = False) -> ConversionRecord:
         next_id, records = self._load()
         now = utc_now()
         record = ConversionRecord(
             id=f"C{next_id}", path=path, request=request, state="queued", reason=None,
-            auto_run=auto_run, round_n=round_n, agent=agent, created_at=now, updated_at=now,
+            auto_run=auto_run, round_n=round_n, agent=agent, manual=manual, created_at=now, updated_at=now,
         )
         self._save(next_id + 1, [*records, record])
         return record
@@ -136,10 +138,17 @@ class ConversionStore:
         return len(stopped)
 
     def latest_converted(self, path: str, source_sha256: str) -> ConversionRecord | None:
-        for record in reversed(self.load()):
-            if record.path == path and record.state == "converted" and record.source_sha256 == source_sha256:
-                return record
-        return None
+        # Unlocking an older record can make it the newest writer of this output.
+        candidates = (r for r in self.load() if r.path == path and r.state == "converted")
+        last = max(candidates, key=lambda r: r.updated_at, default=None)
+        return last if last and last.source_sha256 == source_sha256 else None
+
+
+def agent_conversion_reason(reason):
+    if reason in PASSWORD_REASONS:
+        return (reason + ". Ask the user to unlock the PDF in the Conversions panel. "
+                "Never request the password in chat or retry automatically.")
+    return reason
 
 
 def render_convert_status(records: list[ConversionRecord], requests: dict[str, str]) -> bytes:
@@ -150,7 +159,7 @@ def render_convert_status(records: list[ConversionRecord], requests: dict[str, s
         item: dict[str, Any] = {"id": record.id}
         if record.id in requests:
             item["request"] = requests[record.id]
-        item.update(path=record.path, state=record.state, reason=record.reason, output=record.output)
+        item.update(path=record.path, state=record.state, reason=agent_conversion_reason(record.reason), output=record.output)
         lines.append("    " + json.dumps(item))
     body = ",\n".join(lines)
     return (

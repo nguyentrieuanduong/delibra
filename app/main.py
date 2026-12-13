@@ -97,6 +97,8 @@ class QuietPollFilter(logging.Filter):
             return True
         _client, method, full_path, _version, status = args
         path = str(full_path).split("?", 1)[0]
+        if "/conversions/" in path and path.rstrip("/").endswith("/unlock"):
+            record.args = (_client, method, path, _version, status)
         quiet = (
             method == "GET"
             and isinstance(status, int)

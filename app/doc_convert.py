@@ -12,6 +12,7 @@ converts; pypdf is the PDF fallback; xlrd reads legacy .xls.
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from hashlib import sha256
@@ -33,6 +34,7 @@ from typing import Literal
 import psutil
 
 from app import converter_bwrap, platform_support
+from app.converter_formats import KINDS
 from app.config import CONVERTER_MEMORY_DEFAULT_GIB
 from app.storage import (
     RESERVED_SHARED_ROOTS,
@@ -465,8 +467,21 @@ def _sweep_and_reap(process: subprocess.Popen) -> list[int]:
         process.wait()
 
 
-async def _finish_unwrapped(process: subprocess.Popen, exited: asyncio.Future) -> list[int]:
+async def _finish_step(process: _Process, exited: asyncio.Future, backend: str) -> list[int]:
     """Keep scratch and the conversion slot until the worker group is gone or cleanup fails."""
+    children = []
+    if not exited.done():
+        # Bubblewrap's namespace init starts a new session. The outer launcher
+        # can exit first, so capture its child before it is reparented. Never
+        # signal a PID from this snapshot, only wait for namespace teardown.
+        if backend == "bwrap" and process.returncode is None:
+            try:
+                children = psutil.Process(process.pid).children()
+            except psutil.NoSuchProcess:
+                pass
+            except psutil.Error:
+                LOGGER.warning("Could not observe converter sandbox children")
+        _kill_group(process)
     cancelled = None
 
     async def settle(future: asyncio.Future):
@@ -481,7 +496,13 @@ async def _finish_unwrapped(process: subprocess.Popen, exited: asyncio.Future) -
         return future.result()
 
     await settle(exited)
-    left = await settle(asyncio.get_running_loop().run_in_executor(None, _sweep_and_reap, process))
+    left = []
+    if isinstance(process, subprocess.Popen):
+        left = await settle(asyncio.get_running_loop().run_in_executor(None, _sweep_and_reap, process))
+    elif children:
+        _, alive = await settle(asyncio.create_task(
+            asyncio.to_thread(psutil.wait_procs, children, timeout=SWEEP_SECONDS)))
+        left = [child.pid for child in alive]
     if left:
         LOGGER.error("worker group %s: children would not stop: %s", process.pid, left)
     if cancelled is not None:
@@ -587,9 +608,29 @@ def _text_chars(stats: bytes | None) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
+@contextmanager
+def worker_input(kind, secret):
+    if secret is None:
+        yield asyncio.subprocess.DEVNULL
+        return
+    if kind != "pdf-text" or not 0 < len(secret) <= 512:
+        raise ValueError("Invalid PDF input")
+    read_fd, write_fd = os.pipe()
+    try:
+        try:
+            if os.write(write_fd, secret) != len(secret):
+                raise OSError("Incomplete PDF input")
+        finally:
+            os.close(write_fd)
+            secret[:] = bytes(len(secret))
+        yield read_fd
+    finally:
+        os.close(read_fd)
+
+
 async def _step_bytes(
     run: _Run, staged: Path, kind: str, limit: float, max_bytes: int, *,
-    args: tuple[str, ...] = (), output_name: str = "out.md",
+    args: tuple[str, ...] = (), output_name: str = "out.md", pdf_secret: bytearray | None = None,
 ) -> _Output:
     """Run one step; at most max_bytes of its output, or why it failed."""
 
@@ -633,23 +674,24 @@ async def _step_bytes(
         else:
             raise ValueError(f"unknown converter wrapper {run.backend!r}")
         command = [run.python, "-I", "-B", "-c", LIMIT_SHIM, str(run.file_limit), *sandboxed]
-        options = dict(
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=stdout if stdout is not None else asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL, start_new_session=True, env=env,
-            # getcwd() needs a readable cwd; the server's own is under the denied home (Task 1).
-            cwd=scratch,
-        )
-        if run.backend == "none":
-            # asyncio's child watcher would reap on exit, allowing the group ID to
-            # be reused before cleanup. Own this Linux child's wait through the sweep.
-            if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
-                raise RuntimeError("unsandboxed conversion requires waitable child processes")
-            process = subprocess.Popen(command, **options)
-            exited = asyncio.get_running_loop().run_in_executor(None, _wait_unreaped, process.pid)
-        else:
-            process = await asyncio.create_subprocess_exec(*command, **options)
-            exited = asyncio.create_task(process.wait())
+        with worker_input(kind, pdf_secret) as input_fd:
+            options = dict(
+                stdin=input_fd,
+                stdout=stdout if stdout is not None else asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL, start_new_session=True, env=env,
+                # getcwd() needs a readable cwd; the server's own is under the denied home (Task 1).
+                cwd=scratch,
+            )
+            if run.backend == "none":
+                # asyncio's child watcher would reap on exit, allowing the group ID to
+                # be reused before cleanup. Own this Linux child's wait through the sweep.
+                if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+                    raise RuntimeError("unsandboxed conversion requires waitable child processes")
+                process = subprocess.Popen(command, **options)
+                exited = asyncio.get_running_loop().run_in_executor(None, _wait_unreaped, process.pid)
+            else:
+                process = await asyncio.create_subprocess_exec(*command, **options)
+                exited = asyncio.create_task(process.wait())
         if stdout is not None:
             os.close(stdout)
             stdout = None
@@ -660,12 +702,7 @@ async def _step_bytes(
             failure = await _watch(process, exited, scratch, run, limit)
         finally:
             try:
-                if not exited.done():
-                    _kill_group(process)
-                if isinstance(process, subprocess.Popen):
-                    left = await _finish_unwrapped(process, exited)
-                else:
-                    await asyncio.shield(exited)
+                left = await _finish_step(process, exited, run.backend)
             finally:
                 if run.on_step:
                     run.on_step(None)
@@ -734,10 +771,10 @@ class _Text:
     text_chars: int | None = None
 
 
-async def _step(run: _Run, staged: Path, kind: str, limit: float) -> _Text:
+async def _step(run: _Run, staged: Path, kind: str, limit: float, *, pdf_secret: bytearray | None = None) -> _Text:
     """Run one worker step: its Markdown text, or why it failed."""
 
-    out = await _step_bytes(run, staged, kind, limit, OUTPUT_MAX_BYTES + 1)
+    out = await _step_bytes(run, staged, kind, limit, OUTPUT_MAX_BYTES + 1, pdf_secret=pdf_secret)
     if out.body is None:
         return _Text(None, out.reason)
     text = out.body[:OUTPUT_MAX_BYTES].decode("utf-8", errors="replace")
@@ -821,12 +858,12 @@ def _identity(text: str) -> tuple[str | None, int, bool]:
     return label, pages, data.get("is_text") is True
 
 
-def _bytes_kind(staged: Path) -> str:
+def _bytes_kind(staged: Path, *, light: bool = False) -> str:
     """The container the first bytes show; the server's own check of Magika's label."""
 
     with staged.open("rb") as handle:
         head = handle.read(1024)
-    if b"%PDF-" in head:
+    if b"%PDF-" in head and not (light and head.startswith((OLE_MAGIC, b"PK\x03\x04"))):
         return "pdf"
     if head.startswith(b"PK\x03\x04"):
         return "zip"
@@ -902,10 +939,28 @@ async def _convert(
         docling_reason = step.reason
     fallback = await _step(run, staged, "pdf-text", FALLBACK_SECONDS)
     if fallback.text is None:
+        if reason := password_reason(fallback.reason):
+            return ConvertResult("failed", reason, kind=kind)
         return ConvertResult("failed", f"{docling_reason}; pypdf fallback: {fallback.reason}", kind=kind)
     why = NO_MODELS if docling_reason == NO_MODELS else f"Docling: {docling_reason}"
     note = f"structure lost; converted with pypdf ({why})"
     return _with_note(_result(fallback, display_path, source_sha256, kind), note)
+
+
+def password_reason(reason):
+    return {"converter error: PasswordRequired": "Password required",
+            "converter error: PasswordIncorrect": "Incorrect password"}.get(reason)
+
+async def unlock_text(run, staged, display_path, source_sha256, secret, timeout, on_limit):
+    limit = min(timeout or FALLBACK_SECONDS, FALLBACK_SECONDS)
+    if on_limit is not None:
+        on_limit(IDENTIFY_SECONDS + limit)
+    step = await _step(run, staged, "pdf-text", limit, pdf_secret=secret)
+    if step.text is None:
+        return ConvertResult("failed", password_reason(step.reason) or step.reason, kind="pdf")
+    result = _result(step, display_path, source_sha256, "pdf")
+    result = _with_note(result, "Plain text extracted with pypdf (no OCR or layout)")
+    return _with_note(result, _name_note(display_path, "pdf"))
 
 
 async def convert_file(
@@ -928,6 +983,9 @@ async def convert_file(
     memory_limit: int = MEMORY_LIMIT_BYTES,
     device: str = "cpu",
     on_step: Callable[[int | None], None] | None = None,
+    formats: tuple[str, ...] | None = None,
+    pdf_secret: bytearray | None = None,
+    unlock_valid: Callable[[], bool] | None = None,
 ) -> ConvertResult:
     if python is None:
         from app import converter_env
@@ -938,7 +996,8 @@ async def convert_file(
                     return ConvertResult("unsupported", converter_env.current_state().reason)
                 return await convert_file(
                     staged, display_path=display_path, source_sha256=source_sha256, scratch_root=scratch_root,
-                    models_dir=models_dir, python=selected.python, worker=worker, sandbox=sandbox,
+                    models_dir=models_dir, python=selected.python, formats=selected.formats,
+                    pdf_secret=pdf_secret, unlock_valid=unlock_valid, worker=worker, sandbox=sandbox,
                     timeout=timeout, private_root=private_root, file_limit=file_limit, scratch_limit=scratch_limit,
                     poll=poll, on_limit=on_limit, max_seconds=max_seconds, memory_limit=memory_limit,
                     device=device, on_step=on_step)
@@ -950,18 +1009,57 @@ async def convert_file(
         return ConvertResult("unsupported", NO_SANDBOX[backend])  # design Non-goals: skipped
     if backend == "bwrap" and (problem := await platform_support.sandbox_problem()) is not None:
         return ConvertResult("unsupported", problem)
-    ocr = ocr_engine()
-    if converter_os() == "linux" and await platform_support.ocr_problem() is not None:
+    identify_kind = "identify"
+    if pdf_secret is not None:
+        models_dir, ocr, device = None, "none", "cpu"
+    if formats is not None:
+        models_dir, ocr, device = None, "none", "cpu"
+        identify_kind = "identify-lite-excel" if "excel" in formats else "identify-lite"
+    elif pdf_secret is None:
+        ocr = ocr_engine()
+    if pdf_secret is None and formats is None and converter_os() == "linux" and await platform_support.ocr_problem() is not None:
         ocr = "none"  # the converter still runs: Docling without OCR (U3 A1.4, user decision)
     run = _Run(backend, sandbox, python, worker, scratch_root, models_dir,
                private_root or Path.home(), file_limit, scratch_limit, poll, ocr, memory_limit,
                on_step=on_step, device=worker_device(device))
-    identify = await _step(run, staged, "identify", IDENTIFY_SECONDS)
+    identify = await _step(run, staged, identify_kind, IDENTIFY_SECONDS)
     if identify.text is None:
         return ConvertResult("failed", f"could not identify the file type: {identify.reason}")
     kind, pages, is_text = _identity(identify.text)
     if kind is None:
         return ConvertResult("failed", "could not identify the file type")
+    if pdf_secret is not None:
+        if (kind != "pdf" or (formats is not None and "pdf" not in formats)
+                or _bytes_kind(staged, light=True) != "pdf"):
+            return ConvertResult("failed", "PDF unlock unavailable", kind=kind)
+        if unlock_valid is not None and not unlock_valid():
+            return ConvertResult("failed", "File, project or converter changed. Convert it again.", kind=kind)
+        return await unlock_text(run, staged, display_path, source_sha256, pdf_secret, timeout, on_limit)
+    if formats is not None:
+        allowed = {item for key in formats for item in KINDS[key]}
+        if kind not in allowed:
+            if is_text:
+                reason = ALREADY_TEXT
+            elif any(kind in kinds for kinds in KINDS.values()):
+                reason = "This format is disabled in the selected converter"
+            elif kind == "ole":
+                reason = "Unrecognized or disabled legacy Office document"
+            else:
+                reason = "Unsupported document in Lightweight mode"
+            return ConvertResult("unsupported", reason, kind=kind)
+        if _bytes_kind(staged, light=True) != EXPECTED_BYTES[kind]:
+            return ConvertResult("failed", "Document type checks disagree", kind=kind)
+        limit = min(timeout or OFFICE_SECONDS, FALLBACK_SECONDS if kind == "pdf" else OFFICE_SECONDS)
+        if on_limit is not None:
+            on_limit(IDENTIFY_SECONDS + limit)
+        name = "pdf-text" if kind == "pdf" else "lite-" + kind
+        step = await _step(run, staged, name, limit)
+        if step.text is None:
+            return ConvertResult("failed", password_reason(step.reason) or step.reason, kind=kind)
+        result = _result(step, display_path, source_sha256, kind)
+        if kind == "pdf":
+            result = _with_note(result, "Plain text extracted with pypdf (no OCR)")
+        return _with_note(result, _name_note(display_path, kind))
     if kind not in SUPPORTED_KINDS:
         reason = ALREADY_TEXT if is_text else f"not a supported document (Magika: {kind})"
         return ConvertResult("unsupported", reason, kind=kind)
@@ -970,6 +1068,8 @@ async def convert_file(
         return ConvertResult(
             "failed", f"file type checks disagree (Magika: {kind}, bytes: {found})", kind=kind
         )
+    if kind == "pdf" and json.loads(identify.text).get("password_required") is True:
+        return ConvertResult("failed", "Password required", kind=kind)
     if kind == "doc" and converter_os() == "linux":
         return ConvertResult("unsupported", DOC_ON_LINUX, kind=kind)
     if on_limit is not None:

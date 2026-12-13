@@ -1,5 +1,5 @@
 <li id="conversion-{{ row.id }}" class="download conversion conversion-{{ row.state }}">
-  <p><strong>{{ row.id }}</strong> · {% if row.origin == "download" %}Downloaded file{% else %}Requested file{% endif %}
+  <p><strong>{{ row.id }}</strong> · {% if row.origin == "download" %}Downloaded file{% elif row.manual %}Project file{% else %}Requested file{% endif %}
      · <span class="conversion-state">{{ row.state }}</span></p>
   <p class="download-url"><code>{{ row.shown_path }}</code></p>
   {% if row.cancelling %}
@@ -22,6 +22,10 @@
               hx-disabled-elt="this" aria-label="Cancel {{ row.id }} ({{ row.shown_path }})"
               {%- if row.state == "converting" %} hx-confirm="Stop converting {{ row.shown_path }}? The work done so far is lost."{% endif %}>Cancel</button>
     </div>
+  {% elif row.unlock_revision %}
+    <button type="button" data-pdf-unlock="{{ url }}/unlock"
+            data-revision="{{ row.unlock_revision }}" data-source="{{ row.shown_path }}"
+            data-destination="{{ row.unlock_destination }}">Enter password and convert</button>
   {% elif row.origin == "download" and row.state in panel.retryable and panel.convert_enabled %}
     <div class="download-actions">
       <button type="button" hx-post="{{ url }}/retry" hx-target="#conversions-list" hx-swap="outerHTML"

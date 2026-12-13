@@ -478,7 +478,7 @@ def test_converter_failure_preserves_the_new_core_link(tmp_path):
     assert (repo / "envs/bin/python").samefile(python)
 
 
-@pytest.mark.parametrize("source", ["missing", "home", "checkout"])
+@pytest.mark.parametrize("source", ["missing", "home", "checkout", "light"])
 def test_pre_push_passes_a_home_pack_to_isolated_pytest(tmp_path, source):
     import sys
 
@@ -490,7 +490,14 @@ def test_pre_push_passes_a_home_pack_to_isolated_pytest(tmp_path, source):
     git.chmod(0o755)
     home = tmp_path / "custom home"
     pack = home / "envs" / "converter"
-    if source != "missing":
+    if source == "light":
+        import json, hashlib
+        from app.converter_formats import snapshot
+        (repo / "requirements-converter-pdf.lock").write_text("pypdf==7.1.0\n")
+        gen = make_generation(pack, "gen-light", hashlib.sha256(snapshot(repo, ("pdf",))).hexdigest())
+        path = gen / "pack.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), formats=["pdf"])))
+    elif source != "missing":
         make_generation(pack if source == "home" else repo / "envs-converter", "gen-test", sha_of(repo))
     python = repo / "envs/bin/python"
     python.parent.mkdir(parents=True)
@@ -511,9 +518,32 @@ esac
     env.pop("DELIBRA_CONVERTER_ENV", None)
     result = subprocess.run(["/bin/sh", str(REPO / "scripts/pre-push")], cwd=repo, env=env,
                             capture_output=True, text=True, timeout=30)
-    if source == "missing":
+    if source == "light":
+        assert result.returncode == 1 and "Full" in result.stderr
+        assert not (repo / "called").exists()
+    elif source == "missing":
         assert result.returncode == 1 and "--pack all" in result.stderr
         assert not (repo / "called").exists()
     else:
         assert result.returncode == 0, result.stderr
         assert (repo / "called").read_text().strip() == (str(pack) if source == "home" else "unset")
+
+def test_formats_go_only_to_the_converter(tmp_path):
+    env = fake_venv(tmp_path)
+    result = run("--tool", "pip", "--pack", "converter", "--formats", "pdf,excel",
+                 str(env), path=fake_tools(tmp_path), cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    calls = (tmp_path / "calls.txt").read_text().splitlines()
+    assert [s for s in calls if "--formats" in s] == [
+        f"envpython {env}/bin/python -m app.converter_env install --tool pip --formats pdf,excel"]
+
+
+@pytest.mark.parametrize("options", [
+    ["--formats"], ["--formats="], ["--formats", "pdf,word,pdf"], ["--formats=pdf,pdf"],
+    ["--formats", "pdf", "--formats=word"], ["--formats=,excel"], ["--formats=foo"],
+    ["--pack=all", "--formats=pdf"], ["--pack=core", "--formats=pdf"]])
+def test_invalid_formats_do_nothing(tmp_path, options):
+    target = tmp_path / "missing"
+    result = run("--tool", "pip", str(target), "--pack", "converter", *options,
+                 path=fake_tools(tmp_path), cwd=tmp_path)
+    assert result.returncode and not target.exists() and not (tmp_path / "calls.txt").exists()

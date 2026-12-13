@@ -35,10 +35,11 @@ def test_a_failed_install_keeps_the_last_line(tmp_path) -> None:
 GRANDCHILD = (
     "import os, signal, subprocess, sys, time\n"
     "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], start_new_session=True)\n"
-    "open(sys.argv[1], 'w').write(str(child.pid))\n"
     "def stop(*_):\n"
     "    os.killpg(child.pid, 9); child.wait(); sys.exit(130)\n"
     "signal.signal(signal.SIGINT, stop)\n"
+    # A visible PID must mean SIGINT can already reap the worker.
+    "open(sys.argv[1], 'w').write(str(child.pid))\n"
     "time.sleep(120)\n"
 )
 
@@ -300,3 +301,9 @@ def test_force_stop_rejects_system_own_and_nonleader_pids(tmp_path, monkeypatch,
     monkeypatch.setattr(os, "killpg", lambda *_: pytest.fail("unsafe group"))
     asyncio.run(ci.kill_recorded_step(tmp_path))
     assert not path.exists()
+
+def test_job_includes_formats_only_for_lightweight(tmp_path):
+    from app.converter_install import InstallJob
+    assert "--formats" not in InstallJob.argv_default(tmp_path)
+    assert InstallJob.argv_default(tmp_path, ("word", "excel"))[-2:] == [
+        "--formats", "word,excel"]

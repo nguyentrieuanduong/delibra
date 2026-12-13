@@ -478,3 +478,15 @@ def test_saving_prompts_drops_retired_build_overrides(tmp_path) -> None:
     store.set_prompt_override("compact", "New summary.")
     assert json.loads((home / "prompts.json").read_text())["prompts"] == {"compact": "New summary."}
     assert store._load_manifest()["prompt_overrides"] == {"compact": "New summary."}
+
+
+@pytest.mark.parametrize("shell", [True, False])
+def test_converter_override_keeps_its_template(shell):
+    from pathlib import Path
+    from app.download_rules import convert_prompt
+    from app.prompts import Prompts
+    prompts = Prompts({}, {"convert": "Custom {request_file} {output_folder} {status_path} {wait}"})
+    args = Path("/w/status"), Path("/w/requests"), "raw/converted"
+    full = convert_prompt(*args, shell=shell, prompts=prompts)
+    light = convert_prompt(*args, shell=shell, prompts=prompts, formats=("pdf",))
+    assert full.startswith(" Custom") and light == full + " The active converter accepts only PDF. It has no OCR."

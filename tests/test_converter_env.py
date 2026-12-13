@@ -23,7 +23,7 @@ def no_matrix_override(monkeypatch):
     monkeypatch.delenv("DELIBRA_CONVERTER_ENV", raising=False)
 
 
-def make_repo(tmp_path: Path, lock: str = "docling==2.150.1\n") -> Path:
+def make_repo(tmp_path: Path, lock: str = "docling==2.150.1\npypdf==7.1.0\npycryptodome==4.7.0\n") -> Path:
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / ce.LOCK_NAME).write_text(lock)
@@ -267,7 +267,7 @@ def test_the_install_location_is_the_checkout_when_writable_else_home(tmp_path, 
 def test_the_server_modules_import_no_converter_package() -> None:
     """Acceptance 8, in a fresh interpreter."""
     code = ("import sys, app.converter_env, app.platform_support, app.doc_convert, app.converter_models; "
-            "print(sorted(m for m in ('docling', 'torch', 'magika', 'pypdf', 'huggingface_hub') if m in sys.modules))")
+            "print(sorted(m for m in ('docling', 'torch', 'magika', 'pypdf', 'Crypto', 'docx', 'openpyxl', 'xlrd', 'pptx', 'huggingface_hub') if m in sys.modules))")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
                          cwd=Path(__file__).resolve().parents[1])
     assert out.stdout.strip() == "[]"
@@ -289,13 +289,13 @@ def test_readiness_runs_both_fixtures_when_the_converter_can_run(tmp_path, monke
         calls.append((source.name, kwargs["python"], kwargs["models_dir"]))
         if source.suffix == ".docx":
             return ConvertResult("converted", None, markdown=b"# Delibra readiness check")
-        return ConvertResult("converted", f"structure lost; converted with pypdf ({NO_MODELS})",
+        return ConvertResult("converted", f"structure lost; converted with pypdf ({NO_MODELS})" if kwargs["formats"] is None else "no OCR",
                              markdown=b"This PDF checks that the PDF models load")
 
     monkeypatch.setattr("app.doc_convert.convert_file", fake_convert)
     monkeypatch.setattr("app.platform_support.converter_host_ready", lambda: True)
     assert asyncio.run(ce.fixture_problem("/x/python", tmp_path)) is None
-    assert [name for name, _, _ in calls] == ["selftest.docx", "selftest.pdf"]
+    assert [name for name, _, _ in calls] == ["selftest.docx", "selftest.pdf", "selftest-aes.pdf"]
     assert all(python == "/x/python" and models is None for _, python, models in calls)
 
 
@@ -406,7 +406,7 @@ def test_status_uses_the_same_selection_as_the_server(tmp_path, monkeypatch, cap
     monkeypatch.setenv("DELIBRA_HOME", str(tmp_path))
 
     monkeypatch.setattr(ce, "_main_env_ok", True)
-    monkeypatch.setattr(ce, "_main_pin", "2.150.1")
+    monkeypatch.setattr(ce, "_main_pin", ("2.150.1", "7.1.0", "4.7.0"))
 
     async def legacy(*args, **kwargs):
         return True
@@ -436,7 +436,7 @@ def test_sigint_during_readiness_leaves_no_worker_behind(tmp_path) -> None:
         f"sys.path.insert(0, {str(Path.cwd())!r})\n"
         "from pathlib import Path\n"
         "from app import converter_env as ce\n"
-        "async def fixture(python, home):\n"
+        "async def fixture(python, home, *, formats):\n"
         "    proc = await asyncio.create_subprocess_exec(sys.executable, '-c', 'import time; time.sleep(120)',\n"
         "                                                start_new_session=True)\n"
         f"    open({str(marker)!r}, 'w').write(str(proc.pid))\n"
@@ -446,7 +446,7 @@ def test_sigint_during_readiness_leaves_no_worker_behind(tmp_path) -> None:
         "        if proc.returncode is None:\n"
         "            os.killpg(proc.pid, 9); await proc.wait()\n"
         "ce.fixture_problem = fixture\n"
-        "ce.import_problem = lambda p: None\n"
+        "ce.import_problem = lambda p, *, formats: None\n"
         "try:\n"
         f"    ce.install(Path({str(tmp_path)!r}), tool='pip', repo=Path({str(repo)!r}), run=lambda *a, **k: None)\n"
         "except ce.Interrupted as exc:\n"
@@ -542,7 +542,7 @@ def test_interrupt_in_post_publish_cleanup_is_reported_as_live(tmp_path, monkeyp
 def test_legacy_selection_tracks_a_changed_lock(tmp_path, monkeypatch):
     repo = make_repo(tmp_path)
     monkeypatch.setattr(ce, "_main_env_ok", True)
-    monkeypatch.setattr(ce, "_main_pin", "2.150.1")
+    monkeypatch.setattr(ce, "_main_pin", ("2.150.1", "7.1.0", "4.7.0"))
     assert ce.refresh(tmp_path, repo=repo).selected
     (repo / ce.LOCK_NAME).write_text("docling==3.0.0")
     assert ce.refresh(tmp_path, repo=repo).selected is None
@@ -589,7 +589,7 @@ def test_cleanup_tolerates_unusable_old_manifest(tmp_path):
 def test_legacy_mismatch_becomes_eligible(tmp_path, monkeypatch):
     repo = make_repo(tmp_path)
     monkeypatch.setattr(ce, "_main_env_ok", False)
-    monkeypatch.setattr(ce, "_main_pin", "2.150.1")
+    monkeypatch.setattr(ce, "_main_pin", ("2.150.1", "7.1.0", "4.7.0"))
     assert ce.refresh(tmp_path, repo=repo).selected is not None
 
 
@@ -607,7 +607,7 @@ def test_install_uses_launch_policy_even_after_config_edit(tmp_path, monkeypatch
     monkeypatch.setattr(ps, "_sandbox_policy", None)
     monkeypatch.setattr(ce, "_step_file", None)
     observed = []
-    monkeypatch.setattr(ce, "install", lambda home, tool: observed.append(ps.converter_sandbox_off()))
+    monkeypatch.setattr(ce, "install", lambda home, tool, formats: observed.append(ps.converter_sandbox_off()))
     assert ce.main(argv) == 0
     assert observed == [not settings]
 
@@ -621,3 +621,59 @@ def test_install_rejects_invalid_sandbox_switches(tmp_path, monkeypatch, capsys)
     for policy in ('{"providers":[],"converter":"false"}', 'null', '{}', '["codex"]', '{'):
         assert ce.main(["install", "--sandbox-policy", policy]) == 1
         assert "converter_env:" in capsys.readouterr().err
+
+@pytest.mark.parametrize("tool", ["pip", "uv"])
+def test_light_install_is_selected_by_its_own_lock(tmp_path, tool):
+    repo, home = make_repo(tmp_path), tmp_path / "home"
+    pdf = repo / "requirements-converter-pdf.lock"
+    pdf.write_text("pypdf==7.1.0\n")
+    gen = ce.install(home, repo=repo, tool=tool, formats=("pdf",),
+                     run=recorded_run([]), readiness=lambda python, home: None)
+    (gen / "bin/python").chmod(0o700)
+    (repo / ce.LOCK_NAME).write_text("docling==1\n")
+    assert ce.refresh(home, repo=repo, main_env_ok=False).selected.formats == ("pdf",)
+    pdf.write_text("pypdf==7.2.0\n")
+    state = ce.refresh(home, repo=repo, main_env_ok=False)
+    assert state.selected is None and state.stale and state.preferred_formats == ("pdf",)
+    assert state.reason.endswith("scripts/setup_env.sh --pack converter --formats pdf")
+
+
+@pytest.mark.parametrize("value", [None, [], ["excel", "pdf"], ["pdf,pptx"], ["pdf", "pdf"], [False], "pdf"])
+def test_bad_light_manifest_cannot_select_full(tmp_path, value):
+    repo = make_repo(tmp_path)
+    gen = make_generation(repo / ce.CHECKOUT_DIR, "gen-x", sha_of(repo))
+    path = gen / ce.PACK_JSON
+    path.write_text(json.dumps(dict(json.loads(path.read_text()), formats=value)))
+    state = ce.refresh(tmp_path, repo=repo, main_env_ok=False)
+    assert state.selected is None and state.stale
+
+
+@pytest.mark.parametrize("failure", ["changed", "readiness", "interrupt", "shadow"])
+def test_light_install_rollback(tmp_path, failure, monkeypatch):
+    repo, home = make_repo(tmp_path), tmp_path / "home"
+    checkout, other = ce.locations(home, repo)
+    old = make_generation(checkout, "gen-old", sha_of(repo))
+    pdf = repo / "requirements-converter-pdf.lock"
+    pdf.write_text("pypdf==7.1.0\n")
+    if failure == "shadow":
+        monkeypatch.setattr(ce, "install_location", lambda *args: other)
+
+    def readiness(*args):
+        if failure == "interrupt":
+            raise KeyboardInterrupt()
+        if failure == "changed":
+            pdf.write_text("pypdf==7.2.0\n")
+        if failure == "readiness":
+            return "encrypted PDF failed"
+
+    with pytest.raises((ce.InstallFailed, ce.Interrupted)):
+        ce.install(home, repo=repo, formats=("pdf",), tool="uv", run=recorded_run([]), readiness=readiness)
+    assert (checkout / ce.CURRENT).resolve() == old
+    assert not (other / ce.CURRENT).exists()
+
+
+@pytest.mark.parametrize("pins", [("2.150.1",), ("2.150.1", "7.1.0", "4.6.0")])
+def test_legacy_missing_aes_requires_upgrade(tmp_path, monkeypatch, pins):
+    monkeypatch.setattr(ce, "_main_pin", pins)
+    state = ce.refresh(tmp_path, repo=make_repo(tmp_path))
+    assert state.stale and state.selected is None and state.reason == ce.OUT_OF_DATE

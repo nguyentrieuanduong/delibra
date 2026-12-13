@@ -1232,7 +1232,7 @@ def test_pack_install_reservation_and_busy_removal(tmp_path, monkeypatch):
     from app import converter_install
 
     monkeypatch.setattr(converter_install.InstallJob, "argv_default",
-                        staticmethod(lambda home: [sys.executable, "-c", "import time; time.sleep(90)"]))
+                        staticmethod(lambda home, formats: [sys.executable, "-c", "import time; time.sleep(90)"]))
     app = make_app(tmp_path)
     path = "/settings/converter-pack/"
     with TestClient(app, base_url="http://localhost", client=LOCAL, follow_redirects=False) as client:
@@ -1310,8 +1310,7 @@ def test_converter_pack_actions_follow_disk_and_job_state(tmp_path, monkeypatch,
         if state == "installing":
             app.state.converter_pack_job = SimpleNamespace(running=lambda: True)
         page = client.get("/settings/converter").text
-        assert ("Install converter pack</button>" in page) == (state == "missing")
-        assert ("Update converter pack</button>" in page) == (state not in ("missing", "installing"))
+        assert ("Apply changes</button>" in page) == (state != "installing")
         assert ("Remove converter pack</button>" in page) == (state in ("stale", "ready", "legacy-stale"))
         assert ("Cancel install</button>" in page) == (state == "installing")
         if state == "missing":
@@ -1556,5 +1555,49 @@ def test_converter_warning_precedes_pack_installation(tmp_path, monkeypatch) -> 
     app = make_app(tmp_path, unsandboxed_converter=True)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
         page = client.get("/settings/converter")
-        assert page.status_code == 200 and "Install converter pack" in page.text
+        assert page.status_code == 200 and "Apply changes" in page.text
         assert "Converter sandbox off (config.json)" in page.text
+
+
+def test_converter_format_posts(tmp_path, monkeypatch):
+    from app import converter_install, converter_env as ce
+    seen = []
+    import threading
+    done = threading.Event()
+
+    async def fake(job):
+        seen.append(job.argv[-2:])
+        done.set()
+
+    monkeypatch.setattr(converter_install.InstallJob, "run", fake)
+    app = make_app(tmp_path)
+    path = "/settings/converter-pack/install"
+    with TestClient(app, base_url="http://localhost", client=LOCAL, follow_redirects=False) as client:
+        for data in ({"mode": "light"}, {"formats": "pdf"}, {"mode": "full", "formats": "pdf"},
+                     {"mode": "light", "formats": ["pdf", "pdf"]}, {"mode": "light", "formats": "word,pdf"}):
+            assert client.post(path, data=data).status_code == 422
+        assert client.post(path, data={"mode": "light", "formats": ["excel", "pdf"]}).status_code == 303
+        assert done.wait(5) and seen == [["--formats", "pdf,excel"]]
+        light = ce.PackState(ce.Selected("test", None, "home", ("excel",)), None)
+        monkeypatch.setattr(ce, "refresh", lambda *a, **kw: light)
+        monkeypatch.setattr(ce, "current_state", lambda: light)
+        assert client.post(path).status_code == 422
+        for action in ("models", "models/version", "models/check", "device", "limit"):
+            response = client.post("/settings/converter-" + action)
+            assert response.status_code == 409 and "requires the Full" in response.text
+        light = ce.PackState(None, "stale", True, ("word",))
+        assert client.post(path).status_code == 422
+    with TestClient(app, base_url="http://localhost", client=LAN) as client:
+        assert client.post(path, data={"mode": "light", "formats": "pdf"}).status_code == 403
+
+
+def test_converter_warning_outside_radio_and_light_recovery(tmp_path, monkeypatch):
+    from tests.platform_marks import converter_not_qualified
+    converter_not_qualified(monkeypatch)
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        page = client.get("/settings/converter").text
+        assert "<p" not in page.split('name="mode" value="full"')[1].split("</label>")[0]
+        (app.state.settings.home / "envs").symlink_to(tmp_path / "external")
+        result = client.post("/settings/converter-pack/install", data={"mode":"light", "formats":["excel","pdf"]})
+        assert result.status_code == 409 and "--pack converter --formats pdf,excel" in result.text

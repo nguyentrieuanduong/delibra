@@ -39,3 +39,22 @@ def test_a_new_conversion_is_queued_and_a_restart_fails_queued_ones_too(tmp_path
     states = {r.id: (r.state, r.reason) for r in store.load()}
     assert states == {queued.id: ("failed", "interrupted by restart"),
                       cancelled.id: ("cancelled", "cancelled by the user")}
+
+
+def test_old_records_are_not_manual(tmp_path):
+    from dataclasses import asdict
+    from app.convert_store import ConversionRecord
+    row = ConversionStore(tmp_path).add("view", request="old", auto_run=1, round_n=1, agent="test")
+    legacy = asdict(row)
+    del legacy["manual"]
+    assert not ConversionRecord.from_dict(legacy).manual
+
+
+def test_password_status_only_guides_agents(tmp_path):
+    store = ConversionStore(tmp_path)
+    row = store.add("doc", request="r", auto_run=0, round_n=1, agent="alpha")
+    for reason in ("Password required", "Incorrect password", "unrelated", None):
+        done = store.update(row.id, state="failed" if reason else "converted", reason=reason)
+        status = render_convert_status([done], {}).decode()
+        assert ("Never request the password" in status) == (reason in ("Password required", "Incorrect password"))
+        assert store.load()[0].reason == reason

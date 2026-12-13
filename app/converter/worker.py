@@ -23,7 +23,10 @@ from pathlib import Path
 import sys
 
 OUTPUT_MAX_BYTES = 20 * 1024**2  # same as app.doc_convert; the parent marks the cut
-KINDS = frozenset({"identify", "pdf", "docx", "xlsx", "pptx", "xls", "pdf-text"})  # .doc: textutil step first
+from zipfile import BadZipFile, ZipFile
+
+KINDS = frozenset({"lite-docx", "lite-xlsx", "lite-xls", "lite-pptx",
+                   "identify-lite-excel", "identify-lite", "identify", "pdf", "docx", "xlsx", "pptx", "xls", "pdf-text"})  # .doc: textutil step first
 OCR_ENGINES = frozenset({"ocrmac", "tesseract", "none"})  # set by app.doc_convert per OS
 DEVICES = frozenset({"cpu", "auto"})  # Settings → Converter (U3 A2.3); app.doc_convert maps it
 
@@ -49,6 +52,41 @@ def ocr_options():
     return OcrMacOptions()
 
 
+def light_label(source: Path) -> str:
+    with source.open("rb") as stream:
+        head = stream.read(1024)
+    if head.startswith(bytes.fromhex("d0cf11e0a1b11ae1")):
+        return "ole"
+    if not head.startswith(b"PK\x03\x04"):
+        return "pdf" if b"%PDF-" in head else "other"
+    roots = {"word/document.xml": "docx", "xl/workbook.xml": "xlsx",
+             "ppt/presentation.xml": "pptx"}
+    try:
+        with ZipFile(source) as package:
+            files = package.infolist()
+            names = {f.filename for f in files}
+            if sum(f.file_size for f in files) > 1024**3:
+                raise ValueError("Office archive expansion exceeds 1 GiB")
+            if len(names) != len(files) or any(f.flag_bits & 1 for f in files):
+                return "other"
+            if not {"[Content_Types].xml", "_rels/.rels"} <= names:
+                return "other"
+            kinds = [kind for root, kind in roots.items() if root in names]
+            return kinds[0] if len(kinds) == 1 else "other"
+    except BadZipFile:
+        return "other"
+
+def text_hint(source: Path) -> bool:
+    import codecs
+    with source.open("rb") as stream:
+        prefix = stream.read(4096)
+    try:
+        sample = codecs.getincrementaldecoder("utf-8")().decode(prefix)
+    except UnicodeDecodeError:
+        return False
+    return bool(sample.strip()) and all(c.isprintable() or c.isspace() for c in sample)
+
+
 def identify(source: Path) -> str:
     from magika import Magika
 
@@ -57,16 +95,21 @@ def identify(source: Path) -> str:
     result = Magika().identify_path(source)
     label = str(result.output.label)  # ContentTypeLabel is a str enum: str() is the bare label
     pages = None
+    password_required = False
     if label == "pdf":
-        try:
-            from pypdf import PdfReader
+        from pypdf import PdfReader
+        from pypdf.errors import FileNotDecryptedError
 
+        try:
             pages = len(PdfReader(str(source)).pages)
-        except Exception:  # the count only sizes the time limit; Docling reports real errors
+        except FileNotDecryptedError:
+            password_required = True
+            pages = None
+        except Exception:
             pages = None
     return json.dumps({
         "label": label, "score": float(result.score), "pages": pages,
-        "is_text": bool(result.output.is_text),
+        "is_text": bool(result.output.is_text), "password_required": password_required,
     })
 
 
@@ -151,18 +194,151 @@ def xls_markdown(source: Path) -> tuple[str, int]:
     return "\n".join(parts), chars
 
 
+class PdfPasswordError(Exception):
+    pass
+
+
 def pdf_text(source: Path) -> tuple[str, int]:
     from pypdf import PdfReader
+    from pypdf.errors import FileNotDecryptedError, WrongPasswordError
 
-    reader = PdfReader(str(source))
-    pages = [page.extract_text() or "" for page in reader.pages]
+    secret = sys.stdin.buffer.read(513)
+    supplied = bool(secret)
+    try:
+        try:
+            if len(secret) > 512:
+                raise ValueError("Input too long")
+            reader = PdfReader(str(source), password=secret.decode("utf-8") if supplied else None)
+        finally:
+            del secret
+        pages = [page.extract_text() or "" for page in reader.pages]
+    except (WrongPasswordError, FileNotDecryptedError):
+        raise PdfPasswordError("PasswordIncorrect" if supplied else "PasswordRequired") from None
     text = "\n\n".join(f"<!-- page {number} -->\n{page}" for number, page in enumerate(pages, start=1))
     return text, sum(_chars(page) for page in pages)
+
+
+def table_blocks(rows, *, numbered=False):
+    width = 0
+    for n, row in enumerate(rows, 1):
+        cells = [str(v if v is not None else "").replace("|", r"\|").replace("\r", " ")
+                 .replace("\n", " ") for v in row]
+        while cells and not cells[-1].strip():
+            cells.pop()
+        if not cells:
+            continue
+        count = sum(_chars(c) for c in cells)
+        if numbered:
+            cells.insert(0, str(n))
+        if len(cells) > width:
+            if width:
+                yield "\n", 0
+            width = len(cells)
+            labels = (["Row"] if numbered else []) + [
+                str(i + 1) for i in range(width - int(numbered))]
+            yield "| " + " | ".join(labels) + " |\n", 0
+            yield "| " + " | ".join("---" for _ in labels) + " |\n", 0
+        yield "| " + " | ".join(cells) + " |\n", count
+    yield "\n", 0
+
+def xlsx_rows(cached, formulas):
+    cached.reset_dimensions()
+    formulas.reset_dimensions()
+    for values, originals in zip(cached.iter_rows(), formulas.iter_rows(), strict=True):
+        row = []
+        for value, cell in zip(values, originals, strict=True):
+            if value.value is None and cell.data_type == "f":
+                expression = cell.value if isinstance(cell.value, str) else getattr(cell.value, "text", None)
+                row.append((expression or "Formula") + " (no stored value)")
+            else:
+                row.append(value.value)
+        yield row
+
+def slide_blocks(shapes):
+    for shape in shapes:
+        if hasattr(shape, "shapes"):
+            yield from slide_blocks(shape.shapes)
+        elif shape.has_table:
+            yield from table_blocks(([c.text for c in r.cells] for r in shape.table.rows))
+        elif shape.has_text_frame:
+            yield shape.text + "\n\n", _chars(shape.text)
+
+def office_blocks(source, kind):
+    if kind == "docx":
+        import re
+        from docx import Document
+        from docx.table import Table
+        for item in Document(str(source)).iter_inner_content():
+            if isinstance(item, Table):
+                yield from table_blocks(([c.text for c in r.cells] for r in item.rows))
+            else:
+                heading = re.fullmatch(r"Heading ([1-9])", getattr(item.style, "name", ""))
+                prefix = "#" * min(int(heading[1]), 6) + " " if heading else ""
+                yield prefix + item.text + "\n\n", _chars(item.text)
+    elif kind == "pptx":
+        from pptx import Presentation
+        for n, slide in enumerate(Presentation(str(source)).slides, 1):
+            yield f"## Slide {n}\n\n", 0
+            yield from slide_blocks(slide.shapes)
+            if slide.has_notes_slide:
+                frame = slide.notes_slide.notes_text_frame
+                if frame and frame.text.strip():
+                    yield "### Speaker notes\n\n" + frame.text + "\n\n", _chars(frame.text)
+    elif kind == "xlsx":
+        from openpyxl import load_workbook
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            def view(data_only):
+                stream = stack.enter_context(source.open("rb"))
+                book = load_workbook(stream, read_only=True, data_only=data_only, keep_links=False)
+                stack.callback(book.close)
+                return book
+            cached, formulas = view(True), view(False)
+            for sheet in cached.worksheets:
+                yield f"## {sheet.title}\n\n", 0
+                yield from table_blocks(xlsx_rows(sheet, formulas[sheet.title]), numbered=True)
+    elif kind == "xls":
+        import xlrd
+        book = xlrd.open_workbook(str(source), on_demand=True)
+        try:
+            for index in range(book.nsheets):
+                sheet = book.sheet_by_index(index)
+                yield f"## {sheet.name}\n\n", 0
+                yield from table_blocks((sheet.row_values(r) for r in range(sheet.nrows)), numbered=True)
+                book.unload_sheet(index)
+        finally:
+            book.release_resources()
+
+def collect_blocks(blocks):
+    from contextlib import closing
+    out, chars = bytearray(), 0
+    with closing(blocks):
+        for text, count in blocks:
+            chars += count
+            out.extend(text.encode("utf-8")[:OUTPUT_MAX_BYTES + 4 - len(out)])
+            if len(out) >= OUTPUT_MAX_BYTES + 4:
+                break
+    return out.decode("utf-8", errors="ignore"), chars
 
 
 def convert(source: Path, kind: str, work: Path) -> tuple[str, int | None]:
     """(output, the document's own text characters; None for identify)."""
 
+    if kind in {"identify-lite", "identify-lite-excel"}:
+        label = light_label(source)
+        if label == "ole" and kind == "identify-lite-excel":
+            from xlrd.compdoc import CompDoc
+            with source.open("rb") as stream:
+                import mmap
+                with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                    doc = CompDoc(data)
+                    if any(entry.etype == 2 and entry.name.casefold() in {"book", "workbook"}
+                           for entry in (doc.dirlist[i] for i in doc.dirlist[0].children)):
+                        label = "xls"
+        return json.dumps({"label": label, "pages": None,
+                           "is_text": label == "other" and text_hint(source)}), None
+    if kind.startswith("lite-"):
+        return collect_blocks(office_blocks(source, kind[5:]))
     if kind == "identify":
         return identify(source), None
     if kind == "pdf-text":
@@ -179,8 +355,12 @@ def main(argv: list[str]) -> int:
     source, output, kind = Path(argv[1]), Path(argv[2]), argv[3]
     try:
         text, chars = convert(source, kind, output.parent)
-    except Exception as exc:  # the parent records one reason line; nothing else to do here
-        (output.parent / "error.txt").write_text(f"{type(exc).__name__}: {exc}"[:300], encoding="utf-8")
+    except PdfPasswordError as exc:
+        (output.parent / "error.txt").write_text(str(exc), encoding="ascii")
+        return 3
+    except Exception as exc:
+        detail = type(exc).__name__ if kind == "pdf-text" else f"{type(exc).__name__}: {exc}"[:300]
+        (output.parent / "error.txt").write_text(detail, encoding="utf-8")
         return 3
     output.write_bytes(text.encode("utf-8")[: OUTPUT_MAX_BYTES + 1])  # never more than the parent reads
     if chars is not None:

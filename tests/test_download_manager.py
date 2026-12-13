@@ -1167,3 +1167,94 @@ async def test_codex_model_check_still_requires_bwrap(tmp_path, monkeypatch, blo
     reason = status(turn)[0]["reason"]
     assert reason.startswith("model check unavailable: ") and blocked_codex.BWRAP_BLOCKED in reason
     await manager.stop_watch(turn)
+
+
+@pytest.mark.asyncio
+async def test_queued_job_leases_formats_at_start(tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
+    from app import converter_env as ce
+    from app.doc_convert import ConvertResult
+
+    selected = ce.Selected("first", None, "home", ("pdf",))
+    held, calls = [], []
+    release = asyncio.Event()
+
+    @asynccontextmanager
+    async def lease(home):
+        held.append(selected)
+        try:
+            yield selected
+        finally:
+            held.pop()
+
+    async def convert(staged, **kw):
+        assert kw["models_dir"] is None
+        calls.append((kw["python"], kw["formats"]))
+        await release.wait()
+        assert calls[-1] == (held[-1].python, held[-1].formats)
+        return ConvertResult("converted", None, b"out", "pdf")
+
+    monkeypatch.setattr(ce, "use", lease)
+    convert_project(tmp_path, "a.pdf", "b.pdf")
+    manager = DownloadManager(settings_for(tmp_path), {}, converter=convert)
+    turn = chat_turn(tmp_path, session="g" * 32, round_n=1, convert=True)
+    manager.begin_turn(turn)
+    request_conversions(turn, "a.pdf", "b.pdf")
+    manager.harvest(turn, final=True)
+    await until(lambda: bool(calls))
+    selected = ce.Selected("next", None, "home", ("pdf", "excel"))
+    release.set()
+    await manager.idle()
+    assert calls == [("first", ("pdf",)), ("next", ("pdf", "excel"))]
+    assert not held
+    await manager.stop_watch(turn)
+    manager.end_turn(turn)
+
+@pytest.mark.asyncio
+async def test_manual_file_needs_no_live_chat(tmp_path):
+    from app.convert_store import ConversionStore
+    from app.doc_convert import ConvertResult
+    manager, turn = setup(tmp_path)
+    src = turn.project_root / "report.pdf"
+    src.write_bytes(b"%PDF-1.7 synthetic file")
+    async def fake(staged, **kwargs):
+        assert staged.read_bytes() == src.read_bytes()
+        return ConvertResult("converted", None, b"Sample report", "pdf")
+    manager.converter = fake
+    row = manager.convert_manual(turn.project_root, turn.store_root,
+                                 turn.project_id, "raw", "report.pdf")
+    await drain(manager)
+    saved = next(r for r in ConversionStore(turn.store_root).load() if r.id == row.id)
+    assert saved.manual and saved.state == "converted"
+    assert (turn.project_root / saved.output).read_bytes() == b"Sample report"
+    assert not manager._turns and not manager._turn_owns(turn, saved)
+
+
+@pytest.mark.asyncio
+async def test_manual_schedule_failure_and_reverted_source(tmp_path, monkeypatch):
+    from app.convert_store import ConversionStore
+    from app.doc_convert import ConvertResult
+    from app.storage import StorageError
+    manager, turn = setup(tmp_path)
+    source = turn.project_root / "report.pdf"
+    records = ConversionStore(turn.store_root)
+    args = turn.project_root, turn.store_root, turn.project_id, "raw", source.name
+
+    async def fake(staged, **kwargs):
+        return ConvertResult("converted", None, staged.read_bytes(), "pdf")
+
+    manager.converter = fake
+    for data in (b"first", b"second", b"first"):
+        source.write_bytes(data)
+        manager.convert_manual(*args)
+        await manager.idle()
+        assert (turn.project_root / records.load()[-1].output).read_bytes() == data
+
+    def fail(coro):
+        coro.close()
+        raise RuntimeError
+
+    monkeypatch.setattr(manager, "_start", fail)
+    with pytest.raises(StorageError):
+        manager.convert_manual(*args)
+    assert records.load()[-1].state == "failed" and not manager.conversion_jobs(turn.store_root)

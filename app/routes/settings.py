@@ -11,6 +11,7 @@ from pathlib import Path
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from app import converter_formats as cf
 from app import converter_env, converter_install, converter_models, platform_support
 from app.code_execution import (
     CONFIG_KEY as CODE_ROOTS_KEY,
@@ -540,6 +541,12 @@ async def presets_moved(request: Request):
     return RedirectResponse("/settings/instruction", status_code=303)
 
 
+def light_reason(selected):
+    if selected is not None and selected.formats is not None:
+        return "This action requires the Full converter pack"
+    return None
+
+
 def _models_refusal(
     request: Request, reason: str, status_code: int, typed: dict[str, str] | None = None, *,
     download: bool = True,
@@ -551,6 +558,13 @@ def _models_refusal(
         error=f"{prefix}: {_sentence(reason)}", status_code=status_code,
         converter_typed=typed,
     )
+
+
+def _full_only(request: Request):
+    selected = converter_env.refresh(request.app.state.settings.home).selected
+    if reason := light_reason(selected):
+        return _models_refusal(request, reason, 409, download=False)
+    return None
 
 
 def _models_busy(request: Request) -> str | None:
@@ -577,10 +591,18 @@ async def _start_models_download(request: Request, revisions: dict[str, str] | N
                 if selected is None:
                     converter_models._write_status(home, "failed", converter_env.current_state().reason)
                     return
+                if reason := light_reason(selected):
+                    converter_models._write_status(home, "failed", reason)
+                    return
+
                 async def test_current_pack(home, staging, _python):
                     async with converter_env.use(home) as current:
                         if current is None:
                             return converter_env.current_state().reason or converter_env.NOT_INSTALLED
+                        if current != selected:
+                            return "Converter pack changed during model download"
+                        if reason := light_reason(current):
+                            return reason
                         return await converter_models.run_self_test(home, staging, current.python)
 
                 await download_models(home, revisions, python=selected.python, slot=manager.conversion_slot,
@@ -617,7 +639,10 @@ def _converter_context(request: Request, typed: dict[str, str], busy: bool) -> d
         "converter_remove_busy": busy or request.app.state.download_manager.converting(),
         "converter_pack": pack,
         "converter_pack_managed": converter_env.has_managed_pack(home),
-        "converter_outdated": converter_env.OUT_OF_DATE,
+        "converter_choices": cf.LABELS,
+        "converter_groups": cf.GROUPS,
+        "converter_formats": pack.selected.formats if pack.selected else pack.preferred_formats,
+        "converter_active": cf.label(pack.selected.formats) if pack.selected else None,
         "converter_pack_status": converter_install.read_status(home),
         "converter_pack_running": _pack_job(request) is not None,
         "converter_ocr_warning": ocr_warning(),  # Linux without Tesseract (U3 A1.4)
@@ -636,6 +661,8 @@ async def save_converter_limit(request: Request, minutes: str = Form("")):
     Read per conversion, so it applies to the next one without a restart."""
 
     _require_local(request)
+    if refusal := _full_only(request):
+        return refusal
     async with request.app.state.global_settings_lock:
         settings = request.app.state.settings
         try:
@@ -665,6 +692,8 @@ async def save_converter_device_route(request: Request, device: str = Form("")):
     conversion, so it applies to the next one without a restart."""
 
     _require_local(request)
+    if refusal := _full_only(request):
+        return refusal
     async with request.app.state.global_settings_lock:
         settings = request.app.state.settings
         if device == "gpu" and converter_os() == "linux":
@@ -688,6 +717,8 @@ async def download_converter_models(request: Request, force: str = Form("")):
     """Download Docling's default revisions (first download, or Update when forced)."""
 
     _require_local(request)
+    if refusal := _full_only(request):
+        return refusal
     refusal = converter_refusal()
     if refusal is not None:
         return _models_refusal(request, refusal, 409)
@@ -706,6 +737,8 @@ async def check_converter_models(request: Request):
     """List each model repo's versions; nothing is downloaded."""
 
     _require_local(request)
+    if refusal := _full_only(request):
+        return refusal
     busy = _models_busy(request)
     if busy is not None:
         return _models_refusal(request, busy, 409, download=False)
@@ -715,6 +748,8 @@ async def check_converter_models(request: Request):
             async with converter_env.use(home) as selected:
                 if selected is None:
                     return _models_refusal(request, converter_env.current_state().reason, 409, download=False)
+                if reason := light_reason(selected):
+                    return _models_refusal(request, reason, 409, download=False)
                 await check_updates(home, python=selected.python)
         except converter_env.PackGone as exc:
             return _models_refusal(request, str(exc), 409, download=False)
@@ -726,6 +761,8 @@ async def choose_converter_models(request: Request):
     """Download the versions picked from the last check (or typed commits)."""
 
     _require_local(request)
+    if refusal := _full_only(request):
+        return refusal
     form = await request.form()
     typed = {key: str(value) for key, value in form.items() if key.startswith(("revision_", "sha_"))}
     refusal = converter_refusal()
@@ -1077,6 +1114,18 @@ async def global_settings_tab(request: Request, tab: str):
     return await _global_tab(request, tab)
 
 
+def requested_formats(form):
+    modes = form.getlist("mode")
+    keys = form.getlist("formats")
+    if not modes and not keys:
+        return None  # legacy Full install request only
+    if modes == ["full"] and not keys:
+        return None
+    if modes != ["light"] or not keys or any(key not in cf.ORDER for key in keys):
+        raise ValueError("Choose Full or at least one lightweight format")
+    return cf.parse(",".join(keys))
+
+
 def _pack_job(request: Request) -> converter_install.InstallJob | None:
     job = request.app.state.converter_pack_job
     return job if job is not None and job.running() else None
@@ -1087,14 +1136,26 @@ async def install_converter_pack(request: Request):
     """Install or Update. Allowed while conversions run: they hold the old generation."""
 
     _require_local(request)
+    form = await request.form()
+    settings = request.app.state.settings
+    pack = converter_env.refresh(settings.home)
+    try:
+        formats = requested_formats(form)
+        active = pack.selected.formats if pack.selected else pack.preferred_formats
+        if not form.getlist("mode") and active:
+            raise ValueError("Choose Full explicitly to replace Lightweight")
+    except ValueError as exc:
+        return _settings_page(request, "converter", None, settings.allowed_clients, settings.allowed_hosts,
+                              error=_sentence(str(exc)), status_code=422)
     if _pack_job(request) is not None:
         return _models_refusal(request, converter_env.BUSY, 409, download=False)
     home = request.app.state.settings.home
     if (home / "envs").is_symlink():
+        flags = " --formats " + ",".join(formats) if formats else ""
         reason = ("$DELIBRA_HOME/envs is a link. Settings cannot record the install there. "
-                  "Run scripts/setup_env.sh --pack converter instead.")
+                  f"Run scripts/setup_env.sh --pack converter{flags} instead.")
         return _models_refusal(request, reason, 409, download=False)
-    job = converter_install.InstallJob(home)
+    job = converter_install.InstallJob(home, formats=formats)
     request.app.state.converter_pack_job = job  # reserved before any await (review PK-3)
 
     async def run() -> None:

@@ -31,19 +31,48 @@ scripts/setup_env.sh --tool conda
 
 The setup script looks for `envs/`, `.venv/`, `venv/` or an active environment.
 It uses pip by default for a new environment. Every pack has a
-`requirements-<pack>.lock` for macOS and Linux. Generate all three together from
+`requirements-<pack>.lock` for macOS and Linux. Generate all seven together from
 `requirements-<pack>.txt` with `scripts/lock_universal.py`.
 
-Install or update the converter in **Settings → Converter** or run
-`scripts/setup_env.sh --pack converter`. Repeat this after the converter lock
-or Python minor version changes. Delibra checks the new environment before switching.
-Running conversions finish on their original environment. Reload Settings to see progress.
-Cancel stops the installation. Remove deletes managed packs when the converter is idle.
-PDF layout and table models are a separate download of about 700 MB.
+### Choose converter formats
+
+**Settings → Converter** and the setup script use the same installer. Choose
+**Lightweight** and one or more formats, then **Apply changes**. To add or remove
+readers, specify the entire new set. All four choices together still use
+Lightweight. Choose **Full** for Docling, legacy Word on macOS and optional OCR.
+Full remains the default for `--pack converter` and `--pack all`.
+
+```sh
+scripts/setup_env.sh --tool pip --pack converter --formats pdf envs
+scripts/setup_env.sh --tool pip --pack converter --formats pdf,word,excel envs
+scripts/setup_env.sh --tool pip --pack converter --formats pdf,word,excel,pptx envs
+scripts/setup_env.sh --tool pip --pack converter envs
+envs/bin/python -m app.converter_env status
+```
+
+Use one `--formats` list with no spaces, duplicates or empty entries. It applies
+only to `--pack converter`. Estimates count shared wheels once. For Ubuntu
+ARM64 with Python 3.12, PDF alone is about 3.34 MB, PDF with Word and Excel
+8.97 MB, and all four 16.14 MB. Actual transfers depend on the platform and
+cache. Full is about 400 MB before its optional 700 MB model download.
+
+**Existing Full installations need a one-time update** for encrypted PDFs.
+Apply Full in Settings or run the fourth setup command above. PyCryptodome
+adds about 2.92 MB of wheels on Ubuntu ARM64. A rebuild with an empty cache
+can download the entire pack. Core has no new dependencies.
+
+Delibra builds and checks a replacement before switching. A failed or cancelled
+install leaves the old selection in place. An outdated pack stays unavailable
+until updated. Running jobs keep their interpreter. Queued jobs use the pack
+selected when they start. Reload Settings for progress. Switching packs needs
+no server restart. Start a new chat to give the agent current instructions.
+Removing a managed pack requires an idle converter. Models, originals and
+previous Markdown are retained. Enable conversion separately in each project's
+**Settings → General → Document conversion**.
 
 Delibra checks `envs-converter/` in this checkout first, then
 `$DELIBRA_HOME/envs/converter/` (normally `~/.delibra/envs/converter/`).
-Older installations can still use the main environment when its Docling version matches.
+Older installations can still use the main environment when its Docling, pypdf and PyCryptodome versions match the Full lock and AES imports successfully.
 Run `envs/bin/python -m app.converter_env status` to see which interpreter is selected.
 Updating an existing environment keeps previously installed packages. For a smaller
 installation, create a fresh environment.
@@ -333,7 +362,7 @@ agent's `code_execution` in `<project>/.delibra/sessions/<agent>/config.json`. O
 they are kept but not used: turns run without code execution or Docker.
 
 Install on Ubuntu 24.04. Delibra's setup changes nothing system-wide: the environment
-goes into `envs/`. The optional converter uses CPU-only PyTorch in a separate
+goes into `envs/`. The optional Full converter uses CPU-only PyTorch in a separate
 environment under `envs-converter/`. If the checkout is read-only, the installer
 uses `$DELIBRA_HOME/envs/converter/`. pip and uv also keep download caches.
 If the requested Python is missing, uv can install it in `~/.local/share/uv`.
@@ -371,8 +400,8 @@ namespaces with full rights, so remove it:
 neither bubblewrap nor this step.
 
 **The document converter on Ubuntu** requires the optional pack. Install it with
-`scripts/setup_env.sh --pack converter` or **Settings → Converter → Install converter pack**.
-By default each conversion step runs in bubblewrap and needs the same system setup as Codex (above). Scanned PDF pages are read by Tesseract (Vietnamese and
+`scripts/setup_env.sh --pack converter` or **Settings → Converter → Apply changes**.
+By default each conversion step runs in bubblewrap and needs the same system setup as Codex (above). With Full and its PDF models, scanned PDF pages are read by Tesseract (Vietnamese and
 English), installed once per machine:
 
 ```sh
@@ -451,7 +480,13 @@ The example turns both sandboxes off.
   need bubblewrap and the legacy Landlock mode failed in testing. The download URL
   checker still needs a sandbox. A failed sandbox probe triggers a warning when you
   create a Codex agent and a pop-up if Auto cannot start.
-* To add conversion after Core, run `scripts/setup_env.sh --tool pip --pack converter envs`.
+* For a Boox or other memory-limited device, start with Core, then use
+  `scripts/setup_env.sh --tool pip --pack converter --formats pdf envs`.
+  See [Choose converter formats](#choose-converter-formats) to add Office readers.
+  Lightweight has the same host and sandbox requirements as Full.
+  **Opting out of the Linux converter sandbox exposes Termux files and network
+  access to the worker**, including during installation checks. Use trusted files
+  only and restart after changing sandbox policy. For OCR choose Full.
   You still need the pack, compatible wheels, and Tesseract and the PDF models for
   OCR. Without the pack, agents get original files. File size, memory, scratch,
   cancellation and time limits remain. Delibra kills children left in a worker's
@@ -1811,6 +1846,43 @@ Delibra converts documents to Markdown itself, so agents without a shell
 (Claude chat and discussion turns) can read them too. This replaces the
 2026-11-13 note that converters stay with the agents' own tools in `./envs`.
 
+**Convert a project file.** On the machine running Delibra, open Files on the
+chat page and select **Convert to Markdown** beside a regular file. No agent
+turn is needed. The Conversions panel shows progress, cancellation and the
+result under `<download folder>/converted/`. Automatic download conversions
+write beside the original instead. Unsupported or disabled formats leave the
+original alone and never trigger an installation. An unchanged source can reuse
+a previous Markdown file even after switching to Full. There is no force
+reconversion control.
+
+**Encrypted PDFs.** Both PDF packs try opening the file without a password.
+If prompted, use **Enter password and convert** in Conversions on the server
+machine. Check the displayed source and destination before submitting. Never
+send a password in chat. Delibra accepts a single attempt when the conversion
+slot is free and passes the password through a private pipe. A wrong password
+can be retried. If the file or converter changed, start a new conversion.
+The original stays encrypted. **The resulting Markdown is unencrypted and
+readable by project users and agents.** A password retry uses plain text
+extraction, so scanned images and layout are unavailable.
+
+**Lightweight** identifies candidates by their content, then checks the selected
+reader can open them. It takes up to 60 seconds to identify and 300 seconds
+to extract. It uses no models or OCR.
+
+| Choice | Output and limitations |
+|---|---|
+| PDF | pypdf extracts selectable text with page markers. Scans may have no text. |
+| Word (.docx) | Body paragraphs, headings and top-level tables. Headers, footers, footnotes and nested tables are omitted. |
+| Excel (.xls, .xlsx) | Sheet names, source row numbers and basic tables. Empty rows are omitted. XLSX uses cached values and labels uncached formulas with `(no stored value)`. Formulas are never evaluated. |
+| PowerPoint (.pptx) | Slide headings, text including grouped shapes, tables and speaker notes. |
+
+Lightweight expects conventional OOXML main parts. Nonstandard document paths,
+ambiguous archives and old Word `.doc` files are unsupported. New conversions use
+only enabled readers.
+
+**Full** uses the following engines. The optional models, device setting,
+Docling limits and OCR instructions below apply to Full.
+
 | Input (decided by content, never the name) | Engine |
 |---|---|
 | PDF | Docling (layout + TableFormer models; OCR on image areas: macOS Vision, or Tesseract on Ubuntu); pypdf plain text as fallback |
@@ -1821,7 +1893,7 @@ Delibra converts documents to Markdown itself, so agents without a shell
 - **Automatic.** Every finished download goes through the converter; a
   supported document gets `<file>.md` beside it, and `status.json` and
   `index.md` name it. HTML, images, archives and other content are `skipped`
-  with the reason (Magika's label); plain text is reported as `already text;
+  with the reason (Magika's label in Full); plain text is reported as `already text;
   read it directly`. A failed conversion never fails the download.
 - **On request.** Each turn also gets `convert/requests/` beside
   `downloads/requests/`. An agent writes `{"path": "project/relative/file.pdf"}`
@@ -1832,7 +1904,7 @@ Delibra converts documents to Markdown itself, so agents without a shell
   through a symlink, or not a supported document are refused with a reason.
   The chat's Conversions panel (right column, below Downloads) lists requested
   files and download conversions, with a link to the Markdown.
-- **File type.** Magika (Google) labels the content inside the sandbox; the
+- **File type.** In Full, Magika (Google) labels the content inside the sandbox; the
   server then checks the first bytes agree (`%PDF-`, ZIP or OLE). A PDF saved
   without `.pdf` still converts; a mismatch fails with `file type checks
   disagree`. A misleading extension is only noted (`named .xlsx but content is
@@ -1901,7 +1973,7 @@ Delibra converts documents to Markdown itself, so agents without a shell
   path and SHA-256. Fewer than 20 characters of the document's own text (the
   worker counts it; page markers, table rules and image placeholders do not
   count) adds `no text found; the file may be scanned images`.
-- **Models (Settings → Converter, this machine only).** PDF layout and table
+- **Full models (Settings → Converter, this machine only).** PDF layout and table
   models (about 0.7 GB: layout "Heron", its ONNX variant and TableFormer) are
   shared by every project in `$DELIBRA_HOME/models/docling`; each project's
   General tab shows a one-line status with a link there. Until they are
@@ -2109,7 +2181,24 @@ the traceback when there is one. Access lines (`GET /… 200`) never reach the f
 
 ## Verification
 
-Run the suite with `envs/bin/python -m pytest -q`.
+Use an isolated development checkout with Full selected for the suite and
+pre-push checks. This preserves your daily converter selection.
+
+```sh
+git worktree add --detach tmp/full-dev HEAD
+cd tmp/full-dev
+unset DELIBRA_CONVERTER_ENV VIRTUAL_ENV CONDA_PREFIX CONDA_DEFAULT_ENV
+export DELIBRA_HOME="$PWD/tmp/test-home"
+scripts/setup_env.sh --pack all "$PWD/envs"
+envs/bin/python -m pytest -q
+node --test 'tests/js/*.js'
+```
+
+Edit dependency inputs in `requirements-<pack>.txt`. Regenerate the shared
+locks with `envs/bin/python scripts/lock_universal.py --keep-current --release PACKAGE`
+for each changed pin, passing all releases in one command. Never hand-edit a lock.
+The four Lightweight locks must remain subsets of Full. Run the Python matrix
+and Ubuntu checks after lock changes.
 
 The suite runs in parallel by default: `pytest.ini` adds
 `-n auto --dist loadgroup` (pytest-xdist, one worker per CPU). On a 10-core

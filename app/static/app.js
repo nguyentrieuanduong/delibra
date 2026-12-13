@@ -1806,8 +1806,121 @@ function confirmOngoingChats(form, submitter, ask) {
   return (ask || window.confirm.bind(window))(ONGOING_CHATS_MESSAGE);
 }
 
+async function submitPdfPassword(button, dialog) {
+  const input = dialog.querySelector("input");
+  const bytes = new TextEncoder().encode(input.value);
+  input.value = "";
+  const submit = dialog.querySelector("[data-submit]");
+  if (submit.disabled) { bytes.fill(0); return; }
+  submit.disabled = true;
+  try {
+    const status = dialog.querySelector('[role="status"]');
+    if (!bytes.length || bytes.length > 512) {
+      status.textContent = "Enter a password of 1 to 512 UTF-8 bytes.";
+      return;
+    }
+    const request = new Request(button.dataset.pdfUnlock, {
+      method: "POST", mode: "same-origin", redirect: "error", cache: "no-store",
+      headers: {"Content-Type": "application/octet-stream",
+                "X-Conversion-Revision": button.dataset.revision}, body: bytes
+    });
+    bytes.fill(0);
+    const response = await fetch(request);
+    if (response.status === 202) {
+      dialog.close();
+      return;
+    }
+    const conflict = new Map([
+      ["busy", "Another conversion is running. Try again when it finishes."],
+      ["changed", "The file changed. Convert it again."],
+      ["stale", "Reopen the current conversion and check its destination."],
+      ["pack", "Check the active PDF converter and reopen this dialog."],
+      ["disabled", "Conversion is unavailable. Check project settings."]
+    ]);
+    const errors = new Map([
+      [403, "Unlock this PDF locally on the computer running Delibra."],
+      [415, "The request format was rejected. Reload this page."],
+      [422, "Enter a password of 1 to 512 UTF-8 bytes."]
+    ]);
+    const message = response.status === 409
+      ? conflict.get(await response.text()) : errors.get(response.status);
+    status.textContent = message || "Check the conversion status and try again.";
+  } catch {
+    dialog.querySelector('[role="status"]').textContent =
+      "Connection interrupted. Check the conversion status before retrying.";
+  } finally {
+    bytes.fill(0);
+    submit.disabled = false;
+    document.getElementById("conversions-panel").open = true;
+    htmx.trigger("#conversions-refresh", "conversions-changed");
+  }
+}
+
+function bindPdfUnlock(dialog) {
+  if (!dialog) return;
+  const input = dialog.querySelector("input");
+  const submit = dialog.querySelector("[data-submit]");
+  let opener = null;
+  document.addEventListener("click", event => {
+    const button = event.target.closest?.("[data-pdf-unlock]");
+    if (!button || submit.disabled || dialog.open) return;
+    opener = button;
+    input.value = "";
+    dialog.querySelector("[data-paths]").textContent =
+      button.dataset.source + " → " + button.dataset.destination;
+    dialog.querySelector('[role="status"]').textContent = "";
+    dialog.showModal();
+    input.focus();
+  });
+  submit.addEventListener("click", () => {
+    if (opener) submitPdfPassword(opener, dialog);
+  });
+  input.addEventListener("keydown", event => {
+    if (event.key === "Enter" && !event.isComposing) submit.click();
+  });
+  // Native focus restoration precedes the asynchronous close event.
+  const clearPassword = () => { input.value = ""; };
+  const dismiss = () => {
+    clearPassword();
+    dialog.close();
+  };
+  dialog.querySelector("[data-cancel]").addEventListener("click", dismiss);
+  dialog.addEventListener("cancel", clearPassword);
+  dialog.addEventListener("close", () => {
+    if (dialog.open) return; // A new attempt already owns the field.
+    clearPassword();
+    if (opener?.isConnected) opener.focus();
+    else document.querySelector("#conversions-panel summary")?.focus();
+    opener = null;
+  });
+  window.addEventListener("pagehide", dismiss);
+}
+
+function converterBytes(groups, keys) {
+  return groups.reduce((n, [members, size]) =>
+    n + (members.some(key => keys.includes(key)) ? size : 0), 0);
+}
+function bindConverter(root) {
+  const form = root.querySelector("[data-converter-install]");
+  if (!form) return;
+  const groups = JSON.parse(form.dataset.groups);
+  function update() {
+    const light = form.elements.mode.value === "light";
+    const boxes = Array.from(form.querySelectorAll('[name="formats"]'));
+    boxes.forEach(box => { box.disabled = !light; });
+    const keys = boxes.filter(box => box.checked).map(box => box.value);
+    const mb = (converterBytes(groups, keys) / 1000000).toFixed(2);
+    form.querySelector("output").textContent = !light ? "About 400 MB before models" :
+      keys.length ? mb + " MB" : "Choose at least one format";
+    form.querySelector("button").disabled = light && !keys.length;
+  }
+  form.addEventListener("change", update);
+  update();
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
+    converterBytes,
     syncAutoStartAvailability,
     ONGOING_CHATS_MESSAGE,
     confirmOngoingChats,
@@ -1916,6 +2029,7 @@ if (typeof document !== "undefined") {
 
   initializeDynamicPresentation(document);
   if (document.querySelector("#conversions-panel")) {
+    bindPdfUnlock(document.getElementById("pdf-unlock"));
     tickElapsedClocks(document, Date.now());
     setInterval(function () {
       tickElapsedClocks(document, Date.now());
@@ -1933,6 +2047,7 @@ if (typeof document !== "undefined") {
   );
 
   if (document.body && document.body.classList.contains("settings-page")) {
+    bindConverter(document);
     const settingsForms = document.querySelectorAll("main form[method='post']");
     const settingsSnapshots = new Map();
     settingsForms.forEach(function (form) {
@@ -2477,6 +2592,9 @@ if (typeof document !== "undefined") {
 
   document.addEventListener("htmx:afterRequest", function (event) {
     const source = (event.detail && event.detail.elt) || event.target;
+    if (source?.matches?.("[data-manual-convert]") && event.detail.successful) {
+      document.getElementById("conversions-panel").open = true;
+    }
     const timeoutForm =
       source && typeof source.closest === "function"
         ? source.closest("[data-timeout-extension-form]")

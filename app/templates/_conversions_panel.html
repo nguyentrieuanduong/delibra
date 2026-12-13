@@ -8,3 +8,15 @@
         hx-target="#conversions-list" hx-swap="outerHTML"></span>
   {% include "_conversions_list.html" %}
 </details>
+{% if panel.local %}
+<dialog id="pdf-unlock" hx-history="false" aria-labelledby="pdf-unlock-title">
+  <h2 id="pdf-unlock-title">Unlock PDF</h2>
+  <p data-paths></p>
+  <p>The original stays encrypted. Markdown is unencrypted and readable by project users and agents.</p>
+  {% if converter_sandbox_off() %}<p class="warning">The converter runs without file or network restrictions.</p>{% endif %}
+  <label>PDF password <input type="password" autocomplete="off" required></label>
+  <button type="button" data-cancel>Cancel</button>
+  <button type="button" data-submit>Unlock and convert</button>
+  <p role="status"></p>
+</dialog>
+{% endif %}

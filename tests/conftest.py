@@ -168,6 +168,8 @@ def converter_python() -> str:
     state = converter_env.refresh(converter_env.default_home())
     if state.selected is None:
         pytest.fail(f"the converter pack is not installed: scripts/setup_env.sh --pack all ({state.reason})")
+    if state.selected.formats is not None:
+        pytest.fail("Use a separate Full development checkout with --pack all")
     return state.selected.python
 
 
@@ -186,3 +188,26 @@ def blocked_codex(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(ps, "read_host", lambda: ps.Host("ubuntu", "24.04", "aarch64"))
     monkeypatch.setattr(ps, "_sandbox_state", ps.BWRAP_BLOCKED)
     return ps
+
+
+@pytest.fixture
+def unlock_pack(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    from pathlib import Path
+    from app import converter_env as ce
+    generation = os.environ.get("DELIBRA_TEST_PDF_GENERATION")
+    if not generation:
+        selected = ce.refresh(tmp_path).selected
+        assert selected and selected.formats is None
+        return selected.python
+    gen = Path(generation).resolve()
+    monkeypatch.setenv(ce.OVERRIDE_ENV, str(gen.parent))
+    selected = ce.refresh(tmp_path, main_env_ok=False).selected
+    assert selected and selected.generation == gen and selected.formats == ("pdf",)
+    inventory = subprocess.check_output([selected.python, "-I", "-c",
+        "import importlib.metadata as m; print(*[d.name.lower()+'=='+d.version for d in m.distributions()])"],
+        text=True).split()
+    assert {p for p in inventory if p.split("==")[0] not in ("pip", "setuptools", "wheel")} == {
+        "pycryptodome==4.7.0", "pypdf==7.1.0"}
+    return selected.python

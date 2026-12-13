@@ -1714,3 +1714,143 @@ async def test_cancel_during_unwrapped_sweep_waits_for_cleanup(tmp_path, monkeyp
     assert steps == [pid, None]
     with pytest.raises(ChildProcessError):
         os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+
+@CONVERTER
+@pytest.mark.asyncio
+async def test_lightweight_ignores_present_models(tmp_path, converter_python):
+    source = tmp_path / "source"
+    source.write_bytes(doc_convert.WORKER.with_name("selftest.pdf").read_bytes())
+    result = await doc_convert.convert_file(source, display_path="raw/view", source_sha256="0"*64,
+        scratch_root=tmp_path / "work", python=converter_python,
+        formats=("pdf",), models_dir=tmp_path / "absent")
+    assert result.state == "converted" and "pypdf" in result.reason
+    assert "Docling" not in result.reason
+    assert b"checks that the PDF models load" in result.markdown
+
+
+@pytest.mark.asyncio
+async def test_lightweight_subsets(tmp_path, monkeypatch):
+    from itertools import combinations
+    from app.converter_formats import KINDS, ORDER
+    dc = doc_convert
+    monkeypatch.setattr(dc, "wrapper", lambda: "none")
+    source = tmp_path / "source"
+    signatures = {"pdf": b"%PDF-", "zip": b"PK\x03\x04%PDF-", "ole": dc.OLE_MAGIC + b"%PDF-"}
+    calls = []
+
+    async def step(run, staged, name, limit):
+        assert run.ocr == "none" and run.models_dir is None and run.device == "cpu"
+        calls.append((name, limit))
+        if name.startswith("identify"):
+            return dc._Text(json.dumps({"label": kind}))
+        return dc._Text(None, "memory limit")
+
+    monkeypatch.setattr(dc, "_step", step)
+    for n in range(1, 5):
+        for formats in combinations(ORDER, n):
+            allowed = {kind for key in formats for kind in KINDS[key]}
+            for kind in dc.SUPPORTED_KINDS:
+                calls.clear()
+                source.write_bytes(signatures[dc.EXPECTED_BYTES[kind]])
+                result = await dc.convert_file(source, display_path="raw/view", source_sha256="0"*64,
+                                               scratch_root=tmp_path, python=sys.executable,
+                                               formats=formats, models_dir=tmp_path, device="gpu")
+                expected = [("identify-lite-excel" if "excel" in formats else "identify-lite", 60)]
+                if kind in allowed:
+                    expected.append(("pdf-text" if kind == "pdf" else "lite-" + kind, 300))
+                    assert result.state == "failed" and result.reason == "memory limit"
+                else:
+                    assert result.state == "unsupported"
+                assert calls == expected
+
+
+from scripts.check_light_converter import check_entry
+
+@CONVERTER
+@pytest.mark.asyncio
+@pytest.mark.parametrize("formats", [None, ("pdf",)])
+async def test_password_in_both_packs(tmp_path, converter_python, formats):
+    await check_entry(tmp_path, converter_python, formats)
+
+
+def test_password_channel_closes_on_launch_error():
+    secret = bytearray(os.urandom(512))
+    with pytest.raises(OSError):
+        with doc_convert.worker_input("pdf-text", secret) as fd:
+            assert not any(secret)
+            assert len(os.read(fd, 513)) == 512 and os.read(fd, 1) == b""
+            raise OSError
+    with pytest.raises(OSError):
+        os.fstat(fd)
+    with pytest.raises(ValueError):
+        with doc_convert.worker_input("identify", bytearray(1)):
+            pytest.fail("secret passed to identify")
+
+
+@pytest.mark.asyncio
+async def test_password_gate_precedes_models(tmp_path, monkeypatch):
+    dc = doc_convert
+    calls = []
+    monkeypatch.setattr(dc, "wrapper", lambda: "none")
+    source = tmp_path / "file"
+    source.write_bytes(b"%PDF-1.7")
+    locked = True
+
+    async def step(run, staged, kind, limit):
+        calls.append(kind)
+        if kind == "identify":
+            return dc._Text(json.dumps({"label": "pdf", "password_required": locked}))
+        return dc._Text("x"*100, text_chars=100)
+
+    monkeypatch.setattr(dc, "_step", step)
+    options = dict(display_path="file", source_sha256="0"*64, python=sys.executable,
+                   scratch_root=tmp_path, models_dir=tmp_path)
+    assert (await dc.convert_file(source, **options)).reason == "Password required"
+    assert calls == ["identify"]
+    locked = False
+    assert (await dc.convert_file(source, **options)).state == "converted"
+    assert calls[-1] == "pdf"
+
+
+@pytest.mark.asyncio
+async def test_bwrap_cleanup_settles_the_inner_process_before_propagating_cancellation(monkeypatch):
+    from types import SimpleNamespace
+    import threading
+    from app import doc_convert as dc
+
+    child = SimpleNamespace(pid=987)
+    launcher = SimpleNamespace(pid=123, returncode=None)
+    exited = asyncio.get_running_loop().create_future()
+    started, release = threading.Event(), threading.Event()
+
+    def kill(process):
+        assert process is launcher
+        launcher.returncode = -9
+        exited.set_result(-9)
+
+    def children():
+        assert launcher.returncode is None  # The namespace process is reparented on exit.
+        return [child]
+
+    def wait(procs, timeout):
+        assert procs == [child] and timeout == dc.SWEEP_SECONDS
+        assert exited.done()
+        started.set()
+        assert release.wait(10)
+        return [child], []
+
+    monkeypatch.setattr(dc.psutil, "Process", lambda pid: SimpleNamespace(children=children))
+    monkeypatch.setattr(dc.psutil, "wait_procs", wait)
+    monkeypatch.setattr(dc, "_kill_group", kill)
+    task = asyncio.create_task(dc._finish_step(launcher, exited, "bwrap"))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task

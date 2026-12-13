@@ -11,7 +11,9 @@ import re
 import unicodedata
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+from app import converter_formats as cf
 from app.prompts import (
+    FULL_CONVERT_LIST,
     BUILT_IN, CONVERT_REQUEST_FILE, CONVERT_WAIT_LOOP, DOWNLOAD_REQUEST_FILE, DOWNLOAD_WAIT_LOOP, Prompts,
     wait_pattern,
 )
@@ -346,7 +348,8 @@ def parse_convert_request(data: bytes) -> str:
 
 
 def convert_prompt(
-    status_path: Path, spool_path: Path, output_folder: str, *, shell: bool, prompts: Prompts = BUILT_IN
+    status_path: Path, spool_path: Path, output_folder: str, *, shell: bool, prompts: Prompts = BUILT_IN,
+    formats: tuple[str, ...] | None = None,
 ) -> str:
     """The conversion note: how to ask Delibra for Markdown of a project document."""
 
@@ -355,13 +358,20 @@ def convert_prompt(
         if shell
         else prompts.render("convert_reread")
     )
-    return " " + prompts.render(
+    note = " " + prompts.render(
         "convert",
         request_file=CONVERT_REQUEST_FILE.format(spool=spool_path.as_posix()),
         output_folder=output_folder,
         status_path=status_path.as_posix(),
         wait=wait,
     )
+    if formats is not None:
+        names = cf.label(formats)
+        if prompts.source("convert") == "built-in":
+            article = "an" if formats[0] == "excel" else "a"
+            note = note.replace(FULL_CONVERT_LIST, f"{article} {names} file", 1)
+        note += f" The active converter accepts only {names}. It has no OCR."
+    return note
 
 
 _NAT64 = ipaddress.IPv6Network("64:ff9b::/96")

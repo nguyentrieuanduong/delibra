@@ -13,7 +13,7 @@ import uuid
 
 from app.project_git import DOWNLOADS_UNREADABLE  # noqa: F401  (re-exported; defined there to avoid a cycle)
 from app.coding import download_excludes
-from app.convert_store import ACTIVE as ACTIVE_CONVERSIONS, ConversionStore
+from app.convert_store import ACTIVE as ACTIVE_CONVERSIONS, ConversionStore, agent_conversion_reason
 from app.download_rules import DOWNLOADS_DIR, MASKED_URL, url_host
 from app.storage import (
     ProjectStore, StorageError, atomic_write_bytes, read_owned_json, ensure_project_subdirectory,
@@ -59,6 +59,7 @@ class DownloadRecord:
     converted_path: str | None = None
     convert_state: str | None = None  # queued | converting | converted | failed | skipped | cancelled
     convert_reason: str | None = None
+    convert_source_sha256: str | None = None
 
     @property
     def shown_url(self) -> str:
@@ -313,7 +314,7 @@ def render_status(records: list[DownloadRecord], requests: dict[str, str] | None
             item.update(path=r.path, sha256=r.sha256, size=r.size, detected_type=r.detected_type)
             if r.convert_state is not None:
                 item.update(converted=r.converted_path, convert_state=r.convert_state,
-                            convert_reason=r.convert_reason)
+                            convert_reason=agent_conversion_reason(r.convert_reason))
         lines.append("    " + json.dumps(item))
     body = ",\n".join(lines)
     return (

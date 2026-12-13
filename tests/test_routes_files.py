@@ -1181,3 +1181,16 @@ def test_viewing_a_file_that_cannot_be_downloaded_never_opens_it(tmp_path: Path,
         client.get(f"/projects/{quote(project.name, safe='')}/files/view", params={"path": "secret.pem"})
 
     assert opened == []
+
+
+def test_manual_file_action_only_local(tmp_path, monkeypatch):
+    app, project, root = setup_file_project(tmp_path)
+    (root / "report.docx").write_bytes(b"docx")
+    (root / "sub").mkdir()
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 5000)) as client:
+        path = "/projects/Files/files"
+        assert client.get(path).text.count("data-manual-convert") == 1
+        remote = TestClient(app, base_url="http://localhost", client=("192.0.2.1", 5000))
+        assert "data-manual-convert" not in remote.get(path).text
+        monkeypatch.setattr("app.routes.files.converter_refusal", lambda: "missing")
+        assert "data-manual-convert" not in client.get(path).text
