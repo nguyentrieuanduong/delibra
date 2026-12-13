@@ -1,4 +1,4 @@
-"""The Chat page's Questions for you panel and the user's answer actions."""
+"""The Chat page's Questions (Auto) panel and the user's answer actions."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""What the browser does with the Questions for you panel's live swaps."""
+"""What the browser does with the Questions (Auto) panel's live swaps."""
 
 from __future__ import annotations
 

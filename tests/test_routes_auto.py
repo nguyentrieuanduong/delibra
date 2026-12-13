@@ -1438,7 +1438,7 @@ def test_live_preparation_uses_timeline_message_and_timeout_scopes(
     assert status.text.count(
         f'sse-connect="/projects/{quote(project.name, safe='')}/auto-runs/{active.number}/stream"'
     ) == 1
-    # Status, timeline, and the Questions for you append. A live question
+    # Status, timeline, and the Questions (Auto) append. A live question
     # refreshes the status and the append, never the streaming timeline.
     assert status.text.count('hx-trigger="sse:status, sse:reset"') == 1
     assert status.text.count('hx-trigger="sse:status, sse:reset, sse:questions"') == 2

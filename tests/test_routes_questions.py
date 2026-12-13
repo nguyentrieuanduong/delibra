@@ -1,4 +1,4 @@
-"""Routes for the Chat page's Questions for you panel."""
+"""Routes for the Chat page's Questions (Auto) panel."""
 
 from pathlib import Path
 import re
@@ -56,7 +56,7 @@ def test_the_panel_lists_questions_escaped_with_their_badges(tmp_path: Path) -> 
     assert "<b>Which?</b>" not in panel.text
     assert "blocking" in panel.text
     assert 'id="questions-cursor" name="after" value="1"' in panel.text
-    assert "(1 open)" in panel.text
+    assert "Questions (Auto) (1 open)" in panel.text
 
 
 def test_the_panel_labels_questions_from_failed_or_stopped_turns(tmp_path: Path) -> None:

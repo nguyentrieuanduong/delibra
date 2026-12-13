@@ -1164,7 +1164,7 @@ When the view exceeds `DELIBRA_AUTO_QUESTIONS_LIMIT`, the oldest answered
 questions leave it first, then the oldest open ones; they stay in the history,
 and the Questions panel lists their ids as "not shown to agents".
 
-**Questions for you** on the Chat page lists every question with its asker,
+**Questions (Auto)** on the Chat page lists every question with its asker,
 run and cycle. Answer, update or clear an answer (every revision is kept in
 the history), dismiss, restore, mark a duplicate, or delete. New questions
 appear while Auto runs without disturbing an answer you are typing.
