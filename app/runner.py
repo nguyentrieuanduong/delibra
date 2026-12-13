@@ -1963,21 +1963,21 @@ class RunManager:
                 line = await process.stdout.readline()
             except (ValueError, asyncio.LimitOverrunError):
                 active.errors.append("agent stdout line limit exceeded")
-                self._signal_process(active, signal.SIGTERM)
+                await self._signal_process(active, signal.SIGTERM)
                 await self._drain_stdout(process.stdout)
                 return
             if not line:
                 return
             if len(line) > self.settings.stdout_line_limit:
                 active.errors.append("agent stdout line limit exceeded")
-                self._signal_process(active, signal.SIGTERM)
+                await self._signal_process(active, signal.SIGTERM)
                 await self._drain_stdout(process.stdout)
                 return
             try:
                 decoded = line.decode("utf-8")
             except UnicodeDecodeError:
                 active.errors.append("agent stdout was not valid UTF-8")
-                self._signal_process(active, signal.SIGTERM)
+                await self._signal_process(active, signal.SIGTERM)
                 await self._drain_stdout(process.stdout)
                 return
             for event in active.adapter.parse_line(decoded.rstrip("\r\n")):
@@ -2010,7 +2010,7 @@ class RunManager:
             remaining = self.settings.captured_output_limit - len(active.captured)
             if remaining <= 0:
                 active.errors.append("captured output limit exceeded")
-                self._signal_process(active, signal.SIGTERM)
+                await self._signal_process(active, signal.SIGTERM)
                 return False
             accepted = encoded[:remaining]
             while accepted:
@@ -2029,7 +2029,7 @@ class RunManager:
                 self._publish(active, "text_delta", text)
             if len(encoded) > remaining:
                 active.errors.append("captured output limit exceeded")
-                self._signal_process(active, signal.SIGTERM)
+                await self._signal_process(active, signal.SIGTERM)
                 return False
             return True
         if event.kind == "turn_usage":
@@ -2266,25 +2266,38 @@ class RunManager:
         process = active.process
         if process is None or process.returncode is not None:
             return
-        self._signal_process(active, signal.SIGTERM)
+        await self._signal_process(active, signal.SIGTERM)
         try:
             await asyncio.wait_for(process.wait(), timeout=5)
         except TimeoutError:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            await self._signal_group(process, signal.SIGKILL)
             await process.wait()
 
     @staticmethod
-    def _signal_process(active: ActiveRun, requested_signal: signal.Signals) -> None:
+    async def _signal_process(active: ActiveRun, requested_signal: signal.Signals) -> None:
         process = active.process
         if process is None or process.returncode is not None:
             return
+        await RunManager._signal_group(process, requested_signal)
+
+    @staticmethod
+    async def _signal_group(process: asyncio.subprocess.Process, requested_signal: signal.Signals) -> None:
         try:
             os.killpg(process.pid, requested_signal)
         except ProcessLookupError:
-            pass
+            return
+        except PermissionError as denied:
+            # macOS can report EPERM even for signal 0 until the child is
+            # reaped. A surviving group still needs to surface the denial.
+            try:
+                await asyncio.wait_for(process.wait(), timeout=1)
+            except TimeoutError:
+                raise denied from None
+            try:
+                os.killpg(process.pid, 0)
+            except ProcessLookupError:
+                return
+            raise
 
     def _start_access_watch(
         self, project_id: str, turn: AccessTurn

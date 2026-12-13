@@ -9,11 +9,13 @@ import logging
 import os
 from pathlib import Path
 import shlex
+import signal
 import shutil
 import subprocess
 import sys
 import time
 from typing import Awaitable, Callable
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -1297,6 +1299,26 @@ async def test_replay_gap_emits_reset_snapshot_then_authoritative_done(tmp_path:
         invalid_events = await collect(manager, key, invalid)
         assert invalid_events[0].kind == "reset"
         assert invalid_events[-1].kind == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["gone", "live", "descendants"])
+async def test_group_signal_permission_error_during_exit(monkeypatch: pytest.MonkeyPatch, state: str) -> None:
+    process = Mock(spec=asyncio.subprocess.Process, pid=123, returncode=None)
+    process.wait = AsyncMock(side_effect=TimeoutError if state == "live" else None)
+
+    def denied(pid: int, sig: int) -> None:
+        assert pid == process.pid
+        if sig == 0 and state == "gone" and process.wait.await_count:
+            raise ProcessLookupError
+        raise PermissionError("group signal denied")
+
+    monkeypatch.setattr(os, "killpg", denied)
+    if state == "gone":
+        await RunManager._signal_group(process, signal.SIGTERM)
+    else:
+        with pytest.raises(PermissionError, match="group signal denied"):
+            await RunManager._signal_group(process, signal.SIGKILL)
 
 
 @pytest.mark.asyncio
