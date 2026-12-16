@@ -8,6 +8,7 @@ reads only signatures and sips's text output; it never decodes image data itself
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
@@ -279,6 +280,12 @@ class ImageCache:
             (self.root / name).unlink(missing_ok=True)
             total -= size
 
+    def remove(self, name: str) -> None:
+        try:
+            self._path(name).unlink(missing_ok=True)
+        except OSError:
+            pass  # a read-only cache: the entry stays; the caller's refusal still stands
+
 
 Variant = Literal["preview", "full"]
 PREVIEW_EDGE = 4096
@@ -293,6 +300,26 @@ CONVERTED_MAX_BYTES = 256 * 1024**2
 INFO_MAX_BYTES = 64 * 1024
 SNIFF_BYTES = 4096
 _LOCKS = 64
+CHANGED = "This image changed while it was being shown. Reload to see it."
+
+
+async def _in_thread(function, *args):
+    """Run `function` in a worker thread; never return or raise before it has stopped, so
+    nothing it uses (descriptor, folder, job slot) is released under it (Codex H2). A
+    cancellation is re-raised once the thread is done."""
+
+    future = asyncio.ensure_future(asyncio.to_thread(function, *args))
+    cancelled: asyncio.CancelledError | None = None
+    while not future.done():
+        try:
+            await asyncio.wait({future})
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if cancelled is not None:
+        if not future.cancelled():
+            future.exception()  # retrieved: the request is cancelled anyway
+        raise cancelled
+    return future.result()
 
 
 class ImageRefused(Exception):
@@ -351,13 +378,16 @@ def _copy_descriptor(descriptor: int, destination: Path, size: int) -> None:
                 break
             target.write(chunk)
             offset += len(chunk)
+    if offset != size:
+        raise OSError("short copy: the file changed while it was staged")
+    os.chmod(destination, 0o400)  # the checked snapshot is the one encoded (Codex B1/B2)
 
 
 class ImageService:
     def __init__(
         self, *, cache_root: Path, scratch_root: Path, max_bytes: int, cache_bytes: int,
         sandbox: str = doc_convert.SANDBOX_EXEC, python: str = sys.executable,
-        private_root: Path | None = None,
+        private_root: Path | None = None, slots: int | None = None,
     ) -> None:
         self.cache = ImageCache(cache_root, cache_bytes)
         self.scratch_root = scratch_root
@@ -365,7 +395,7 @@ class ImageService:
         self.sandbox = sandbox
         self.python = python
         self.private_root = private_root or Path.home()
-        self._slots = asyncio.Semaphore(2)
+        self._slots = asyncio.Semaphore(2 if slots is None else slots)
         self._locks = [asyncio.Lock() for _ in range(_LOCKS)]
 
     def _can_convert(self) -> bool:
@@ -407,30 +437,61 @@ class ImageService:
             os.close(descriptor)
             raise
 
-    async def _sips(self, source: _Source, kind: str, args: tuple[str, ...], output_name: str, max_bytes: int) -> bytes:
-        async with self._slots:
-            self.scratch_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            work = Path(tempfile.mkdtemp(prefix="image-", dir=self.scratch_root)).resolve()
-            try:
-                staged = work / f"source{source.suffix}"  # sips may use the suffix as a hint
-                try:
-                    await asyncio.to_thread(_copy_descriptor, source.descriptor, staged, source.size)
-                except OSError as exc:  # the sentence the user sees carries no path
-                    raise ImageRefused(
-                        "This image cannot be displayed (the file could not be staged for conversion)."
-                    ) from exc
-                body, reason = await doc_convert.run_sips(
-                    staged, kind, args=args, sandbox=self.sandbox, python=self.python,
-                    scratch_root=work / "scratch", private_root=self.private_root,
-                    output_name=output_name, max_bytes=max_bytes + 1, limit=CONVERT_SECONDS,
-                )
-            finally:
-                shutil.rmtree(work, ignore_errors=True)
+    @contextmanager
+    def _work(self):
+        self.scratch_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix="image-", dir=self.scratch_root)).resolve()
+        try:
+            yield work
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    async def _stage(self, source: _Source, work: Path) -> Path:
+        staged = work / f"source{source.suffix}"  # sips may use the suffix as a hint
+        try:
+            await _in_thread(_copy_descriptor, source.descriptor, staged, source.size)
+        except OSError as exc:  # the sentence the user sees carries no path
+            raise ImageRefused(
+                "This image cannot be displayed (the file could not be staged for conversion)."
+            ) from exc
+        return staged
+
+    async def _run(self, staged: Path, kind: str, args: tuple[str, ...], output_name: str,
+                   max_bytes: int, work: Path, *, block_untrusted: bool = False) -> bytes:
+        body, reason = await doc_convert.run_sips(
+            staged, kind, args=args, sandbox=self.sandbox, python=self.python,
+            scratch_root=work / "scratch", private_root=self.private_root,
+            output_name=output_name, max_bytes=max_bytes + 1, limit=CONVERT_SECONDS,
+        )
         if body is None:
             raise ImageRefused(f"This image cannot be displayed ({reason}).")
         if len(body) > max_bytes:
             raise ImageRefused("This image cannot be displayed (the converted image is too large).")
         return body
+
+    async def _inspect(self, source: _Source, work: Path) -> tuple[Path, ImageInfo]:
+        """Stage once, then check and read the header from that copy only (Codex B1/B2)."""
+
+        label = LABELS.get(source.fmt, source.fmt.upper())
+        staged = await self._stage(source, work)
+        text = await self._run(staged, "sips-info", (), "info.txt", INFO_MAX_BYTES, work)
+        parsed = parse_sips_info(text.decode("utf-8", errors="replace"))
+        if parsed is None:
+            raise ImageRefused("This image cannot be displayed (macOS cannot read it).")
+        width, height, alpha, _fmt = parsed
+        if width * height > MAX_PIXELS:
+            raise ImageRefused(f"This image has more than {MAX_PIXELS // 1_000_000} megapixels.")
+        return staged, ImageInfo(label, width, height, alpha, source.size, source.kind == "converted")
+
+    async def _encode(self, staged: Path, info: ImageInfo, variant: Variant, ext: str, fmt: str,
+                      work: Path, suffix: str) -> bytes:
+        args: tuple[str, ...] = ("-s", "format", fmt)
+        if fmt == "jpeg":
+            quality = PREVIEW_QUALITY if variant == "preview" else FULL_QUALITY
+            args += ("-s", "formatOptions", str(quality))
+        if variant == "preview" and max(info.width or 0, info.height or 0) > PREVIEW_EDGE:
+            args = ("-Z", str(PREVIEW_EDGE), *args)  # sips -Z also upscales: only shrink
+        return await self._run(staged, "sips", args, f"out.{ext}", CONVERTED_MAX_BYTES, work)
 
     async def _info(self, source: _Source) -> ImageInfo:
         label = LABELS.get(source.fmt, source.fmt.upper())
@@ -450,12 +511,9 @@ class ImageService:
             else:
                 info = None
             if info is None:
-                text = await self._sips(source, "sips-info", (), "info.txt", INFO_MAX_BYTES)
-                parsed = parse_sips_info(text.decode("utf-8", errors="replace"))
-                if parsed is None:
-                    raise ImageRefused("This image cannot be displayed (macOS cannot read it).")
-                width, height, alpha, _fmt = parsed
-                info = ImageInfo(label, width, height, alpha, source.size, converted)
+                async with self._slots:
+                    with self._work() as work:
+                        _staged, info = await self._inspect(source, work)
                 self.cache.put(name, json.dumps(asdict(info)).encode())
         if (info.width or 0) * (info.height or 0) > MAX_PIXELS:
             raise ImageRefused(f"This image has more than {MAX_PIXELS // 1_000_000} megapixels.")
@@ -496,13 +554,15 @@ class ImageService:
         async with self._lock(name):
             descriptor = self.cache.open(name)
             if descriptor is None:
-                args: tuple[str, ...] = ("-s", "format", fmt)
-                if fmt == "jpeg":
-                    quality = PREVIEW_QUALITY if variant == "preview" else FULL_QUALITY
-                    args += ("-s", "formatOptions", str(quality))
-                if variant == "preview" and max(info.width or 0, info.height or 0) > PREVIEW_EDGE:
-                    args = ("-Z", str(PREVIEW_EDGE), *args)  # sips -Z also upscales: only shrink
-                body = await self._sips(source, "sips", args, f"out.{ext}", CONVERTED_MAX_BYTES)
+                # One snapshot per conversion: dimensions, pixel limit and alpha are checked
+                # again on the copy that is encoded, even when cached info exists (Codex B2).
+                async with self._slots:
+                    with self._work() as work:
+                        staged, fresh = await self._inspect(source, work)
+                        if (fresh.width, fresh.height, fresh.has_alpha) != (info.width, info.height, info.has_alpha):
+                            self.cache.remove(f"{source.key}.json")
+                            raise ImageRefused(CHANGED)
+                        body = await self._encode(staged, info, variant, ext, fmt, work, source.suffix)
                 if self.cache.put(name, body):
                     descriptor = self.cache.open(name)
                 if descriptor is None:  # bigger than the whole cache, or evicted at once

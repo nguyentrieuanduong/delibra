@@ -460,7 +460,8 @@ async def test_a_cache_that_cannot_write_still_serves_the_conversion(tmp_path: P
 @pytest.mark.asyncio
 async def test_spellings_of_one_path_share_one_cache_entry(tmp_path: Path, monkeypatch) -> None:
     """Review round 1 (S1): "./a.tiff", "././a.tiff" and "a.tiff/" are the same file, so
-    they share one key (one conversion, one cache entry, one ETag)."""
+    they share one key (one conversion, one cache entry, one ETag). A cold serve reads the
+    header twice: the caption's snapshot, then the conversion's own (Codex B2)."""
 
     root = tmp_path / "p"
     root.mkdir()
@@ -478,7 +479,7 @@ async def test_spellings_of_one_path_share_one_cache_entry(tmp_path: Path, monke
         served = await service.serve("p" * 32, root, spelling, "preview")
         etags.add(served.etag)
         assert _body(served) == JPEG
-    assert calls == ["sips-info", "sips"] and len(etags) == 1
+    assert calls == ["sips-info", "sips-info", "sips"] and len(etags) == 1
     assert len(list((tmp_path / "cache").iterdir())) == 2
 
 
@@ -494,3 +495,160 @@ async def test_on_linux_a_png_preview_works_and_heic_needs_macos(tmp_path: Path)
     assert _body(await service.serve("p" * 32, root, "a.png", "preview")).startswith(b"\x89PNG")
     with pytest.raises(image_view.ImageRefused, match="Converting HEIC needs macOS."):
         await service.info("p" * 32, root, "b.heic")
+
+
+@pytest.mark.asyncio
+async def test_a_conversion_rechecks_its_own_snapshot(tmp_path: Path, monkeypatch) -> None:
+    """Codex B2: the reader cached the info; a variant miss reads the header again from the
+    copy it converts; a change in between refuses and forgets the old info."""
+
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    widths = iter([b"30", b"30", b"99"])
+    calls: list[str] = []
+
+    async def run_sips(staged, kind, **_kw):
+        calls.append(kind)
+        if kind == "sips-info":
+            return b"x\n  pixelWidth: " + next(widths) + b"\n  pixelHeight: 20\n  hasAlpha: no\n", None
+        return JPEG, None
+
+    service = _converting_service(tmp_path, monkeypatch, run_sips)
+    await service.info("p" * 32, root, "a.tiff")
+    calls.clear()
+    assert _body(await service.serve("p" * 32, root, "a.tiff", "full")) == JPEG
+    assert calls == ["sips-info", "sips"]
+    with pytest.raises(image_view.ImageRefused, match="changed while it was being shown"):
+        await service.serve("p" * 32, root, "a.tiff", "preview")
+    assert not list((tmp_path / "cache").glob("*.json"))
+
+
+@pytest.mark.asyncio
+async def test_the_encoder_reads_the_inspected_bytes(tmp_path: Path, monkeypatch) -> None:
+    """Codex B1/B2: the original changes (same length) after the conversion's inspection;
+    the encoder still gets the inspected, read-only snapshot."""
+
+    root = tmp_path / "p"
+    root.mkdir()
+    original = root / "a.tiff"
+    original.write_bytes(b"II*\0" + b"A" * 64)
+    seen: list[bytes] = []
+    info_calls = [0]
+
+    async def run_sips(staged, kind, **_kw):
+        seen.append(staged.read_bytes())
+        assert not os.access(staged, os.W_OK)
+        if kind == "sips-info":
+            info_calls[0] += 1
+            if info_calls[0] == 2:                       # the conversion's own inspection
+                original.write_bytes(b"II*\0" + b"B" * 64)
+            return b"x\n  pixelWidth: 30\n  pixelHeight: 20\n  hasAlpha: no\n", None
+        return JPEG, None
+
+    service = _converting_service(tmp_path, monkeypatch, run_sips)
+    await service.serve("p" * 32, root, "a.tiff", "full")    # cold: caption snapshot + conversion snapshot
+    assert seen == [b"II*\0" + b"A" * 64] * 3
+
+
+@pytest.mark.asyncio
+async def test_a_short_copy_is_refused_without_a_process(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    real = image_view._copy_descriptor
+    monkeypatch.setattr(image_view, "_copy_descriptor",
+                        lambda descriptor, destination, size: real(descriptor, destination, size + 10))
+    calls: list = []
+
+    async def run_sips(staged, kind, **_kw):
+        calls.append(kind)
+        return JPEG, None
+
+    service = _converting_service(tmp_path, monkeypatch, run_sips)
+    with pytest.raises(image_view.ImageRefused, match="could not be staged"):
+        await service.serve("p" * 32, root, "a.tiff", "preview")
+    assert calls == [] and not list((tmp_path / "scratch").iterdir())
+
+
+@pytest.mark.asyncio
+async def test_cancelling_during_the_copy_waits_for_it(tmp_path: Path, monkeypatch) -> None:
+    """Codex H2: the slot, the work folder and the descriptor outlive the copy thread."""
+
+    import asyncio
+    import threading
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    started, release = threading.Event(), threading.Event()
+    real = image_view._copy_descriptor
+
+    def slow_copy(descriptor, destination, size):
+        started.set()
+        release.wait(5)
+        real(descriptor, destination, size)
+
+    monkeypatch.setattr(image_view, "_copy_descriptor", slow_copy)
+    service = _converting_service(tmp_path, monkeypatch, _fake_sips(), slots=1)
+    task = asyncio.create_task(service.serve("p" * 32, root, "a.tiff", "preview"))
+    assert await asyncio.to_thread(started.wait, 5)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done() and service._slots.locked()
+    assert list((tmp_path / "scratch").iterdir())
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not service._slots.locked() and not list((tmp_path / "scratch").iterdir())
+    assert not list((tmp_path / "cache").glob("*.jpg"))
+
+
+@pytest.mark.asyncio
+async def test_cancelling_during_the_encode_caches_nothing(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    entered = asyncio.Event()
+    fake = _fake_sips()
+
+    async def run_sips(staged, kind, **kw):
+        if kind == "sips":
+            entered.set()
+            await asyncio.sleep(5)
+        return await fake(staged, kind, **kw)
+
+    service = _converting_service(tmp_path, monkeypatch, run_sips, slots=1)
+    task = asyncio.create_task(service.serve("p" * 32, root, "a.tiff", "preview"))
+    await asyncio.wait_for(entered.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not service._slots.locked() and not list((tmp_path / "scratch").iterdir())
+    assert not list((tmp_path / "cache").glob("*.jpg"))
+
+
+@pytest.mark.asyncio
+async def test_a_read_only_cache_keeps_the_changed_refusal(tmp_path: Path, monkeypatch) -> None:
+    """Codex M3: a failed eviction never hides the changed-image sentence."""
+
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    widths = iter([b"30", b"99"])
+
+    async def run_sips(staged, kind, **_kw):
+        if kind == "sips-info":
+            return b"x\n  pixelWidth: " + next(widths) + b"\n  pixelHeight: 20\n  hasAlpha: no\n", None
+        return JPEG, None
+
+    service = _converting_service(tmp_path, monkeypatch, run_sips)
+    await service.info("p" * 32, root, "a.tiff")
+    cache = tmp_path / "cache"
+    cache.chmod(0o500)
+    try:
+        with pytest.raises(image_view.ImageRefused, match="changed while it was being shown"):
+            await service.serve("p" * 32, root, "a.tiff", "full")
+    finally:
+        cache.chmod(0o700)
+
