@@ -807,7 +807,8 @@ async def run_vips(
     # VIPS_DISC_THRESHOLD: libvips decodes images its loader cannot read at random into a temp
     # file above 100 MB by default; a 196 MP HEIC's (~588 MB) hit the 512 MiB file limit. Keep
     # them in memory up to the step's cap instead (+21 MiB RSS measured, no disk write; U4 9.4).
-    env = {"VIPS_CONCURRENCY": "2", "VIPS_DISC_THRESHOLD": str(memory_limit), **(extra_env or {})}
+    # In MiB with a unit: libvips 8.15.1 ignored a plain 4294967296 but honoured "4096m".
+    env = {"VIPS_CONCURRENCY": "2", "VIPS_DISC_THRESHOLD": f"{memory_limit // 2**20}m", **(extra_env or {})}
     if block_untrusted:
         env["VIPS_BLOCK_UNTRUSTED"] = "1"
     run = _Run(backend, converter_bwrap.BWRAP, python, WORKER, scratch_root, None, private_root,

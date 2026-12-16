@@ -1919,7 +1919,8 @@ async def test_vips_steps_get_their_env(tmp_path, monkeypatch) -> None:
     assert seen["VIPS_CONCURRENCY"] == "2" and seen["VIPS_BLOCK_UNTRUSTED"] == "1"
     # Decoded pixels stay in memory up to the step's cap instead of a temporary file that the
     # 512 MiB file limit kills (196 MP HEIC full size, U4 Task 9.4 execution notes).
-    assert seen["VIPS_DISC_THRESHOLD"] == str(10**9)
+    # In MiB with a unit: libvips 8.15.1 ignored a plain 4294967296 (measured), "4096m" works.
+    assert seen["VIPS_DISC_THRESHOLD"] == f"{10**9 // 2**20}m"
 
 
 @VIPS
