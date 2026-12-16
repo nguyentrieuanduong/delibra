@@ -1,0 +1,11 @@
+s16.exr A prev rc=0 66 MB cpu 0.99
+s16.heic A prev rc=0 127 MB cpu 0.5
+s16.jp2 A prev rc=0 41 MB cpu 0.03
+s16.psd A prev rc=0 168 MB cpu 0.65
+s16.tiff A prev rc=0 45 MB cpu 0.11
+s16.jxl A prev rc=0 119 MB cpu 0.35
+s48.heic A prev rc=0 317 MB cpu 1.15
+s48.tiff A prev rc=0 87 MB cpu 0.28
+jxl A full 117 MB cpu 0.38
+PIL.UnidentifiedImageError: cannot identify image file 's16.jxl'
+heifload heifload_source jp2kload jp2kload_source jxlload jxlload_source magickload openexrload openslideload openslideload_source pdfload pdfload_source rawload svgload svgload_source tiffload tiffload_source

@@ -1,0 +1,9 @@
+s16.exr    width=4000   full_rc=0 prev_rc=0
+s16.heic   width=4000   full_rc=0 prev_rc=0
+s16.jp2    width=4000   full_rc=0 prev_rc=0
+s16.jxl    width=4000   full_rc=0 prev_rc=0
+s16.psd    width=4000   full_rc=0 prev_rc=0
+s16.tiff   width=4000   full_rc=0 prev_rc=0
+s48.heic   width=8000   full_rc=0 prev_rc=0
+s48.tiff   width=8000   full_rc=0 prev_rc=0
+scratch left:

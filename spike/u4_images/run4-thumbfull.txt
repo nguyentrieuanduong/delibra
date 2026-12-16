@@ -1,0 +1,11 @@
+s48.tiff copy 55MB 0.49s  thumbfull 59MB 0.26s dims=8000x6000
+s48.tiff copy 54MB 0.25s  thumbfull 59MB 0.27s dims=8000x6000
+s48.heic copy 312MB 1.51s  thumbfull 316MB 1.4s dims=8000x6000
+s48.heic copy 312MB 1.32s  thumbfull 317MB 1.28s dims=8000x6000
+s16.exr copy 74MB 0.94s  thumbfull 72MB 1.16s dims=4000x4000
+s16.exr copy 74MB 1.16s  thumbfull 75MB 1.02s dims=4000x4000
+s16.jxl copy 118MB 0.43s  thumbfull 120MB 0.43s dims=4000x4000
+s16.jxl copy 117MB 0.42s  thumbfull 120MB 0.43s dims=4000x4000
+s16.jp2 copy 99MB 1.42s  thumbfull 41MB 0.03s dims=125x125
+s16.jp2 copy 98MB 1.35s  thumbfull 41MB 0.03s dims=125x125
+/tmp/e.png: 4000x4000 uchar, 4 bands, srgb, pngload

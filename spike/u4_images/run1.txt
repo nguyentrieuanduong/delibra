@@ -1,0 +1,49 @@
+== s16.exr (6.3M)
+A info                     rc=0   rss_MB=31      cpu_s=0.06   wall_s=0.07
+A full q92                 rc=0   rss_MB=76      cpu_s=1.07   wall_s=0.93
+A prev q88                 rc=1   rss_MB=0       cpu_s=0      wall_s=non-zero status 1 Unknown option --size-mode vipsthumbnail: try "vipsthumbnail --help"
+B info                     rc=1   rss_MB=0       cpu_s=0      wall_s=non-zero status 1 Traceback (most recent call last):   File "<string>", line 1, in <module>   File "~/u4spike/venv-b/lib/
+B full q92                 rc=1   rss_MB=0       cpu_s=0      wall_s=non-zero status 1 Traceback (most recent call last):   File "<string>", line 1, in <module>   File "~/u4spike/venv-b/lib/
+B prev q88                 rc=1   rss_MB=0       cpu_s=0      wall_s=non-zero status 1 Traceback (most recent call last):   File "<string>", line 1, in <module>   File "~/u4spike/venv-b/lib/
+== s16.heic (304K)
+A info                     rc=0   rss_MB=32      cpu_s=0.01   wall_s=0.02  (vipsheader:486381): VIPS-WARNING **: 17:21:42.671: heifload: ignoring nclx profile
+A full q92                 rc=0   rss_MB=126     cpu_s=0.43   wall_s=0.20  (vips:486388): VIPS-WARNING **: 17:21:42.694: heifload: ignoring nclx profile  (vips:486388): VIPS-WARNING **: 17:21:42
+A prev q88                 rc=1   rss_MB=0       cpu_s=0      wall_s=non-zero status 1 Unknown option --size-mode vipsthumbnail: try "vipsthumbnail --help"
+B info                     rc=0   rss_MB=21      cpu_s=0.02   wall_s=0.03
+B full q92                 rc=0   rss_MB=146     cpu_s=0.33   wall_s=0.20
+B prev q88                 rc=0   rss_MB=145     cpu_s=0.33   wall_s=0.21
+== s16.jp2 (932K)
+A info                     rc=0   rss_MB=32      cpu_s=0.02   wall_s=0.02
+A full q92                 rc=0   rss_MB=102     cpu_s=1.18   wall_s=0.84
+A prev q88                 rc=1   rss_MB=0       cpu_s=0      wall_s=non-zero status 1 Unknown option --size-mode vipsthumbnail: try "vipsthumbnail --help"
+B info                     rc=0   rss_MB=20      cpu_s=0.02   wall_s=0.03
+B full q92                 rc=0   rss_MB=316     cpu_s=1.69   wall_s=1.62
+B prev q88                 rc=0   rss_MB=316     cpu_s=1.3    wall_s=1.32
+== s16.psd (11M)
+A info                     rc=0   rss_MB=167     cpu_s=0.29   wall_s=0.25
+A full q92                 rc=0   rss_MB=167     cpu_s=0.37   wall_s=0.27
+A prev q88                 rc=1   rss_MB=0       cpu_s=0      wall_s=non-zero status 1 Unknown option --size-mode vipsthumbnail: try "vipsthumbnail --help"
+B info                     rc=0   rss_MB=20      cpu_s=0.03   wall_s=0.03
+B full q92                 rc=0   rss_MB=142     cpu_s=0.15   wall_s=0.16
+B prev q88                 rc=0   rss_MB=142     cpu_s=0.16   wall_s=0.16
+== s16.tiff (46M)
+A info                     rc=0   rss_MB=31      cpu_s=0.01   wall_s=0.02
+A full q92                 rc=0   rss_MB=42      cpu_s=0.13   wall_s=0.10
+A prev q88                 rc=1   rss_MB=0       cpu_s=0      wall_s=non-zero status 1 Unknown option --size-mode vipsthumbnail: try "vipsthumbnail --help"
+B info                     rc=0   rss_MB=21      cpu_s=0.03   wall_s=0.03
+B full q92                 rc=0   rss_MB=143     cpu_s=0.1    wall_s=0.11
+B prev q88                 rc=0   rss_MB=143     cpu_s=0.11   wall_s=0.11
+== s48.heic (700K)
+A info                     rc=0   rss_MB=32      cpu_s=0.01   wall_s=0.02  (vipsheader:486988): VIPS-WARNING **: 17:21:48.652: heifload: ignoring nclx profile
+A full q92                 rc=0   rss_MB=313     cpu_s=1.66   wall_s=0.87  (vips:486995): VIPS-WARNING **: 17:21:48.681: heifload: ignoring nclx profile  (vips:486995): VIPS-WARNING **: 17:21:48
+A prev q88                 rc=1   rss_MB=0       cpu_s=0      wall_s=non-zero status 1 Unknown option --size-mode vipsthumbnail: try "vipsthumbnail --help"
+B info                     rc=0   rss_MB=21      cpu_s=0.09   wall_s=0.09
+B full q92                 rc=0   rss_MB=390     cpu_s=1.93   wall_s=1.47
+B prev q88                 rc=0   rss_MB=348     cpu_s=1.19   wall_s=0.81
+== s48.tiff (138M)
+A info                     rc=0   rss_MB=31      cpu_s=0.01   wall_s=0.02
+A full q92                 rc=0   rss_MB=54      cpu_s=0.38   wall_s=0.26
+A prev q88                 rc=1   rss_MB=0       cpu_s=0      wall_s=non-zero status 1 Unknown option --size-mode vipsthumbnail: try "vipsthumbnail --help"
+B info                     rc=0   rss_MB=21      cpu_s=0.05   wall_s=0.05
+B full q92                 rc=0   rss_MB=388     cpu_s=0.44   wall_s=0.45
+B prev q88                 rc=0   rss_MB=346     cpu_s=1.04   wall_s=1.05
