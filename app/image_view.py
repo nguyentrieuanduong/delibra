@@ -303,6 +303,24 @@ INFO_MAX_BYTES = 64 * 1024
 SNIFF_BYTES = 4096
 _LOCKS = 64
 CHANGED = "This image changed while it was being shown. Reload to see it."
+# A 541-byte HEVC HEIC (U4 Task 0): decoding it shows whether libheif's HEVC plugin is present.
+PROBE_HEIC = Path(__file__).with_name("converter") / "probe.heic"
+HEVC_MISSING = ("HEIC needs the HEVC decoder: sudo apt-get install --no-install-recommends "
+                "libheif-plugin-libde265, then restart Delibra.")
+_EXITED = re.compile(r"converter exited with \d+")  # the probe ran and vips refused it
+
+
+def _probe_result(body: bytes) -> bool | None:
+    """True: decoded; False: no decoder; None: an unexpected answer (tried again later).
+    libvips 8.15.1 returns exit 0 and a zero mean without the HEVC plugin (Task 0)."""
+
+    value = body.strip()
+    if not re.fullmatch(rb"[0-9]+(?:\.[0-9]+)?", value):
+        return None
+    mean = float(value)
+    if mean == 0:
+        return False
+    return True if 80 <= mean <= 90 else None
 
 
 async def _in_thread(function, *args):
@@ -404,6 +422,8 @@ class ImageService:
         default_slots = LINUX_IMAGE_JOBS if self.backend == "vips" else 2
         self._slots = asyncio.Semaphore(default_slots if slots is None else slots)
         self._locks = [asyncio.Lock() for _ in range(_LOCKS)]
+        self._hevc: bool | None = None  # the HEVC probe's answer, kept until restart
+        self._hevc_lock = asyncio.Lock()
 
     def _can_convert(self) -> bool:
         return Path(self.sandbox).is_file()
@@ -428,7 +448,27 @@ class ImageService:
         return read_converter_memory_limit_bytes(self.home) if self.home else doc_convert.MEMORY_LIMIT_BYTES
 
     async def _require_hevc(self, work: Path) -> None:
-        return None  # Task 7
+        """Decode a tiny HEIC in the same sandbox: a header reads without a decoder (Codex H2).
+        Success and a confirmed absence are kept until restart; other failures are reported
+        with their own reason and tried again next time (rev-2 M1)."""
+
+        async with self._hevc_lock:
+            if self._hevc is None:
+                staged = work / "probe.heic"
+                await _in_thread(shutil.copyfile, PROBE_HEIC, staged)
+                body, reason = await doc_convert.run_vips(
+                    staged, "vips-probe", python=self.python, scratch_root=work / "probe-scratch",
+                    private_root=self.private_root, output_name="avg.txt", max_bytes=64,
+                    limit=CONVERT_SECONDS, memory_limit=self._memory_limit(), block_untrusted=True)
+                if body is not None:
+                    self._hevc = _probe_result(body)
+                elif reason is not None and _EXITED.fullmatch(reason):
+                    self._hevc = False
+                if self._hevc is None:
+                    raise ImageRefused(
+                        f"This image cannot be displayed ({reason or 'the HEVC check gave no result'}).")
+            if not self._hevc:
+                raise ImageRefused(HEVC_MISSING)
 
     def _lock(self, name: str) -> asyncio.Lock:
         return self._locks[int(sha256(name.encode()).hexdigest()[:4], 16) % _LOCKS]

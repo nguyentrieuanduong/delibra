@@ -831,3 +831,65 @@ async def test_linux_runs_one_image_job_at_a_time(tmp_path, monkeypatch) -> None
     await asyncio.gather(*(service.serve("p" * 32, root, f"{n}.tiff", "full") for n in range(3)))
     assert peak[0] == image_view.LINUX_IMAGE_JOBS == 1
 
+
+
+def _heic_service(tmp_path, monkeypatch, probe_results: list, calls: list, **kw):
+    import asyncio
+    results = iter(probe_results)
+
+    async def run_vips(staged, kind, **_kw):
+        calls.append(kind)
+        if kind == "vips-probe":
+            await asyncio.sleep(0.02)
+            return next(results)
+        loader, compression = ("heifload", "hevc") if staged.suffix == ".heic" else ("tiffload", None)
+        return (_vips_head(30, 20, 3, loader, compression), None) if kind == "vips-info" else (JPEG, None)
+
+    return _linux_service(tmp_path, monkeypatch, run_vips, **kw)
+
+
+def _heic_project(tmp_path):
+    root = tmp_path / "p"
+    root.mkdir(exist_ok=True)
+    (root / "a.heic").write_bytes(HEIC_HEAD + b"\0" * 64)
+    (root / "b.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    return root
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [(b"0.000000\n", None), (None, "converter exited with 1")])
+async def test_a_confirmed_missing_decoder_is_kept_until_restart(tmp_path, monkeypatch, missing) -> None:
+    root, calls = _heic_project(tmp_path), []
+    service = _heic_service(tmp_path, monkeypatch, [missing], calls)
+    for _ in range(2):
+        with pytest.raises(image_view.ImageRefused, match=re.escape(image_view.HEVC_MISSING)):
+            await service.info("p" * 32, root, "a.heic")
+    assert calls.count("vips-probe") == 1
+    assert (await service.info("p" * 32, root, "b.tiff")).width == 30
+    restarted = _heic_service(tmp_path, monkeypatch, [(b"84.851562\n", None)], calls)
+    assert (await restarted.info("p" * 32, root, "a.heic")).width == 30
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unexpected", [b"x", b"12.5", b"nan", b"inf", b"85\n0"])
+async def test_other_probe_failures_keep_their_reason_and_are_retried(tmp_path, monkeypatch, unexpected) -> None:
+    root, calls = _heic_project(tmp_path), []
+    service = _heic_service(tmp_path, monkeypatch, [(None, "timed out after 60 s"), (unexpected, None),
+                                                    (b"84.851562\n", None)], calls)
+    with pytest.raises(image_view.ImageRefused, match=re.escape("(timed out after 60 s)")):
+        await service.info("p" * 32, root, "a.heic")
+    with pytest.raises(image_view.ImageRefused, match="the HEVC check gave no result"):
+        await service.info("p" * 32, root, "a.heic")
+    assert (await service.info("p" * 32, root, "a.heic")).width == 30
+    await service.serve("p" * 32, root, "a.heic", "full")
+    assert calls.count("vips-probe") == 3
+
+
+@pytest.mark.asyncio
+async def test_concurrent_first_heic_requests_probe_once(tmp_path, monkeypatch) -> None:
+    import asyncio
+    root, calls = _heic_project(tmp_path), []
+    (root / "c.heic").write_bytes(HEIC_HEAD + b"1" * 64)
+    service = _heic_service(tmp_path, monkeypatch, [(b"84.851562\n", None)], calls, slots=2)
+    await asyncio.gather(service.info("p" * 32, root, "a.heic"), service.info("p" * 32, root, "c.heic"))
+    assert calls.count("vips-probe") == 1
