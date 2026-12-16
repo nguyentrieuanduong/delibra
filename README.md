@@ -302,7 +302,8 @@ pack installation or removal finds it idle.
 ## Platforms
 
 For Android, see [Termux + Ubuntu](#termux--ubuntu-android) below. The Ubuntu
-sandbox guarantees on this page assume the two Linux opt-outs are unset.
+sandbox guarantees on this page assume the three Linux opt-outs (`unsandboxed_providers`,
+`unsandboxed_converter`, `unsandboxed_images`) are unset.
 
 **macOS** is the main platform: every feature, and every change is tested there.
 
@@ -738,10 +739,11 @@ Installation is optional. Delibra works without these tools and shows browser
 images directly. To enable conversion, run `sudo apt-get install --no-install-recommends libvips-tools
 libheif-plugin-libde265` (the second package decodes HEIC; Ubuntu does not install it by
 default). A copy of the file is checked first: its first bytes must match its extension.
-For TIFF and HEIF, libvips may then use only its own TIFF or HEIF reader. For JPEG XL,
-JPEG 2000, OpenEXR and PBM, libvips still picks a reader from the content, and Delibra
-refuses the file afterwards if the reader was not the expected one. Either way the file
-is parsed by C libraries (libheif, libtiff, libjxl, OpenJPEG, OpenEXR) inside the sandbox:
+For TIFF and HEIF, libvips may not use its untrusted readers (such as OpenSlide and
+ImageMagick). For JPEG XL, JPEG 2000, OpenEXR and PBM, libvips still picks a reader from
+the content, so another reader may parse the file before Delibra refuses it because the
+reader was not the expected one. Either way the file is parsed by C libraries (libheif,
+libtiff, libjxl, OpenJPEG, OpenEXR and libvips's own PBM reader) inside the sandbox:
 no network, one writable scratch folder. One image is converted at a time, under the
 converter memory cap. Browser formats are shown as they are, without previews. PSD, TGA,
 camera RAW, ICNS, DDS, SGI, MPO and HEIF image sequences need macOS. On other systems

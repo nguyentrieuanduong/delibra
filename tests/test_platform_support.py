@@ -455,3 +455,13 @@ def test_the_image_switch_replaces_bubblewrap_only(monkeypatch) -> None:
     assert ps.image_conversion_ready()
     converter_not_qualified(monkeypatch)
     assert not ps.image_conversion_ready()
+
+
+def test_linux_image_conversion_works_without_the_converter_pack(monkeypatch) -> None:
+    """Review A1 (design D6): image conversion does not need the document converter pack."""
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    qualified_linux(monkeypatch)
+    monkeypatch.setattr("app.converter_env.ready", lambda: False)
+    monkeypatch.setattr(ps, "vips_present", lambda: True)
+    assert ps.image_conversion_ready() and ps.capabilities().image_conversion
+    assert not ps.capabilities().document_converter

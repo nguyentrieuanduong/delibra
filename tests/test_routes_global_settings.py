@@ -1602,3 +1602,32 @@ def test_converter_warning_outside_radio_and_light_recovery(tmp_path, monkeypatc
         (app.state.settings.home / "envs").symlink_to(tmp_path / "external")
         result = client.post("/settings/converter-pack/install", data={"mode":"light", "formats":["excel","pdf"]})
         assert result.status_code == 409 and "--pack converter --formats pdf,excel" in result.text
+
+
+@pytest.mark.parametrize("images", [False, True])
+def test_the_image_switch_shows_its_notices_on_linux(tmp_path, monkeypatch, images) -> None:
+    """Review A2 (design acceptance 5): the startup note, local-only and the Settings line."""
+    from app.log_setup import LOG_DIRNAME, LOG_FILENAME
+
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    qualified_linux(monkeypatch)
+    app = make_app(tmp_path, unsandboxed_images=images)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        access = client.get("/settings").text
+        converter = client.get("/settings/converter").text
+    assert ("only this machine can use Delibra" in access) == images
+    assert ("Images are converted without a sandbox (config.json unsandboxed_images)." in converter) == images
+    log = (tmp_path / "home" / LOG_DIRNAME / LOG_FILENAME).read_text()
+    assert ("Images are converted without a sandbox (config.json unsandboxed_images)" in log) == images
+
+
+def test_macos_ignores_the_image_switch(tmp_path) -> None:
+    from app.log_setup import LOG_DIRNAME, LOG_FILENAME
+
+    app = make_app(tmp_path, unsandboxed_images=True, allowed_clients=("192.168.1.0/24",))
+    with TestClient(app, base_url="http://localhost", client=LAN) as client:
+        assert client.get("/").status_code == 200
+        assert "Images are converted without a sandbox" not in client.get("/settings/converter").text
+    assert app.state.settings.allowed_clients == ("192.168.1.0/24",)
+    log = (tmp_path / "home" / LOG_DIRNAME / LOG_FILENAME).read_text()
+    assert "unsandboxed_images are ignored on macOS" in log
