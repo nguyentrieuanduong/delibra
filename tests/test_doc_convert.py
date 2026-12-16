@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ import pytest
 import app.doc_convert as doc_convert
 from app.doc_convert import convert_file, stage_source
 from app.storage import ProjectFileSecurityError
-from tests.platform_marks import CONVERTER, LINUX, MAC
+from tests.platform_marks import CONVERTER, LINUX, MAC, VIPS
 
 
 def needs(package: str, converter_python: str) -> None:
@@ -1854,3 +1855,107 @@ async def test_bwrap_cleanup_settles_the_inner_process_before_propagating_cancel
         release.set()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+def _image_run() -> doc_convert._Run:
+    return doc_convert._Run("bwrap", "/usr/bin/bwrap", sys.executable, doc_convert.WORKER, Path("R"),
+                            None, Path("P"), 1, 1, 1.0)
+
+
+@pytest.mark.parametrize(("kind", "args", "expected"), [
+    ("vips-info", (), ["/usr/bin/vipsheader", "-a", "S"]),
+    ("vips-probe", (), ["/usr/bin/vips", "avg", "S"]),
+    ("vips", ("[Q=92]",), ["/usr/bin/vips", "autorot", "S", "O[Q=92]"]),
+    ("vips", ("",), ["/usr/bin/vips", "autorot", "S", "O"]),
+    ("vips-thumb", ("[Q=88]",), ["/usr/bin/vipsthumbnail", "S", "--size", "4096x4096", "-o", "O[Q=88]"]),
+])
+def test_vips_commands(kind, args, expected) -> None:
+    program, argv = doc_convert._command(_image_run(), Path("S"), Path("O"), kind, args)
+    assert argv == expected and str(program) == expected[0]
+
+
+@pytest.mark.parametrize("bad", [("[Q=92];x",), ("x",), ()])
+def test_vips_save_options_are_fixed_strings(bad) -> None:
+    with pytest.raises(ValueError):
+        doc_convert._command(_image_run(), Path("S"), Path("O"), "vips", bad)
+
+
+@pytest.mark.asyncio
+async def test_run_vips_refuses_other_kinds_env_keys_and_a_missing_bwrap(tmp_path, monkeypatch) -> None:
+    common = dict(scratch_root=tmp_path, private_root=tmp_path, output_name="o", max_bytes=1,
+                  limit=1, memory_limit=1)
+    with pytest.raises(ValueError):
+        await doc_convert.run_vips(tmp_path / "s", "sips", **common)
+    with pytest.raises(ValueError):
+        await doc_convert.run_vips(tmp_path / "s", "vips-info", extra_env={"LD_PRELOAD": "x"}, **common)
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    monkeypatch.setattr(doc_convert.converter_bwrap, "BWRAP", str(tmp_path / "no-bwrap"))
+    assert await doc_convert.run_vips(tmp_path / "s", "vips-info", **common) == (
+        None, doc_convert.NO_SANDBOX["bwrap"])
+
+
+async def _no_problem():
+    return None
+
+
+@pytest.mark.asyncio
+async def test_vips_steps_get_their_env(tmp_path, monkeypatch) -> None:
+    seen = {}
+
+    async def fake_exec(*argv, env=None, **_kw):
+        seen.update(env)
+        raise OSError("stop here")
+
+    monkeypatch.setattr(doc_convert.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    monkeypatch.setattr("app.platform_support.sandbox_problem", _no_problem)
+    monkeypatch.setattr(doc_convert.converter_bwrap, "BWRAP", sys.executable)  # any existing file
+    staged = tmp_path / "s.tiff"
+    staged.write_bytes(b"II*\0")
+    with pytest.raises(OSError, match="stop here"):
+        await doc_convert.run_vips(staged, "vips-info", scratch_root=tmp_path / "x", private_root=tmp_path,
+                                   output_name="i", max_bytes=10, limit=5, memory_limit=10**9,
+                                   block_untrusted=True)
+    assert seen["VIPS_CONCURRENCY"] == "2" and seen["VIPS_BLOCK_UNTRUSTED"] == "1"
+
+
+@VIPS
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sandbox_off", [False, True])
+async def test_run_vips_converts_a_tiff_in_the_sandbox_and_without(tmp_path, monkeypatch, sandbox_off) -> None:
+    from PIL import Image
+    from app import platform_support as ps
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    ps.configure_sandbox_off((), False, images=sandbox_off)
+    staged = tmp_path / "work" / "source.tiff"
+    staged.parent.mkdir()
+    Image.new("RGB", (5000, 300), (10, 20, 30)).save(staged, format="TIFF")
+    common = dict(scratch_root=tmp_path / "work" / "scratch", private_root=tmp_path, limit=60,
+                  memory_limit=2 * 1024**3, block_untrusted=True)
+    info, reason = await doc_convert.run_vips(staged, "vips-info", output_name="info.txt",
+                                              max_bytes=65537, **common)
+    assert reason is None and b"vips-loader: tiffload" in info
+    body, reason = await doc_convert.run_vips(staged, "vips-thumb", args=("[Q=88]",),
+                                              output_name="out.jpg", max_bytes=10**8, **common)
+    assert reason is None and Image.open(io.BytesIO(body)).size == (4096, 246)
+    assert not list((tmp_path / "work" / "scratch").iterdir())
+
+
+@VIPS
+@pytest.mark.asyncio
+async def test_run_vips_stops_at_the_memory_cap(tmp_path, monkeypatch) -> None:
+    from PIL import Image, TiffImagePlugin
+    from app import platform_support as ps
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    ps.configure_sandbox_off((), False)
+    staged = tmp_path / "source.tiff"
+    tags = TiffImagePlugin.ImageFileDirectory_v2()
+    tags[274] = 6                                   # EXIF orientation: autorot must hold it all
+    Image.new("RGB", (8000, 6000), (10, 20, 30)).save(staged, format="TIFF", tiffinfo=tags,
+                                                     compression="tiff_deflate")
+    cap = 64 * 1024**2
+    body, reason = await doc_convert.run_vips(
+        staged, "vips", args=("[Q=92]",), scratch_root=tmp_path / "scratch", private_root=tmp_path,
+        output_name="out.jpg", max_bytes=10**9, limit=60, memory_limit=cap, block_untrusted=True)
+    assert body is None and reason == doc_convert.memory_cap_reason(cap)
+
