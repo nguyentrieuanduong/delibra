@@ -784,13 +784,16 @@ def _bind_sandbox_policy(home: Path, policy: str | None) -> None:
 
     # Settings passes a snapshot so an edit to config.json only takes effect after restart.
     if policy is None:
-        platform_support.configure_sandbox_off(config.unsandboxed_providers(home), config.unsandboxed_converter(home))
+        platform_support.configure_sandbox_off(
+            config.unsandboxed_providers(home), config.unsandboxed_converter(home),
+            config.unsandboxed_images(home))
         return
     data = json.loads(policy)
+    # A policy without "images" comes from an installer started before U4: sandboxed images.
     if (not isinstance(data, dict) or data.get("providers") not in ([], ["codex"])
-            or type(data.get("converter")) is not bool):
+            or type(data.get("converter")) is not bool or type(data.get("images", False)) is not bool):
         raise ValueError("invalid installer sandbox policy")
-    platform_support.configure_sandbox_off(tuple(data["providers"]), data["converter"])
+    platform_support.configure_sandbox_off(tuple(data["providers"]), data["converter"], data.get("images", False))
 
 
 def main(argv: list[str] | None = None) -> int:

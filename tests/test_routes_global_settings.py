@@ -1358,7 +1358,8 @@ def test_settings_identifies_linked_install_status_directory(tmp_path):
         assert "scripts/setup_env.sh --pack converter" in result.text
 
 
-@pytest.mark.parametrize("switch", [{"unsandboxed_providers": ("codex",)}, {"unsandboxed_converter": True}])
+@pytest.mark.parametrize("switch", [{"unsandboxed_providers": ("codex",)}, {"unsandboxed_converter": True},
+                                    {"unsandboxed_images": True}])
 def test_either_opt_out_blocks_remote_requests_even_after_policy_replacement(tmp_path, monkeypatch, switch) -> None:
     from app.security import AccessPolicy
 

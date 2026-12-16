@@ -61,3 +61,25 @@ def test_generated_policy_values_accept_only_known_shapes(tmp_path) -> None:
         else:
             with pytest.raises(ValueError, match="config.json unsandboxed_converter"):
                 config.unsandboxed_converter(tmp_path)
+
+
+def test_the_image_key_defaults_to_sandboxed_and_reads_true(tmp_path) -> None:
+    assert config.unsandboxed_images(tmp_path) is False
+    write(tmp_path, {"unsandboxed_images": True})
+    assert config.unsandboxed_images(tmp_path) is True
+
+
+@pytest.mark.parametrize("value", ["true", 1, None, [], {}])
+def test_a_non_boolean_image_key_stops_the_start(tmp_path, value) -> None:
+    write(tmp_path, {"unsandboxed_images": value})
+    with pytest.raises(ValueError, match="config.json unsandboxed_images must be true or false"):
+        config.unsandboxed_images(tmp_path)
+
+
+def test_settings_carry_the_image_key_and_go_local_only_on_linux(tmp_path, monkeypatch) -> None:
+    write(tmp_path, {"unsandboxed_images": True, "allowed_clients": ["192.168.1.0/24"]})
+    monkeypatch.setenv("DELIBRA_HOME", str(tmp_path))
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    settings = config.Settings.from_env()
+    assert settings.unsandboxed_images is True
+    assert settings.allowed_clients == ("127.0.0.1/32",) and settings.allowed_hosts == ()

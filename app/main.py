@@ -166,6 +166,8 @@ def _enforce_local_only(settings: Settings, notes: list[str]) -> Settings:
                      "read and write anything this user can and has network access")
     if settings.unsandboxed_converter:
         notes.append("The document converter runs without a sandbox (config.json unsandboxed_converter)")
+    if settings.unsandboxed_images:
+        notes.append("Images are converted without a sandbox (config.json unsandboxed_images)")
     clients = tuple(normalize_allowed_client(item) for item in LOCAL_ONLY_CLIENTS)
     return replace(settings, allowed_clients=clients, allowed_hosts=())
 
@@ -181,13 +183,14 @@ def create_app(
     # must fail the server that would have used it, not every import of this
     # package.
     app_settings = settings_override or Settings.from_env()
-    platform_support.configure_sandbox_off(app_settings.unsandboxed_providers, app_settings.unsandboxed_converter)
+    platform_support.configure_sandbox_off(
+        app_settings.unsandboxed_providers, app_settings.unsandboxed_converter, app_settings.unsandboxed_images)
     startup_notes: list[str] = []
     if platform_support.any_sandbox_off():
         app_settings = _enforce_local_only(app_settings, startup_notes)
-    elif app_settings.unsandboxed_providers or app_settings.unsandboxed_converter:
-        startup_notes.append("config.json unsandboxed_providers/unsandboxed_converter are ignored on macOS "
-                             "(its sandbox always works)")
+    elif app_settings.unsandboxed_providers or app_settings.unsandboxed_converter or app_settings.unsandboxed_images:
+        startup_notes.append("config.json unsandboxed_providers/unsandboxed_converter/unsandboxed_images are "
+                             "ignored on macOS (its sandbox always works)")
     converter_env.configure(app_settings.home)
     commands = resolve_commands(provider_commands or {"claude": "claude", "codex": "codex"})
 

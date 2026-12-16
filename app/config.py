@@ -277,6 +277,7 @@ def _config_file_list(home: Path, key: str) -> list[str]:
 
 UNSANDBOXED_PROVIDERS_KEY = "unsandboxed_providers"
 UNSANDBOXED_CONVERTER_KEY = "unsandboxed_converter"
+UNSANDBOXED_IMAGES_KEY = "unsandboxed_images"
 SANDBOX_SWITCH_PROVIDERS = ("codex",)  # Claude's research turns have no shell (design D6)
 
 
@@ -303,6 +304,15 @@ def unsandboxed_converter(home: Path) -> bool:
     value = read_config_file(home).get(UNSANDBOXED_CONVERTER_KEY, False)
     if type(value) is not bool:
         raise ValueError(f"{home / CONFIG_FILENAME} {UNSANDBOXED_CONVERTER_KEY} must be true or false")
+    return value
+
+
+def unsandboxed_images(home: Path) -> bool:
+    """Ubuntu U4 (D6): image conversion without bubblewrap; Linux only, local-only."""
+
+    value = read_config_file(home).get(UNSANDBOXED_IMAGES_KEY, False)
+    if type(value) is not bool:
+        raise ValueError(f"{home / CONFIG_FILENAME} {UNSANDBOXED_IMAGES_KEY} must be true or false")
     return value
 
 
@@ -376,6 +386,7 @@ class Settings:
     guidance_presets: tuple[GuidancePreset, ...] = ()
     unsandboxed_providers: tuple[str, ...] = ()
     unsandboxed_converter: bool = False
+    unsandboxed_images: bool = False
     # DELIBRA_LOG_LEVEL as given; app/log_setup.py resolves it, falling back to INFO.
     log_level: str | None = None
     file_view_limit: int = 512 * 1024
@@ -521,8 +532,9 @@ class Settings:
 
         providers = unsandboxed_providers(home)
         converter = unsandboxed_converter(home)
+        images = unsandboxed_images(home)
         # Superseded access lists and environment overrides must not prevent local-only startup.
-        local_only = (bool(providers) or converter) and platform_support.current_system().startswith("linux")
+        local_only = (bool(providers) or converter or images) and platform_support.current_system().startswith("linux")
         return cls(
             home=home,
             allowed_hosts=() if local_only else _allowed_hosts(home),
@@ -530,6 +542,7 @@ class Settings:
             guidance_presets=_guidance_presets(home),
             unsandboxed_providers=providers,
             unsandboxed_converter=converter,
+            unsandboxed_images=images,
             log_level=os.environ.get("DELIBRA_LOG_LEVEL") or None,
             run_timeout=_integer("DELIBRA_RUN_TIMEOUT", 900),
             max_run_timeout=_integer("DELIBRA_MAX_RUN_TIMEOUT", 14_400),

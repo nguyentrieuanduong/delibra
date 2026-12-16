@@ -89,25 +89,26 @@ def current_system() -> str:
 
 
 _policy_lock = threading.Lock()
-_sandbox_policy: tuple[frozenset[str], bool] | None = None  # (providers, converter), bound once
+_sandbox_policy: tuple[frozenset[str], bool, bool] | None = None  # (providers, converter, images), bound once
 POLICY_CONFLICT = "the sandbox policy is already set differently in this process; restart Delibra"
 
 
-def configure_sandbox_off(providers: tuple[str, ...], converter: bool) -> None:
+def configure_sandbox_off(providers: tuple[str, ...], converter: bool, images: bool = False) -> None:
     """From config.json at startup (sandbox-off design). Process-wide and bound once (review
     SO-2 and its re-review): the argv, the converter wrapper and the local-only middleware read
-    the same policy, and nothing in this process can change it while work is admitted."""
+    the same policy, and nothing in this process can change it while work is admitted. Ubuntu U4:
+    `images` is config.json unsandboxed_images, bound with the rest."""
 
     global _sandbox_policy
-    policy = (frozenset(providers), converter)
+    policy = (frozenset(providers), converter, images)
     with _policy_lock:
         if _sandbox_policy is not None and _sandbox_policy != policy:
             raise RuntimeError(POLICY_CONFLICT)
         _sandbox_policy = policy
 
 
-def _policy() -> tuple[frozenset[str], bool]:
-    return _sandbox_policy if _sandbox_policy is not None else (frozenset(), False)
+def _policy() -> tuple[frozenset[str], bool, bool]:
+    return _sandbox_policy if _sandbox_policy is not None else (frozenset(), False, False)
 
 
 def provider_sandbox_off(provider: str) -> bool:
@@ -118,16 +119,20 @@ def converter_sandbox_off() -> bool:
     return current_system().startswith("linux") and _policy()[1]
 
 
+def images_sandbox_off() -> bool:
+    return current_system().startswith("linux") and _policy()[2]
+
+
 def any_sandbox_off() -> bool:
-    providers, converter = _policy()
-    return current_system().startswith("linux") and (bool(providers) or converter)
+    providers, converter, images = _policy()
+    return current_system().startswith("linux") and (bool(providers) or converter or images)
 
 
 def sandbox_policy_json() -> str:
     """For the Settings pack installer (re-review SO-2): the policy this server runs under."""
 
-    providers, converter = _policy()
-    return json.dumps({"providers": sorted(providers), "converter": converter})
+    providers, converter, images = _policy()
+    return json.dumps({"providers": sorted(providers), "converter": converter, "images": images})
 
 
 def capabilities(system: str | None = None) -> Capabilities:

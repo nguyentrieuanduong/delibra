@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
@@ -401,3 +402,26 @@ def test_no_switch_can_replace_the_converter_pack(monkeypatch, enabled, state) -
     assert not ps.capabilities().document_converter
     if enabled or state == "ok":
         assert ps.converter_sentence() == converter_env.NOT_INSTALLED
+
+
+def test_the_image_switch_is_effective_only_on_linux_and_alone(monkeypatch) -> None:
+    ps.configure_sandbox_off((), False, images=True)
+    monkeypatch.setattr(ps, "current_system", lambda: "darwin")
+    assert not ps.images_sandbox_off() and not ps.any_sandbox_off()
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    assert ps.images_sandbox_off() and ps.any_sandbox_off()
+    assert not ps.converter_sandbox_off() and not ps.provider_sandbox_off("codex")
+
+
+def test_the_converter_switch_never_loosens_images(monkeypatch) -> None:
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    ps.configure_sandbox_off((), True)
+    assert ps.converter_sandbox_off() and not ps.images_sandbox_off()
+
+
+def test_a_different_image_policy_is_refused_once_bound(monkeypatch) -> None:
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    ps.configure_sandbox_off((), False, images=True)
+    with pytest.raises(RuntimeError, match="already set differently"):
+        ps.configure_sandbox_off((), False, images=False)
+    assert json.loads(ps.sandbox_policy_json()) == {"providers": [], "converter": False, "images": True}
