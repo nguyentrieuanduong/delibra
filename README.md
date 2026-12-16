@@ -349,11 +349,11 @@ Each Codex shell command on Linux also walks the writable directories (up to 64 
 to protect the files that exist; a very large writable directory makes every command
 slower.
 
-Not available on Linux yet: code execution, Docker, converting Word 97–2003 `.doc` files
-("Converting .doc needs macOS; save it as .docx"), and image
-conversion (HEIC, RAW, TIFF and similar show "Converting HEIC needs macOS."; PNG, JPEG,
-GIF, WebP, AVIF, BMP, ICO and SVG still display). Their settings pages show "not available
-on Linux yet" instead of the form, and the server refuses to switch them on.
+Not available on Linux yet: code execution, Docker and converting Word 97–2003 `.doc`
+files ("Converting .doc needs macOS; save it as .docx"). Their settings pages show "not
+available on Linux yet" instead of the form, and the server refuses to switch them on.
+Image conversion on Ubuntu 24.04 arm64 is optional and covers fewer formats than macOS:
+see [Images in the file reader](#images-in-the-file-reader).
 
 These settings stay in the project's files, so a project moved from macOS keeps them and
 you can still edit them there (with Delibra stopped): the project's `coding` object in
@@ -463,13 +463,14 @@ that bubblewrap needs. Delibra never falls back automatically.
 **Optional Linux settings with substantial risk.** To run only Codex without
 bubblewrap, add the first field below to `~/.delibra/config.json` (or
 `$DELIBRA_HOME/config.json`). The second field independently disables the converter
-sandbox. Keep only the fields you need, preserve existing keys and restart Delibra.
-The example turns both sandboxes off.
+sandbox, and the third the image conversion sandbox. Keep only the fields you need,
+preserve existing keys and restart Delibra. The example turns all three sandboxes off.
 
 ```json
 {
   "unsandboxed_providers": ["codex"],
-  "unsandboxed_converter": true
+  "unsandboxed_converter": true,
+  "unsandboxed_images": true
 }
 ```
 
@@ -491,7 +492,12 @@ The example turns both sandboxes off.
   OCR. Without the pack, agents get original files. File size, memory, scratch,
   cancellation and time limits remain. Delibra kills children left in a worker's
   process group. A child that starts a new session can escape this cleanup.
-* **Either setting restricts Delibra to this machine.** Startup replaces
+* The third field runs image conversion without bubblewrap. Images are converted when a
+  reply or file that shows one is viewed, so a crafted image then runs a decoder with this
+  user's file and network access; the format checks under
+  [Images in the file reader](#images-in-the-file-reader) still apply.
+  `unsandboxed_converter` never affects images.
+* **Any of these settings restricts Delibra to this machine.** Startup replaces
   `allowed_clients` with `["127.0.0.1"]` and `allowed_hosts` with `[]`. The previous
   lists are logged in `logs/delibra.log` under the Delibra home. Access environment
   variables cannot override this restriction. Non-loopback requests and requests
@@ -724,11 +730,25 @@ conversion. Other formats are converted by macOS
 (`sips`) inside the document converter's sandbox: HEIC/HEIF, JPEG XL, TIFF, PSD, camera
 RAW (DNG including iPhone ProRAW, Sony ARW, Canon CR2/CR3, Nikon NEF, Fujifilm RAF and
 the others `sips --formats` lists), OpenEXR, TGA, DDS, ICNS, JPEG 2000, PBM, SGI and MPO.
-RAW and JPEG XL have not yet been tested with camera files. Converting needs macOS; on
-other systems only the browser formats show, without previews.
+RAW and JPEG XL have not yet been tested with camera files.
+
+On Ubuntu 24.04 arm64, HEIC/HEIF (HEVC), JPEG XL, TIFF, JPEG 2000, OpenEXR and PBM are
+converted by the libvips command-line tools inside the converter's bubblewrap sandbox.
+Installation is optional. Delibra works without these tools and shows browser
+images directly. To enable conversion, run `sudo apt-get install --no-install-recommends libvips-tools
+libheif-plugin-libde265` (the second package decodes HEIC; Ubuntu does not install it by
+default). A copy of the file is checked first: its first bytes must match its extension.
+For TIFF and HEIF, libvips may then use only its own TIFF or HEIF reader. For JPEG XL,
+JPEG 2000, OpenEXR and PBM, libvips still picks a reader from the content, and Delibra
+refuses the file afterwards if the reader was not the expected one. Either way the file
+is parsed by C libraries (libheif, libtiff, libjxl, OpenJPEG, OpenEXR) inside the sandbox:
+no network, one writable scratch folder. One image is converted at a time, under the
+converter memory cap. Browser formats are shown as they are, without previews. PSD, TGA,
+camera RAW, ICNS, DDS, SGI, MPO and HEIF image sequences need macOS. On other systems
+only the browser formats show, without previews.
 
 Limits: 150 MB per image (`DELIBRA_IMAGE_MAX_BYTES`), 10 MB per SVG, 200 megapixels,
-60 s per conversion, two conversions at a time. Previews and conversions are cached in
+60 s per conversion, two conversions at a time on macOS (one on Linux). Previews and conversions are cached in
 `DELIBRA_HOME/cache/images/` up to 1 GB (`DELIBRA_IMAGE_CACHE_BYTES`); the least recently
 viewed go first. An SVG is always shown as an image under a sandboxing content policy;
 opened on its own, it is shown inside a small page as an image too, so its scripts,
