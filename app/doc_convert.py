@@ -77,6 +77,14 @@ PDF_SECONDS_PER_PAGE_LINUX = 12  # ceil(7.9 s/page, Tesseract OCR in bwrap, x 1.
 TEXTUTIL = "/usr/bin/textutil"
 SIPS = "/usr/bin/sips"
 SIPS_KINDS = frozenset({"sips-info", "sips"})
+# Ubuntu U4: the libvips CLI for the image viewer on Linux (installed by the user).
+VIPS = "/usr/bin/vips"
+VIPSHEADER = "/usr/bin/vipsheader"
+VIPSTHUMBNAIL = "/usr/bin/vipsthumbnail"
+VIPS_KINDS = frozenset({"vips-info", "vips-probe", "vips", "vips-thumb"})
+VIPS_SAVE_OPTIONS = frozenset({"", "[Q=88]", "[Q=92]"})  # PNG, JPEG preview, JPEG full
+VIPS_TEST_ENV_KEYS = frozenset({"LIBHEIF_PLUGIN_PATH"})  # tests simulate a missing decoder
+_STDOUT_KINDS = frozenset({"textutil", "sips-info", "vips-info", "vips-probe"})
 _DARWIN_USER_TEMP_DIR = 65537  # _CS_DARWIN_USER_TEMP_DIR (<unistd.h>); Python names no constant for it
 _SAFE_TEMP = re.compile(r"/[A-Za-z0-9/_+-]+(?:\.[A-Za-z0-9_+-]+)*")
 # What every real conversion needs to read besides its own paths (review round 2).
@@ -578,6 +586,17 @@ def _command(run: _Run, staged: Path, output: Path, kind: str, args: tuple[str, 
                             "-g", "format", str(staged)]
     if kind == "sips":
         return Path(SIPS), [SIPS, *args, str(staged), "--out", str(output)]
+    if kind == "vips-info":
+        return Path(VIPSHEADER), [VIPSHEADER, "-a", str(staged)]
+    if kind == "vips-probe":
+        return Path(VIPS), [VIPS, "avg", str(staged)]
+    if kind in ("vips", "vips-thumb"):
+        if len(args) != 1 or args[0] not in VIPS_SAVE_OPTIONS:
+            raise ValueError(f"vips save options: {args!r}")
+        target = f"{output}{args[0]}"
+        if kind == "vips":
+            return Path(VIPS), [VIPS, "autorot", str(staged), target]
+        return Path(VIPSTHUMBNAIL), [VIPSTHUMBNAIL, str(staged), "--size", "4096x4096", "-o", target]
     # The exec rule matches the real file; the argv keeps the venv's own path, whose
     # pyvenv.cfg gives the worker the venv's packages (review round 2).
     return Path(run.python).resolve(), [run.python, "-I", "-B", str(run.worker), str(staged), str(output), kind]
@@ -631,6 +650,7 @@ def worker_input(kind, secret):
 async def _step_bytes(
     run: _Run, staged: Path, kind: str, limit: float, max_bytes: int, *,
     args: tuple[str, ...] = (), output_name: str = "out.md", pdf_secret: bytearray | None = None,
+    env_extra: dict[str, str] | None = None,
 ) -> _Output:
     """Run one step; at most max_bytes of its output, or why it failed."""
 
@@ -642,6 +662,7 @@ async def _step_bytes(
         env = {"PATH": "/usr/bin:/bin", "HOME": str(scratch), "TMPDIR": str(scratch),
                "PYTHONDONTWRITEBYTECODE": "1", "HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "4",
                "DELIBRA_OCR_ENGINE": run.ocr, "DELIBRA_CONVERTER_DEVICE": run.device}
+        env.update(env_extra or {})
         if run.models_dir is not None:
             env["DELIBRA_DOCLING_MODELS"] = str(run.models_dir)
         program, argv = _command(run, staged, output, kind, args)
@@ -657,8 +678,8 @@ async def _step_bytes(
             "WORKER_DIR": run.worker.parent.resolve(),
             "MODELS": (run.models_dir or scratch).resolve(),
         }
-        # textutil and sips -g write to stdout (textutil's own save is denied, Task 1)
-        if kind in ("textutil", "sips-info"):
+        # textutil, sips -g, vipsheader and vips avg write to stdout (textutil's own save is denied, Task 1)
+        if kind in _STDOUT_KINDS:
             stdout = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         if run.backend == "bwrap":
             binds = converter_bwrap.Binds(
@@ -669,7 +690,8 @@ async def _step_bytes(
             defines = [arg for name, value in params.items() for arg in ("-D", f"{name}={value}")]
             sandboxed = [run.sandbox, *defines, "-p", profile_for(kind), *argv]
         elif run.backend == "none":
-            LOGGER.info("converter step %s runs without a sandbox (config.json unsandboxed_converter)", kind)
+            LOGGER.info("converter step %s runs without a sandbox (config.json %s)", kind,
+                        "unsandboxed_images" if kind in VIPS_KINDS else "unsandboxed_converter")
             sandboxed = argv
         else:
             raise ValueError(f"unknown converter wrapper {run.backend!r}")
@@ -762,6 +784,41 @@ async def run_sips(
     finally:
         if temp is not None:  # a timeout, cancellation or failed run counts as failed
             _SIPS_RUNS.end(temp, failed=body is None)
+
+
+async def run_vips(
+    staged: Path, kind: str, *, args: tuple[str, ...] = (), python: str = sys.executable,
+    scratch_root: Path, private_root: Path, output_name: str, max_bytes: int, limit: float,
+    memory_limit: int, block_untrusted: bool = False, extra_env: dict[str, str] | None = None,
+) -> tuple[bytes | None, str | None]:
+    """One libvips CLI call for the image viewer on Linux (Ubuntu U4): bubblewrap, or no
+    wrapper under config.json unsandboxed_images. (output, None) or (None, reason).
+    `extra_env` is a test seam only (a missing HEVC decoder): no production caller passes it,
+    and only VIPS_TEST_ENV_KEYS are accepted."""
+
+    if kind not in VIPS_KINDS:
+        raise ValueError(f"not a vips step: {kind}")
+    if extra_env and not set(extra_env) <= VIPS_TEST_ENV_KEYS:
+        raise ValueError(f"vips env: {sorted(extra_env)}")
+    backend = "none" if platform_support.images_sandbox_off() else "bwrap"
+    if backend == "bwrap":
+        if not Path(converter_bwrap.BWRAP).is_file():
+            return None, NO_SANDBOX["bwrap"]
+        if (problem := await platform_support.sandbox_problem()) is not None:
+            return None, problem
+    # VIPS_DISC_THRESHOLD: libvips decodes images its loader cannot read at random into a temp
+    # file above 100 MB by default; a 196 MP HEIC's (~588 MB) hit the 512 MiB file limit. Keep
+    # them in memory up to the step's cap instead (+21 MiB RSS measured, no disk write; U4 9.4).
+    # In MiB with a unit: libvips 8.15.1 ignored a plain 4294967296 but honoured "4096m".
+    env = {"VIPS_CONCURRENCY": "2", "VIPS_DISC_THRESHOLD": f"{memory_limit // 2**20}m", **(extra_env or {})}
+    if block_untrusted:
+        env["VIPS_BLOCK_UNTRUSTED"] = "1"
+    run = _Run(backend, converter_bwrap.BWRAP, python, WORKER, scratch_root, None, private_root,
+               IMAGE_FILE_MAX_BYTES, IMAGE_SCRATCH_MAX_BYTES, SCRATCH_POLL_SECONDS,
+               memory_limit=memory_limit)
+    out = await _step_bytes(run, staged, kind, limit, max_bytes, args=args, output_name=output_name,
+                            env_extra=env)
+    return out.body, out.reason
 
 
 @dataclass(frozen=True)

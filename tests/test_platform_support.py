@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
 import app.platform_support as ps
-from tests.platform_marks import qualified_linux
+from tests.platform_marks import converter_not_qualified, qualified_linux
 
 QUALIFIED = {("claude", "24.04", "aarch64"): "2.1.322 (Claude Code)",
              ("codex", "24.04", "aarch64"): "codex-cli 0.174.0"}
@@ -36,6 +37,7 @@ def test_macos_keeps_every_capability() -> None:
 
 
 def test_the_converter_is_off_on_linux_until_its_evidence_qualifies_the_host(monkeypatch) -> None:
+    monkeypatch.setattr(ps, "vips_present", lambda: False)
     qualified_linux(monkeypatch)
     monkeypatch.setattr(ps, "LINUX_CONVERTER_QUALIFIED", frozenset())
     assert not ps.capabilities("linux").document_converter
@@ -401,3 +403,65 @@ def test_no_switch_can_replace_the_converter_pack(monkeypatch, enabled, state) -
     assert not ps.capabilities().document_converter
     if enabled or state == "ok":
         assert ps.converter_sentence() == converter_env.NOT_INSTALLED
+
+
+def test_the_image_switch_is_effective_only_on_linux_and_alone(monkeypatch) -> None:
+    ps.configure_sandbox_off((), False, images=True)
+    monkeypatch.setattr(ps, "current_system", lambda: "darwin")
+    assert not ps.images_sandbox_off() and not ps.any_sandbox_off()
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    assert ps.images_sandbox_off() and ps.any_sandbox_off()
+    assert not ps.converter_sandbox_off() and not ps.provider_sandbox_off("codex")
+
+
+def test_the_converter_switch_never_loosens_images(monkeypatch) -> None:
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    ps.configure_sandbox_off((), True)
+    assert ps.converter_sandbox_off() and not ps.images_sandbox_off()
+
+
+def test_a_different_image_policy_is_refused_once_bound(monkeypatch) -> None:
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    ps.configure_sandbox_off((), False, images=True)
+    with pytest.raises(RuntimeError, match="already set differently"):
+        ps.configure_sandbox_off((), False, images=False)
+    assert json.loads(ps.sandbox_policy_json()) == {"providers": [], "converter": False, "images": True}
+
+
+def test_linux_image_conversion_needs_host_sandbox_and_tools(monkeypatch) -> None:
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    qualified_linux(monkeypatch)
+    monkeypatch.setattr(ps, "vips_present", lambda: True)
+    assert ps.image_conversion_ready() and ps.capabilities().image_conversion
+    monkeypatch.setattr(ps, "vips_present", lambda: False)
+    assert ps.image_host_ready() and not ps.image_conversion_ready()
+
+
+def test_linux_image_conversion_ignores_the_pack_and_the_converter_switch(monkeypatch) -> None:
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    qualified_linux(monkeypatch, state="blocked")
+    monkeypatch.setattr("app.converter_env.ready", lambda: False)
+    monkeypatch.setattr(ps, "vips_present", lambda: True)
+    ps.configure_sandbox_off((), True)
+    assert not ps.image_conversion_ready()
+
+
+def test_the_image_switch_replaces_bubblewrap_only(monkeypatch) -> None:
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    qualified_linux(monkeypatch, state="blocked")
+    monkeypatch.setattr(ps, "converter_bwrap_present", lambda: False)
+    monkeypatch.setattr(ps, "vips_present", lambda: True)
+    ps.configure_sandbox_off((), False, images=True)
+    assert ps.image_conversion_ready()
+    converter_not_qualified(monkeypatch)
+    assert not ps.image_conversion_ready()
+
+
+def test_linux_image_conversion_works_without_the_converter_pack(monkeypatch) -> None:
+    """Review A1 (design D6): image conversion does not need the document converter pack."""
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    qualified_linux(monkeypatch)
+    monkeypatch.setattr("app.converter_env.ready", lambda: False)
+    monkeypatch.setattr(ps, "vips_present", lambda: True)
+    assert ps.image_conversion_ready() and ps.capabilities().image_conversion
+    assert not ps.capabilities().document_converter

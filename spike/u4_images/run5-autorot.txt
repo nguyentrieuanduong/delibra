@@ -1,0 +1,7 @@
+s48.jp2 autorot rc=0 8000x6000 93MB 1.89s | thumb4096 4096x3072 148MB 1.69s
+s48.tiff autorot rc=0 8000x6000 69MB 0.41s | thumb4096 4096x3072 87MB 0.23s
+s48.heic autorot rc=0 8000x6000 315MB 1.61s | thumb4096 4096x3072 317MB 1.27s
+s16.jp2 autorot rc=0 4000x4000 96MB 1.41s | thumb4096 4096x4096 105MB 1.83s
+s16.exr autorot rc=0 4000x4000 78MB 0.92s | thumb4096 4096x4096 103MB 1.67s
+s16.jxl autorot rc=0 4000x4000 118MB 0.43s | thumb4096 4096x4096 125MB 0.87s
+autorot_plain_ok

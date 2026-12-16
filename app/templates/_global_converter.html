@@ -9,6 +9,7 @@
   {% if converter_sandbox_off() and not can_convert %}
     <p class="warning">Converter sandbox off (config.json). This also applies to conversion checks during installation.</p>
   {% endif %}
+  {% if images_sandbox_off() %}<p class="warning">Images are converted without a sandbox (config.json unsandboxed_images).</p>{% endif %}
   {% set pack = converter_pack %}{% set pack_status = converter_pack_status %}
   <p class="converter-pack">Converter pack{% if pack.selected %} · {{ converter_active }}{% endif %}
     {% if converter_pack_running %}Installing… Reload this page to check progress.{% if pack.selected %} Conversions keep using the current pack until the new one passes its check.{% endif %}

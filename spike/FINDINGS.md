@@ -1458,3 +1458,143 @@ A second run on ubuntu-dev at `cedcf69b` used the same inputs and sampling metho
 The scan hashes matched again. No Internet sockets were observed. Scratch was
 empty after every conversion. A separate run under competing test load took
 longer, so these timings should not be extrapolated to the tablet.
+
+## Ubuntu U4 images (2026-12-16, Task 0)
+
+**Status update (Tasks 1–10, below):** the user chose optional libvips after this pause;
+all candidate formats passed the service-level gate. See "U4 service gate and resources".
+
+**Stopped at the CPU gate.** On the iPhone HEIC libvips saved about 13 MiB but used
+0.17 more CPU seconds for preview and 0.21 more for full size. Both exceed the
+agreed threshold of zero. The user chose to reconsider the backend before Task 1.
+No Linux image format has passed the service-level gate yet.
+
+### Five paired runs
+
+Ubuntu 24.04.5 arm64, 4 CPUs, 8 GiB. A used libvips-tools 8.15.1-1.1build4,
+libheif-plugin-libde265 1.17.6-1ubuntu4.11 and VIPS_CONCURRENCY=2, with
+VIPS_BLOCK_UNTRUSTED=1 for TIFF and HEIC. B used Pillow 13.0.0 and pillow-heif 1.9.0.
+[Sample generation](u4_images/samples.py) blended 25% noise into the scaled logo.
+[Benchmark](u4_images/bench.py) alternated order and measured the conversion
+child with wait4. Each row gives median user + system CPU seconds and median
+peak RSS in MiB. JPEG quality was 88 for preview and 92 for full size.
+Only the 48 MP previews needed shrinking. Dimensions matched for all ten
+comparable rows. Both EXR and JXL raised UnidentifiedImageError in B.
+
+| Input | Variant | A CPU s | A MiB | B CPU s | B MiB |
+|---|---|---:|---:|---:|---:|
+| iphone.heic | preview | 0.90 | 107.89 | 0.73 | 121.10 |
+| iphone.heic | full | 0.95 | 107.88 | 0.74 | 120.67 |
+| photo16.heic | preview | 1.25 | 132.53 | 1.10 | 151.66 |
+| photo16.heic | full | 1.29 | 132.49 | 1.12 | 151.82 |
+| photo48.heic | preview | 3.60 | 314.03 | 3.43 | 404.92 |
+| photo48.heic | full | 3.78 | 313.69 | 3.21 | 405.63 |
+| photo48.tiff | preview | 0.24 | 69.99 | 0.63 | 387.25 |
+| photo48.tiff | full | 0.41 | 51.88 | 0.41 | 388.09 |
+| photo16.jp2 | preview | 1.77 | 93.08 | 1.05 | 315.85 |
+| photo16.jp2 | full | 1.90 | 92.82 | 1.15 | 315.86 |
+| photo16.exr | preview | 1.19 | 61.12 | — | — |
+| photo16.exr | full | 1.22 | 61.00 | — | — |
+| photo16.jxl | preview | 0.57 | 113.90 | — | — |
+| photo16.jxl | full | 0.58 | 113.77 | — | — |
+
+Header queries, sandbox startup, server memory, metadata handling and cache I/O
+are outside this comparison. The disposable VM started during the later synthetic
+tests, after the iPhone measurements. Matching dimensions alone do not establish
+equivalent color or transparency. The benchmark uses JPEG even for EXR.
+The original benchmark printed True when B failed because no dimensions were
+compared. The script now reports N/A for those rows.
+
+Pillow merits further evaluation for HEIC if CPU takes priority. Its higher memory
+cost grew to about 91 MiB extra at 48 MP. For the 48 MP TIFF, libvips saved
+over 300 MiB and used less preview CPU. A split backend could preserve those
+savings and cover JXL and EXR, at the cost of maintaining both decoder stacks.
+Neither tested backend met both resource goals across all shared inputs.
+
+### Earlier single runs
+
+Smooth logo, full / preview, MiB (CPU seconds). See [run 1](u4_images/run1.txt),
+[run 2](u4_images/run2.txt) and [sandbox smoke test](u4_images/run3-bwrap.txt).
+Local home paths in the logs are abbreviated.
+
+| Input | libvips | Pillow |
+|---|---|---|
+| TIFF 48 MP | 54 (0.38) / 87 (0.28) | 388 (0.44) / 346 (1.04) |
+| HEIC 48 MP | 313 (1.66) / 317 (1.15) | 390 (1.93) / 348 (1.19) |
+| JPEG 2000 16 MP | 102 (1.18) / 96 (1.41) | 316 (1.69) / 316 (1.30) |
+| HEIC 16 MP | 126 (0.43) / 127 (0.50) | 146 (0.33) / 145 (0.33) |
+| OpenEXR 16 MP | 76 (1.07) / 66 (0.99) | — |
+| JPEG XL 16 MP | 117 (0.38) / 119 (0.35) | — |
+
+[Run 4](u4_images/run4-thumbfull.txt) shows why the earlier 41 MiB / 0.03 s
+JPEG 2000 preview was invalid. On 8.15.1, `--size '4096x4096>'` returned
+125 × 125. [Run 5](u4_images/run5-autorot.txt) measured the corrected
+4000 × 4000 autorot row above. Unconditional thumbnailing enlarged that input.
+The paired runs use vipsthumbnail only above 4096 px for previews.
+
+### Probe, orientation and installation
+
+- The 541-byte synthetic 16 × 16 HEVC probe produced 84.851562 with `vips avg`.
+  With `LIBHEIF_PLUGIN_PATH=/nonexistent`, tile errors produced 0.000000
+  **and exit 0**, even with `fail-on=error` or `fail-on=warning`. The user
+  approved checking for a mean near 85 and treating zero as a missing decoder.
+  Unexpected values should remain retryable.
+- The probe, fixture, iPhone and 16 MP samples all had major brand `heic`,
+  compatible `mif1` and `heic`, loader `heifload` and compression `hevc`.
+  The [orientation check](u4_images/orientation.py) against macOS sips gave
+  3024 × 4032 for both images and mean absolute RGB differences of 0.18,
+  0.15 and 0.20 on an eighth-scale comparison. The private photo is excluded.
+- Four synthetic 64 × 48 fixtures range from 241 to 731 bytes. vipsheader
+  reported heifload, openexrload (four bands) and jxlload for both the raw
+  codestream and the container made with cjxl 0.7.0.
+- Loader priority matters. OpenSlide (100) precedes TIFF (50), and ImageMagick
+  (−100) is a fallback. Blocking untrusted loaders excludes OpenSlide and
+  ImageMagick while retaining tiffload and heifload. Other candidate formats
+  require loaders that libvips also marks untrusted.
+- [Fresh Ubuntu 24.04 measurement](u4_images/fresh_size.sh) for
+  `sudo apt-get install --no-install-recommends libvips-tools libheif-plugin-libde265`
+  gave 15,467,810 archive bytes and 76,222,464 additional used filesystem bytes
+  including package-manager effects. The earlier 11.4 MB download was on a VM
+  with Tesseract already installed. The disposable VM was deleted. The separate
+  test encoder installation on ubuntu-dev downloaded 323 kB and used 1,315 kB.
+- Tier 1 passed for Claude Code 2.1.348 and Codex 0.177.4. Codex warned that
+  no listed model supports minimal effort. No Tier 2 calls.
+
+
+### U4 service gate and resources (2026-12-16, Task 9)
+
+ubuntu-dev (Ubuntu 24.04.5 arm64, 4 vCPUs, 8 GiB), libvips-tools 8.15.1-1.1build4,
+libheif-plugin-libde265 1.17.6-1ubuntu4.11.
+
+- **Format gate** (real service in bwrap, both variants; dimensions, corners, alpha, MIME):
+  HEIC/HEIF/HIF, JPEG XL (codestream and container), TIFF (EXIF orientation, alpha, first
+  page of a multipage file), JP2/JPF/JPX, J2K, OpenEXR, PBM P1/P4 all passed; no suffix was
+  removed. HEIC also passed with `unsandboxed_images`, and with no HEVC plugin it showed the
+  install sentence.
+- **Size checks before pixel decoding** ([script](u4_images/predecode.sh),
+  [output](u4_images/predecode.txt), median of 3): `vipsheader -a` read 15 KB of a 1.2 MB
+  JPEG XL, 13 KB of a 3.9 MB boxed JPEG XL and 33 KB of a 57 MB OpenEXR (16 MP each), at
+  0.01 s CPU and the 32–33 MiB process baseline; `vips avg` read each whole file
+  (0.48–0.86 s, 52–110 MiB). The service refuses an over-limit JPEG XL or EXR after the
+  header step only, with nothing encoded. Both formats stay.
+- **196 MP HEIC bug, fixed.** Full size (`vips autorot`) needs random access; libvips decoded
+  the image to a temp file in scratch (550 MiB peak), which the 512 MiB per-file limit killed
+  ("converter exited with 1"). `VIPS_DISC_THRESHOLD` set to the step's memory cap keeps the
+  decode in memory: +21 MiB RSS, no disk write. libvips 8.15.1 ignored the plain byte count
+  4294967296 but honoured `4096m`, so the value is given in MiB. Peak RSS of that conversion
+  is about 1.16 GB with every option measured (sequential access, in-memory, `vipsthumbnail`
+  at full size): libheif decodes the whole image (196 MP × 3 B ≈ 588 MB) before libvips
+  sees it. It is the worst case under the 200 MP limit; the iPhone photo needs about 108 MB.
+- **TIFF rotation streams**: `vips autorot` on 8000 × 6000 and 12000 × 9000 TIFFs with
+  orientation 6 peaked at 49–59 MiB (also as one deflate strip), so the memory-cap test uses
+  a 16 MiB cap.
+- **Integrated** ([script](u4_images/integrated.py), [output](u4_images/integrated.txt)):
+  the real ImageService (one job) converting huge.heic (196 MP), photo48.heic, photo48.tiff,
+  photo16.exr, photo16.jp2 and the iPhone photo, both variants, next to a real Docling
+  conversion of a 20-page scanned PDF. Image times 0.5–7.6 s; all 12 succeeded. Peaks
+  (sampled every 50 ms, per component at different moments): server 61 MiB, image steps
+  1185 MiB, document 1932 MiB, total 2256 MiB, 59 threads; cache 66 MB. A cancelled
+  full-size huge.heic left no vips process and an empty scratch. The document converted as
+  expected in 140.9 s (alone: 128.3 s). An earlier run timed out at 360 s because two crashed
+  runs had left their Docling children running; the script now kills its document child on
+  any exit. The job count stays at one (U4-D7).

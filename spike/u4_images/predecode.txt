@@ -1,0 +1,14 @@
+vips-8.15.1
+file               loader       step      cpu_s maxrss_MiB   wall_s   bytes_read file_bytes
+pattern.jxl        jxlload      header      .02     32.9     0.03         1221        241
+pattern.jxl        jxlload      decode      .02     33.6     0.03         1462        241
+pattern-box.jxl    jxlload      header      .01     32.9     0.02         1497        310
+pattern-box.jxl    jxlload      decode      .01     33.6     0.02         1807        310
+pattern.exr        openexrload  header      .01     31.6     0.01         2954        731
+pattern.exr        openexrload  decode      .01     31.9     0.02         4769        731
+photo16.jxl        jxlload      header      .01     32.9     0.02        15352    1198839
+photo16.jxl        jxlload      decode      .50    110.2     0.48      1214191    1198839
+photo16-box.jxl    jxlload      header      .01     32.9     0.02        13282    3928801
+photo16-box.jxl    jxlload      decode      .48    104.5     0.46      3942083    3928801
+photo16.exr        openexrload  header      .01     31.6     0.01        32794   57366626
+photo16.exr        openexrload  decode      .86     52.2     0.83     57413448   57366626

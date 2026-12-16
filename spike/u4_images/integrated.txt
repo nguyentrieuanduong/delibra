@@ -1,0 +1,22 @@
+50a09381f257f52e1797f85b1e5c6beb97b1c48b
+huge.heic preview image/jpeg 2028143 B 6.93 s
+huge.heic full image/jpeg 78970656 B 7.55 s
+photo48.heic preview image/jpeg 2346134 B 1.73 s
+photo48.heic full image/jpeg 19409517 B 1.82 s
+photo48.tiff preview image/jpeg 2391548 B 0.62 s
+photo48.tiff full image/jpeg 20055100 B 0.58 s
+photo16.exr preview image/png 33140747 B 5.81 s
+photo16.exr full image/png 33140747 B 4.82 s
+photo16.jp2 preview image/jpeg 4548154 B 1.36 s
+photo16.jp2 full image/jpeg 5786313 B 1.74 s
+iphone.heic preview image/jpeg 2381345 B 0.66 s
+iphone.heic full image/jpeg 3279179 B 0.53 s
+vips processes after cancel: []
+scratch after cancel: []
+binds: (none) | longest conversion 30 min | memory cap 4 GiB
+sample0.pdf: converted 140.9s tree peak 2319 MiB worker HWM 2236 MiB check 4.5 ms out 37172 B  as expected
+all as expected
+
+{'server': '61 MiB', 'image steps': '1185 MiB', 'document': '1932 MiB', 'threads': 59, 'total': '2256 MiB'}
+cache bytes: 66282122
+script wall 141.89 s maxrss 182488 KiB

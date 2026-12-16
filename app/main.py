@@ -14,7 +14,7 @@ import re
 import shlex
 import sys
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -166,6 +166,8 @@ def _enforce_local_only(settings: Settings, notes: list[str]) -> Settings:
                      "read and write anything this user can and has network access")
     if settings.unsandboxed_converter:
         notes.append("The document converter runs without a sandbox (config.json unsandboxed_converter)")
+    if settings.unsandboxed_images:
+        notes.append("Images are converted without a sandbox (config.json unsandboxed_images)")
     clients = tuple(normalize_allowed_client(item) for item in LOCAL_ONLY_CLIENTS)
     return replace(settings, allowed_clients=clients, allowed_hosts=())
 
@@ -181,13 +183,14 @@ def create_app(
     # must fail the server that would have used it, not every import of this
     # package.
     app_settings = settings_override or Settings.from_env()
-    platform_support.configure_sandbox_off(app_settings.unsandboxed_providers, app_settings.unsandboxed_converter)
+    platform_support.configure_sandbox_off(
+        app_settings.unsandboxed_providers, app_settings.unsandboxed_converter, app_settings.unsandboxed_images)
     startup_notes: list[str] = []
     if platform_support.any_sandbox_off():
         app_settings = _enforce_local_only(app_settings, startup_notes)
-    elif app_settings.unsandboxed_providers or app_settings.unsandboxed_converter:
-        startup_notes.append("config.json unsandboxed_providers/unsandboxed_converter are ignored on macOS "
-                             "(its sandbox always works)")
+    elif app_settings.unsandboxed_providers or app_settings.unsandboxed_converter or app_settings.unsandboxed_images:
+        startup_notes.append("config.json unsandboxed_providers/unsandboxed_converter/unsandboxed_images are "
+                             "ignored on macOS (its sandbox always works)")
     converter_env.configure(app_settings.home)
     commands = resolve_commands(provider_commands or {"claude": "claude", "codex": "codex"})
 
@@ -221,6 +224,7 @@ def create_app(
     templates.env.globals["platform"] = capabilities
     templates.env.globals["sandbox_off"] = platform_support.provider_sandbox_off
     templates.env.globals["converter_sandbox_off"] = platform_support.converter_sandbox_off
+    templates.env.globals["images_sandbox_off"] = platform_support.images_sandbox_off
     templates.env.globals["is_loopback_client"] = is_loopback_client
     templates.env.globals["code_local_only"] = code_local_only
     templates.env.globals["agent_grants_view"] = agent_grants_view
@@ -417,6 +421,10 @@ def create_app(
         access=access,
     )
     app.mount("/static", StaticFiles(directory=APP_ROOT / "static"), name="static")
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon() -> FileResponse:
+        return FileResponse(APP_ROOT / "static" / "favicon.ico", media_type="image/x-icon")
     app.state.settings = app_settings
     app.state.access = access
     app.state.global_settings_lock = asyncio.Lock()
@@ -441,6 +449,7 @@ def create_app(
         scratch_root=app_settings.image_scratch_root,
         max_bytes=app_settings.image_max_bytes,
         cache_bytes=app_settings.image_cache_bytes,
+        home=app_settings.home,
     )
     app.include_router(projects_router)
     app.include_router(auto_router)

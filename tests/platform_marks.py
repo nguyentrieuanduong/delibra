@@ -33,6 +33,18 @@ def qualified_linux(monkeypatch: pytest.MonkeyPatch, state: str | None = "ok",
     monkeypatch.setattr(ps, "converter_bwrap_present", lambda: True)
 
 
+def _vips_tools() -> tuple[str, ...]:
+    from app.platform_support import VIPS_TOOLS
+
+    return VIPS_TOOLS
+
+
+VIPS = pytest.mark.skipif(
+    not (sys.platform.startswith("linux") and all(Path(tool).is_file() for tool in _vips_tools())),
+    reason="Linux with the libvips CLI (U4)",
+)
+
+
 CONVERTER = pytest.mark.skipif(
     not (Path("/usr/bin/sandbox-exec").exists()
          or (sys.platform.startswith("linux") and Path("/usr/bin/bwrap").exists())),

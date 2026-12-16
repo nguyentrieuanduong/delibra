@@ -89,25 +89,26 @@ def current_system() -> str:
 
 
 _policy_lock = threading.Lock()
-_sandbox_policy: tuple[frozenset[str], bool] | None = None  # (providers, converter), bound once
+_sandbox_policy: tuple[frozenset[str], bool, bool] | None = None  # (providers, converter, images), bound once
 POLICY_CONFLICT = "the sandbox policy is already set differently in this process; restart Delibra"
 
 
-def configure_sandbox_off(providers: tuple[str, ...], converter: bool) -> None:
+def configure_sandbox_off(providers: tuple[str, ...], converter: bool, images: bool = False) -> None:
     """From config.json at startup (sandbox-off design). Process-wide and bound once (review
     SO-2 and its re-review): the argv, the converter wrapper and the local-only middleware read
-    the same policy, and nothing in this process can change it while work is admitted."""
+    the same policy, and nothing in this process can change it while work is admitted. Ubuntu U4:
+    `images` is config.json unsandboxed_images, bound with the rest."""
 
     global _sandbox_policy
-    policy = (frozenset(providers), converter)
+    policy = (frozenset(providers), converter, images)
     with _policy_lock:
         if _sandbox_policy is not None and _sandbox_policy != policy:
             raise RuntimeError(POLICY_CONFLICT)
         _sandbox_policy = policy
 
 
-def _policy() -> tuple[frozenset[str], bool]:
-    return _sandbox_policy if _sandbox_policy is not None else (frozenset(), False)
+def _policy() -> tuple[frozenset[str], bool, bool]:
+    return _sandbox_policy if _sandbox_policy is not None else (frozenset(), False, False)
 
 
 def provider_sandbox_off(provider: str) -> bool:
@@ -118,16 +119,20 @@ def converter_sandbox_off() -> bool:
     return current_system().startswith("linux") and _policy()[1]
 
 
+def images_sandbox_off() -> bool:
+    return current_system().startswith("linux") and _policy()[2]
+
+
 def any_sandbox_off() -> bool:
-    providers, converter = _policy()
-    return current_system().startswith("linux") and (bool(providers) or converter)
+    providers, converter, images = _policy()
+    return current_system().startswith("linux") and (bool(providers) or converter or images)
 
 
 def sandbox_policy_json() -> str:
     """For the Settings pack installer (re-review SO-2): the policy this server runs under."""
 
-    providers, converter = _policy()
-    return json.dumps({"providers": sorted(providers), "converter": converter})
+    providers, converter, images = _policy()
+    return json.dumps({"providers": sorted(providers), "converter": converter, "images": images})
 
 
 def capabilities(system: str | None = None) -> Capabilities:
@@ -137,7 +142,7 @@ def capabilities(system: str | None = None) -> Capabilities:
     if system.startswith("linux"):
         providers = frozenset(provider for provider, _release, _machine in LINUX_RESEARCH_QUALIFIED)
         return Capabilities("Linux", False, converter_host_ready(system) and converter_env.ready(),
-                            False, False, False, providers)
+                            image_conversion_ready(system), False, False, providers)
     return Capabilities(platform.system() or system, False, False, False, False, False, frozenset())
 
 
@@ -403,3 +408,31 @@ def converter_host_ready(system: str | None = None) -> bool:
             converter_sandbox_off() or (sandbox_ready() and converter_bwrap_present())
         )
     return False
+
+
+# Ubuntu U4: the libvips CLI the image viewer runs on Linux (installed by the user; optional).
+VIPS_TOOLS = ("/usr/bin/vips", "/usr/bin/vipsheader", "/usr/bin/vipsthumbnail")
+VIPS_INSTALL = "sudo apt-get install --no-install-recommends libvips-tools libheif-plugin-libde265"
+LIBVIPS_MISSING = "Converting {label} on Linux needs libvips: " + VIPS_INSTALL + " (README, Platforms)."
+
+
+def vips_present() -> bool:
+    return all(Path(tool).is_file() for tool in VIPS_TOOLS)
+
+
+def image_host_ready(system: str | None = None) -> bool:
+    """U4: macOS, or a qualified Linux with bubblewrap or the explicit image opt-out.
+    Independent of the converter pack and of unsandboxed_converter (design D6)."""
+
+    system = current_system() if system is None else system
+    if system == "darwin":
+        return True
+    if system.startswith("linux"):
+        return linux_converter_qualified() and (
+            images_sandbox_off() or (sandbox_ready() and converter_bwrap_present()))
+    return False
+
+
+def image_conversion_ready(system: str | None = None) -> bool:
+    system = current_system() if system is None else system
+    return image_host_ready(system) and (system == "darwin" or vips_present())

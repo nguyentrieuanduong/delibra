@@ -603,13 +603,30 @@ def test_install_uses_launch_policy_even_after_config_edit(tmp_path, monkeypatch
     (tmp_path / "config.json").write_text('{"unsandboxed_converter":true}')
     argv = converter_install.InstallJob.argv_default(tmp_path)[3:] if settings else ["install"]
     if settings:
-        assert json.loads(argv[argv.index("--sandbox-policy") + 1]) == {"providers": [], "converter": False}
+        assert json.loads(argv[argv.index("--sandbox-policy") + 1]) == {"providers": [], "converter": False, "images": False}
     monkeypatch.setattr(ps, "_sandbox_policy", None)
     monkeypatch.setattr(ce, "_step_file", None)
     observed = []
     monkeypatch.setattr(ce, "install", lambda home, tool, formats: observed.append(ps.converter_sandbox_off()))
     assert ce.main(argv) == 0
     assert observed == [not settings]
+
+
+@pytest.mark.parametrize(("policy", "images"), [
+    ('{"providers": [], "converter": false}', False),           # legacy installer input
+    ('{"providers": [], "converter": false, "images": true}', True),
+])
+def test_installer_policy_carries_images(tmp_path, monkeypatch, policy, images) -> None:
+    from app import platform_support as ps
+
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    ce._bind_sandbox_policy(tmp_path, policy)
+    assert ps.images_sandbox_off() is images
+
+
+def test_installer_policy_refuses_a_non_boolean_images(tmp_path) -> None:
+    with pytest.raises(ValueError, match="invalid installer sandbox policy"):
+        ce._bind_sandbox_policy(tmp_path, '{"providers": [], "converter": false, "images": 1}')
 
 
 def test_install_rejects_invalid_sandbox_switches(tmp_path, monkeypatch, capsys) -> None:
