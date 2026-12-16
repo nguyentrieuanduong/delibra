@@ -30,10 +30,10 @@
       {% for warning in round.record.warnings %}<li>{{ warning }}</li>{% endfor %}
     </ul>
   {% endif %}
-  <section aria-label="Prompt">
-    <h3>Prompt</h3>
+  <details class="round-prompt">
+    <summary>Prompt</summary>
     <div class="round-prompt-box markdown">{{ round.prompt|md(project, 'focus') }}</div>
-  </section>
+  </details>
   <section aria-label="Output">
     <div class="round-focus-output-heading">
       <h3>Output</h3>

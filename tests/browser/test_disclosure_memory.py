@@ -38,6 +38,38 @@ def _message_open(page: Any, round_id: str) -> bool:
 
 
 @pytest.mark.browser
+def test_focus_starts_with_prompt_collapsed_each_time(
+    live_server: LiveServer, page: Any, tmp_path: Path
+) -> None:
+    app = live_server(["success"], tmp_path)
+    alpha = app["session_ids"][0]
+    page.goto(f"{app['base_url']}/projects/Verify/chat?agent={alpha}")
+    expect(page.locator(PROMPT)).to_be_enabled(timeout=10_000)
+    round_id = f"round-{alpha}-1"
+    _send(page, "Review the project", round_id)
+
+    focus = page.locator(f"#{round_id} .focus-round")
+    dialog = page.locator("#focus-dialog")
+    prompt = dialog.locator(".round-prompt-box")
+    toggle = dialog.get_by_text("Prompt", exact=True)
+    focus.click()
+    expect(dialog.locator(".output")).to_be_visible()
+    expect(prompt).to_be_hidden()
+    toggle.click()
+    expect(prompt).to_be_visible()
+    expect(prompt).to_contain_text("Review the project")
+    toggle.click()
+    expect(prompt).to_be_hidden()
+
+    toggle.click()
+    expect(prompt).to_be_visible()
+    dialog.get_by_role("button", name="Close").click()
+    focus.click()
+    expect(dialog.locator(".output")).to_be_visible()
+    expect(prompt).to_be_hidden()
+
+
+@pytest.mark.browser
 def test_agent_information_opens_only_when_the_reader_opens_it(
     live_server: LiveServer, page: Any, tmp_path: Path
 ) -> None:
