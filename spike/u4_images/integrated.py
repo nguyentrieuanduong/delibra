@@ -59,6 +59,18 @@ async def main() -> None:
     document = psutil.Popen([sys.executable, "-I", str(ROOT / "scripts/measure_converter_sandbox_linux.py"),
                              "--models", str(Path.home() / ".delibra/models/docling"), str(pdf)],
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        await measure(service, project, work, document)
+    finally:  # a crash must not leave Docling running into the next measurement
+        for proc in [*document.children(recursive=True), document] if document.is_running() else []:
+            try:
+                proc.kill()
+            except psutil.Error:
+                pass
+        shutil.rmtree(work, ignore_errors=True)
+
+
+async def measure(service: image_view.ImageService, project: Path, work: Path, document: psutil.Popen) -> None:
     peaks: dict = {}
     stop = asyncio.Event()
     sampler = asyncio.create_task(sample(stop, document, peaks))
@@ -82,7 +94,6 @@ async def main() -> None:
     await sampler
     print({key: (value if key == "threads" else f"{value >> 20} MiB") for key, value in peaks.items()})
     print("cache bytes:", sum(p.stat().st_size for p in (work / "cache").glob("*")))
-    shutil.rmtree(work)
 
 
 asyncio.run(main())

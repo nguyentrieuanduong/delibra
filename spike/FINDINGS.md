@@ -1461,6 +1461,9 @@ longer, so these timings should not be extrapolated to the tablet.
 
 ## Ubuntu U4 images (2026-12-16, Task 0)
 
+**Status update (Tasks 1–10, below):** the user chose optional libvips after this pause;
+all candidate formats passed the service-level gate. See "U4 service gate and resources".
+
 **Stopped at the CPU gate.** On the iPhone HEIC libvips saved about 13 MiB but used
 0.17 more CPU seconds for preview and 0.21 more for full size. Both exceed the
 agreed threshold of zero. The user chose to reconsider the backend before Task 1.
@@ -1556,3 +1559,42 @@ The paired runs use vipsthumbnail only above 4096 px for previews.
   test encoder installation on ubuntu-dev downloaded 323 kB and used 1,315 kB.
 - Tier 1 passed for Claude Code 2.1.348 and Codex 0.177.4. Codex warned that
   no listed model supports minimal effort. No Tier 2 calls.
+
+
+### U4 service gate and resources (2026-12-16, Task 9)
+
+ubuntu-dev (Ubuntu 24.04.5 arm64, 4 vCPUs, 8 GiB), libvips-tools 8.15.1-1.1build4,
+libheif-plugin-libde265 1.17.6-1ubuntu4.11.
+
+- **Format gate** (real service in bwrap, both variants; dimensions, corners, alpha, MIME):
+  HEIC/HEIF/HIF, JPEG XL (codestream and container), TIFF (EXIF orientation, alpha, first
+  page of a multipage file), JP2/JPF/JPX, J2K, OpenEXR, PBM P1/P4 all passed; no suffix was
+  removed. HEIC also passed with `unsandboxed_images`, and with no HEVC plugin it showed the
+  install sentence.
+- **Size checks before pixel decoding** ([script](u4_images/predecode.sh),
+  [output](u4_images/predecode.txt), median of 3): `vipsheader -a` read 15 KB of a 1.2 MB
+  JPEG XL, 13 KB of a 3.9 MB boxed JPEG XL and 33 KB of a 57 MB OpenEXR (16 MP each), at
+  0.01 s CPU and the 32–33 MiB process baseline; `vips avg` read each whole file
+  (0.48–0.86 s, 52–110 MiB). The service refuses an over-limit JPEG XL or EXR after the
+  header step only, with nothing encoded. Both formats stay.
+- **196 MP HEIC bug, fixed.** Full size (`vips autorot`) needs random access; libvips decoded
+  the image to a temp file in scratch (550 MiB peak), which the 512 MiB per-file limit killed
+  ("converter exited with 1"). `VIPS_DISC_THRESHOLD` set to the step's memory cap keeps the
+  decode in memory: +21 MiB RSS, no disk write. libvips 8.15.1 ignored the plain byte count
+  4294967296 but honoured `4096m`, so the value is given in MiB. Peak RSS of that conversion
+  is about 1.16 GB with every option measured (sequential access, in-memory, `vipsthumbnail`
+  at full size): libheif decodes the whole image (196 MP × 3 B ≈ 588 MB) before libvips
+  sees it. It is the worst case under the 200 MP limit; the iPhone photo needs about 108 MB.
+- **TIFF rotation streams**: `vips autorot` on 8000 × 6000 and 12000 × 9000 TIFFs with
+  orientation 6 peaked at 49–59 MiB (also as one deflate strip), so the memory-cap test uses
+  a 16 MiB cap.
+- **Integrated** ([script](u4_images/integrated.py), [output](u4_images/integrated.txt)):
+  the real ImageService (one job) converting huge.heic (196 MP), photo48.heic, photo48.tiff,
+  photo16.exr, photo16.jp2 and the iPhone photo, both variants, next to a real Docling
+  conversion of a 20-page scanned PDF. Image times 0.5–7.6 s; all 12 succeeded. Peaks
+  (sampled every 50 ms, per component at different moments): server 61 MiB, image steps
+  1185 MiB, document 1932 MiB, total 2256 MiB, 59 threads; cache 66 MB. A cancelled
+  full-size huge.heic left no vips process and an empty scratch. The document converted as
+  expected in 140.9 s (alone: 128.3 s). An earlier run timed out at 360 s because two crashed
+  runs had left their Docling children running; the script now kills its document child on
+  any exit. The job count stays at one (U4-D7).
