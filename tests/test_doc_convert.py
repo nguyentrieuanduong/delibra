@@ -1948,12 +1948,15 @@ async def test_run_vips_stops_at_the_memory_cap(tmp_path, monkeypatch) -> None:
     from app import platform_support as ps
     monkeypatch.setattr(ps, "current_system", lambda: "linux")
     ps.configure_sandbox_off((), False)
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", None)  # 108 MP: Pillow only writes the input
     staged = tmp_path / "source.tiff"
     tags = TiffImagePlugin.ImageFileDirectory_v2()
-    tags[274] = 6                                   # EXIF orientation: autorot must hold it all
-    Image.new("RGB", (8000, 6000), (10, 20, 30)).save(staged, format="TIFF", tiffinfo=tags,
-                                                     compression="tiff_deflate")
-    cap = 64 * 1024**2
+    tags[274] = 6                                   # EXIF orientation: autorot rotates
+    Image.new("RGB", (12000, 9000), (10, 20, 30)).save(staged, format="TIFF", tiffinfo=tags,
+                                                      compression="tiff_deflate")
+    # libvips streams: measured in ubuntu-dev (8.15.1) this autorot runs 1.1-1.5 s at about
+    # 50-59 MiB, so a 16 MiB cap trips at the first 0.5 s poll (U4 Task 4 execution notes).
+    cap = 16 * 1024**2
     body, reason = await doc_convert.run_vips(
         staged, "vips", args=("[Q=92]",), scratch_root=tmp_path / "scratch", private_root=tmp_path,
         output_name="out.jpg", max_bytes=10**9, limit=60, memory_limit=cap, block_untrusted=True)
