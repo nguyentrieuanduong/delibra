@@ -142,7 +142,7 @@ def capabilities(system: str | None = None) -> Capabilities:
     if system.startswith("linux"):
         providers = frozenset(provider for provider, _release, _machine in LINUX_RESEARCH_QUALIFIED)
         return Capabilities("Linux", False, converter_host_ready(system) and converter_env.ready(),
-                            False, False, False, providers)
+                            image_conversion_ready(system), False, False, providers)
     return Capabilities(platform.system() or system, False, False, False, False, False, frozenset())
 
 
@@ -408,3 +408,31 @@ def converter_host_ready(system: str | None = None) -> bool:
             converter_sandbox_off() or (sandbox_ready() and converter_bwrap_present())
         )
     return False
+
+
+# Ubuntu U4: the libvips CLI the image viewer runs on Linux (installed by the user; optional).
+VIPS_TOOLS = ("/usr/bin/vips", "/usr/bin/vipsheader", "/usr/bin/vipsthumbnail")
+VIPS_INSTALL = "sudo apt-get install --no-install-recommends libvips-tools libheif-plugin-libde265"
+LIBVIPS_MISSING = "Converting {label} on Linux needs libvips: " + VIPS_INSTALL + " (README, Platforms)."
+
+
+def vips_present() -> bool:
+    return all(Path(tool).is_file() for tool in VIPS_TOOLS)
+
+
+def image_host_ready(system: str | None = None) -> bool:
+    """U4: macOS, or a qualified Linux with bubblewrap or the explicit image opt-out.
+    Independent of the converter pack and of unsandboxed_converter (design D6)."""
+
+    system = current_system() if system is None else system
+    if system == "darwin":
+        return True
+    if system.startswith("linux"):
+        return linux_converter_qualified() and (
+            images_sandbox_off() or (sandbox_ready() and converter_bwrap_present()))
+    return False
+
+
+def image_conversion_ready(system: str | None = None) -> bool:
+    system = current_system() if system is None else system
+    return image_host_ready(system) and (system == "darwin" or vips_present())
