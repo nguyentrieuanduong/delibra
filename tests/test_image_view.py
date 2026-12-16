@@ -102,6 +102,75 @@ def test_parsers_survive_generated_input() -> None:
         # The alphabet cannot spell a sips key, so the noise never adds or changes a value.
         sample = f"/{text}/x\n{text}\n" + "\n".join(lines) + "\n"
         assert image_view.parse_sips_info(sample) == (width, height, alpha == "yes", "tiff")
+        vips = image_view.parse_vips_info(text)
+        assert vips is None or (vips.width > 0 and vips.height > 0)
+        assert isinstance(image_view.linux_signature_ok(".heic", head), bool)
+        assert isinstance(image_view.linux_signature_ok(".pbm", head), bool)
+
+
+def _ftyp(major: bytes, *compatible: bytes) -> bytes:
+    size = 16 + 4 * len(compatible)
+    return size.to_bytes(4, "big") + b"ftyp" + major + b"\0\0\0\0" + b"".join(compatible)
+
+
+HEIC_HEAD = _ftyp(b"heic", b"mif1", b"heic")
+IPHONE_HEAD = _ftyp(b"heic", b"mif1", b"MiHE", b"MiPr", b"miaf", b"MiHB", b"heic")  # 40-byte box
+
+
+@pytest.mark.parametrize(("suffix", "head", "ok"), [
+    (".heic", HEIC_HEAD, True), (".heic", IPHONE_HEAD, True), (".heif", HEIC_HEAD, True),
+    (".hif", _ftyp(b"mif1", b"mif1", b"hevc"), True),
+    (".heic", AVIF_MIF1, False),
+    (".heic", _ftyp(b"mif1", b"mif1", b"avif"), False),
+    (".heic", _ftyp(b"avif", b"heic"), False),
+    (".heic", (13).to_bytes(4, "big") + b"ftypheic\0\0\0\0", False),
+    (".heic", (400).to_bytes(4, "big") + b"ftypheic\0\0\0\0", False),
+    (".heics", HEIC_HEAD, False), (".avci", HEIC_HEAD, False),
+    (".jxl", b"\xff\x0a" + b"\0" * 8, True), (".jxl", b"\0\0\0\x0cJXL \r\n\x87\n", True),
+    (".tiff", b"II*\0", True), (".tif", b"MM\0*", True), (".tiff", b"II+\0", True),
+    (".tiff", b"<svg>", False),
+    (".jp2", b"\0\0\0\x0cjP  \r\n\x87\n", True), (".jpx", b"\0\0\0\x0cjP  \r\n\x87\n", True),
+    (".j2k", b"\xff\x4f\xff\x51", True), (".jp2", b"\xff\x4f\xff\x51", False),
+    (".exr", b"\x76\x2f\x31\x01", True), (".exr", b"%PDF-1.7", False),
+    (".pbm", b"P4\n16 16\n", True), (".pbm", b"P1 2 2", True), (".pbm", b"P6\n1 1\n255\n", False),
+    (".psd", b"8BPS", False),
+])
+def test_linux_signatures(suffix, head, ok) -> None:
+    assert image_view.linux_signature_ok(suffix, head) is ok
+
+
+VIPS_TEXT = ("/s/source.heic: 4000x3000 uchar, 3 bands, srgb, heifload\n"
+             "width: 4000\nheight: 3000\nbands: 3\nformat: uchar\ninterpretation: srgb\n"
+             "vips-loader: heifload\nheif-compression: hevc\n"
+             "exif-ifd0-Make: Apple (Apple, ASCII, 6 components, 6 bytes)\n")
+
+
+@pytest.mark.parametrize(("interpretation", "bands", "alpha"), [
+    ("srgb", 3, False), ("srgb", 4, True), ("scrgb", 4, True), ("rgb16", 3, False),
+    ("b-w", 1, False), ("b-w", 2, True), ("grey16", 2, True), ("cmyk", 4, False), ("cmyk", 5, True),
+])
+def test_parse_vips_info_alpha_by_interpretation(interpretation, bands, alpha) -> None:
+    text = VIPS_TEXT.replace("bands: 3", f"bands: {bands}").replace(
+        "interpretation: srgb", f"interpretation: {interpretation}")
+    assert image_view.parse_vips_info(text) == image_view.VipsHeader(4000, 3000, alpha, "heifload", "hevc")
+
+
+@pytest.mark.parametrize("bad", [
+    VIPS_TEXT.replace("vips-loader: heifload\n", ""),
+    VIPS_TEXT.replace("width: 4000\n", "width: 4000\nwidth: 2\n"),
+    VIPS_TEXT.replace("heif-compression: hevc\n", "heif-compression: hevc\nheif-compression: av1\n"),
+    VIPS_TEXT.replace("width: 4000", "width: 0"),
+    VIPS_TEXT.replace("width: 4000", "width: x"),
+    VIPS_TEXT.replace("width: 4000", "width: 4_000"),          # int() would accept these
+    VIPS_TEXT.replace("width: 4000", "width: +4000"),
+    VIPS_TEXT.replace("bands: 3", "bands: \u0663"),
+    VIPS_TEXT.replace("interpretation: srgb", "interpretation: "),
+    VIPS_TEXT.replace("interpretation: srgb", "interpretation: lab"),
+    VIPS_TEXT.replace("bands: 3", "bands: 5"),
+    VIPS_TEXT.replace("vips-loader: heifload", "vips-loader: ../x"),
+])
+def test_parse_vips_info_refuses_malformed_or_ambiguous_headers(bad) -> None:
+    assert image_view.parse_vips_info(bad) is None
 
 
 def _name(n: int, ext: str = "jpg") -> str:

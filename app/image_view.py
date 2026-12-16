@@ -17,7 +17,7 @@ import re
 import shutil
 import sys
 import tempfile
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from app import doc_convert
 from app.storage import StorageError, atomic_write_bytes, open_project_file, project_path_parts
@@ -64,12 +64,15 @@ def image_kind(path: str) -> ImageKind | None:
     return None
 
 
-def _is_avif(head: bytes) -> bool:
+def _ftyp_brands(head: bytes) -> list[bytes]:
     if head[4:8] != b"ftyp" or len(head) < 16:
-        return False
+        return []
     end = min(int.from_bytes(head[:4], "big"), len(head))
-    brands = [head[8:12]] + [head[i:i + 4] for i in range(16, end - 3, 4)]
-    return any(brand in _AVIF_BRANDS for brand in brands)
+    return [head[8:12]] + [head[i:i + 4] for i in range(16, end - 3, 4)]
+
+
+def _is_avif(head: bytes) -> bool:
+    return any(brand in _AVIF_BRANDS for brand in _ftyp_brands(head))
 
 
 def sniff(head: bytes) -> str | None:
@@ -98,6 +101,89 @@ def looks_like_svg(head: bytes) -> bool:
     text = head.removeprefix(b"\xef\xbb\xbf").decode("utf-8", errors="ignore")
     prolog = _SVG_PROLOG.match(text)
     return _SVG_ROOT.match(text, prolog.end() if prolog else 0) is not None
+
+
+# Ubuntu U4 (design D3/D4): the formats libvips converts on Linux, the loader each must get,
+# and the signature checked on the staged snapshot before any process starts. The signature
+# is an initial filter; the loader check after opening is a rejection.
+LINUX_FORMATS: dict[str, tuple[str, str]] = {
+    ".heic": ("heif", "heifload"), ".heif": ("heif", "heifload"), ".hif": ("heif", "heifload"),
+    ".jxl": ("jxl", "jxlload"), ".tif": ("tiff", "tiffload"), ".tiff": ("tiff", "tiffload"),
+    ".jp2": ("jp2", "jp2kload"), ".jpf": ("jp2", "jp2kload"), ".jpx": ("jp2", "jp2kload"),
+    ".j2k": ("j2k", "jp2kload"), ".exr": ("exr", "openexrload"), ".pbm": ("pbm", "ppmload"),
+}
+# tiffload and heifload are trusted: VIPS_BLOCK_UNTRUSTED=1 keeps OpenSlide (priority 100)
+# and ImageMagick away from these before opening. The other loaders are untrusted themselves.
+BLOCK_UNTRUSTED_FAMILIES = frozenset({"tiff", "heif"})
+_HEVC_BRANDS = frozenset({b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"hevm", b"hevs"})
+_HEIF_GENERIC = frozenset({b"mif1", b"msf1"})
+_SIGNATURES = {
+    "jxl": (b"\xff\x0a", b"\0\0\0\x0cJXL \r\n\x87\n"),
+    "tiff": (b"II*\0", b"MM\0*", b"II+\0", b"MM\0+"),
+    "jp2": (b"\0\0\0\x0cjP  \r\n\x87\n",),
+    "j2k": (b"\xff\x4f\xff\x51",),
+    "exr": (b"\x76\x2f\x31\x01",),
+}
+_BANDS = {"b-w": (1, 2), "grey16": (1, 2), "srgb": (3, 4), "rgb16": (3, 4), "scrgb": (3, 4), "cmyk": (4, 5)}
+_VIPS_REQUIRED = frozenset({"width", "height", "bands", "interpretation", "vips-loader"})
+_VIPS_LINE = re.compile(
+    r"^(width|height|bands|interpretation|vips-loader|heif-compression): (.*)$", re.MULTILINE)
+_VIPS_NAME = re.compile(r"[a-z0-9_]{1,40}")
+_VIPS_COUNT = re.compile(r"[0-9]{1,9}")  # int() alone would take "4_000", "+4000" and other digits
+
+
+def _heif_hevc(head: bytes) -> bool:
+    if head[4:8] != b"ftyp" or len(head) < 16:
+        return False
+    size = int.from_bytes(head[:4], "big")
+    if size < 16 or size % 4 or size > len(head):
+        return False
+    major = head[8:12]
+    compatible = {head[i:i + 4] for i in range(16, size, 4)}
+    return major in _HEVC_BRANDS or (major in _HEIF_GENERIC and bool(compatible & _HEVC_BRANDS))
+
+
+def linux_signature_ok(suffix: str, head: bytes) -> bool:
+    entry = LINUX_FORMATS.get(suffix)
+    if entry is None:
+        return False
+    family = entry[0]
+    if family == "heif":
+        return _heif_hevc(head)
+    if family == "pbm":
+        return head[:2] in (b"P1", b"P4") and head[2:3] in (b" ", b"\t", b"\n", b"\r")
+    return head.startswith(_SIGNATURES[family])
+
+
+class VipsHeader(NamedTuple):
+    width: int
+    height: int
+    has_alpha: bool
+    loader: str
+    compression: str | None
+
+
+def parse_vips_info(text: str) -> VipsHeader | None:
+    """From `vipsheader -a`; None unless each field appears at most once, the required ones
+    exist and are well formed, and bands fit the interpretation (metadata is untrusted)."""
+
+    found: dict[str, str] = {}
+    for key, value in _VIPS_LINE.findall(text):
+        if key in found:
+            return None
+        found[key] = value.strip()
+    if not _VIPS_REQUIRED <= set(found):
+        return None
+    if not all(_VIPS_COUNT.fullmatch(found[key]) for key in ("width", "height", "bands")):
+        return None
+    width, height, bands = int(found["width"]), int(found["height"]), int(found["bands"])
+    allowed = _BANDS.get(found["interpretation"])
+    compression = found.get("heif-compression")
+    if (width <= 0 or height <= 0 or allowed is None or bands not in allowed
+            or not _VIPS_NAME.fullmatch(found["vips-loader"])
+            or (compression is not None and not _VIPS_NAME.fullmatch(compression))):
+        return None
+    return VipsHeader(width, height, bands == allowed[1], found["vips-loader"], compression)
 
 
 def parse_sips_info(text: str) -> tuple[int, int, bool, str] | None:
