@@ -1,15 +1,17 @@
 from __future__ import annotations
 
+import io
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 
 import pytest
 
 from app import image_view
 from app.storage import ProjectFileSecurityError, open_project_file
-from tests.platform_marks import MAC, converter_not_qualified
+from tests.platform_marks import MAC, VIPS, converter_not_qualified
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 24
 AVIF_MIF1 = (24).to_bytes(4, "big") + b"ftypmif1" + b"\0\0\0\0" + b"mif1avif"
@@ -893,3 +895,153 @@ async def test_concurrent_first_heic_requests_probe_once(tmp_path, monkeypatch) 
     service = _heic_service(tmp_path, monkeypatch, [(b"84.851562\n", None)], calls, slots=2)
     await asyncio.gather(service.info("p" * 32, root, "a.heic"), service.info("p" * 32, root, "c.heic"))
     assert calls.count("vips-probe") == 1
+
+
+FIXTURES = Path(__file__).parent / "fixtures" / "images"
+
+
+def _pattern(size=(64, 48), mode="RGB"):
+    from PIL import Image
+    image = Image.new(mode, size, (0, 0, 255, 128) if mode == "RGBA" else (0, 0, 255))
+    image.paste((255, 0, 0, 128) if mode == "RGBA" else (255, 0, 0), (0, 0, size[0] // 2, size[1] // 2))
+    return image
+
+
+def _write_case(root: Path, case: str):
+    """(file name, expected image as displayed) for one real case."""
+    from PIL import Image, ImageOps, TiffImagePlugin
+    if case.startswith("fixture:"):
+        _tag, name, source = case.split(":")
+        shutil.copyfile(FIXTURES / source, root / name)
+        return name, _pattern()
+    if case == "tiff-orientation":
+        tags = TiffImagePlugin.ImageFileDirectory_v2()
+        tags[274] = 6
+        _pattern().save(root / "o.tiff", format="TIFF", tiffinfo=tags)
+        stored = Image.open(root / "o.tiff")
+        assert stored.getexif().get(0x0112) == 6
+        return "o.tiff", ImageOps.exif_transpose(stored)
+    if case == "tiff-alpha-wide":
+        _pattern((5000, 300), "RGBA").save(root / "w.tiff", format="TIFF")
+        return "w.tiff", _pattern((5000, 300), "RGBA")
+    if case == "tiff-multipage":
+        _pattern().save(root / "m.tif", format="TIFF", save_all=True,
+                        append_images=[Image.new("RGB", (64, 48), (0, 255, 0))])
+        return "m.tif", _pattern()
+    if case in ("jp2", "jpf", "jpx"):
+        _pattern().save(root / f"a.{case}", format="JPEG2000")
+        return f"a.{case}", _pattern()
+    if case == "j2k":
+        _pattern().save(root / "a.j2k", format="JPEG2000", no_jp2=True)
+        assert (root / "a.j2k").read_bytes()[:4] == b"\xff\x4f\xff\x51"
+        return "a.j2k", _pattern()
+    if case == "pbm-p4":
+        black_quadrant = Image.new("1", (64, 48), 1)
+        black_quadrant.paste(0, (0, 0, 32, 24))
+        black_quadrant.save(root / "b.pbm", format="PPM")
+        assert (root / "b.pbm").read_bytes()[:2] == b"P4"
+        return "b.pbm", black_quadrant.convert("RGB")
+    if case == "pbm-p1":
+        rows = [" ".join("1" if x < 8 and y < 8 else "0" for x in range(16)) for y in range(16)]
+        (root / "c.pbm").write_bytes(("P1\n16 16\n" + "\n".join(rows) + "\n").encode())
+        expected = Image.new("RGB", (16, 16), (255, 255, 255))
+        expected.paste((0, 0, 0), (0, 0, 8, 8))
+        return "c.pbm", expected
+    raise ValueError(case)
+
+
+REAL_CASES = [
+    "fixture:a.heic:pattern.heic", "fixture:a.heif:pattern.heic", "fixture:a.hif:pattern.heic",
+    "fixture:a.jxl:pattern.jxl", "fixture:b.jxl:pattern-box.jxl", "fixture:a.exr:pattern.exr",
+    "tiff-orientation", "tiff-alpha-wide", "tiff-multipage", "jp2", "jpf", "jpx", "j2k",
+    "pbm-p4", "pbm-p1",
+]
+
+
+def _corners(image) -> list:
+    width, height = image.size
+    return [image.getpixel((x, y)) for x, y in ((0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1))]
+
+
+@VIPS
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filename", ["pattern.jxl", "pattern-box.jxl", "pattern.exr"])
+async def test_real_vips_rejects_over_limit_before_encode(tmp_path, monkeypatch, filename) -> None:
+    from app import doc_convert as dc, platform_support as ps
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    ps.configure_sandbox_off((), False)
+    assert await ps.sandbox_problem() is None
+    root = tmp_path / "p"
+    root.mkdir()
+    shutil.copyfile(FIXTURES / filename, root / filename)
+    calls = []
+    run = dc.run_vips
+
+    async def record(staged, kind, **kwargs):
+        calls.append(kind)
+        return await run(staged, kind, **kwargs)
+
+    monkeypatch.setattr(dc, "run_vips", record)
+    monkeypatch.setattr(image_view, "MAX_PIXELS", 64 * 48 - 1)
+    service = _service(tmp_path)
+    with pytest.raises(image_view.ImageRefused, match="megapixels"):
+        await service.serve("p" * 32, root, filename, "full")
+    assert calls == ["vips-info"]
+    assert not list((tmp_path / "scratch").iterdir())
+    monkeypatch.setattr(image_view, "MAX_PIXELS", 64 * 48)
+    assert _body(await service.serve("p" * 32, root, filename, "full"))
+    assert calls[-1] == "vips"
+
+
+@VIPS
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", REAL_CASES)
+@pytest.mark.parametrize("variant", ["preview", "full"])
+async def test_real_libvips_format_gate(tmp_path, monkeypatch, case, variant) -> None:
+    from PIL import Image
+    from app import platform_support as ps
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    ps.configure_sandbox_off((), False)
+    assert await ps.sandbox_problem() is None
+    root = tmp_path / "p"
+    root.mkdir()
+    name, expected = _write_case(root, case)
+    service = _service(tmp_path)
+    assert service.backend == "vips"
+    served = await service.serve("p" * 32, root, name, variant)
+    output = Image.open(io.BytesIO(_body(served)))
+    alpha_source = expected.mode == "RGBA" or name.endswith(".exr")   # sips writes EXR with alpha
+    assert served.media_type == ("image/png" if alpha_source else "image/jpeg")
+    width, height = expected.size
+    if variant == "preview" and max(width, height) > 4096:
+        scale = 4096 / max(width, height)
+        width, height = round(width * scale), round(height * scale)
+    assert abs(output.size[0] - width) <= 1 and abs(output.size[1] - height) <= 1
+    want = expected.convert("RGBA").resize(output.size)
+    for got, wanted in zip(_corners(output.convert("RGBA")), _corners(want)):
+        assert all(abs(a - b) <= 60 for a, b in zip(got[:3], wanted[:3])), (case, got, wanted)
+        if expected.mode == "RGBA":
+            assert abs(got[3] - wanted[3]) <= 10
+    assert not list((tmp_path / "scratch").iterdir())
+
+
+@VIPS
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sandbox_off", [False, True])
+async def test_real_heic_in_both_modes_and_with_no_decoder(tmp_path, monkeypatch, sandbox_off) -> None:
+    import functools
+    from app import doc_convert as dc, platform_support as ps
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    ps.configure_sandbox_off((), False, images=sandbox_off)
+    if not sandbox_off:
+        assert await ps.sandbox_problem() is None
+    root = tmp_path / "p"
+    root.mkdir()
+    shutil.copyfile(FIXTURES / "pattern.heic", root / "a.heic")
+    served = await _service(tmp_path).serve("p" * 32, root, "a.heic", "full")
+    assert served.media_type == "image/jpeg" and _body(served)[:3] == b"\xff\xd8\xff"
+    monkeypatch.setattr(image_view.doc_convert, "run_vips",
+                        functools.partial(dc.run_vips, extra_env={"LIBHEIF_PLUGIN_PATH": "/nonexistent"}))
+    with pytest.raises(image_view.ImageRefused, match=re.escape(image_view.HEVC_MISSING)):
+        await _service(tmp_path).serve("p" * 32, root, "a.heic", "preview")
+
