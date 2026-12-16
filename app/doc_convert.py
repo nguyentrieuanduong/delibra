@@ -792,7 +792,9 @@ async def run_vips(
     memory_limit: int, block_untrusted: bool = False, extra_env: dict[str, str] | None = None,
 ) -> tuple[bytes | None, str | None]:
     """One libvips CLI call for the image viewer on Linux (Ubuntu U4): bubblewrap, or no
-    wrapper under config.json unsandboxed_images. (output, None) or (None, reason)."""
+    wrapper under config.json unsandboxed_images. (output, None) or (None, reason).
+    `extra_env` is a test seam only (a missing HEVC decoder): no production caller passes it,
+    and only VIPS_TEST_ENV_KEYS are accepted."""
 
     if kind not in VIPS_KINDS:
         raise ValueError(f"not a vips step: {kind}")

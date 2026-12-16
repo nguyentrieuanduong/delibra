@@ -216,6 +216,15 @@ def _service(tmp_path: Path, **kw) -> image_view.ImageService:
     )
 
 
+def _project(tmp_path: Path, name: str = "a.tiff", head: bytes = b"II*\0") -> Path:
+    """A project folder with one image file: its signature, then filler."""
+
+    root = tmp_path / "p"
+    root.mkdir(exist_ok=True)
+    (root / name).write_bytes(head + b"0" * 64)
+    return root
+
+
 def _image(path: Path, size=(64, 32), mode="RGB", fmt=None) -> Path:
     from PIL import Image
     Image.new(mode, size, (10, 20, 30, 128) if mode == "RGBA" else (10, 20, 30)).save(path, format=fmt)
@@ -408,9 +417,7 @@ async def test_at_most_two_conversions_run_at_once(tmp_path: Path, monkeypatch) 
 async def test_a_failed_copy_is_refused_without_paths(tmp_path: Path, monkeypatch) -> None:
     """Review round 1 (A5): an OSError while staging becomes the user's sentence, no path in it."""
 
-    root = tmp_path / "p"
-    root.mkdir()
-    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    root = _project(tmp_path)
 
     def broken(_descriptor, destination, _size):
         raise OSError(28, "No space left on device", str(destination))
@@ -445,9 +452,7 @@ async def test_a_cache_that_cannot_write_still_serves_the_conversion(tmp_path: P
     """Review rounds 1–2 (A5, R2S-2): a full disk means "not cached", never a failed view.
     atomic_write_bytes turns the OSError into a StorageError; both must be caught."""
 
-    root = tmp_path / "p"
-    root.mkdir()
-    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    root = _project(tmp_path)
     service = _converting_service(tmp_path, monkeypatch, _fake_sips())
     full_disk_for_storage(monkeypatch)
     assert service.cache.put(_name(9), b"x") is False
@@ -465,9 +470,7 @@ async def test_spellings_of_one_path_share_one_cache_entry(tmp_path: Path, monke
     they share one key (one conversion, one cache entry, one ETag). A cold serve reads the
     header twice: the caption's snapshot, then the conversion's own (Codex B2)."""
 
-    root = tmp_path / "p"
-    root.mkdir()
-    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    root = _project(tmp_path)
     calls: list[str] = []
     fake = _fake_sips()
 
@@ -504,9 +507,7 @@ async def test_a_conversion_rechecks_its_own_snapshot(tmp_path: Path, monkeypatc
     """Codex B2: the reader cached the info; a variant miss reads the header again from the
     copy it converts; a change in between refuses and forgets the old info."""
 
-    root = tmp_path / "p"
-    root.mkdir()
-    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    root = _project(tmp_path)
     widths = iter([b"30", b"30", b"99"])
     calls: list[str] = []
 
@@ -555,9 +556,7 @@ async def test_the_encoder_reads_the_inspected_bytes(tmp_path: Path, monkeypatch
 
 @pytest.mark.asyncio
 async def test_a_short_copy_is_refused_without_a_process(tmp_path: Path, monkeypatch) -> None:
-    root = tmp_path / "p"
-    root.mkdir()
-    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    root = _project(tmp_path)
     real = image_view._copy_descriptor
     monkeypatch.setattr(image_view, "_copy_descriptor",
                         lambda descriptor, destination, size: real(descriptor, destination, size + 10))
@@ -579,9 +578,7 @@ async def test_cancelling_during_the_copy_waits_for_it(tmp_path: Path, monkeypat
 
     import asyncio
     import threading
-    root = tmp_path / "p"
-    root.mkdir()
-    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    root = _project(tmp_path)
     started, release = threading.Event(), threading.Event()
     real = image_view._copy_descriptor
 
@@ -608,9 +605,7 @@ async def test_cancelling_during_the_copy_waits_for_it(tmp_path: Path, monkeypat
 @pytest.mark.asyncio
 async def test_cancelling_during_the_encode_caches_nothing(tmp_path: Path, monkeypatch) -> None:
     import asyncio
-    root = tmp_path / "p"
-    root.mkdir()
-    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    root = _project(tmp_path)
     entered = asyncio.Event()
     fake = _fake_sips()
 
@@ -634,9 +629,7 @@ async def test_cancelling_during_the_encode_caches_nothing(tmp_path: Path, monke
 async def test_a_read_only_cache_keeps_the_changed_refusal(tmp_path: Path, monkeypatch) -> None:
     """Codex M3: a failed eviction never hides the changed-image sentence."""
 
-    root = tmp_path / "p"
-    root.mkdir()
-    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    root = _project(tmp_path)
     widths = iter([b"30", b"99"])
 
     async def run_sips(staged, kind, **_kw):
@@ -688,9 +681,7 @@ def _linux_service(tmp_path, monkeypatch, run_vips, **kw):
     ((3000, 2000), "preview", "vips", ("[Q=88]",)),   # edge <= 4096: re-encode, never enlarge
 ])
 async def test_linux_tiff_variants(tmp_path, monkeypatch, size, variant, kind, args) -> None:
-    root = tmp_path / "p"
-    root.mkdir()
-    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    root = _project(tmp_path)
     calls: list = []
     service = _linux_service(tmp_path, monkeypatch, _fake_vips(_vips_head(*size, 3, "tiffload"), calls))
     assert service.backend == "vips"
@@ -700,9 +691,7 @@ async def test_linux_tiff_variants(tmp_path, monkeypatch, size, variant, kind, a
 
 @pytest.mark.asyncio
 async def test_linux_alpha_is_png_in_both_variants(tmp_path, monkeypatch) -> None:
-    root = tmp_path / "p"
-    root.mkdir()
-    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    root = _project(tmp_path)
     calls: list = []
     service = _linux_service(tmp_path, monkeypatch, _fake_vips(_vips_head(5000, 300, 4, "tiffload"), calls))
     for variant in ("preview", "full"):
@@ -714,9 +703,7 @@ async def test_linux_alpha_is_png_in_both_variants(tmp_path, monkeypatch) -> Non
 
 @pytest.mark.asyncio
 async def test_linux_untrusted_loaders_stay_on_for_jxl(tmp_path, monkeypatch) -> None:
-    root = tmp_path / "p"
-    root.mkdir()
-    (root / "a.jxl").write_bytes(b"\xff\x0a" + b"0" * 64)
+    root = _project(tmp_path, "a.jxl", b"\xff\x0a")
     calls: list = []
     service = _linux_service(tmp_path, monkeypatch, _fake_vips(_vips_head(30, 20, 3, "jxlload"), calls))
     await service.serve("p" * 32, root, "a.jxl", "full")
@@ -753,9 +740,7 @@ async def test_bytes_changed_before_the_copy_start_no_process(tmp_path, monkeypa
     ("a.heic", _vips_head(10, 10, 3, "heifload")),
 ])
 async def test_linux_refuses_an_unexpected_loader_or_compression(tmp_path, monkeypatch, name, header) -> None:
-    root = tmp_path / "p"
-    root.mkdir()
-    (root / name).write_bytes((b"II*\0" if name.endswith(".tiff") else HEIC_HEAD) + b"0" * 64)
+    root = _project(tmp_path, name, b"II*\0" if name.endswith(".tiff") else HEIC_HEAD)
     service = _linux_service(tmp_path, monkeypatch, _fake_vips(header, []))
     label = "TIFF" if name.endswith(".tiff") else "HEIC"
     with pytest.raises(image_view.ImageRefused, match=re.escape(f"This file is not a valid {label} image.")):
@@ -799,9 +784,7 @@ async def test_linux_unsupported_or_not_ready(tmp_path, monkeypatch, name, ready
 
 @pytest.mark.asyncio
 async def test_linux_missing_libvips_names_the_install_line(tmp_path, monkeypatch) -> None:
-    root = tmp_path / "p"
-    root.mkdir()
-    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    root = _project(tmp_path)
     calls: list = []
     service = _linux_service(tmp_path, monkeypatch, _fake_vips(b"", calls))
     monkeypatch.setattr("app.platform_support.image_conversion_ready", lambda system=None: False)
@@ -1045,3 +1028,54 @@ async def test_real_heic_in_both_modes_and_with_no_decoder(tmp_path, monkeypatch
     with pytest.raises(image_view.ImageRefused, match=re.escape(image_view.HEVC_MISSING)):
         await _service(tmp_path).serve("p" * 32, root, "a.heic", "preview")
 
+
+
+@pytest.mark.asyncio
+async def test_an_over_limit_image_is_inspected_once(tmp_path, monkeypatch) -> None:
+    """Review B1: the refusal comes from cached info, as before U4; no new copy and step per view."""
+
+    root = _project(tmp_path)
+    calls: list[str] = []
+
+    async def run_sips(staged, kind, **_kw):
+        calls.append(kind)
+        return b"x\n  pixelWidth: 20000\n  pixelHeight: 20000\n  hasAlpha: no\n", None
+
+    service = _converting_service(tmp_path, monkeypatch, run_sips)
+    for _ in range(2):
+        with pytest.raises(image_view.ImageRefused, match="more than 200 megapixels"):
+            await service.info("p" * 32, root, "a.tiff")
+    with pytest.raises(image_view.ImageRefused, match="more than 200 megapixels"):
+        await service.serve("p" * 32, root, "a.tiff", "full")
+    assert calls == ["sips-info"]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_during_the_probe_copy_waits_for_it(tmp_path, monkeypatch) -> None:
+    """Review B3: the HEVC probe's copy follows the snapshot rule (design, Codex rev-2 H2)."""
+
+    import asyncio
+    import threading
+    root, calls = _heic_project(tmp_path), []
+    started, release = threading.Event(), threading.Event()
+    real = image_view.shutil.copyfile
+
+    def slow_copy(source, destination, *args, **kwargs):
+        if Path(source) == image_view.PROBE_HEIC:
+            started.set()
+            release.wait(5)
+        return real(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(image_view.shutil, "copyfile", slow_copy)
+    service = _heic_service(tmp_path, monkeypatch, [(b"84.851562\n", None)], calls, slots=1)
+    task = asyncio.create_task(service.info("p" * 32, root, "a.heic"))
+    assert await asyncio.to_thread(started.wait, 5)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done() and service._slots.locked()
+    assert list((tmp_path / "scratch").iterdir())
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not service._slots.locked() and not list((tmp_path / "scratch").iterdir())
+    assert "vips-probe" not in calls

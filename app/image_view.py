@@ -9,6 +9,7 @@ text output; it never decodes image data itself.
 from __future__ import annotations
 
 import asyncio
+import functools
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from hashlib import sha256
@@ -328,7 +329,9 @@ async def _in_thread(function, *args):
     nothing it uses (descriptor, folder, job slot) is released under it (Codex H2). A
     cancellation is re-raised once the thread is done."""
 
-    future = asyncio.ensure_future(asyncio.to_thread(function, *args))
+    # A plain executor future, not a Task: cancelling every task (asyncio.run's teardown)
+    # cannot cancel it while the thread still runs (review B, nit).
+    future = asyncio.get_running_loop().run_in_executor(None, functools.partial(function, *args))
     cancelled: asyncio.CancelledError | None = None
     while not future.done():
         try:
@@ -344,6 +347,11 @@ async def _in_thread(function, *args):
 
 class ImageRefused(Exception):
     """The image cannot be shown; str(exc) is the sentence the user sees."""
+
+
+def _check_pixels(info: "ImageInfo") -> None:
+    if (info.width or 0) * (info.height or 0) > MAX_PIXELS:
+        raise ImageRefused(f"This image has more than {MAX_PIXELS // 1_000_000} megapixels.")
 
 
 @dataclass(frozen=True)
@@ -567,8 +575,8 @@ class ImageService:
             if parsed is None:
                 raise ImageRefused("This image cannot be displayed (macOS cannot read it).")
             width, height, alpha, _fmt = parsed
-        if width * height > MAX_PIXELS:
-            raise ImageRefused(f"This image has more than {MAX_PIXELS // 1_000_000} megapixels.")
+        # The pixel limit is checked by the callers: _info after caching (so an over-limit image
+        # is refused from cache, as before U4), _converted before encoding (review B1).
         return staged, ImageInfo(label, width, height, alpha, source.size, source.kind == "converted")
 
     async def _encode(self, staged: Path, info: ImageInfo, variant: Variant, ext: str, fmt: str,
@@ -610,8 +618,7 @@ class ImageService:
                     with self._work() as work:
                         _staged, info = await self._inspect(source, work)
                 self.cache.put(name, json.dumps(asdict(info)).encode())
-        if (info.width or 0) * (info.height or 0) > MAX_PIXELS:
-            raise ImageRefused(f"This image has more than {MAX_PIXELS // 1_000_000} megapixels.")
+        _check_pixels(info)
         return info
 
     def _needs_preview(self, source: _Source, info: ImageInfo) -> bool:
@@ -657,6 +664,7 @@ class ImageService:
                         if (fresh.width, fresh.height, fresh.has_alpha) != (info.width, info.height, info.has_alpha):
                             self.cache.remove(f"{source.key}.json")
                             raise ImageRefused(CHANGED)
+                        _check_pixels(fresh)  # on the snapshot that is encoded (Codex B2)
                         body = await self._encode(staged, info, variant, ext, fmt, work, source.suffix)
                 if self.cache.put(name, body):
                     descriptor = self.cache.open(name)
