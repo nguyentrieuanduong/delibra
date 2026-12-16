@@ -444,6 +444,7 @@ def create_app(
         scratch_root=app_settings.image_scratch_root,
         max_bytes=app_settings.image_max_bytes,
         cache_bytes=app_settings.image_cache_bytes,
+        home=app_settings.home,
     )
     app.include_router(projects_router)
     app.include_router(auto_router)

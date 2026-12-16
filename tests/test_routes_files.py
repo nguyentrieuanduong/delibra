@@ -956,6 +956,7 @@ def test_a_full_disk_never_fails_an_image_view_or_shows_a_path(tmp_path: Path, m
     monkeypatch.setattr(image_view.doc_convert, "run_sips", _fake_sips())
     with TestClient(app, base_url="http://localhost") as client:
         app.state.image_service.sandbox = sys.executable  # any existing file: conversions allowed
+        app.state.image_service.backend = "sips"
         full_disk_for_storage(monkeypatch)
         for endpoint in ("view", "focus"):
             page = client.get(f"/projects/{project.name}/files/{endpoint}", params={"path": "a.tiff"})

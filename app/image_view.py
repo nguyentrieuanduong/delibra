@@ -1,8 +1,9 @@
 """Images for the file reader, Focus and Markdown (design 2026-11-24, image viewer).
 
 Browser-native formats are served as they are; everything else is converted by macOS
-sips inside the document converter's sandbox (app.doc_convert.run_sips). The server
-reads only signatures and sips's text output; it never decodes image data itself.
+sips or, on Linux, the libvips CLI inside the document converter's sandbox
+(app.doc_convert.run_sips / run_vips). The server reads only signatures and the tools'
+text output; it never decodes image data itself.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import sys
 import tempfile
 from typing import Literal, NamedTuple
 
-from app import doc_convert
+from app import doc_convert, platform_support
 from app.storage import StorageError, atomic_write_bytes, open_project_file, project_path_parts
 
 ImageKind = Literal["native", "svg", "converted"]
@@ -295,7 +296,8 @@ MAX_PIXELS = 200_000_000
 CONVERT_SECONDS = 60
 PREVIEW_QUALITY = 88
 FULL_QUALITY = 92
-CONVERTER_VERSION = "sips-1"
+LINUX_IMAGE_JOBS = 1  # U4-D7: raising it needs an integrated measurement first
+CONVERTER_VERSIONS = {"sips": "sips-1", "vips": "vips-1"}
 CONVERTED_MAX_BYTES = 256 * 1024**2
 INFO_MAX_BYTES = 64 * 1024
 SNIFF_BYTES = 4096
@@ -387,7 +389,8 @@ class ImageService:
     def __init__(
         self, *, cache_root: Path, scratch_root: Path, max_bytes: int, cache_bytes: int,
         sandbox: str = doc_convert.SANDBOX_EXEC, python: str = sys.executable,
-        private_root: Path | None = None, slots: int | None = None,
+        private_root: Path | None = None, backend: Literal["sips", "vips"] | None = None,
+        slots: int | None = None, home: Path | None = None,
     ) -> None:
         self.cache = ImageCache(cache_root, cache_bytes)
         self.scratch_root = scratch_root
@@ -395,11 +398,37 @@ class ImageService:
         self.sandbox = sandbox
         self.python = python
         self.private_root = private_root or Path.home()
-        self._slots = asyncio.Semaphore(2 if slots is None else slots)
+        linux = platform_support.current_system().startswith("linux")
+        self.backend = backend or ("vips" if linux else "sips")
+        self.home = home
+        default_slots = LINUX_IMAGE_JOBS if self.backend == "vips" else 2
+        self._slots = asyncio.Semaphore(default_slots if slots is None else slots)
         self._locks = [asyncio.Lock() for _ in range(_LOCKS)]
 
     def _can_convert(self) -> bool:
         return Path(self.sandbox).is_file()
+
+    def _converts(self, source: _Source) -> bool:
+        if source.kind == "svg":
+            return False
+        if self.backend == "sips":
+            return self._can_convert()
+        # Linux: only the verified formats; browser formats never start a process (U4).
+        return (source.kind == "converted" and source.suffix in LINUX_FORMATS
+                and platform_support.image_conversion_ready())
+
+    def _cannot_convert(self, source: _Source, label: str) -> str:
+        if (self.backend == "vips" and source.suffix in LINUX_FORMATS
+                and platform_support.image_host_ready() and not platform_support.vips_present()):
+            return platform_support.LIBVIPS_MISSING.format(label=label)
+        return f"Converting {label} needs macOS."
+
+    def _memory_limit(self) -> int:
+        from app.config import read_converter_memory_limit_bytes
+        return read_converter_memory_limit_bytes(self.home) if self.home else doc_convert.MEMORY_LIMIT_BYTES
+
+    async def _require_hevc(self, work: Path) -> None:
+        return None  # Task 7
 
     def _lock(self, name: str) -> asyncio.Lock:
         return self._locks[int(sha256(name.encode()).hexdigest()[:4], 16) % _LOCKS]
@@ -430,7 +459,7 @@ class ImageService:
             canonical = "/".join(project_path_parts(path))
             key = sha256("\0".join((
                 project_id, canonical, str(info.st_dev), str(info.st_ino), str(info.st_size),
-                str(info.st_mtime_ns), CONVERTER_VERSION,
+                str(info.st_mtime_ns), CONVERTER_VERSIONS[self.backend],
             )).encode()).hexdigest()
             return _Source(descriptor, kind, fmt, suffix, info.st_size, key)
         except BaseException:
@@ -458,11 +487,14 @@ class ImageService:
 
     async def _run(self, staged: Path, kind: str, args: tuple[str, ...], output_name: str,
                    max_bytes: int, work: Path, *, block_untrusted: bool = False) -> bytes:
-        body, reason = await doc_convert.run_sips(
-            staged, kind, args=args, sandbox=self.sandbox, python=self.python,
-            scratch_root=work / "scratch", private_root=self.private_root,
-            output_name=output_name, max_bytes=max_bytes + 1, limit=CONVERT_SECONDS,
-        )
+        common = dict(args=args, python=self.python, scratch_root=work / "scratch",
+                      private_root=self.private_root, output_name=output_name,
+                      max_bytes=max_bytes + 1, limit=CONVERT_SECONDS)
+        if self.backend == "sips":
+            body, reason = await doc_convert.run_sips(staged, kind, sandbox=self.sandbox, **common)
+        else:
+            body, reason = await doc_convert.run_vips(
+                staged, kind, memory_limit=self._memory_limit(), block_untrusted=block_untrusted, **common)
         if body is None:
             raise ImageRefused(f"This image cannot be displayed ({reason}).")
         if len(body) > max_bytes:
@@ -474,17 +506,40 @@ class ImageService:
 
         label = LABELS.get(source.fmt, source.fmt.upper())
         staged = await self._stage(source, work)
-        text = await self._run(staged, "sips-info", (), "info.txt", INFO_MAX_BYTES, work)
-        parsed = parse_sips_info(text.decode("utf-8", errors="replace"))
-        if parsed is None:
-            raise ImageRefused("This image cannot be displayed (macOS cannot read it).")
-        width, height, alpha, _fmt = parsed
+        if self.backend == "vips":
+            family, loader = LINUX_FORMATS[source.suffix]
+            with staged.open("rb") as handle:
+                head = handle.read(SNIFF_BYTES)
+            if not linux_signature_ok(source.suffix, head):  # before any process (U4-D4)
+                raise ImageRefused(f"This file is not a valid {label} image.")
+            if family == "heif":
+                await self._require_hevc(work)
+            text = await self._run(staged, "vips-info", (), "info.txt", INFO_MAX_BYTES, work,
+                                   block_untrusted=family in BLOCK_UNTRUSTED_FAMILIES)
+            header = parse_vips_info(text.decode("utf-8", errors="replace"))
+            if (header is None or header.loader != loader
+                    or (family == "heif" and header.compression != "hevc")):
+                raise ImageRefused(f"This file is not a valid {label} image.")
+            width, height, alpha = header.width, header.height, header.has_alpha
+        else:
+            text = await self._run(staged, "sips-info", (), "info.txt", INFO_MAX_BYTES, work)
+            parsed = parse_sips_info(text.decode("utf-8", errors="replace"))
+            if parsed is None:
+                raise ImageRefused("This image cannot be displayed (macOS cannot read it).")
+            width, height, alpha, _fmt = parsed
         if width * height > MAX_PIXELS:
             raise ImageRefused(f"This image has more than {MAX_PIXELS // 1_000_000} megapixels.")
         return staged, ImageInfo(label, width, height, alpha, source.size, source.kind == "converted")
 
     async def _encode(self, staged: Path, info: ImageInfo, variant: Variant, ext: str, fmt: str,
                       work: Path, suffix: str) -> bytes:
+        if self.backend == "vips":
+            options = "" if ext == "png" else (
+                f"[Q={PREVIEW_QUALITY}]" if variant == "preview" else f"[Q={FULL_QUALITY}]")
+            kind = ("vips-thumb" if variant == "preview"
+                    and max(info.width or 0, info.height or 0) > PREVIEW_EDGE else "vips")
+            return await self._run(staged, kind, (options,), f"out.{ext}", CONVERTED_MAX_BYTES, work,
+                                   block_untrusted=LINUX_FORMATS[suffix][0] in BLOCK_UNTRUSTED_FAMILIES)
         args: tuple[str, ...] = ("-s", "format", fmt)
         if fmt == "jpeg":
             quality = PREVIEW_QUALITY if variant == "preview" else FULL_QUALITY
@@ -496,9 +551,9 @@ class ImageService:
     async def _info(self, source: _Source) -> ImageInfo:
         label = LABELS.get(source.fmt, source.fmt.upper())
         converted = source.kind == "converted"
-        if source.kind == "svg" or not self._can_convert():
+        if not self._converts(source):
             if converted:
-                raise ImageRefused(f"Converting {label} needs macOS.")
+                raise ImageRefused(self._cannot_convert(source, label))
             return ImageInfo(label, None, None, False, source.size, False)
         name = f"{source.key}.json"
         async with self._lock(name):
@@ -519,9 +574,9 @@ class ImageService:
             raise ImageRefused(f"This image has more than {MAX_PIXELS // 1_000_000} megapixels.")
         return info
 
-    def _needs_preview(self, info: ImageInfo) -> bool:
+    def _needs_preview(self, source: _Source, info: ImageInfo) -> bool:
         edge = max(info.width or 0, info.height or 0)
-        return self._can_convert() and (info.size > PREVIEW_TRIGGER_BYTES or edge > PREVIEW_EDGE)
+        return self._converts(source) and (info.size > PREVIEW_TRIGGER_BYTES or edge > PREVIEW_EDGE)
 
     async def info(self, project_id: str, root: Path, path: str) -> ImageInfo:
         source = self._open(project_id, root, path)
@@ -536,7 +591,7 @@ class ImageService:
         try:
             info = await self._info(source)
             original = source.kind == "svg" or (
-                source.kind == "native" and (variant == "full" or not self._needs_preview(info))
+                source.kind == "native" and (variant == "full" or not self._needs_preview(source, info))
             )
             if original:
                 handed_over = True

@@ -9,7 +9,7 @@ import pytest
 
 from app import image_view
 from app.storage import ProjectFileSecurityError, open_project_file
-from tests.platform_marks import LINUX, MAC
+from tests.platform_marks import MAC, converter_not_qualified
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 24
 AVIF_MIF1 = (24).to_bytes(4, "big") + b"ftypmif1" + b"\0\0\0\0" + b"mif1avif"
@@ -483,14 +483,14 @@ async def test_spellings_of_one_path_share_one_cache_entry(tmp_path: Path, monke
     assert len(list((tmp_path / "cache").iterdir())) == 2
 
 
-@LINUX
 @pytest.mark.asyncio
-async def test_on_linux_a_png_preview_works_and_heic_needs_macos(tmp_path: Path) -> None:
-    # Ubuntu U1: today's behaviour with the default sandbox path, which Linux lacks.
+async def test_linux_without_image_capability_keeps_todays_behaviour(tmp_path, monkeypatch) -> None:
     root = tmp_path / "p"
     root.mkdir()
     _image(root / "a.png")
-    (root / "b.heic").write_bytes(b"\x00\x00\x00\x18ftypheic" + b"\x00" * 64)
+    (root / "b.heic").write_bytes(HEIC_HEAD + b"\x00" * 64)
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    converter_not_qualified(monkeypatch)
     service = _service(tmp_path)
     assert _body(await service.serve("p" * 32, root, "a.png", "preview")).startswith(b"\x89PNG")
     with pytest.raises(image_view.ImageRefused, match="Converting HEIC needs macOS."):
@@ -651,4 +651,183 @@ async def test_a_read_only_cache_keeps_the_changed_refusal(tmp_path: Path, monke
             await service.serve("p" * 32, root, "a.tiff", "full")
     finally:
         cache.chmod(0o700)
+
+
+def _vips_head(width: int, height: int, bands: int, loader: str, compression: str | None = None) -> bytes:
+    extra = f"heif-compression: {compression}\n" if compression else ""
+    return (f"x: \nwidth: {width}\nheight: {height}\nbands: {bands}\n"
+            f"interpretation: srgb\nvips-loader: {loader}\n{extra}").encode()
+
+
+def _fake_vips(header: bytes, calls: list):
+    async def run_vips(staged, kind, **kw):
+        calls.append((kind, kw.get("args", ()), kw.get("block_untrusted", False)))
+        if kind == "vips-info":
+            return header, None
+        if kind == "vips-probe":
+            return b"84.851562\n", None
+        return (PNG if kw["output_name"].endswith(".png") else JPEG), None
+    return run_vips
+
+
+def _linux_service(tmp_path, monkeypatch, run_vips, **kw):
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    monkeypatch.setattr("app.platform_support.image_conversion_ready", lambda system=None: True)
+    monkeypatch.setattr("app.platform_support.image_host_ready", lambda system=None: True)
+    monkeypatch.setattr("app.platform_support.vips_present", lambda: True)
+    monkeypatch.setattr(image_view.doc_convert, "run_vips", run_vips)
+    return _service(tmp_path, **kw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("size", "variant", "kind", "args"), [
+    ((8000, 6000), "preview", "vips-thumb", ("[Q=88]",)),
+    ((8000, 6000), "full", "vips", ("[Q=92]",)),
+    ((3000, 2000), "preview", "vips", ("[Q=88]",)),   # edge <= 4096: re-encode, never enlarge
+])
+async def test_linux_tiff_variants(tmp_path, monkeypatch, size, variant, kind, args) -> None:
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    calls: list = []
+    service = _linux_service(tmp_path, monkeypatch, _fake_vips(_vips_head(*size, 3, "tiffload"), calls))
+    assert service.backend == "vips"
+    assert _body(await service.serve("p" * 32, root, "a.tiff", variant)) == JPEG
+    assert calls[-1] == (kind, args, True)
+
+
+@pytest.mark.asyncio
+async def test_linux_alpha_is_png_in_both_variants(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    calls: list = []
+    service = _linux_service(tmp_path, monkeypatch, _fake_vips(_vips_head(5000, 300, 4, "tiffload"), calls))
+    for variant in ("preview", "full"):
+        served = await service.serve("p" * 32, root, "a.tiff", variant)
+        assert served.media_type == "image/png" and _body(served) == PNG
+    assert [(kind, args) for kind, args, _b in calls if kind != "vips-info"] == [
+        ("vips-thumb", ("",)), ("vips", ("",))]
+
+
+@pytest.mark.asyncio
+async def test_linux_untrusted_loaders_stay_on_for_jxl(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "a.jxl").write_bytes(b"\xff\x0a" + b"0" * 64)
+    calls: list = []
+    service = _linux_service(tmp_path, monkeypatch, _fake_vips(_vips_head(30, 20, 3, "jxlload"), calls))
+    await service.serve("p" * 32, root, "a.jxl", "full")
+    assert {block for _k, _a, block in calls} == {False}
+
+
+@pytest.mark.asyncio
+async def test_bytes_changed_before_the_copy_start_no_process(tmp_path, monkeypatch) -> None:
+    """Codex B1: the original turns invalid (same length) between open and copy."""
+
+    root = tmp_path / "p"
+    root.mkdir()
+    original = root / "a.tiff"
+    original.write_bytes(b"II*\0" + b"0" * 64)
+    real = image_view._copy_descriptor
+
+    def swap_then_copy(descriptor, destination, size):
+        original.write_bytes(b"<svg" + b"0" * 64)
+        real(descriptor, destination, size)
+
+    monkeypatch.setattr(image_view, "_copy_descriptor", swap_then_copy)
+    calls: list = []
+    service = _linux_service(tmp_path, monkeypatch, _fake_vips(_vips_head(1, 1, 3, "tiffload"), calls))
+    with pytest.raises(image_view.ImageRefused, match=re.escape("This file is not a valid TIFF image.")):
+        await service.serve("p" * 32, root, "a.tiff", "full")
+    assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "header"), [
+    ("a.tiff", _vips_head(10, 10, 3, "openslideload")),
+    ("a.tiff", _vips_head(10, 10, 3, "magickload")),
+    ("a.heic", _vips_head(10, 10, 3, "heifload", "av1")),
+    ("a.heic", _vips_head(10, 10, 3, "heifload")),
+])
+async def test_linux_refuses_an_unexpected_loader_or_compression(tmp_path, monkeypatch, name, header) -> None:
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / name).write_bytes((b"II*\0" if name.endswith(".tiff") else HEIC_HEAD) + b"0" * 64)
+    service = _linux_service(tmp_path, monkeypatch, _fake_vips(header, []))
+    label = "TIFF" if name.endswith(".tiff") else "HEIC"
+    with pytest.raises(image_view.ImageRefused, match=re.escape(f"This file is not a valid {label} image.")):
+        await service.info("p" * 32, root, name)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("present", [False, True])
+async def test_linux_natives_never_start_a_process(tmp_path, monkeypatch, present) -> None:
+    root = tmp_path / "p"
+    root.mkdir()
+    big = _image(root / "big.png", (6000, 10))
+    calls: list = []
+    service = _linux_service(tmp_path, monkeypatch, _fake_vips(b"", calls))
+    monkeypatch.setattr("app.platform_support.vips_present", lambda: present)
+    monkeypatch.setattr("app.platform_support.image_conversion_ready", lambda system=None: present)
+    info = await service.info("p" * 32, root, "big.png")
+    assert (info.width, info.converted) == (None, False)
+    for variant in ("preview", "full"):
+        assert _body(await service.serve("p" * 32, root, "big.png", variant)) == big.read_bytes()
+    assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "ready", "message"), [
+    ("a.psd", True, "Converting PSD needs macOS."),
+    ("a.dng", True, "Converting DNG needs macOS."),
+    ("a.heics", True, "Converting HEICS needs macOS."),
+    ("a.tiff", False, "Converting TIFF needs macOS."),
+])
+async def test_linux_unsupported_or_not_ready(tmp_path, monkeypatch, name, ready, message) -> None:
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / name).write_bytes(b"II*\0" + b"0" * 64)
+    service = _linux_service(tmp_path, monkeypatch, _fake_vips(b"", []))
+    monkeypatch.setattr("app.platform_support.image_conversion_ready", lambda system=None: ready)
+    monkeypatch.setattr("app.platform_support.image_host_ready", lambda system=None: ready)
+    with pytest.raises(image_view.ImageRefused, match=re.escape(message)):
+        await service.info("p" * 32, root, name)
+
+
+@pytest.mark.asyncio
+async def test_linux_missing_libvips_names_the_install_line(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+    calls: list = []
+    service = _linux_service(tmp_path, monkeypatch, _fake_vips(b"", calls))
+    monkeypatch.setattr("app.platform_support.image_conversion_ready", lambda system=None: False)
+    monkeypatch.setattr("app.platform_support.vips_present", lambda: False)
+    with pytest.raises(image_view.ImageRefused, match=re.escape(
+            "Converting TIFF on Linux needs libvips: sudo apt-get install --no-install-recommends "
+            "libvips-tools libheif-plugin-libde265")):
+        await service.info("p" * 32, root, "a.tiff")
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_linux_runs_one_image_job_at_a_time(tmp_path, monkeypatch) -> None:
+    import asyncio
+    root = tmp_path / "p"
+    root.mkdir()
+    for n in range(3):
+        (root / f"{n}.tiff").write_bytes(b"II*\0" + bytes([n]) * 64)
+    running, peak = [0], [0]
+
+    async def run_vips(staged, kind, **kw):
+        running[0] += 1
+        peak[0] = max(peak[0], running[0])
+        await asyncio.sleep(0.05)
+        running[0] -= 1
+        return (_vips_head(30, 20, 3, "tiffload"), None) if kind == "vips-info" else (JPEG, None)
+
+    service = _linux_service(tmp_path, monkeypatch, run_vips)
+    await asyncio.gather(*(service.serve("p" * 32, root, f"{n}.tiff", "full") for n in range(3)))
+    assert peak[0] == image_view.LINUX_IMAGE_JOBS == 1
 
