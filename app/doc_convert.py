@@ -804,7 +804,10 @@ async def run_vips(
             return None, NO_SANDBOX["bwrap"]
         if (problem := await platform_support.sandbox_problem()) is not None:
             return None, problem
-    env = {"VIPS_CONCURRENCY": "2", **(extra_env or {})}
+    # VIPS_DISC_THRESHOLD: libvips decodes images its loader cannot read at random into a temp
+    # file above 100 MB by default; a 196 MP HEIC's (~588 MB) hit the 512 MiB file limit. Keep
+    # them in memory up to the step's cap instead (+21 MiB RSS measured, no disk write; U4 9.4).
+    env = {"VIPS_CONCURRENCY": "2", "VIPS_DISC_THRESHOLD": str(memory_limit), **(extra_env or {})}
     if block_untrusted:
         env["VIPS_BLOCK_UNTRUSTED"] = "1"
     run = _Run(backend, converter_bwrap.BWRAP, python, WORKER, scratch_root, None, private_root,
