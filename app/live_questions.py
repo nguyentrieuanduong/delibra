@@ -7,7 +7,7 @@ project lock: from the spool watcher mid-turn, and once more at turn end.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from hashlib import sha256
 import logging
@@ -41,6 +41,17 @@ WATCH_STEP_MS = 50
 # A file written between the first harvest and the watch's registration
 # raises no event; one rescan this long after the start finds it.
 REGISTRATION_RESCAN_SECONDS = 1.0
+
+
+def label_turn_outcome(store: QuestionStore, asked: Sequence[Question], outcome: str) -> None:
+    """Label a turn's saved questions with how the turn ended (files and the ask_user tool)."""
+
+    if not asked:
+        return
+    try:
+        store.set_turn_outcome([question.id for question in asked], outcome)
+    except StorageError:
+        LOGGER.exception("could not label questions from a %s turn", outcome)
 
 
 @dataclass
@@ -101,12 +112,7 @@ class LiveQuestions:
     def mark_outcome(self, outcome: str) -> None:
         """Label this turn's saved questions with how the turn ended."""
 
-        if not self.asked:
-            return
-        try:
-            self.store.set_turn_outcome([question.id for question in self.asked], outcome)
-        except StorageError:
-            LOGGER.exception("could not label questions from a %s turn", outcome)
+        label_turn_outcome(self.store, self.asked, outcome)
 
     def _take(self, entry: SpoolEntry, *, final: bool) -> list[Question] | None:
         """Save one file's questions; None when the history cannot be written."""

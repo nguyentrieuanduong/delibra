@@ -81,15 +81,17 @@ def parse_outbox(data: bytes) -> list[ProposedQuestion]:
         raise OutboxError('"questions" must be a list')
     if len(items) > TURN_MAX_QUESTIONS:
         raise OutboxError(f"outbox has more than {TURN_MAX_QUESTIONS} questions")
-    return [_proposal(index, item) for index, item in enumerate(items, start=1)]
+    return [proposal(item, label=f"question {index}") for index, item in enumerate(items, start=1)]
 
 
-def _proposal(index: int, item: Any) -> ProposedQuestion:
+def proposal(item: Any, *, label: str) -> ProposedQuestion:
+    """One question's fields, validated; `label` names it in errors ("question 2")."""
+
     if not isinstance(item, dict):
-        raise OutboxError(f"question {index} must be an object")
+        raise OutboxError(f"{label} must be an object")
     unknown = sorted(set(item) - _OUTBOX_KEYS)
     if unknown:
-        raise OutboxError(f"question {index} has unknown keys: {', '.join(unknown)}")
+        raise OutboxError(f"{label} has unknown keys: {', '.join(unknown)}")
     question = item.get("question")
     assumption = item.get("assumption", "")
     blocking = item.get("blocking", False)
@@ -100,7 +102,7 @@ def _proposal(index: int, item: Any) -> ProposedQuestion:
         or "\x00" in question
     ):
         raise OutboxError(
-            f"question {index} needs 1 to {QUESTION_MAX_CHARS} characters of text"
+            f"{label} needs 1 to {QUESTION_MAX_CHARS} characters of text"
         )
     if (
         not isinstance(assumption, str)
@@ -108,11 +110,11 @@ def _proposal(index: int, item: Any) -> ProposedQuestion:
         or "\x00" in assumption
     ):
         raise OutboxError(
-            f"question {index} assumption must be text of at most "
+            f"{label} assumption must be text of at most "
             f"{ASSUMPTION_MAX_CHARS} characters"
         )
     if not isinstance(blocking, bool):
-        raise OutboxError(f"question {index} blocking must be true or false")
+        raise OutboxError(f"{label} blocking must be true or false")
     return ProposedQuestion(question.strip(), assumption.strip(), blocking)
 
 
