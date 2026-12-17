@@ -16,7 +16,15 @@ from app.platform_support import Host
 # Spike-verified CLI versions (spike/FINDINGS.md "MCP spike results"); a newer release of
 # the same major qualifies too. Filled only from PASS groups (plan Task 0.8).
 MCP_QUALIFIED: dict[tuple[str, str], str] = {
+    # FINDINGS "codex `codex-cli 0.174.0 model=gpt-6-luna` on macOS arm64": default PASS (b262ca0).
     ("codex", "macos"): "0.174.0",
+    # FINDINGS "claude `2.1.348 (Claude Code)` on macOS arm64": no-safe-mode PASS (S1b on Ubuntu).
+    ("claude", "macos"): "2.1.348",
+    # Ubuntu entries qualify research turns only (no code execution before U2): the research
+    # verdict of FINDINGS "claude `2.1.348 (Claude Code)` on Ubuntu 24.04.5 LTS aarch64"
+    # (no-safe-mode) and "codex `codex-cli 0.177.4 model=gpt-6-luna` on Ubuntu 24.04.5 LTS aarch64".
+    ("claude", "ubuntu-24.04-aarch64"): "2.1.348",
+    ("codex", "ubuntu-24.04-aarch64"): "0.177.4",
 }
 LISTENER_DOWN = "Delibra's tool listener is not running, so {label} used files this turn"
 NOT_QUALIFIED = ("{label} {version} is not qualified for Delibra's request tools on this system, "
