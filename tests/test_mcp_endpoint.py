@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
+import signal
 
+import httpx
 import pytest
 from starlette.testclient import TestClient
 
@@ -410,3 +413,62 @@ def test_an_unverified_turn_never_writes(monkeypatch) -> None:
     result, is_error = asyncio.run(call_tool(turn, "ask", {"request_id": "r1"}))
     assert is_error and "not verified" in result["error"] and saved == [] and not turn.results
     assert client(service).post(path_of(turn), json=rpc("tools/list")).status_code == 200  # discovery ok
+
+
+def test_the_listener_serves_on_loopback_and_keeps_the_signal_handlers() -> None:
+    async def scenario():
+        before = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+        service = McpService()
+        await service.start()
+        try:
+            assert service.available and service.port
+            turn = service.register(project_name="P", agent_name="A", project_id="p", session_id="s",
+                                    round_n=1, tools={"echo": echo_tool()}, lock=no_lock)
+            async with httpx.AsyncClient() as http:
+                reply = await http.post(turn.url, json=rpc("ping"))
+            assert reply.status_code == 200
+            assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == before
+        finally:
+            await service.stop()
+        assert not service.available and service.port is None
+
+    asyncio.run(scenario())
+
+
+def test_the_listener_leaves_the_shared_access_logger_alone() -> None:
+    access = logging.getLogger("uvicorn.access")
+    before = (list(access.handlers), access.propagate, access.level)
+
+    async def scenario():
+        service = McpService()
+        await service.start()
+        await service.stop()
+
+    asyncio.run(scenario())
+    assert (list(access.handlers), access.propagate, access.level) == before
+
+
+def test_mcp_paths_are_dropped_from_access_lines_and_others_kept() -> None:
+    from app.main import QuietPollFilter
+
+    def record(path):
+        return logging.LogRecord("uvicorn.access", logging.INFO, "", 0, '%s - "%s %s HTTP/%s" %d',
+                                 ("127.0.0.1:5", "POST", path, "1.1", 200), None)
+
+    assert QuietPollFilter().filter(record("/mcp/P/A/round-1-abcdefgh")) is False
+    assert QuietPollFilter().filter(record("/projects/p/auto")) is True
+
+
+def test_a_failed_bind_leaves_the_service_unavailable(monkeypatch) -> None:
+    def refuse(*args, **kwargs):
+        raise OSError("no sockets here")
+
+    # Only the listener's own bind: patching socket.socket would break the loop's socketpair (R1 B9).
+    monkeypatch.setattr("app.mcp_endpoint._bind_listener", refuse)
+
+    async def scenario():
+        service = McpService()
+        await service.start()
+        return service.available
+
+    assert asyncio.run(scenario()) is False

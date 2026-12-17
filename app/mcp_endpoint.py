@@ -231,6 +231,50 @@ class McpService:
         turn.state = "closed"
         self._turns.pop(turn.path, None)
 
+    async def start(self) -> None:
+        """Bind 127.0.0.1:0 and serve; on failure log, and every turn uses files."""
+
+        try:
+            sock = _bind_listener()
+        except OSError:
+            LOGGER.warning("Delibra's tool listener could not start; agent requests use files", exc_info=True)
+            return
+        self.port = sock.getsockname()[1]
+        # access_log stays True: False would clear the shared `uvicorn.access` logger's handlers
+        # and Delibra's own access lines with them (uvicorn 0.51 Config.configure_logging; R1 Q1).
+        # The main app's QuietPollFilter drops /mcp/ lines instead (turn URLs stay out of logs).
+        config = uvicorn.Config(
+            build_app(self), lifespan="off", log_config=None, proxy_headers=False,
+            server_header=False, date_header=False, limit_concurrency=CONCURRENCY_LIMIT,
+            timeout_graceful_shutdown=2,
+        )
+        self._server = _QuietServer(config)
+        self._task = asyncio.create_task(self._server.serve(sockets=[sock]), name="delibra-mcp-listener")
+        for _ in range(250):  # at most 5 s
+            if self._server.started or self._task.done():
+                break
+            await asyncio.sleep(0.02)
+        if not self.available:
+            LOGGER.warning("Delibra's tool listener did not start; agent requests use files")
+            await self.stop()
+            return
+        LOGGER.info("Delibra's tool listener is on 127.0.0.1:%d", self.port)
+
+    async def stop(self) -> None:
+        for turn in list(self._turns.values()):
+            turn.state = "closed"
+        self._turns.clear()
+        if self._server is not None:
+            self._server.should_exit = True
+        if self._task is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(self._task), timeout=5)
+            except (TimeoutError, Exception):
+                self._task.cancel()
+                await asyncio.gather(self._task, return_exceptions=True)
+        self._server = self._task = None
+        self.port = None
+
 
 def build_app(service: McpService) -> Starlette:
     async def endpoint(request: Request) -> Response:
@@ -381,5 +425,20 @@ async def call_tool(turn: McpTurn, name: str, arguments: Any) -> tuple[dict[str,
     return result, False
 
 
-class _QuietServer(uvicorn.Server):  # Task 3
-    pass
+def _bind_listener() -> socket.socket:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+        sock.set_inheritable(False)
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
+class _QuietServer(uvicorn.Server):
+    """uvicorn without its own signal handlers: Delibra's main server keeps SIGINT/SIGTERM."""
+
+    @contextlib.contextmanager
+    def capture_signals(self):  # type: ignore[override]
+        yield
