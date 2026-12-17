@@ -226,13 +226,19 @@ def total_input(turn: Turn) -> int | None:
                for name in ("input_tokens", "cache_read_tokens", "cache_creation_tokens"))
 
 
-def compatibility(provider: str, rows: dict[str, Row]) -> str:
-    """The provider's verdict from the mandatory cases only (S6/S7 are observations)."""
+# Research-only systems (no code execution yet, U2): S3 is recorded as deferred, never run.
+RESEARCH_EXEMPT = frozenset({"S3"})
+
+
+def compatibility(provider: str, rows: dict[str, Row], *, research: bool = False) -> str:
+    """The provider's verdict from the mandatory cases only (S6/S7 are observations).
+    research=True drops only S3 and qualifies research turns only."""
 
     needed = [case for case in MANDATORY
               if (case != "S2" or provider == "codex") and (case != "S1|S1b" or provider == "claude")
               # Claude -p with the tools allowed has no client-side approval to cancel.
-              and (case != "S5-cancel" or provider == "codex")]
+              and (case != "S5-cancel" or provider == "codex")
+              and not (research and case in RESEARCH_EXEMPT)]
     statuses = [rows[case].status if case in rows else "MISSING" for case in needed]
     if "FAIL" in statuses:
         return "FAIL"
@@ -295,7 +301,8 @@ def render_findings(data: dict[str, dict[str, str]]) -> str:
         verdicts = []
         for config in sorted({config for config, _case, _value in rows}):
             by_case = {case: Row(case, value["status"]) for c, case, value in rows if c == config}
-            verdicts.append(f"{config}: **{compatibility(provider, by_case)}**")
+            verdicts.append(f"{config}: **{compatibility(provider, by_case)}** "
+                            f"(research turns: **{compatibility(provider, by_case, research=True)}**)")
         parts.append(f"\n### {title}: compatibility {'; '.join(verdicts)}\n")
         parts.append("| Configuration | Case | Status | Detail | Time |\n|---|---|---|---|---|")
         parts += [f"| {config} | {case} | {v['status']} | {v['detail'][:160]} | {v['time']} |" for config, case, v in rows]
@@ -761,6 +768,16 @@ def self_test(scratch: Path) -> list[Row]:
                    "S8": Row("S8", "PASS"), "S1": Row("S1", "RECORDED"), "S7": Row("S7", "RECORDED")}
     check("a failed S1 with a passing S1b gives a passing Claude verdict", compatibility("claude", claude_rows) == "PASS")
     check("an observational S7 exception never gates", compatibility("claude", {**claude_rows, "S7": Row("S7", "RECORDED", "boom")}) == "PASS")
+    research_rows = {**claude_rows, "S3": Row("S3", "RECORDED")}
+    check("a recorded S3 leaves the full verdict open and passes research turns",
+          compatibility("claude", research_rows) == "INCONCLUSIVE"
+          and compatibility("claude", research_rows, research=True) == "PASS")
+    failed_s4 = {**research_rows, "S4": Row("S4", "FAIL")}
+    check("an S4 FAIL fails both verdicts",
+          compatibility("claude", failed_s4) == "FAIL" and compatibility("claude", failed_s4, research=True) == "FAIL")
+    no_s4 = {case: row for case, row in research_rows.items() if case != "S4"}
+    check("a missing S4 leaves the research verdict open",
+          compatibility("claude", no_s4, research=True) == "INCONCLUSIVE")
     results = scratch / "results.json"
     store_rows(results, "macOS", "arm64", "codex", "codex-cli 0.172.0", "chosen", [Row("S2", "PASS"), Row("S3", "FAIL")])
     store_rows(results, "macOS", "arm64", "codex", "codex-cli 0.180.0", "chosen", [Row("S2", "FAIL")])
