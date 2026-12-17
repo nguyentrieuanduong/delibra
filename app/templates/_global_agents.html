@@ -16,6 +16,23 @@
     <button type="submit">Save agent defaults</button>
   </section>
 </form>
+<form method="post" action="/settings/request-channels" class="global-settings">
+  <section aria-labelledby="request-channel-heading">
+    <h2 id="request-channel-heading">Request channel</h2>
+    {{ takes_effect("next_turn") }}
+    <p class="hint">How Auto agents send questions to Delibra: as files in their workspace, or through Delibra's own tools (MCP), which check each question when it arrives and answer with its id. Delibra tools are offered only for a CLI version tested on this system or a newer release of the same major version; any other version uses files for that turn and the turn shows why. With Delibra tools, Claude runs without its safe mode; Delibra stops the turn if Claude loads anything else (other tool servers, memory, skills, plugins).</p>
+    {% for row in request_channel_rows %}
+      <label>{{ row.label }}
+        <select name="channel_{{ row.provider }}">
+          <option value="files"{% if row.channel == "files" %} selected{% endif %}>Files</option>
+          <option value="mcp"{% if row.channel == "mcp" %} selected{% endif %}{% if not row.verified %} disabled{% endif %}>Delibra tools (MCP)</option>
+        </select>
+      </label>
+      {% if row.verified %}<p class="hint">Tested with {{ row.label }} {{ row.verified }}; newer releases of the same major version qualify.</p>{% else %}<p class="hint">{{ row.reason }}.</p>{% endif %}
+    {% endfor %}
+    <button type="submit">Save request channels</button>
+  </section>
+</form>
 <form method="post" action="/settings/code-roots" class="global-settings">
   <section aria-labelledby="code-roots-heading">
     <h2 id="code-roots-heading">Default writable roots for code execution</h2>

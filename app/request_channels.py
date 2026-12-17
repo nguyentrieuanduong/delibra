@@ -64,3 +64,27 @@ def turn_channel(home: Path, provider: str, cli_version: str | None, *, listener
         return ChannelChoice("files", LISTENER_DOWN.format(label=label(provider)))
     refusal = mcp_refusal(provider, cli_version, host=host)
     return ChannelChoice("files", refusal) if refusal is not None else ChannelChoice("mcp")
+
+
+def settings_rows(home: Path) -> list[dict[str, object]]:
+    chosen = read_request_channels(home)
+    rows = []
+    for provider in ("claude", "codex"):
+        verified = verified_version(provider)
+        rows.append({
+            # Without evidence here the effective channel is files, so a saved "mcp" never
+            # leaves a disabled option selected (which would make every save fail).
+            "provider": provider, "label": label(provider),
+            "channel": chosen[provider] if verified else "files",
+            "verified": verified,
+            "reason": None if verified else f"No MCP evidence for {label(provider)} on this system",
+        })
+    return rows
+
+
+def validate_choice(channels: dict[str, str]) -> None:
+    """Refuse MCP for a provider without evidence on this system (the version is checked per turn)."""
+
+    for provider, channel in channels.items():
+        if channel == "mcp" and verified_version(provider) is None:
+            raise ValueError(f"No MCP evidence for {label(provider)} on this system; choose Files")
