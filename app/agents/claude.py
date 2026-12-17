@@ -257,7 +257,7 @@ def isolation_problems(init: dict[str, Any]) -> list[str]:
     servers = init.get("mcp_servers") or []
     if any(not isinstance(item, dict) or item.get("name") != "delibra" for item in servers):
         problems.append("other MCP servers")
-    if init.get("memory_paths") is not None:  # init_shape_ok admits only None or a populated object
+    if init.get("memory_paths") is not None:  # init_shape_ok admits only absent/None or a populated object
         problems.append("auto memory")
     if init.get("skills"):
         problems.append("skills")
@@ -277,11 +277,11 @@ _INIT_SHAPE: dict[str, type] = {"mcp_servers": list, "skills": list, "slash_comm
 
 
 def init_shape_ok(init: dict[str, Any]) -> bool:
-    if "memory_paths" not in init:
-        return False
-    memory = init["memory_paths"]
-    # Measured: None when clean, a non-empty object when populated (refused by name in
-    # isolation_problems). False, 0, "", [] and {} are not forms Claude reports (R3 B2).
+    memory = init.get("memory_paths")
+    # Measured on 2.1.337-2.1.348 (Task 0.7): the key is absent when auto memory is off and a
+    # non-empty object when it loads (refused by name in isolation_problems). An explicit null
+    # also counts as off (user 2026-12-17); False, 0, "", [] and {} are not forms Claude
+    # reports, so the turn is refused (R3 B2).
     if memory is not None and not (isinstance(memory, dict) and memory):
         return False
     if any(not isinstance(init.get(key), kind) for key, kind in _INIT_SHAPE.items()):

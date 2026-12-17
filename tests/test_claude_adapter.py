@@ -994,9 +994,11 @@ def test_claude_without_mcp_keeps_safe_mode_and_no_servers() -> None:
         assert "--safe-mode" in argv and argv[argv.index("--mcp-config") + 1] == '{"mcpServers":{}}'
 
 
+# As measured on Claude 2.1.337-2.1.348 with auto memory off: no memory_paths key at all
+# (Task 0.7, 2026-12-17); it is a populated object when memory loads.
 CLEAN_INIT = {"type": "system", "subtype": "init", "session_id": "s", "model": "m",
               "mcp_servers": [{"name": "delibra", "status": "connected", "source": "dynamic"}],
-              "memory_paths": None, "skills": [], "slash_commands": [], "output_style": "default",
+              "skills": [], "slash_commands": [], "output_style": "default",
               "plugins": [{"name": "cc-plugin-verbs", "path": "builtin"}]}
 
 
@@ -1011,9 +1013,8 @@ def mcp_adapter() -> ClaudeAdapter:
     {**CLEAN_INIT, "plugins": False},
     {**CLEAN_INIT, "mcp_servers": 7},
     {**CLEAN_INIT, "mcp_servers": "delibra"},
-    {k: v for k, v in CLEAN_INIT.items() if k != "memory_paths"},
     {**CLEAN_INIT, "plugins": ["builtin"]},
-    # R3 B2: only an explicit null is clean; other falsy values are not a measured form.
+    # R3 B2 as amended (user 2026-12-17): absent or null is clean; other falsy values are not.
     *({**CLEAN_INIT, "memory_paths": value} for value in (False, 0, "", [], {})),
 ])
 def test_a_malformed_init_is_refused_without_raising(init) -> None:
@@ -1036,8 +1037,9 @@ def test_an_mcp_turn_that_loads_more_is_refused(change, named) -> None:
 
 
 def test_a_clean_mcp_init_and_a_files_turn_are_not_checked() -> None:
-    events = mcp_adapter().parse_line(json.dumps(CLEAN_INIT))
-    assert [(e.kind, e.ok) for e in events] == [("init", None), ("verified", True)]
+    for clean in (CLEAN_INIT, {**CLEAN_INIT, "memory_paths": None}):
+        events = mcp_adapter().parse_line(json.dumps(clean))
+        assert [(e.kind, e.ok) for e in events] == [("init", None), ("verified", True)]
     failed = {**CLEAN_INIT, "mcp_servers": [{"name": "delibra", "status": "failed"}]}
     assert [(e.kind, e.ok) for e in mcp_adapter().parse_line(json.dumps(failed))][-1] == ("verified", False)
     files = ClaudeAdapter()
