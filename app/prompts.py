@@ -128,6 +128,21 @@ FILE_RULES = (
     "Never edit, rename or reuse a file: Delibra reads and removes each one as soon as it is "
     "complete, and the user sees it within seconds."
 )
+# MCP step 1: the questions_ask channel parts. The per-file preference moved from the
+# template into the Files rules, so the Delibra tools variant can leave it out.
+QUESTION_FILE_PREFERENCE = "Prefer one question per file; put several in one file only when they belong together."
+QUESTION_FILE_RULES = QUESTION_FILE_PREFERENCE + " " + FILE_RULES
+QUESTION_TOOL = (
+    "call the ask_user tool from Delibra's MCP server, one call per question, with question, "
+    "assumption, blocking, and a request_id you choose (letters, digits, - and _; a new one for "
+    "each question)"
+)
+QUESTION_TOOL_RULES = (
+    "The tool answers with the question's id. If a call gets no answer (for example it times out), "
+    "call again with the same request_id and the same arguments; Delibra records it once. If it "
+    "returns an error, fix what the error names and call again with a new request_id. If the tool "
+    "is not available, put the question in your reply instead."
+)
 PAUSE_ON = (
     "unless your turn ends the run by agreement or the cycle limit, the run then pauses for the "
     "user after your turn"
@@ -427,16 +442,18 @@ _SPECS = (
     PromptSpec(
         "questions_ask", "Questions: asking", "Every Auto turn", "Auto turns that may ask",
         "If you need something only the user can decide (a preference, access, or a decision "
-        "outside the material), {question_file}. Prefer one question per file; put several in "
-        "one file only when they belong together. {file_rules} Ask at most {max_questions} "
+        "outside the material), {question_file}. {file_rules} Ask at most {max_questions} "
         "questions per turn. State in assumption what you will proceed on, then continue. Set "
         "blocking to true only if no reasonable assumption exists; {pause}. Do not ask what the "
         "material or another participant can answer. An open question for the user is not by "
         "itself a reason to write Not converged.",
         (
-            _p("question_file", "where and how to write a question", locked=True,
-               sample=QUESTION_FILE.format(spool="/path/to/questions/outbox")),
-            _p("file_rules", "spool file rules", locked=True, sample=FILE_RULES),
+            _p("question_file", "how to ask a question", locked=True,
+               sample=QUESTION_FILE.format(spool="/path/to/questions/outbox"),
+               variants=(("Files", QUESTION_FILE.format(spool="/path/to/questions/outbox")),
+                         ("Delibra tools (MCP)", QUESTION_TOOL))),
+            _p("file_rules", "the channel's rules", locked=True, sample=QUESTION_FILE_RULES,
+               variants=(("Files", QUESTION_FILE_RULES), ("Delibra tools (MCP)", QUESTION_TOOL_RULES))),
             _p("max_questions", "the per-turn limit", sample="3"),
             _p("pause", "what a blocking question does", locked=True, sample=PAUSE_ON,
                variants=(("Pause on", PAUSE_ON), ("Pause off", PAUSE_OFF))),

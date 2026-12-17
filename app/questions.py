@@ -19,7 +19,10 @@ import re
 import stat
 from typing import Any
 
-from app.prompts import BUILT_IN, FILE_RULES, PAUSE_OFF, PAUSE_ON, QUESTION_FILE, Prompts
+from app.prompts import (
+    BUILT_IN, FILE_RULES, PAUSE_OFF, PAUSE_ON, QUESTION_FILE, QUESTION_FILE_RULES, QUESTION_TOOL,
+    QUESTION_TOOL_RULES, Prompts,
+)
 from app.storage import (
     ConflictError,
     NotFoundError,
@@ -763,20 +766,28 @@ def remove_spool_entry(spool_dir: Path, name: str) -> None:
 
 
 def questions_prompt(
-    view_path: Path, spool_dir: Path | None, *, pause_enabled: bool, prompts: Prompts = BUILT_IN
+    view_path: Path, spool_dir: Path | None, *, pause_enabled: bool, prompts: Prompts = BUILT_IN,
+    tool: bool = False,
 ) -> str:
-    """Read answers on every turn; ask only when a spool is available."""
+    """Read answers on every turn; ask through the tool, or when a spool is available."""
 
     read_view = " " + prompts.render("questions_read", view_path=view_path.as_posix())
-    if spool_dir is None:
+    if not tool and spool_dir is None:
         return read_view
     return read_view + " " + prompts.render(
         "questions_ask",
-        question_file=QUESTION_FILE.format(spool=spool_dir.as_posix()),
-        file_rules=FILE_RULES,
+        question_file=QUESTION_TOOL if tool else QUESTION_FILE.format(spool=spool_dir.as_posix()),
+        file_rules=QUESTION_TOOL_RULES if tool else _file_rules(prompts),
         max_questions=str(TURN_MAX_QUESTIONS),
         pause=PAUSE_ON if pause_enabled else PAUSE_OFF,
     )
+
+
+def _file_rules(prompts: Prompts) -> str:
+    """The built-in template moved the per-file preference into the rules; a stored override
+    keeps today's rules, so its Files text renders exactly as before (R2 Q4)."""
+
+    return QUESTION_FILE_RULES if prompts.source("questions_ask") == "built-in" else FILE_RULES
 
 
 def outbox_rule_expressible(outbox_dir: Path) -> bool:
