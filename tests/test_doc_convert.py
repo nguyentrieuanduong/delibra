@@ -2021,6 +2021,13 @@ def _fake_bwrap(tmp_path: Path, status: str, code: int, stdout: str = "") -> str
 RAN = '{ "child-pid": 9, "pid-namespace": 1 }\n'
 
 
+async def _vips_probe(tmp_path: Path, limit: float = 10) -> doc_convert.StepOutput:
+    staged = tmp_path / "s.heic"
+    staged.write_bytes(b"x")
+    return await doc_convert.run_vips(staged, "vips-probe", scratch_root=tmp_path / "x", private_root=tmp_path,
+                                      output_name="avg.txt", max_bytes=64, limit=limit, memory_limit=10**9)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("status", "code", "reason", "exit_code"), [
     (RAN + '{ "exit-code": 1 }\n', 1, "converter exited with 1", 1),
@@ -2033,20 +2040,14 @@ async def test_a_failed_launch_is_told_apart_from_the_commands_exit(tmp_path, mo
                                                                      reason, exit_code) -> None:
     """Review B2: a positive bwrap status is the command's own exit only when bwrap reported it."""
     _vips_on_linux(monkeypatch, _fake_bwrap(tmp_path, status, code))
-    staged = tmp_path / "s.heic"
-    staged.write_bytes(b"x")
-    out = await doc_convert.run_vips(staged, "vips-probe", scratch_root=tmp_path / "x", private_root=tmp_path,
-                                     output_name="avg.txt", max_bytes=64, limit=10, memory_limit=10**9)
+    out = await _vips_probe(tmp_path)
     assert (out.body, out.reason, out.exit_code) == (None, reason, exit_code)
 
 
 @pytest.mark.asyncio
 async def test_a_reported_success_keeps_its_output(tmp_path, monkeypatch) -> None:
     _vips_on_linux(monkeypatch, _fake_bwrap(tmp_path, RAN + '{ "exit-code": 0 }\n', 0, "84.851562\n"))
-    staged = tmp_path / "s.heic"
-    staged.write_bytes(b"x")
-    out = await doc_convert.run_vips(staged, "vips-probe", scratch_root=tmp_path / "x", private_root=tmp_path,
-                                     output_name="avg.txt", max_bytes=64, limit=10, memory_limit=10**9)
+    out = await _vips_probe(tmp_path)
     assert (out.body, out.reason, out.exit_code) == (b"84.851562\n", None, 0)
 
 
@@ -2058,10 +2059,7 @@ async def test_unsandboxed_a_command_that_cannot_start_is_not_its_exit(tmp_path,
     monkeypatch.setattr(ps, "current_system", lambda: "linux")
     ps.configure_sandbox_off((), False, images=True)
     monkeypatch.setattr(doc_convert, "VIPS", str(tmp_path / "no-vips"))
-    staged = tmp_path / "s.heic"
-    staged.write_bytes(b"x")
-    out = await doc_convert.run_vips(staged, "vips-probe", scratch_root=tmp_path / "x", private_root=tmp_path,
-                                     output_name="avg.txt", max_bytes=64, limit=10, memory_limit=10**9)
+    out = await _vips_probe(tmp_path)
     assert (out.body, out.reason, out.exit_code) == (None, doc_convert.NOT_STARTED, None)
 
 
@@ -2103,8 +2101,31 @@ async def test_real_image_steps_cannot_read_the_python_install(tmp_path, monkeyp
 async def test_real_bwrap_setup_failure_is_not_a_converter_exit(tmp_path, monkeypatch) -> None:
     await real_vips(monkeypatch)
     _swap_command(monkeypatch, extra=["--ro-bind", str(tmp_path / "missing"), "/missing"])
-    staged = tmp_path / "s.heic"
-    shutil.copyfile(doc_convert.Path(doc_convert.__file__).with_name("converter") / "probe.heic", staged)
-    out = await doc_convert.run_vips(staged, "vips-probe", scratch_root=tmp_path / "x", private_root=tmp_path,
-                                     output_name="avg.txt", max_bytes=64, limit=30, memory_limit=10**9)
+    out = await _vips_probe(tmp_path, limit=30)
     assert (out.body, out.reason, out.exit_code) == (None, doc_convert.NOT_STARTED, None)
+
+
+@pytest.mark.parametrize("hard_limit", [None, 4096])
+def test_the_shim_exits_127_when_it_cannot_start_its_command(tmp_path, hard_limit) -> None:
+    """Review B2 and its security re-review: no exit of the shim's own may look like the
+    command's: a missing program, or a hard file-size limit below the one it sets."""
+    import resource
+
+    def lower_hard_limit():
+        if hard_limit is not None:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (hard_limit, hard_limit))
+
+    program = "/usr/bin/true" if hard_limit is not None else str(tmp_path / "missing")
+    done = subprocess.run([sys.executable, "-I", "-B", "-c", doc_convert.LIMIT_SHIM, str(1024**2), program],
+                          preexec_fn=lower_hard_limit, capture_output=True, timeout=30)
+    assert done.returncode == doc_convert.SHIM_NOT_STARTED
+
+
+@VIPS
+@pytest.mark.asyncio
+async def test_real_status_fd_is_not_open_inside_the_sandbox(tmp_path, monkeypatch) -> None:
+    """Review round 1 nit: the untrusted command cannot write bwrap's status report."""
+    await real_vips(monkeypatch)
+    _swap_command(monkeypatch, ["/usr/bin/ls", "/proc/self/fd"])
+    out = await _vips_probe(tmp_path, limit=30)
+    assert out.exit_code == 0 and sorted(out.body.split()) == [b"0", b"1", b"2", b"3"]  # 3: ls's own listing

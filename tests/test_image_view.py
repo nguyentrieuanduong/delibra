@@ -1093,7 +1093,6 @@ def _real_heic_project(tmp_path):
     return root
 
 
-
 @pytest.mark.asyncio
 async def test_an_over_limit_image_is_inspected_once(tmp_path, monkeypatch) -> None:
     """Review B1: the refusal comes from cached info, as before U4; no new copy and step per view."""

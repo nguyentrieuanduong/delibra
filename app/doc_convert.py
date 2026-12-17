@@ -294,11 +294,11 @@ def profile_for(kind: str) -> str:
 # Runs before sandbox-exec: a hard RLIMIT_FSIZE the worker cannot raise again.
 LIMIT_SHIM = (
     "import os, resource, sys\n"
-    "limit = int(sys.argv[1])\n"
-    "resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))\n"
     "try:\n"
+    "    limit = int(sys.argv[1])\n"
+    "    resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))\n"
     "    os.execv(sys.argv[2], sys.argv[2:])\n"
-    "except OSError:\n"
+    "except BaseException:\n"
     "    os._exit(127)\n"
 )
 # The shim's exit when it could not start its command: never the command's own exit (review B2).

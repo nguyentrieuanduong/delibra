@@ -1,8 +1,8 @@
 """The bubblewrap command for one converter step on Linux (Ubuntu U3 design 2026-12-10).
 
-Only what the step needs exists inside: /usr read-only, the measured system files, for a worker
-step the Python install, the worker and the models, the staged source, and the scratch folder,
-the one writable place, bound last. No network, its own PID namespace, no nested user namespaces, killed with
+Only what the step needs exists inside: /usr read-only, the measured system files,
+for a worker step the Python install, the worker and the models, the staged source,
+and the scratch folder, the one writable place, bound last. No network, its own PID namespace, no nested user namespaces, killed with
 its parent. app.doc_convert runs it under the size-limit shim and watches scratch.
 """
 
