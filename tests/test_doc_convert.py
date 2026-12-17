@@ -2110,6 +2110,8 @@ def test_the_shim_exits_127_when_it_cannot_start_its_command(tmp_path, hard_limi
     """Review B2 and its security re-review: no exit of the shim's own may look like the
     command's: a missing program, or a hard file-size limit below the one it sets."""
     import resource
+    if hard_limit is not None and os.geteuid() == 0:
+        pytest.skip("root may raise a hard limit again")
 
     def lower_hard_limit():
         if hard_limit is not None:
@@ -2128,4 +2130,5 @@ async def test_real_status_fd_is_not_open_inside_the_sandbox(tmp_path, monkeypat
     await real_vips(monkeypatch)
     _swap_command(monkeypatch, ["/usr/bin/ls", "/proc/self/fd"])
     out = await _vips_probe(tmp_path, limit=30)
-    assert out.exit_code == 0 and sorted(out.body.split()) == [b"0", b"1", b"2", b"3"]  # 3: ls's own listing
+    assert (out.reason, out.exit_code) == (None, 0)
+    assert sorted(out.body.split()) == [b"0", b"1", b"2", b"3"]  # 3: ls's own listing

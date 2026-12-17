@@ -744,10 +744,11 @@ ImageMagick). For JPEG XL, JPEG 2000, OpenEXR and PBM, libvips still picks a rea
 the content, so another reader may parse the file before Delibra refuses it because the
 reader was not the expected one. Either way the file is parsed by C libraries (libheif,
 libtiff, libjxl, OpenJPEG, OpenEXR and libvips's own PBM reader) inside the sandbox:
-no network, one writable scratch folder, and no other files but `/usr` and that copy
-(not the Python install the document converter's steps see). One image is converted at a
-time, under the converter memory cap. Browser formats are shown as they are, without previews. PSD, TGA,
-camera RAW, ICNS, DDS, SGI, MPO and HEIF image sequences need macOS. On other systems
+no network, one writable scratch folder, and no other files but `/usr`, that copy and the
+sandbox's own `/proc` and minimal `/dev` (not the Python install the document converter's
+steps see). One image is converted at a time, under the converter memory cap. Browser
+formats are shown as they are, without previews. PSD, TGA, camera RAW, ICNS, DDS, SGI,
+MPO and HEIF image sequences need macOS. On other systems
 only the browser formats show, without previews.
 
 Limits: 150 MB per image (`DELIBRA_IMAGE_MAX_BYTES`), 10 MB per SVG, 200 megapixels,

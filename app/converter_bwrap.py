@@ -2,8 +2,9 @@
 
 Only what the step needs exists inside: /usr read-only, the measured system files,
 for a worker step the Python install, the worker and the models, the staged source,
-and the scratch folder, the one writable place, bound last. No network, its own PID namespace, no nested user namespaces, killed with
-its parent. app.doc_convert runs it under the size-limit shim and watches scratch.
+and the scratch folder, the one writable place, bound last. No network, its own PID
+namespace, no nested user namespaces, killed with its parent. app.doc_convert runs it
+under the size-limit shim and watches scratch.
 """
 
 from __future__ import annotations
