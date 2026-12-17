@@ -60,3 +60,22 @@ def test_nothing_outside_usr_and_the_steps_own_paths_is_bound(tmp_path) -> None:
     argv = cb.argv("/usr/bin/bwrap", binds(tmp_path), ["python"], root=fake_root(tmp_path))
     assert (cb.SYSTEM_FILES, cb.SYSTEM_DIRS) == ((), ())
     assert "--ro-bind-try" not in argv and not any(arg.startswith("/etc") for arg in argv)
+
+
+def test_an_image_step_sees_only_usr_its_source_and_scratch(tmp_path) -> None:
+    """Review B1 (Codex, 2026-12-17): a libvips step needs no Python install, worker or models;
+    with `~/bin/python3` the computed prefix would be the whole home."""
+    b = cb.Binds(out=tmp_path / "out", source=tmp_path / "in.heic")
+    argv = cb.argv("/usr/bin/bwrap", b, ["/usr/bin/vips", "avg", str(b.source)], root=fake_root(tmp_path))
+    mounted = [argv[i + 1] for i, a in enumerate(argv) if a in ("--bind", "--ro-bind")]
+    assert mounted == ["/usr", str(b.source), str(b.out)]
+
+
+def test_the_status_fd_reports_whether_the_command_ran(tmp_path) -> None:
+    """Review B2: bwrap writes {"exit-code": N} to this fd only once setup is done and the
+    command was started (measured with bwrap 0.9.0 on ubuntu-dev, 2026-12-17)."""
+    root = fake_root(tmp_path)
+    argv = cb.argv("/usr/bin/bwrap", binds(tmp_path), ["python"], root=root, status_fd=7)
+    at = argv.index("--json-status-fd")
+    assert argv[at + 1] == "7" and at < argv.index("--")
+    assert "--json-status-fd" not in cb.argv("/usr/bin/bwrap", binds(tmp_path), ["python"], root=root)

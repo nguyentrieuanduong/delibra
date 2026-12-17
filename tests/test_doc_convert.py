@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -18,7 +19,7 @@ import pytest
 import app.doc_convert as doc_convert
 from app.doc_convert import convert_file, stage_source
 from app.storage import ProjectFileSecurityError
-from tests.platform_marks import CONVERTER, LINUX, MAC, VIPS
+from tests.platform_marks import CONVERTER, LINUX, MAC, VIPS, real_vips
 
 
 def needs(package: str, converter_python: str) -> None:
@@ -823,9 +824,9 @@ async def test_an_aborted_worker_is_a_normal_converter_error(tmp_path) -> None:
     staged.write_bytes(b"PK\x03\x04")
     result = await convert_file(staged, display_path="a.docx", source_sha256="a" * 64,
                                 scratch_root=tmp_path / "scratch", worker=worker)
-    # bwrap reports a child killed by signal N as its own exit status 128 + N.
-    expected = "converter exited with 134" if doc_convert.wrapper() == "bwrap" else "converter error: stopped by signal 6"
-    assert (result.state, result.reason) == ("failed", expected)
+    # bwrap reports a child killed by signal N as 128 + N in its status: read as the signal
+    # (Codex review B2), so the reason is the same on both systems.
+    assert (result.state, result.reason) == ("failed", "converter error: stopped by signal 6")
 
 
 @MAC
@@ -1890,7 +1891,7 @@ async def test_run_vips_refuses_other_kinds_env_keys_and_a_missing_bwrap(tmp_pat
         await doc_convert.run_vips(tmp_path / "s", "vips-info", extra_env={"LD_PRELOAD": "x"}, **common)
     monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
     monkeypatch.setattr(doc_convert.converter_bwrap, "BWRAP", str(tmp_path / "no-bwrap"))
-    assert await doc_convert.run_vips(tmp_path / "s", "vips-info", **common) == (
+    assert await doc_convert.run_vips(tmp_path / "s", "vips-info", **common) == doc_convert.StepOutput(
         None, doc_convert.NO_SANDBOX["bwrap"])
 
 
@@ -1928,20 +1929,17 @@ async def test_vips_steps_get_their_env(tmp_path, monkeypatch) -> None:
 @pytest.mark.parametrize("sandbox_off", [False, True])
 async def test_run_vips_converts_a_tiff_in_the_sandbox_and_without(tmp_path, monkeypatch, sandbox_off) -> None:
     from PIL import Image
-    from app import platform_support as ps
-    monkeypatch.setattr(ps, "current_system", lambda: "linux")
-    ps.configure_sandbox_off((), False, images=sandbox_off)
+    await real_vips(monkeypatch, sandbox_off=sandbox_off)
     staged = tmp_path / "work" / "source.tiff"
     staged.parent.mkdir()
     Image.new("RGB", (5000, 300), (10, 20, 30)).save(staged, format="TIFF")
     common = dict(scratch_root=tmp_path / "work" / "scratch", private_root=tmp_path, limit=60,
                   memory_limit=2 * 1024**3, block_untrusted=True)
-    info, reason = await doc_convert.run_vips(staged, "vips-info", output_name="info.txt",
-                                              max_bytes=65537, **common)
-    assert reason is None and b"vips-loader: tiffload" in info
-    body, reason = await doc_convert.run_vips(staged, "vips-thumb", args=("[Q=88]",),
-                                              output_name="out.jpg", max_bytes=10**8, **common)
-    assert reason is None and Image.open(io.BytesIO(body)).size == (4096, 246)
+    info = await doc_convert.run_vips(staged, "vips-info", output_name="info.txt", max_bytes=65537, **common)
+    assert info.reason is None and b"vips-loader: tiffload" in info.body and info.exit_code == 0
+    out = await doc_convert.run_vips(staged, "vips-thumb", args=("[Q=88]",), output_name="out.jpg",
+                                     max_bytes=10**8, **common)
+    assert out.reason is None and Image.open(io.BytesIO(out.body)).size == (4096, 246)
     assert not list((tmp_path / "work" / "scratch").iterdir())
 
 
@@ -1949,9 +1947,7 @@ async def test_run_vips_converts_a_tiff_in_the_sandbox_and_without(tmp_path, mon
 @pytest.mark.asyncio
 async def test_run_vips_stops_at_the_memory_cap(tmp_path, monkeypatch) -> None:
     from PIL import Image, TiffImagePlugin
-    from app import platform_support as ps
-    monkeypatch.setattr(ps, "current_system", lambda: "linux")
-    ps.configure_sandbox_off((), False)
+    await real_vips(monkeypatch)
     monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", None)  # 108 MP: Pillow only writes the input
     staged = tmp_path / "source.tiff"
     tags = TiffImagePlugin.ImageFileDirectory_v2()
@@ -1961,8 +1957,154 @@ async def test_run_vips_stops_at_the_memory_cap(tmp_path, monkeypatch) -> None:
     # libvips streams: measured in ubuntu-dev (8.15.1) this autorot runs 1.1-1.5 s at about
     # 50-59 MiB, so a 16 MiB cap trips at the first 0.5 s poll (U4 Task 4 execution notes).
     cap = 16 * 1024**2
-    body, reason = await doc_convert.run_vips(
+    out = await doc_convert.run_vips(
         staged, "vips", args=("[Q=92]",), scratch_root=tmp_path / "scratch", private_root=tmp_path,
         output_name="out.jpg", max_bytes=10**9, limit=60, memory_limit=cap, block_untrusted=True)
-    assert body is None and reason == doc_convert.memory_cap_reason(cap)
+    assert out.body is None and out.reason == doc_convert.memory_cap_reason(cap)
 
+
+def _python_under(prefix: Path) -> Path:
+    """A `python3` whose computed install prefix is `prefix`, as `~/bin/python3` makes it the home."""
+    (prefix / "bin").mkdir(parents=True)
+    link = prefix / "bin" / "python3"
+    link.symlink_to(sys.executable)
+    (prefix / "sentinel.txt").write_text("PREFIX-SECRET")
+    return link
+
+
+def _vips_on_linux(monkeypatch, bwrap: str | None = None) -> None:
+    monkeypatch.setattr("app.platform_support.current_system", lambda: "linux")
+    monkeypatch.setattr("app.platform_support.sandbox_problem", _no_problem)
+    if bwrap is not None:
+        monkeypatch.setattr(doc_convert.converter_bwrap, "BWRAP", bwrap)
+
+
+@pytest.mark.asyncio
+async def test_an_image_step_mounts_no_python_install(tmp_path, monkeypatch) -> None:
+    """Review B1 (Codex, 2026-12-17): only /usr, the staged source and scratch; the status fd
+    is handed to bwrap and nothing else."""
+    seen = {}
+
+    async def fake_exec(*argv, **kwargs):
+        seen.update(argv=argv, pass_fds=kwargs.get("pass_fds"))
+        raise OSError("stop here")
+
+    monkeypatch.setattr(doc_convert.asyncio, "create_subprocess_exec", fake_exec)
+    _vips_on_linux(monkeypatch, sys.executable)  # any existing file
+    python = _python_under(tmp_path / "pfx")
+    staged = tmp_path / "s.heic"
+    staged.write_bytes(b"x")
+    with pytest.raises(OSError, match="stop here"):
+        await doc_convert.run_vips(staged, "vips-probe", python=str(python), scratch_root=tmp_path / "x",
+                                   private_root=tmp_path, output_name="o", max_bytes=10, limit=5,
+                                   memory_limit=10**9)
+    argv = list(seen["argv"])
+    sandbox = argv[argv.index(sys.executable, 1):argv.index("--")]
+    mounted = [sandbox[i + 1] for i, a in enumerate(sandbox) if a in ("--bind", "--ro-bind")
+               and sandbox[i + 1] not in doc_convert.converter_bwrap.MERGED_USR_LINKS]  # real dirs on macOS
+    assert mounted[:2] == ["/usr", str(staged.resolve())] and len(mounted) == 3
+    assert not any(str(tmp_path / "pfx") in arg for arg in sandbox)
+    assert seen["pass_fds"] == (int(sandbox[sandbox.index("--json-status-fd") + 1]),)
+
+
+def _fake_bwrap(tmp_path: Path, status: str, code: int, stdout: str = "") -> str:
+    """Stands in for bwrap: writes `status` to its --json-status-fd, `stdout`, exits `code`."""
+    script = tmp_path / "fake-bwrap"
+    script.write_text(
+        f"#!{sys.executable}\nimport os, sys\n"
+        "fd = int(sys.argv[sys.argv.index('--json-status-fd') + 1])\n"
+        f"os.write(fd, {status.encode()!r})\nsys.stdout.write({stdout!r})\nsys.exit({code})\n")
+    script.chmod(0o755)
+    return str(script)
+
+
+RAN = '{ "child-pid": 9, "pid-namespace": 1 }\n'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "code", "reason", "exit_code"), [
+    (RAN + '{ "exit-code": 1 }\n', 1, "converter exited with 1", 1),
+    (RAN, 1, doc_convert.NOT_STARTED, None),                  # setup failed: no exit-code
+    ("", 1, doc_convert.NOT_STARTED, None),
+    ("not json\n{ \"exit-code\": \"1\" }\n", 1, doc_convert.NOT_STARTED, None),
+    (RAN + '{ "exit-code": 137 }\n', 137, "converter error: stopped by signal 9", None),
+])
+async def test_a_failed_launch_is_told_apart_from_the_commands_exit(tmp_path, monkeypatch, status, code,
+                                                                     reason, exit_code) -> None:
+    """Review B2: a positive bwrap status is the command's own exit only when bwrap reported it."""
+    _vips_on_linux(monkeypatch, _fake_bwrap(tmp_path, status, code))
+    staged = tmp_path / "s.heic"
+    staged.write_bytes(b"x")
+    out = await doc_convert.run_vips(staged, "vips-probe", scratch_root=tmp_path / "x", private_root=tmp_path,
+                                     output_name="avg.txt", max_bytes=64, limit=10, memory_limit=10**9)
+    assert (out.body, out.reason, out.exit_code) == (None, reason, exit_code)
+
+
+@pytest.mark.asyncio
+async def test_a_reported_success_keeps_its_output(tmp_path, monkeypatch) -> None:
+    _vips_on_linux(monkeypatch, _fake_bwrap(tmp_path, RAN + '{ "exit-code": 0 }\n', 0, "84.851562\n"))
+    staged = tmp_path / "s.heic"
+    staged.write_bytes(b"x")
+    out = await doc_convert.run_vips(staged, "vips-probe", scratch_root=tmp_path / "x", private_root=tmp_path,
+                                     output_name="avg.txt", max_bytes=64, limit=10, memory_limit=10**9)
+    assert (out.body, out.reason, out.exit_code) == (b"84.851562\n", None, 0)
+
+
+@LINUX
+@pytest.mark.asyncio
+async def test_unsandboxed_a_command_that_cannot_start_is_not_its_exit(tmp_path, monkeypatch) -> None:
+    """Review B2, no wrapper: the size-limit shim exits 127 when it cannot start the command."""
+    from app import platform_support as ps
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    ps.configure_sandbox_off((), False, images=True)
+    monkeypatch.setattr(doc_convert, "VIPS", str(tmp_path / "no-vips"))
+    staged = tmp_path / "s.heic"
+    staged.write_bytes(b"x")
+    out = await doc_convert.run_vips(staged, "vips-probe", scratch_root=tmp_path / "x", private_root=tmp_path,
+                                     output_name="avg.txt", max_bytes=64, limit=10, memory_limit=10**9)
+    assert (out.body, out.reason, out.exit_code) == (None, doc_convert.NOT_STARTED, None)
+
+
+def _swap_command(monkeypatch, command: list[str] | None = None, extra: list[str] | None = None) -> None:
+    """Run the real bubblewrap command with another command inside, or one more option."""
+    real = asyncio.subprocess.create_subprocess_exec   # the original, even when patched twice
+
+    async def spawn(*argv, **kwargs):
+        argv = list(argv)
+        at = argv.index("--")
+        if command is not None:
+            argv[at + 1:] = command
+        argv[at:at] = extra or []
+        return await real(*argv, **kwargs)
+
+    monkeypatch.setattr(doc_convert.asyncio, "create_subprocess_exec", spawn)
+
+
+@VIPS
+@pytest.mark.asyncio
+async def test_real_image_steps_cannot_read_the_python_install(tmp_path, monkeypatch) -> None:
+    """Review B1 on the real sandbox: a file under a custom Python prefix is not there."""
+    await real_vips(monkeypatch)
+    python = _python_under(tmp_path / "pfx")
+    staged = tmp_path / "work" / "s.heic"
+    staged.parent.mkdir()
+    staged.write_bytes(b"STAGED")
+    common = dict(python=str(python), scratch_root=tmp_path / "work" / "x", private_root=tmp_path,
+                  output_name="avg.txt", max_bytes=64, limit=30, memory_limit=10**9)
+    _swap_command(monkeypatch, ["/usr/bin/cat", str(staged.resolve())])   # control: the swap works
+    assert (await doc_convert.run_vips(staged, "vips-probe", **common)).body == b"STAGED"
+    _swap_command(monkeypatch, ["/usr/bin/cat", str(tmp_path / "pfx" / "sentinel.txt")])
+    out = await doc_convert.run_vips(staged, "vips-probe", **common)
+    assert (out.body, out.exit_code) == (None, 1)
+
+
+@VIPS
+@pytest.mark.asyncio
+async def test_real_bwrap_setup_failure_is_not_a_converter_exit(tmp_path, monkeypatch) -> None:
+    await real_vips(monkeypatch)
+    _swap_command(monkeypatch, extra=["--ro-bind", str(tmp_path / "missing"), "/missing"])
+    staged = tmp_path / "s.heic"
+    shutil.copyfile(doc_convert.Path(doc_convert.__file__).with_name("converter") / "probe.heic", staged)
+    out = await doc_convert.run_vips(staged, "vips-probe", scratch_root=tmp_path / "x", private_root=tmp_path,
+                                     output_name="avg.txt", max_bytes=64, limit=30, memory_limit=10**9)
+    assert (out.body, out.reason, out.exit_code) == (None, doc_convert.NOT_STARTED, None)

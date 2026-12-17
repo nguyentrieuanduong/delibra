@@ -1,8 +1,8 @@
 """The bubblewrap command for one converter step on Linux (Ubuntu U3 design 2026-12-10).
 
-Only what the step needs exists inside: /usr read-only, the measured system files, the Python
-install, the worker, the models, the staged source, and the scratch folder, the one writable
-place, bound last. No network, its own PID namespace, no nested user namespaces, killed with
+Only what the step needs exists inside: /usr read-only, the measured system files, for a worker
+step the Python install, the worker and the models, the staged source, and the scratch folder,
+the one writable place, bound last. No network, its own PID namespace, no nested user namespaces, killed with
 its parent. app.doc_convert runs it under the size-limit shim and watches scratch.
 """
 
@@ -27,10 +27,12 @@ SYSTEM_DIRS: tuple[str, ...] = ()
 class Binds:
     out: Path
     source: Path
-    prefix: Path
-    base_prefix: Path
-    worker_dir: Path
-    models: Path
+    # A worker step's Python install, worker and models. An image step (Ubuntu U4) runs a
+    # /usr/bin libvips tool and gets none of them (Codex review B1, 2026-12-17).
+    prefix: Path | None = None
+    base_prefix: Path | None = None
+    worker_dir: Path | None = None
+    models: Path | None = None
 
 
 def _usr_links(root: Path) -> list[str]:
@@ -46,13 +48,21 @@ def _usr_links(root: Path) -> list[str]:
     return args
 
 
-def argv(bwrap: str, binds: Binds, command: list[str], *, root: Path = Path("/")) -> list[str]:
-    args = [bwrap, *FLAGS, "--ro-bind", "/usr", "/usr", *_usr_links(root)]
+def argv(bwrap: str, binds: Binds, command: list[str], *, root: Path = Path("/"),
+         status_fd: int | None = None) -> list[str]:
+    """`status_fd`: bwrap writes {"exit-code": N} there only once its setup is done and the
+    command was started, so a failed launch is told apart from the command's own exit
+    (bwrap 0.9.0, measured on ubuntu-dev 2026-12-17)."""
+
+    args = [bwrap, *FLAGS]
+    if status_fd is not None:
+        args += ["--json-status-fd", str(status_fd)]
+    args += ["--ro-bind", "/usr", "/usr", *_usr_links(root)]
     for path in (*SYSTEM_FILES, *SYSTEM_DIRS):
         args += ["--ro-bind-try", path, path]
     args += ["--proc", "/proc", "--dev", "/dev"]
     read_only = (binds.prefix, binds.base_prefix, binds.worker_dir, binds.models, binds.source)
-    for path in dict.fromkeys(read_only):  # once each; /usr may come twice
+    for path in dict.fromkeys(p for p in read_only if p is not None):  # once each; /usr may come twice
         args += ["--ro-bind", str(path), str(path)]
     # bwrap builds / and /dev on tmpfs the sandboxed user can write (~half the RAM each,
     # outside the scratch budget; measured 2026-12-10): read-only once everything is mounted.

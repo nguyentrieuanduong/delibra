@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import subprocess
 import sys
 from pathlib import Path
 
@@ -50,3 +52,39 @@ CONVERTER = pytest.mark.skipif(
          or (sys.platform.startswith("linux") and Path("/usr/bin/bwrap").exists())),
     reason="a converter sandbox: sandbox-exec (macOS) or bubblewrap (Linux)",
 )
+
+
+@functools.cache
+def hevc_decoder() -> bool:
+    """Whether libvips here decodes HEIC pixels (libheif-plugin-libde265, optional in U4):
+    the probe's mean, as the service checks it, without a sandbox."""
+
+    from app.image_view import PROBE_HEIC, _probe_result
+
+    try:
+        done = subprocess.run(["/usr/bin/vips", "avg", str(PROBE_HEIC)], capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return done.returncode == 0 and _probe_result(done.stdout) is True
+
+
+async def real_vips(monkeypatch: pytest.MonkeyPatch, *, sandbox_off: bool = False, hevc: bool = False) -> None:
+    """Setup for a test of the real libvips tools (under the VIPS mark), review Q2 (Codex,
+    2026-12-17): Linux, the image policy, and what this test needs beyond the tools: a
+    working bubblewrap unless `sandbox_off`, the optional HEVC decoder if `hevc`. On the
+    qualified host (Ubuntu 24.04 arm64) each need is mandatory and its absence fails the
+    test; elsewhere the test is skipped with the reason."""
+
+    from app import platform_support as ps
+
+    monkeypatch.setattr(ps, "current_system", lambda: "linux")
+    ps.configure_sandbox_off((), False, images=sandbox_off)
+    missing = None
+    if not sandbox_off and (problem := await ps.sandbox_problem()) is not None:
+        missing = f"a working bubblewrap ({problem})"
+    elif hevc and not hevc_decoder():
+        missing = "the HEVC decoder (libheif-plugin-libde265)"
+    if missing is not None:
+        if ps.linux_converter_qualified():
+            pytest.fail(f"the qualified host needs {missing}")
+        pytest.skip(f"needs {missing}")
