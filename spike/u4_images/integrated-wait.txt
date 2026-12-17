@@ -1,0 +1,36 @@
+# 2026-12-17, ubuntu-dev, feature/u4-image-waits (answer-at-once design, before commit), --wait-for-document
+mode: image encodes are answered waiting while the document converts
+huge.heic preview image/jpeg 2028143 B 133.53 s
+huge.heic full image/jpeg 78970656 B 5.92 s
+photo48.heic preview image/jpeg 2346134 B 1.19 s
+photo48.heic full image/jpeg 19409517 B 1.39 s
+photo48.tiff preview image/jpeg 2391548 B 0.82 s
+photo48.tiff full image/jpeg 20055100 B 0.54 s
+photo16.exr preview image/png 33140747 B 4.47 s
+photo16.exr full image/png 33140747 B 4.33 s
+photo16.jp2 preview image/jpeg 4548154 B 1.23 s
+photo16.jp2 full image/jpeg 5786313 B 1.21 s
+iphone.heic preview image/jpeg 2381345 B 0.45 s
+iphone.heic full image/jpeg 3279179 B 0.42 s
+pass 1: 12 outputs, 207477583 B, cache 204199032 B peak so far
+cancel: cancelled True, image processes left [], scratch left []
+binds: (none) | longest conversion 30 min | memory cap 4 GiB
+sample0.pdf: converted 126.0s tree peak 2358 MiB worker HWM 2273 MiB check 3.5 ms out 37172 B  as expected
+all as expected
+
+document exit 0; image passes 1
+wall 156.1 s; sampled CPU s: server 14.3, document 235.8, image steps 52.8; machine busy 312.2 CPU s = 2.00 of 4 cores
+2776 samples every 50 ms; peaks:
+  server RSS: 106 MiB
+  server threads: 4
+  image steps RSS: 1185 MiB
+  image steps threads: 18
+  document RSS: 2385 MiB
+  document threads: 43
+  total RSS (same sample): 2414 MiB
+  total threads (same sample): 47
+  cache bytes: 195 MiB
+  image scratch bytes: 156 MiB
+  document scratch bytes: 5 MiB
+script maxrss 185440 KiB
+RESULT PASS

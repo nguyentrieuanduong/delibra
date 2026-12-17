@@ -200,3 +200,15 @@ def test_the_loopback_gate_names_the_setting_it_refuses() -> None:
         require_loopback_client(Peer(), reason=CODING_ONLY_HERE)
     assert (default.value.status_code, default.value.detail) == (403, "Only this machine can change this setting")
     assert named.value.detail == CODING_ONLY_HERE
+
+
+def test_image_conversions_wait_on_the_servers_conversion_slot(tmp_path) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.config import Settings
+    from app.main import create_app
+
+    app = create_app(settings_override=Settings(home=tmp_path / "home", run_timeout=2),
+                     provider_commands={"claude": "/missing/claude", "codex": "/missing/codex"})
+    with TestClient(app, base_url="http://localhost"):
+        assert app.state.image_service.documents_busy == app.state.download_manager.converting

@@ -1918,8 +1918,99 @@ function bindConverter(root) {
   update();
 }
 
+// Linux: a project image that needs converting is answered 503 while a document converts
+// (U4 decision 2026-12-17, "wait on the page"). The page shows the server's sentence under it
+// and loads it again whenever the conversion queue changes (the page channel's
+// "conversions" event), so no request stays open.
+const IMAGE_WAITING_CLASS = "image-waiting";
+
+function isProjectImage(img) {
+  return Boolean(img && img.tagName === "IMG" && typeof img.getAttribute === "function" &&
+    /\/files\/image\?/.test(img.getAttribute("src") || ""));
+}
+
+function imageRetryUrl(src, n) {
+  return src.replace(/&retry=\d+$/, "") + "&retry=" + n;
+}
+
+// The note goes after the image, or after the link a Markdown image sits in, so it is
+// plain text rather than part of the link.
+function noteAnchor(img) {
+  const parent = img.parentElement;
+  return parent && parent.tagName === "A" ? parent : img;
+}
+
+function waitingNote(img) {
+  const next = noteAnchor(img).nextElementSibling;
+  return next && next.className === IMAGE_WAITING_CLASS ? next : null;
+}
+
+function clearWaitingImage(img) {
+  delete img.dataset.imageWaiting;
+  const note = waitingNote(img);
+  if (note) {
+    note.remove();
+  }
+}
+
+function reloadImage(img) {
+  const n = Number(img.dataset.imageRetry || 0) + 1;
+  img.dataset.imageRetry = String(n);
+  img.setAttribute("src", imageRetryUrl(img.getAttribute("src"), n));
+}
+
+// After an image failed to load: true when it waits for a document conversion. The status is
+// read by asking again (an <img> error carries none); for an image whose conversion failed
+// that runs its checks once more, bounded by one per browser error (review F6, accepted).
+async function checkWaitingImage(img, fetchFn) {
+  let response;
+  try {
+    response = await fetchFn(img.src, { credentials: "same-origin", cache: "no-store" });
+  } catch (_error) {
+    return false;
+  }
+  if (!response || response.status !== 503) {
+    if (img.dataset.imageWaiting) {
+      clearWaitingImage(img);
+    }
+    // The conversion ended meanwhile: load it again, once. An image served 200 that the
+    // browser cannot show (a corrupt PNG, an SVG without xmlns) would otherwise reload
+    // forever (review F4/S2); a successful load or a new wait allows it again.
+    if (response && response.status === 200 && !img.dataset.imageReadyReload) {
+      img.dataset.imageReadyReload = "1";
+      reloadImage(img);
+    }
+    return false;
+  }
+  img.dataset.imageWaiting = "1";  // before the body: a conversions event may come meanwhile (F5)
+  delete img.dataset.imageReadyReload;
+  const text = await response.text();
+  const existing = waitingNote(img);
+  if (existing) {
+    existing.textContent = text;
+    return true;
+  }
+  const note = img.ownerDocument.createElement("span");
+  note.className = IMAGE_WAITING_CLASS;
+  note.setAttribute("role", "status");
+  note.textContent = text;
+  noteAnchor(img).after(note);
+  return true;
+}
+
+function retryWaitingImages(root) {
+  const images = Array.from(root.querySelectorAll("img[data-image-waiting]"));
+  images.forEach(reloadImage);
+  return images.length;
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
+    IMAGE_WAITING_CLASS,
+    isProjectImage,
+    imageRetryUrl,
+    checkWaitingImage,
+    retryWaitingImages,
     converterBytes,
     syncAutoStartAvailability,
     ONGOING_CHATS_MESSAGE,
@@ -2244,6 +2335,29 @@ if (typeof document !== "undefined") {
   document.addEventListener("change", function (event) {
     if (event.target.matches && event.target.matches("[data-agent-defaults] [data-effort-select]")) {
       event.target.dataset.edited = "true";
+    }
+  });
+
+  // Images waiting for a document conversion (see checkWaitingImage). error and load do
+  // not bubble: listen while capturing.
+  document.addEventListener("error", function (event) {
+    if (isProjectImage(event.target)) {
+      checkWaitingImage(event.target, window.fetch.bind(window));
+    }
+  }, true);
+  document.addEventListener("load", function (event) {
+    const img = event.target;
+    if (img && img.dataset && isProjectImage(img)) {
+      delete img.dataset.imageReadyReload;
+      if (img.dataset.imageWaiting) {
+        clearWaitingImage(img);
+      }
+    }
+  }, true);
+  // BeforeMessage: the transfer panels cancel the swap, so htmx:sseMessage never follows.
+  document.addEventListener("htmx:sseBeforeMessage", function (event) {
+    if (event.detail && event.detail.type === "conversions") {
+      retryWaitingImages(document);
     }
   });
 

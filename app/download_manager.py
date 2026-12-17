@@ -984,7 +984,8 @@ class DownloadManager:
         return self._queue.slot_busy_elsewhere()
 
     def converting(self) -> bool:
-        """A conversion holds the server's one slot right now."""
+        """A conversion (or a converter models action) holds the server's one slot right now.
+        Linux image encodes wait while it does (U4 decision 2026-12-17)."""
 
         return self._convert_slot.locked()
 

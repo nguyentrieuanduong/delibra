@@ -15,7 +15,7 @@ from starlette.types import Receive, Scope, Send
 
 from app.attachments import attachment_disposition
 from app.download_rules import safe_name
-from app.image_view import MEDIA_TYPES, ImageRefused, image_kind
+from app.image_view import MEDIA_TYPES, ImageRefused, ImageWaiting, image_kind
 from app.security import is_loopback_client
 from app.platform_support import converter_refusal
 from app.project_routing import request_project
@@ -348,6 +348,9 @@ async def image_file(
         raise HTTPException(status_code=422, detail="invalid project file path", headers=IMAGE_HEADERS) from exc
     except ProjectFileDisplayError as exc:
         raise HTTPException(status_code=404, detail="file cannot be displayed", headers=IMAGE_HEADERS) from exc
+    except ImageWaiting as exc:  # the page loads it again after the conversion (app.js)
+        return PlainTextResponse(str(exc), status_code=503,
+                                 headers={**IMAGE_HEADERS, "Cache-Control": "no-store"})
     except ImageRefused as exc:
         return PlainTextResponse(str(exc), status_code=422, headers=IMAGE_HEADERS)
     headers = {**IMAGE_HEADERS, "ETag": served.etag, "Content-Disposition": "inline"}
