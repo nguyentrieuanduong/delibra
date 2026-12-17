@@ -805,43 +805,68 @@ async def test_linux_missing_libvips_names_the_install_line(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_linux_encodes_wait_while_a_document_converts(tmp_path, monkeypatch) -> None:
-    """U4 decision 2026-12-17: sustained image work made a concurrent Docling conversion time
-    out (FINDINGS), so a Linux encode waits for the conversion slot; header reads, cached
-    variants and browser formats do not."""
-    import asyncio
+async def test_linux_encodes_are_answered_waiting_while_a_document_converts(tmp_path, monkeypatch) -> None:
+    """U4 decision 2026-12-17 (the user chose "wait on the page"): sustained image work made a
+    concurrent Docling conversion time out (FINDINGS), so a Linux encode is answered at once
+    with ImageWaiting while a document converts, and the page loads it again afterwards.
+    Header reads, cached variants and browser formats are not affected; no request is held."""
     root = _project(tmp_path)
     (root / "b.png").write_bytes(PNG)
     calls: list = []
     service = _linux_service(tmp_path, monkeypatch, _fake_vips(_vips_head(30, 20, 3, "tiffload"), calls))
-    documents_done, waits = asyncio.Event(), []
+    busy = [False]
+    service.documents_busy = lambda: busy[0]
+    _body(await service.serve("p" * 32, root, "a.tiff", "preview"))       # cached while idle
+    busy[0] = True
+    assert (await service.info("p" * 32, root, "a.tiff")).width == 30
+    _body(await service.serve("p" * 32, root, "b.png", "full"))
+    _body(await service.serve("p" * 32, root, "a.tiff", "preview"))
+    encodes = len(calls)
+    with pytest.raises(image_view.ImageWaiting) as waiting:
+        await service.serve("p" * 32, root, "a.tiff", "full")
+    assert str(waiting.value) == image_view.DOCUMENTS_BUSY and isinstance(waiting.value, image_view.ImageRefused)
+    assert len(calls) == encodes and not list((tmp_path / "scratch").iterdir())
+    busy[0] = False
+    assert _body(await service.serve("p" * 32, root, "a.tiff", "full")) == JPEG
 
-    async def wait_for_documents():
-        waits.append(True)
-        await documents_done.wait()
 
-    service.wait_for_documents = wait_for_documents
-    assert (await service.info("p" * 32, root, "a.tiff")).width == 30    # header read: no wait
-    _body(await service.serve("p" * 32, root, "b.png", "full"))          # browser format: no wait
-    assert waits == []
-    task = asyncio.create_task(service.serve("p" * 32, root, "a.tiff", "full"))
+@pytest.mark.asyncio
+async def test_a_document_that_starts_while_an_image_queues_stops_its_encode(tmp_path, monkeypatch) -> None:
+    """Review F2: the check is made again once the image job slot is ours, so images that
+    queued while the slot was free do not all encode after a document has started."""
+    import asyncio
+    root = _project(tmp_path)
+    (root / "b.tiff").write_bytes(b"II*\0" + b"1" * 64)
+    calls: list = []
+    entered, release = asyncio.Event(), asyncio.Event()
+    fake = _fake_vips(_vips_head(30, 20, 3, "tiffload"), calls)
+
+    async def run_vips(staged, kind, **kw):
+        if kind == "vips" and not entered.is_set():
+            entered.set()
+            await release.wait()
+        return await fake(staged, kind, **kw)
+
+    service = _linux_service(tmp_path, monkeypatch, run_vips)
+    busy = [False]
+    service.documents_busy = lambda: busy[0]
+    first = asyncio.create_task(service.serve("p" * 32, root, "a.tiff", "full"))
+    await asyncio.wait_for(entered.wait(), 5)
+    second = asyncio.create_task(service.serve("p" * 32, root, "b.tiff", "full"))  # queues on the job slot
     await asyncio.sleep(0.05)
-    assert waits == [True] and not task.done() and [c[0] for c in calls] == ["vips-info"]
-    documents_done.set()
-    assert _body(await asyncio.wait_for(task, 5)) == JPEG
-    _body(await service.serve("p" * 32, root, "a.tiff", "full"))        # cached: no wait
-    assert waits == [True]
+    busy[0] = True                                  # a document starts
+    release.set()
+    assert _body(await first) == JPEG               # already encoding: finishes
+    with pytest.raises(image_view.ImageWaiting):
+        await second
+    assert [c[0] for c in calls].count("vips") == 1
 
 
 @pytest.mark.asyncio
 async def test_macos_encodes_never_wait_for_documents(tmp_path, monkeypatch) -> None:
     root = _project(tmp_path)
     service = _converting_service(tmp_path, monkeypatch, _fake_sips())
-
-    async def never():
-        raise AssertionError("sips does not wait")
-
-    service.wait_for_documents = never
+    service.documents_busy = lambda: True
     assert _body(await service.serve("p" * 32, root, "a.tiff", "preview"))
 
 

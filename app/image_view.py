@@ -9,7 +9,7 @@ text output; it never decodes image data itself.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 import functools
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -299,6 +299,7 @@ CONVERT_SECONDS = 60
 PREVIEW_QUALITY = 88
 FULL_QUALITY = 92
 LINUX_IMAGE_JOBS = 1  # U4-D7: raising it needs an integrated measurement first
+DOCUMENTS_BUSY = "Waiting for a document conversion to finish."
 CONVERTER_VERSIONS = {"sips": "sips-1", "vips": "vips-1"}
 CONVERTED_MAX_BYTES = 256 * 1024**2
 INFO_MAX_BYTES = 64 * 1024
@@ -347,6 +348,11 @@ async def _in_thread(function, *args):
 
 class ImageRefused(Exception):
     """The image cannot be shown; str(exc) is the sentence the user sees."""
+
+
+class ImageWaiting(ImageRefused):
+    """Linux: a document converts, so this image converts after it (U4 decision 2026-12-17).
+    The route answers 503; the page loads the image again when the conversion ends."""
 
 
 def _check_pixels(info: "ImageInfo") -> None:
@@ -432,10 +438,11 @@ class ImageService:
         self._locks = [asyncio.Lock() for _ in range(_LOCKS)]
         self._hevc: bool | None = None  # the HEVC probe's answer, kept until restart
         self._hevc_lock = asyncio.Lock()
-        # Set at startup to the download manager's: a Linux encode waits while a document
-        # converts. Ten back-to-back passes of large images made a concurrent Docling
-        # conversion time out (U4 decision 2026-12-17, spike/FINDINGS.md); macOS is unchanged.
-        self.wait_for_documents: Callable[[], Awaitable[None]] | None = None
+        # Set at startup to the download manager's `converting`: while it is true a Linux
+        # encode is answered ImageWaiting and the page loads the image again afterwards.
+        # Ten back-to-back passes of large images made a concurrent Docling conversion time
+        # out (U4 decision 2026-12-17, spike/FINDINGS.md); macOS is unchanged.
+        self.documents_busy: Callable[[], bool] | None = None
 
     def _can_convert(self) -> bool:
         return Path(self.sandbox).is_file()
@@ -486,6 +493,13 @@ class ImageService:
                         f"This image cannot be displayed ({out.reason or 'the HEVC check gave no result'}).")
             if not self._hevc:
                 raise ImageRefused(HEVC_MISSING)
+
+    def _refuse_while_documents_convert(self) -> None:
+        """Linux: no encode starts while a document converts. Answered at once, never held
+        (an open request blocks one of the browser's few connections; review F1, F3)."""
+
+        if self.backend == "vips" and self.documents_busy is not None and self.documents_busy():
+            raise ImageWaiting(DOCUMENTS_BUSY)
 
     def _lock(self, name: str) -> asyncio.Lock:
         return self._locks[int(sha256(name.encode()).hexdigest()[:4], 16) % _LOCKS]
@@ -666,11 +680,11 @@ class ImageService:
         async with self._lock(name):
             descriptor = self.cache.open(name)
             if descriptor is None:
-                if self.backend == "vips" and self.wait_for_documents is not None:
-                    await self.wait_for_documents()
+                self._refuse_while_documents_convert()
                 # One snapshot per conversion: dimensions, pixel limit and alpha are checked
                 # again on the copy that is encoded, even when cached info exists (Codex B2).
                 async with self._slots:
+                    self._refuse_while_documents_convert()  # it may have started meanwhile (review F2)
                     with self._work() as work:
                         staged, fresh = await self._inspect(source, work)
                         if (fresh.width, fresh.height, fresh.has_alpha) != (info.width, info.height, info.has_alpha):

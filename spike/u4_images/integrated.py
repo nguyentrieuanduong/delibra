@@ -4,9 +4,10 @@ Run in ubuntu-dev from the checkout:
 envs/bin/python -I spike/u4_images/integrated.py ~/u4/samples ~/delibra/tmp/u3/samples/user-b-20.pdf \
     [--image-nice N | --wait-for-document] > spike/u4_images/integrated.txt
 --image-nice is an experiment only: each image step lowers its own CPU priority before bwrap.
---wait-for-document gives ImageService the wait Delibra now has (U4 decision 2026-12-17): an
-encode waits while the document converts; here the document is a child process, so the wait
-polls for its exit instead of the server's conversion slot.
+--wait-for-document gives ImageService what Delibra now has (U4 decision 2026-12-17): while
+the document converts an encode is answered ImageWaiting, and (as the page does) the image is
+asked for again later; here the document is a child process, so "busy" is whether it runs,
+not the server's conversion slot.
 A measurement script: stdout is its report; the exit status says whether every check passed.
 
 Review B3 (Codex, 2026-12-17): the sampler is a thread, so it keeps sampling while the event
@@ -151,13 +152,8 @@ async def main() -> int:
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     sampler = Sampler(document.pid, work / "cache", work / "scratch", earlier)
     if "--wait-for-document" in sys.argv[3:]:
-        async def wait_for_document() -> None:
-            while running(document.pid):
-                await asyncio.sleep(0.2)
-
-        service.backend = "vips"
-        service.wait_for_documents = wait_for_document
-        print("mode: image encodes wait while the document converts")
+        service.documents_busy = lambda: running(document.pid)
+        print("mode: image encodes are answered waiting while the document converts")
     sampler.start()
     try:
         ok = await measure(service, project, work, document, sampler)
@@ -196,7 +192,12 @@ async def measure(service: image_view.ImageService, project: Path, work: Path, d
         for name in NAMES:
             for variant in ("preview", "full"):
                 began = time.monotonic()
-                served = await service.serve("p" * 32, project, name, variant)
+                while True:
+                    try:
+                        served = await service.serve("p" * 32, project, name, variant)
+                        break
+                    except image_view.ImageWaiting:  # the page asks again when the queue changes
+                        await asyncio.sleep(1)
                 total += served.size
                 if passes == 1:
                     print(f"{name} {variant} {served.media_type} {served.size} B {time.monotonic() - began:.2f} s")

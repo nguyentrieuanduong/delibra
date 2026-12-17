@@ -1258,28 +1258,3 @@ async def test_manual_schedule_failure_and_reverted_source(tmp_path, monkeypatch
     with pytest.raises(StorageError):
         manager.convert_manual(*args)
     assert records.load()[-1].state == "failed" and not manager.conversion_jobs(turn.store_root)
-
-
-@pytest.mark.asyncio
-async def test_waiting_for_documents_ends_when_the_slot_is_free_and_never_holds_it(tmp_path):
-    """U4 decision 2026-12-17: a Linux image conversion waits while a document converts
-    (or a converter models action holds the slot); it never keeps the slot itself."""
-    manager, _turn = setup(tmp_path)
-    await manager.wait_for_documents()                       # free: returns at once
-    assert not manager.converting()
-    release = asyncio.Event()
-
-    async def hold():
-        async with manager.conversion_slot():
-            await release.wait()
-
-    holder = asyncio.create_task(hold())
-    await asyncio.sleep(0)
-    assert manager.converting()
-    waiter = asyncio.create_task(manager.wait_for_documents())
-    await asyncio.sleep(0.05)
-    assert not waiter.done()
-    release.set()
-    await asyncio.wait_for(waiter, 5)
-    await holder
-    assert not manager.converting()

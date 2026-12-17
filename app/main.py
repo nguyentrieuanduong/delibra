@@ -293,7 +293,7 @@ def create_app(
             app.state.manager = manager
             app.state.auto_manager = auto_manager
             app.state.download_manager = download_manager
-            app.state.image_service.wait_for_documents = download_manager.wait_for_documents
+            app.state.image_service.documents_busy = download_manager.converting
             app.state.docker_controller = docker_controller
             docker_controller.on_cold_start = functools.partial(record_docker_backend, app)
             app.state.usage_monitor = usage_monitor

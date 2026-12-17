@@ -777,6 +777,25 @@ def test_image_route_serves_png_with_safe_headers(tmp_path: Path) -> None:
         assert again.status_code == 304
 
 
+def test_an_image_waiting_for_a_document_is_answered_503_at_once(tmp_path: Path) -> None:
+    """U4 decision 2026-12-17: the page reloads it after the conversion (app.js); the server
+    holds no request open while a document converts."""
+    from app.image_view import DOCUMENTS_BUSY, ImageWaiting
+
+    app, project, project_path = setup_file_project(tmp_path)
+    (project_path / "a.tiff").write_bytes(b"II*\0" + b"0" * 64)
+
+    async def serve(*_args, **_kwargs):
+        raise ImageWaiting(DOCUMENTS_BUSY)
+
+    with TestClient(app, base_url="http://localhost") as client:
+        app.state.image_service.serve = serve
+        response = client.get(f"/projects/{project.name}/files/image", params={"path": "a.tiff"})
+    assert (response.status_code, response.text) == (503, DOCUMENTS_BUSY)
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["cache-control"] == "no-store"
+
+
 def test_image_route_refuses_with_a_sentence(tmp_path: Path) -> None:
     app, project, project_path = setup_file_project(tmp_path)
     (project_path / "fake.png").write_bytes(b"not a png")

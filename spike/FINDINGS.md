@@ -1614,14 +1614,20 @@ libheif-plugin-libde265 1.17.6-1ubuntu4.11.
   (`OMP_NUM_THREADS=4` on 4 vCPUs) lose most of their work to contention, beyond the share
   the image steps take. One pass of real viewing does not show it; a long browse of very large
   images during a scanned-PDF conversion does. The job count stays at one (U4-D7).
-  **Decided (user, 2026-12-17): image conversions wait while a document converts.** On Linux
-  an encode waits for the server's conversion slot (a document conversion or a converter
-  models action) and gives it back at once; header reads, the probe, cached variants and
-  browser formats do not wait. Remeasured with that wait
-  ([output](u4_images/integrated-wait.txt), the wait polls the document child): the document
-  converted as expected in 126.0 s (Docling 236 CPU s, against 662 CPU s unfinished under
-  contention), the first image waited (preview 131 s), all 12 converted after it, same-sample
-  total 2,446 MiB, RESULT PASS.
+  **Decided (user, 2026-12-17): image conversions wait while a document converts, on the
+  page.** On Linux, while the server's conversion slot is held (a document conversion or a
+  converter models action), an encode is answered at once with 503 "Waiting for a document
+  conversion to finish."; the page shows that under the image and loads it again when the
+  conversion queue changes. No request is held open (a first version that waited inside the
+  request was rejected in review: it held browser connections, stalling the UI, and delayed
+  shutdown). Header reads, the probe, cached variants and browser formats are not affected.
+  Remeasured ([output](u4_images/integrated-wait.txt); "busy" = the document child runs, the
+  script asks again each second): the document converted as expected in 126.0 s (Docling
+  236 CPU s, against 662 CPU s unfinished under contention), the first image waited
+  (preview 133.5 s), all 12 converted after it, same-sample total 2,414 MiB, RESULT PASS.
+  Browser check on the VM (Chromium, slot held by the verify harness): both Markdown images
+  showed the sentence, other requests answered in 0.01–0.03 s, and both loaded by themselves
+  about 1 s after the slot was freed.
 - **Launch failure vs the command's exit (Codex review B2, bwrap 0.9.0, 2026-12-17).** With
   `--json-status-fd`, bwrap writes `{ "child-pid": … }` at once and `{ "exit-code": N }` only
   after its setup succeeded and the command started: a missing bind source or a missing

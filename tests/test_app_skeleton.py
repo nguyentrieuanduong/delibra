@@ -211,4 +211,4 @@ def test_image_conversions_wait_on_the_servers_conversion_slot(tmp_path) -> None
     app = create_app(settings_override=Settings(home=tmp_path / "home", run_timeout=2),
                      provider_commands={"claude": "/missing/claude", "codex": "/missing/codex"})
     with TestClient(app, base_url="http://localhost"):
-        assert app.state.image_service.wait_for_documents == app.state.download_manager.wait_for_documents
+        assert app.state.image_service.documents_busy == app.state.download_manager.converting
