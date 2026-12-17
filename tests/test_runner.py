@@ -135,6 +135,8 @@ class FakeAdapter:
             return [AgentEvent("verified", ok=payload["ok"])]
         if kind == "refuse":
             return [AgentEvent("refuse", "Claude loaded skills outside Delibra's control")]
+        if kind == "mcp_call":
+            return [AgentEvent("mcp_call", payload["tool"], ok=payload["ok"])]
         return [AgentEvent("warning", "fake unknown event")]
 
     def final_text(self) -> str:
@@ -3969,4 +3971,12 @@ async def test_a_files_turn_keeps_auto_memory_unset_and_no_mcp(tmp_path) -> None
     assert record.status == "complete"
     assert (store.rounds_dir(session_id) / "round-01.md").read_text() == "<unset>"
     assert contexts[0].mcp is None
+
+
+@pytest.mark.asyncio
+async def test_cli_reported_mcp_calls_reach_the_turn(tmp_path) -> None:
+    manager, key, turn, *_ = await start_mcp_discussion(tmp_path, "mcp-call-failed", verify_init=False,
+                                                        agent="fake")
+    await manager.wait(key)
+    assert turn.cli_reported["ask_user"] == 1 and turn.cli_failed["ask_user"] == 1
 

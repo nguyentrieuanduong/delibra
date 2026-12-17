@@ -857,3 +857,16 @@ def test_codex_without_mcp_is_unchanged() -> None:
         argv = CodexAdapter(executable="codex").build_command(config(), turn).argv
         assert not any("mcp_servers" in token for token in argv)
 
+
+def test_codex_reports_delibra_mcp_call_outcomes() -> None:
+    adapter = CodexAdapter(executable="codex")
+    failed = {"type": "item.completed", "item": {"id": "i1", "type": "mcp_tool_call", "server": "delibra",
+              "tool": "ask_user", "result": None, "status": "failed",
+              "error": {"message": "MCP tool call cancelled: interactive approval is unavailable in exec mode"}}}
+    ok = {"type": "item.completed", "item": {"id": "i2", "type": "mcp_tool_call", "server": "delibra",
+          "tool": "ask_user", "result": {"content": []}, "error": None, "status": "completed"}}
+    other = {"type": "item.completed", "item": {"id": "i3", "type": "mcp_tool_call", "server": "x",
+             "tool": "t", "status": "failed"}}
+    calls = [e for line in (failed, ok, other) for e in adapter.parse_line(json.dumps(line)) if e.kind == "mcp_call"]
+    assert [(e.text, e.ok) for e in calls] == [("ask_user", False), ("ask_user", True)]
+

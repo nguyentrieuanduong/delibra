@@ -2029,6 +2029,10 @@ class RunManager:
                 if event.ok:  # Claude says Delibra's server is not connected: the gate stays shut (R2 B2)
                     turn.verified.set()
             return True
+        if event.kind == "mcp_call":
+            if turn is not None:
+                turn.note_cli_call(event.text, bool(event.ok))
+            return True
         if event.kind == "refuse":
             # A turn whose CLI loaded something outside Delibra's control (R1 B2): revoke the
             # turn's writes now, record a final permanent failure, and stop the CLI with the

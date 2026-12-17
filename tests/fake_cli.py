@@ -138,6 +138,11 @@ def main() -> int:
         emit({"kind": "refuse"})
         time.sleep(60)
         return 0
+    if mode == "mcp-call-failed":
+        emit({"kind": "init", "session_id": "fake-native-session"})
+        emit({"kind": "mcp_call", "tool": "ask_user", "ok": False})
+        emit({"kind": "result", "text": "done"})
+        return 0
     if mode == "print-env":
         emit({"kind": "init", "session_id": "fake-native-session"})
         emit({"kind": "result", "text": os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "<unset>")})

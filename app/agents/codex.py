@@ -472,6 +472,12 @@ class CodexAdapter:
                 events.append(AgentEvent("progress", "Codex is working"))
             self._pending_message = text
             return events
+        if (event_type == "item.completed" and item_type == "mcp_tool_call"
+                and item.get("server") == "delibra" and isinstance(item.get("tool"), str)):
+            # A Delibra tool call as Codex saw it, so a call that never reached Delibra
+            # (cancelled, failed in transport) still warns on the turn (MCP step 1).
+            ok = item.get("status") == "completed" and not item.get("error")
+            return [*self._flush_interim_message(), AgentEvent("mcp_call", item["tool"], ok=ok)]
 
         events = self._flush_interim_message()
         if event_type == "item.started" and item_type == "command_execution":

@@ -1044,3 +1044,34 @@ def test_a_clean_mcp_init_and_a_files_turn_are_not_checked() -> None:
     files.build_command(config(), chat_context())
     assert [e.kind for e in files.parse_line(json.dumps({**CLEAN_INIT, "skills": ["x"]}))] == ["init"]
 
+
+MCP_USE = {"type": "assistant", "message": {"content": [
+    {"type": "tool_use", "id": "t1", "name": "mcp__delibra__ask_user", "input": {}},
+    {"type": "tool_use", "id": "t2", "name": "Read", "input": {}}]}}
+MCP_RESULT = {"type": "user", "message": {"content": [
+    {"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": "x"},
+    {"type": "tool_result", "tool_use_id": "t2", "content": "y"}]}}
+
+
+def test_claude_reports_delibra_mcp_call_outcomes() -> None:
+    # R3 B13: the offered tools come from build_command, so configure the turn first.
+    adapter = mcp_adapter()
+    events = adapter.parse_line(json.dumps(MCP_USE)) + adapter.parse_line(json.dumps(MCP_RESULT))
+    assert [(e.kind, e.text, e.ok) for e in events if e.kind == "mcp_call"] == [("mcp_call", "ask_user", False)]
+    files = ClaudeAdapter()  # Files control: no tools offered, so no MCP outcome
+    files.build_command(config(), chat_context())
+    assert not [e for line in (MCP_USE, MCP_RESULT) for e in files.parse_line(json.dumps(line)) if e.kind == "mcp_call"]
+    assert not [e for e in ClaudeAdapter().parse_line(json.dumps(MCP_RESULT)) if e.kind == "mcp_call"]  # unconfigured
+
+
+def test_claude_tracks_at_most_256_pending_delibra_calls() -> None:
+    adapter = mcp_adapter()
+    events = []
+    for index in range(300):
+        events += adapter.parse_line(json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": f"u{index}", "name": "mcp__delibra__ask_user", "input": {}},
+            {"type": "tool_use", "id": f"n{index}", "name": "mcp__delibra__request_commit", "input": {}}]}}))
+    assert len(adapter._mcp_uses) == 256 and all(name == "ask_user" for name in adapter._mcp_uses.values())
+    assert [e.text for e in events if e.kind == "warning"] == [
+        "Delibra stopped tracking this turn's tool calls (too many without results)"]
+

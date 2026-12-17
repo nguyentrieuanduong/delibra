@@ -302,6 +302,12 @@ def _delibra_connected(init: dict[str, Any]) -> bool:
                for item in init.get("mcp_servers") or [])
 
 
+MCP_TOOL_PREFIX = "mcp__delibra__"
+# Unmatched Delibra tool_use ids kept per turn (R2 B10: bounded state).
+MCP_PENDING_MAX = 256
+MCP_UNTRACKED = "Delibra stopped tracking this turn's tool calls (too many without results)"
+
+
 def with_mcp(argv: list[str], mcp: McpLaunch | None) -> list[str]:
     if mcp is None:
         return argv
@@ -311,7 +317,7 @@ def with_mcp(argv: list[str], mcp: McpLaunch | None) -> list[str]:
     if "--strict-mcp-config" not in out:
         raise ValueError("Delibra's Claude argv lost --strict-mcp-config")
     allowed = out.index("--allowedTools") + 1
-    out[allowed] += "".join(f",mcp__delibra__{name}" for name in mcp.tools)
+    out[allowed] += "".join(f",{MCP_TOOL_PREFIX}{name}" for name in mcp.tools)
     out.remove("--safe-mode")  # spike S1: --safe-mode drops even an explicit --mcp-config
     return out
 
@@ -328,13 +334,17 @@ class ClaudeAdapter:
         self._final_assistant_usage: dict[str, Any] | None = None
         # MCP step 1: set per turn by build_command.
         self._isolation_check = False
+        # The turn's offered Delibra tools (R3 B13: never unset), and tool_use ids awaiting results.
+        self._mcp_tools: frozenset[str] = frozenset()
         self._mcp_uses: dict[str, str] = {}
+        self._mcp_overflowed = False
 
     def build_command(self, config: SessionConfig, context: RunContext) -> Command:
         if config.effort not in self.EFFORT_LEVELS:
             raise ValueError(f"unsupported Claude effort: {config.effort}")
         # Without --safe-mode (an MCP turn) the init report is checked (amendment M2).
         self._isolation_check = context.mcp is not None
+        self._mcp_tools = frozenset(context.mcp.tools) if context.mcp is not None else frozenset()
         if context.coding is not None:
             argv = with_mcp(self._code_turn_argv(config, context), context.mcp)
             if context.resume_strategy == "native" and context.resume_id:
@@ -549,10 +559,41 @@ class ClaudeAdapter:
             return _rate_limit_events(event.get("rate_limit_info"))
         if event_type == "assistant":
             self._observe_assistant(event.get("message"))
-            return []
-        if event_type in {"user", "system"}:
+            return self._mcp_calls_started(event.get("message"))
+        if event_type == "user":
+            return self._mcp_results(event.get("message"))
+        if event_type == "system":
             return []
         return [AgentEvent("warning", "Claude emitted an unknown event type")]
+
+    def _mcp_calls_started(self, message: Any) -> list[AgentEvent]:
+        """Remember each offered Delibra tool's tool_use id until its result arrives (bounded)."""
+
+        content = message.get("content") if isinstance(message, dict) else None
+        events: list[AgentEvent] = []
+        for block in content if isinstance(content, list) else []:
+            if not (isinstance(block, dict) and block.get("type") == "tool_use"):
+                continue
+            name = block.get("name")
+            tool = name.removeprefix(MCP_TOOL_PREFIX) if isinstance(name, str) and name.startswith(MCP_TOOL_PREFIX) else None
+            if tool is None or tool not in self._mcp_tools:
+                continue
+            if len(self._mcp_uses) < MCP_PENDING_MAX:
+                self._mcp_uses[str(block.get("id"))] = tool
+            elif not self._mcp_overflowed:
+                self._mcp_overflowed = True
+                events.append(AgentEvent("warning", MCP_UNTRACKED))
+        return events
+
+    def _mcp_results(self, message: Any) -> list[AgentEvent]:
+        content = message.get("content") if isinstance(message, dict) else None
+        events = []
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                name = self._mcp_uses.pop(str(block.get("tool_use_id")), None)
+                if name is not None:
+                    events.append(AgentEvent("mcp_call", name, ok=not block.get("is_error", False)))
+        return events
 
     def _observe_assistant(self, message: Any) -> None:
         """Keep the newest usage the primary model reported.
