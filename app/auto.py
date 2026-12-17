@@ -46,6 +46,9 @@ from app.access_requests import APPROVED, RequestStore, continuation_prompt, tur
 from app.change_report import ChangeReport
 from app.continuation import modified_files_since
 from app.live_questions import LIVE_UNAVAILABLE, LiveQuestions, watch_spool
+from app import request_channels
+from app.mcp_endpoint import McpService, McpTurn
+from app.question_tool import QuestionTool
 from app.agents.errors import is_retryable
 from app.models import (
     AUTO_KINDS,
@@ -527,9 +530,12 @@ class AutoManager:
         provider_commands: dict[str, str] | None = None,
         docker: DockerController | None = None,
         downloads: DownloadManager | None = None,
+        mcp: McpService | None = None,
     ) -> None:
         self.registry = registry
         self.downloads = downloads
+        # MCP step 1: Delibra's private tool listener; None or unavailable means files.
+        self.mcp = mcp
         self.locks = locks
         self.settings = settings
         self.runner = runner
@@ -2098,147 +2104,187 @@ class AutoManager:
         turn_cycle: int | None = None
         spool_dir: Path | None = None
         key = None
+        chosen = request_channels.read_request_channels(self.settings.home).get(participant.agent)
+        channel = request_channels.turn_channel(
+            self.settings.home, participant.agent,
+            await self.runner.cli_version(participant.agent) if chosen == "mcp" else None,
+            listener_up=self.mcp is not None and self.mcp.available,
+        )
+        question_tool: QuestionTool | None = None
+        mcp_turn: McpTurn | None = None
         try:
-            async with self.locks.registry_project_sessions(
-                record.project_id,
-                [participant.session_id],
-            ):
-                current = store.load_auto_run(record.id)
-                if self._halted_locked(store, current):
-                    terminal = current
-                else:
-                    # Before the round exists, so a failure here orphans nothing.
-                    view, view_path, spool_dir = self._prepare_questions_locked(store, outbox_root)
-                    turn_cycle = current.current_cycle
-                    if download_policy is not None:
-                        spool_notes = "".join(turn_spool_notes(
-                            outbox_root, download_policy, agent=participant.agent,
-                            code_execution=coding_turn, prompts=prompts,
-                        ))
-                    notes_view, notes_path, notes_live = self._prepare_notes_locked(
-                        store, current, view_path
-                    )
-                    marks_path = (
-                        spool_dir.with_name(MARKS_NAME) if spool_dir is not None else None
-                    )
-                    turn_skills = self._turn_skills(
-                        store, current, "code" if coding_turn else "chat"
-                    )
-                    code_paths: CodeScope | None = None
-                    code_note = ""
-                    if coding_turn:
-                        policy = store.coding_policy()
-                        turn_config = store.load_session(participant.session_id)
-                        code_paths = code_scope(store, turn_config, global_code_roots(self.settings.home),
-                                                reserved=git_paths)
-                        code_note = " " + render_code_execution_note(
-                            prompts, project=store.project_path,
-                            env=store.project_path / policy.env.dir, scope=code_paths,
-                            hosts=effective_hosts(policy, turn_config),
-                            # RunManager prepares these spools for every code-execution turn.
-                            request_spool=turn_spool_paths(outbox_root).requests,
-                            requests_view=RequestStore(store).view_path,
-                            commit_spool=turn_spool_paths(outbox_root).commits,
-                            commit_results=turn_spool_paths(outbox_root).commit_results,
-                        ) + (
-                            docker_note(lease.state.backend, prompts=prompts)
-                            if lease is not None
-                            else ""
+            try:
+                async with self.locks.registry_project_sessions(
+                    record.project_id,
+                    [participant.session_id],
+                ):
+                    current = store.load_auto_run(record.id)
+                    if self._halted_locked(store, current):
+                        terminal = current
+                    else:
+                        # Before the round exists, so a failure here orphans nothing.
+                        view, view_path, spool_dir = self._prepare_questions_locked(store, outbox_root)
+                        turn_cycle = current.current_cycle
+                        if download_policy is not None:
+                            spool_notes = "".join(turn_spool_notes(
+                                outbox_root, download_policy, agent=participant.agent,
+                                code_execution=coding_turn, prompts=prompts,
+                            ))
+                        notes_view, notes_path, notes_live = self._prepare_notes_locked(
+                            store, current, view_path
                         )
-                    round_n = store.allocate_round(participant.session_id)
-                    staged = Path("inputs") / f"round-{round_n:02d}" / "auto-context.md"
-                    skills_note = (
-                        skills_turn_note(
-                            turn_skills[0],
-                            (store.workspace_dir(participant.session_id) / staged).as_posix(),
-                            prompts=prompts,
+                        marks_path = (
+                            spool_dir.with_name(MARKS_NAME) if spool_dir is not None else None
                         )
-                        if turn_skills is not None
-                        else ""
-                    )
-                    request = AutoRunRequest(
-                        auto_id=record.id,
-                        phase="discussion",
-                        cycle=current.current_cycle,
-                        position=current.next_participant,
-                        context_source=context_source,
-                        context_root=store.auto_run_dir(record.id),
-                        context_sha256=context_digest,
-                        execution_prompt=(
-                            (continuation if current.continuation_of == record.continuation_of else "")
-                            + discussion_prompt(staged.as_posix(), prompts=prompts)
-                            + code_note
-                            + skills_note
-                            + (
-                                guidance_gate_note(spool_dir is not None, prompts=prompts)
-                                if turn_skills is not None
-                                or (coding_turn and store.coding_policy().guidance_files)
+                        turn_skills = self._turn_skills(
+                            store, current, "code" if coding_turn else "chat"
+                        )
+                        code_paths: CodeScope | None = None
+                        code_note = ""
+                        if coding_turn:
+                            policy = store.coding_policy()
+                            turn_config = store.load_session(participant.session_id)
+                            code_paths = code_scope(store, turn_config, global_code_roots(self.settings.home),
+                                                    reserved=git_paths)
+                            code_note = " " + render_code_execution_note(
+                                prompts, project=store.project_path,
+                                env=store.project_path / policy.env.dir, scope=code_paths,
+                                hosts=effective_hosts(policy, turn_config),
+                                # RunManager prepares these spools for every code-execution turn.
+                                request_spool=turn_spool_paths(outbox_root).requests,
+                                requests_view=RequestStore(store).view_path,
+                                commit_spool=turn_spool_paths(outbox_root).commits,
+                                commit_results=turn_spool_paths(outbox_root).commit_results,
+                            ) + (
+                                docker_note(lease.state.backend, prompts=prompts)
+                                if lease is not None
                                 else ""
                             )
-                            + disagreement_note(spool_dir is not None, prompts=prompts)
-                            + spool_notes
-                        ) + questions_prompt(
-                            view_path, spool_dir, pause_enabled=current.pause_on_blocking_questions,
-                            prompts=prompts,
-                        ) + notes_prompt(notes_path, live=notes_live, marks_path=marks_path, prompts=prompts),
-                        docker_lease=lease,
-                        code_execution=coding_turn,
-                        code_scope=code_paths,
-                        initial_timeout_seconds=current.future_turn_timeout_seconds,
-                        preserve_native_session=False,
-                        ignore_returned_session=True,
-                    )
-                    key = await self.runner.start_auto_locked(
-                        record.project_id,
-                        participant.session_id,
-                        request,
-                    )
-                    terminal = None
-        finally:
-            store.remove_auto_context(record.id, context_source)
-        if terminal is not None:
-            self._publish_status(terminal)
-            return "done"
-        assert key is not None
-        live = (
-            LiveQuestions(
-                QuestionStore(store.root, self.settings.auto_questions_view_limit),
-                spool_dir,
-                asked_by=participant.session_id,
-                asked_by_name=participant.name,
-                auto_run=record.number,
-                cycle=turn_cycle,
-                round_n=key.round_n,
+                        round_n = store.allocate_round(participant.session_id)
+                        if channel.channel == "mcp" and not (self.mcp is not None and self.mcp.available):
+                            # The listener stopped while this turn waited for the locks (R1 B8):
+                            # registration is the final decision, and files are still prepared.
+                            channel = request_channels.ChannelChoice(
+                                "files",
+                                request_channels.LISTENER_DOWN.format(label=request_channels.label(participant.agent)),
+                            )
+                        if channel.channel == "mcp":
+                            assert self.mcp is not None
+                            question_tool = QuestionTool(
+                                QuestionStore(store.root, self.settings.auto_questions_view_limit),
+                                asked_by=participant.session_id, asked_by_name=participant.name,
+                                auto_run=record.number, cycle=turn_cycle, round_n=round_n,
+                            )
+                            mcp_turn = self.mcp.register(
+                                project_name=store.project.name, agent_name=participant.name,
+                                project_id=record.project_id, session_id=participant.session_id,
+                                round_n=round_n,
+                                tools={"ask_user": question_tool.tool(
+                                    after=partial(self.publish_questions, record.project_id, record.id))},
+                                lock=partial(self.locks.project_sessions, record.project_id, [participant.session_id]),
+                                # Claude MCP turns run without --safe-mode: no write before a clean init (R1 B2).
+                                verify_init=participant.agent == "claude",
+                            )
+                        staged = Path("inputs") / f"round-{round_n:02d}" / "auto-context.md"
+                        skills_note = (
+                            skills_turn_note(
+                                turn_skills[0],
+                                (store.workspace_dir(participant.session_id) / staged).as_posix(),
+                                prompts=prompts,
+                            )
+                            if turn_skills is not None
+                            else ""
+                        )
+                        request = AutoRunRequest(
+                            auto_id=record.id,
+                            phase="discussion",
+                            cycle=current.current_cycle,
+                            position=current.next_participant,
+                            context_source=context_source,
+                            context_root=store.auto_run_dir(record.id),
+                            context_sha256=context_digest,
+                            execution_prompt=(
+                                (continuation if current.continuation_of == record.continuation_of else "")
+                                + discussion_prompt(staged.as_posix(), prompts=prompts)
+                                + code_note
+                                + skills_note
+                                + (
+                                    guidance_gate_note(spool_dir is not None, prompts=prompts)
+                                    if turn_skills is not None
+                                    or (coding_turn and store.coding_policy().guidance_files)
+                                    else ""
+                                )
+                                + disagreement_note(spool_dir is not None, prompts=prompts)
+                                + spool_notes
+                            ) + questions_prompt(
+                                view_path, spool_dir, pause_enabled=current.pause_on_blocking_questions,
+                                prompts=prompts, tool=mcp_turn is not None,
+                            ) + notes_prompt(notes_path, live=notes_live, marks_path=marks_path, prompts=prompts),
+                            docker_lease=lease,
+                            code_execution=coding_turn,
+                            code_scope=code_paths,
+                            initial_timeout_seconds=current.future_turn_timeout_seconds,
+                            preserve_native_session=False,
+                            ignore_returned_session=True,
+                            mcp_turn=mcp_turn,
+                        )
+                        key = await self.runner.start_auto_locked(
+                            record.project_id,
+                            participant.session_id,
+                            request,
+                        )
+                        terminal = None
+            finally:
+                store.remove_auto_context(record.id, context_source)
+            if terminal is not None:
+                self._publish_status(terminal)
+                return "done"
+            assert key is not None
+            live: LiveQuestions | QuestionTool | None = question_tool if question_tool is not None else (
+                LiveQuestions(
+                    QuestionStore(store.root, self.settings.auto_questions_view_limit),
+                    spool_dir,
+                    asked_by=participant.session_id,
+                    asked_by_name=participant.name,
+                    auto_run=record.number,
+                    cycle=turn_cycle,
+                    round_n=key.round_n,
+                )
+                if spool_dir is not None
+                else None
             )
-            if spool_dir is not None
-            else None
-        )
-        # Persisting active_key does not refresh the browser. Publish while the
-        # key is live; otherwise the next automatic status event occurs only
-        # after this round finishes and the timeline can never render it live.
-        self.publish_current_status(record.project_id, record.id)
-        watch = self._start_question_watch(record, participant.session_id, live)
-        download_turn = None
-        if download_policy is not None and self.downloads is not None:
-            download_turn = DownloadTurn(
-                project_id=record.project_id, project_root=store.project_path,
-                store_root=store.root, temp_dir=outbox_root,
-                auto_run=record.number, cycle=turn_cycle, round_n=key.round_n,
-                agent=participant.session_id, agent_name=participant.name,
-                session_id=participant.session_id, policy=download_policy,
-                convert=download_policy.convert,
-                prompts_loader=partial(load_prompts, self.settings.home, store),
-            )
-            self.downloads.begin_turn(download_turn)
-        try:
-            result = await self.runner.wait(key)
+            # Persisting active_key does not refresh the browser. Publish while the
+            # key is live; otherwise the next automatic status event occurs only
+            # after this round finishes and the timeline can never render it live.
+            self.publish_current_status(record.project_id, record.id)
+            watch = self._start_question_watch(
+                record, participant.session_id, live if isinstance(live, LiveQuestions) else None)
+            download_turn = None
+            if download_policy is not None and self.downloads is not None:
+                download_turn = DownloadTurn(
+                    project_id=record.project_id, project_root=store.project_path,
+                    store_root=store.root, temp_dir=outbox_root,
+                    auto_run=record.number, cycle=turn_cycle, round_n=key.round_n,
+                    agent=participant.session_id, agent_name=participant.name,
+                    session_id=participant.session_id, policy=download_policy,
+                    convert=download_policy.convert,
+                    prompts_loader=partial(load_prompts, self.settings.home, store),
+                )
+                self.downloads.begin_turn(download_turn)
+            try:
+                result = await self.runner.wait(key)
+            finally:
+                await self._stop_question_watch(watch)
+                if download_turn is not None:
+                    await self.downloads.stop_watch(download_turn)
+                    # Every outcome keeps what the agent requested, as for questions.
+                    self.downloads.harvest(download_turn, final=True)
+                    self.downloads.end_turn(download_turn)
         finally:
-            await self._stop_question_watch(watch)
-            if download_turn is not None:
-                await self.downloads.stop_watch(download_turn)
-                # Every outcome keeps what the agent requested, as for questions.
-                self.downloads.harvest(download_turn, final=True)
-                self.downloads.end_turn(download_turn)
+            if mcp_turn is not None:
+                await mcp_turn.close()  # no-op when the runner already closed it at CLI exit
+                assert self.mcp is not None
+                self.mcp.forget(mcp_turn)  # the URL answers 404 from here, on every path
         if download_turn is not None and result.status == "complete":
             # Only a completed turn decides a pause; a stopped or failed one
             # is not held up by slow model checks (they finish in background).
@@ -2300,6 +2346,8 @@ class AutoManager:
                             item
                             for item in (
                                 skills_warning,
+                                channel.warning,
+                                *(mcp_turn.warnings() if mcp_turn is not None else ()),
                                 *(
                                     self.downloads.turn_warnings(download_turn)
                                     if download_turn is not None

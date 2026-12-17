@@ -31,6 +31,8 @@ def main() -> int:
     parser.add_argument("--delay", type=float, default=0.01)
     parser.add_argument("--bytes", type=int, default=2_000)
     parser.add_argument("--source")
+    parser.add_argument("--mcp-url")
+    parser.add_argument("--mcp-calls")
     args = parser.parse_args()
     sys.stdin.read()
 
@@ -117,6 +119,41 @@ def main() -> int:
         sys.stderr.write(CODEX_REVOKED + "\n")
         sys.stderr.flush()
         return 1
+    if mode in {"mcp-ask", "refuse-then-ask"}:
+        # A real MCP client over HTTP (stdlib only): discovery, then one tools/call per item.
+        import urllib.error
+        import urllib.request
+
+        def post(message: dict) -> dict:
+            request = urllib.request.Request(args.mcp_url, data=json.dumps(message).encode(), method="POST",
+                                             headers={"content-type": "application/json",
+                                                      "accept": "application/json, text/event-stream"})
+            try:
+                with urllib.request.urlopen(request, timeout=10) as reply:
+                    body = reply.read()
+            except urllib.error.HTTPError as refused:
+                body = refused.read()
+            return json.loads(body) if body else {}
+
+        if mode == "refuse-then-ask":
+            emit({"kind": "refuse"})
+        emit({"kind": "init", "session_id": "fake-native-session"})  # real CLIs report init first
+        post({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+              "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                         "clientInfo": {"name": "fake", "version": "1"}}})
+        post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        answers = [post({"jsonrpc": "2.0", "id": 3 + index, "method": "tools/call",
+                         "params": {"name": "ask_user", "arguments": arguments}})
+                   for index, arguments in enumerate(json.loads(args.mcp_calls or "[]"))]
+        emit({"kind": "result", "text": json.dumps([a.get("result", {}).get("structuredContent") for a in answers])})
+        return 0
+    if mode == "exit-leaving-child":
+        # The CLI exits while a child it started keeps stdout open (R2 B3).
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1.5)"], stdout=sys.stdout)
+        emit({"kind": "init", "session_id": "fake-native-session"})
+        emit({"kind": "result", "text": "done"})
+        return 0
     if mode in {"verified-false", "verified-true"}:
         # A Claude MCP turn's init check outcome (MCP step 1), after a call has started waiting.
         emit({"kind": "init", "session_id": "fake-native-session"})

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import time
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -45,7 +47,9 @@ from app.coding import (
 )
 from app.docker_backend import DockerUnavailable
 from app.config import Settings
+from app import request_channels
 from app.main import create_app
+from app.mcp_endpoint import McpService
 from app.models import (
     AutoArtifact,
     AutoBaselineEntry,
@@ -482,6 +486,8 @@ class PlannedOutput:
     access: tuple[tuple[str, str], ...] = ()
     # Shell run by the turn's own process before the fake CLI (cwd: the workspace).
     shell: str | None = None
+    # MCP step 1: ask_user calls a real MCP client makes when the turn has Delibra tools.
+    mcp_calls: tuple[dict, ...] | None = None
 
 
 class RecordingAutoAdapter:
@@ -551,6 +557,11 @@ class RecordingAutoAdapter:
             )
         )
         argv = [sys.executable, str(FAKE_CLI), "--mode", mode, "--delay", str(self.output.delay)]
+        if context.mcp is not None:
+            self.factory.calls[-1]["mcp"] = context.mcp
+            if self.output.mcp_calls is not None:
+                argv = [sys.executable, str(FAKE_CLI), "--mode", self.output.failure_mode or "mcp-ask",
+                        "--mcp-url", context.mcp.url, "--mcp-calls", json.dumps(list(self.output.mcp_calls))]
         if self.output.shell is not None:
             argv = ["/bin/sh", "-c", f"{self.output.shell}; exec \"$@\"", "sh", *argv]
         return Command(argv, context.user_prompt)
@@ -564,6 +575,8 @@ class RecordingAutoAdapter:
             return [AgentEvent("text_delta", payload.get("text", ""))]
         if kind == "error":
             return [AgentEvent("error", payload.get("text", "provider failed"))]
+        if kind == "refuse":
+            return [AgentEvent("refuse", "loaded skills")]
         if kind == "result":
             self._final = self.output.content
             if self._verdict_line:
@@ -604,6 +617,8 @@ def auto_manager_fixture(
     project_dir_name: str = "project",
     docker=None,
     run_timeout: int = 2,
+    agents: tuple[str, ...] | None = None,
+    mcp: McpService | None = None,
 ) -> tuple[AutoManager, RecordingAutoFactory, str, list[str], ProjectStore]:
     settings = Settings(
         home=tmp_path / "home",
@@ -632,7 +647,7 @@ def auto_manager_fixture(
             SessionConfig(
                 id=session_id,
                 name=f"Agent {index + 1}",
-                agent="fake",
+                agent=agents[index] if agents is not None else "fake",
                 model="success",
                 effort="low",
                 role_instructions=f"Role {index + 1}",
@@ -659,6 +674,7 @@ def auto_manager_fixture(
         settings=settings,
         runner=runner,
         docker=docker,
+        mcp=mcp,
     )
     runner.docker = docker  # main.py wires both to one controller
     return manager, factory, project.id, session_ids, store
@@ -6909,3 +6925,222 @@ async def test_codex_auto_start_and_resume_with_blocked_bwrap(tmp_path, monkeypa
     await manager.resume(project, created.id, max_cycles=2, turn_timeout_seconds=120)
     assert (await wait_for_auto_terminal(manager, project, created.id)).status == "converged"
     assert factory.created == 4
+
+
+# ------------------------------------------------------------------ MCP step 1 (ask_user)
+
+
+@pytest.fixture
+def mcp_for_fake(monkeypatch):
+    """Participant agent "fake-mcp" qualifies for MCP; "fake" keeps files."""
+    monkeypatch.setattr("app.request_channels.MCP_QUALIFIED", {("fake-mcp", "macos"): "1.0.0"})
+    monkeypatch.setattr("app.request_channels.host_key", lambda host=None: "macos")
+    monkeypatch.setattr("app.request_channels.read_request_channels", lambda home: {"fake-mcp": "mcp"})
+
+    async def version(self, agent):
+        return "1.0.0"
+
+    monkeypatch.setattr("app.runner.RunManager.cli_version", version)
+
+
+@pytest.mark.asyncio
+async def test_mixed_channels_ask_into_one_store_with_one_id_sequence(tmp_path, mcp_for_fake) -> None:
+    service = McpService()
+    await service.start()
+    try:
+        manager, factory, project_id, session_ids, store = auto_manager_fixture(
+            tmp_path,
+            [PlannedOutput("first", mcp_calls=(
+                {"request_id": "q1", "question": "Over MCP?", "assumption": "yes", "blocking": False},)),
+             PlannedOutput("second", outbox=_outbox({"question": "Over files?"}))],
+            agents=("fake-mcp", "fake"), mcp=service,
+        )
+        _, terminal = await _one_cycle(manager, project_id, session_ids, max_cycles=1)
+    finally:
+        await service.stop()
+    questions = QuestionStore(store.root, 50).load().questions
+    assert [(q.id, q.question, q.asked_by) for q in questions] == [
+        ("Q1", "Over MCP?", session_ids[0]), ("Q2", "Over files?", session_ids[1])]
+    assert terminal.discussion[0].asked == ["Q1"] and terminal.discussion[1].asked == ["Q2"]
+    assert "ask_user" in factory.calls[0]["prompt"] and "/questions/outbox" not in factory.calls[0]["prompt"]
+    assert "/questions/outbox" in factory.calls[1]["prompt"]
+    assert factory.calls[0]["mcp"].tools == ("ask_user",) and "mcp" not in factory.calls[1]
+    assert not terminal.discussion[0].warning  # healthy: initialized, listed, one call
+
+
+@pytest.mark.asyncio
+async def test_an_unqualified_version_uses_files_and_says_why(tmp_path, mcp_for_fake, monkeypatch) -> None:
+    async def old(self, agent):
+        return "0.9.0"
+
+    monkeypatch.setattr("app.runner.RunManager.cli_version", old)
+    service = McpService()
+    await service.start()
+    try:
+        manager, factory, project_id, session_ids, _store = auto_manager_fixture(
+            tmp_path, [PlannedOutput("one"), PlannedOutput("two")],
+            agents=("fake-mcp", "fake"), mcp=service)
+        _, terminal = await _one_cycle(manager, project_id, session_ids, max_cycles=1)
+    finally:
+        await service.stop()
+    assert "mcp" not in factory.calls[0]
+    assert "0.9.0 is not qualified" in terminal.discussion[0].warning
+
+
+@pytest.mark.asyncio
+async def test_a_turn_that_never_initializes_warns(tmp_path, mcp_for_fake) -> None:
+    service = McpService()
+    await service.start()
+    try:
+        manager, factory, project_id, session_ids, _store = auto_manager_fixture(
+            tmp_path, [PlannedOutput("one"), PlannedOutput("two")],  # mcp_calls None: no initialize
+            agents=("fake-mcp", "fake"), mcp=service)
+        _, terminal = await _one_cycle(manager, project_id, session_ids, max_cycles=1)
+    finally:
+        await service.stop()
+    assert "mcp" in factory.calls[0]
+    assert "Delibra tools were unavailable in this turn" in terminal.discussion[0].warning
+
+
+@pytest.mark.asyncio
+async def test_a_blocking_mcp_question_pauses_like_a_file_question(tmp_path, mcp_for_fake) -> None:
+    service = McpService()
+    await service.start()
+    try:
+        manager, factory, project_id, session_ids, _ = auto_manager_fixture(
+            tmp_path,
+            [PlannedOutput("Alpha", mcp_calls=(
+                {"request_id": "q1", "question": "Deploy where?", "assumption": "", "blocking": True},)),
+             PlannedOutput("must not run")],
+            agents=("fake-mcp", "fake"), mcp=service,
+        )
+        _, terminal = await _one_cycle(manager, project_id, session_ids, max_cycles=2)
+    finally:
+        await service.stop()
+    assert terminal.status == "stopped"
+    assert terminal.terminal_reason == "paused: Agent 1 needs input (Q1)"
+    assert factory.created == 1
+
+
+@pytest.mark.asyncio
+async def test_a_late_call_during_runner_finalization_is_refused(tmp_path, mcp_for_fake, monkeypatch) -> None:
+    # Hold the runner's finalization after the CLI exits, then call the turn's URL.
+    service = McpService()
+    await service.start()
+    held, release, late = asyncio.Event(), asyncio.Event(), {}
+    real = RunManager._finalize  # runs after the CLI exited and after the runner closed the turn
+    async def hold(self, *args, **kwargs):
+        held.set()
+        await release.wait()
+        return await real(self, *args, **kwargs)
+    monkeypatch.setattr(RunManager, "_finalize", hold)
+    try:
+        manager, factory, project_id, session_ids, store = auto_manager_fixture(
+            tmp_path, [PlannedOutput("one", mcp_calls=()), PlannedOutput("two")],
+            agents=("fake-mcp", "fake"), mcp=service)
+        run = asyncio.create_task(_one_cycle(manager, project_id, session_ids, max_cycles=1))
+        await asyncio.wait_for(held.wait(), 10)
+        async with httpx.AsyncClient() as http:
+            late["reply"] = await http.post(factory.calls[0]["mcp"].url, json={
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "ask_user", "arguments": {
+                    "request_id": "late", "question": "Late?", "assumption": "", "blocking": False}}})
+        release.set()
+        await run
+    finally:
+        await service.stop()
+    assert late["reply"].status_code == 404 and late["reply"].json()["error"]["code"] == -32001
+    assert QuestionStore(store.root, 50).load().questions == []
+
+
+@pytest.mark.asyncio
+async def test_calls_stop_when_the_cli_exits_even_if_a_child_holds_stdout(tmp_path, mcp_for_fake) -> None:
+    # fake_cli mode exit-leaving-child: a child sleeping 1.5 s holds stdout; init and result,
+    # exit 0. The test posts one call while the child still holds the pipe.
+    service = McpService()
+    await service.start()
+    try:
+        manager, factory, project_id, session_ids, store = auto_manager_fixture(
+            tmp_path, [PlannedOutput("one", failure_mode="exit-leaving-child"), PlannedOutput("two")],
+            agents=("fake-mcp", "fake"), mcp=service)
+        run = asyncio.create_task(_one_cycle(manager, project_id, session_ids, max_cycles=1))
+        for _ in range(100):
+            if factory.calls and "mcp" in factory.calls[0]:
+                break
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(1.0)  # the leader has exited; the child still holds stdout (the no-interval case is Task 2's unit test, R3 B3)
+        async with httpx.AsyncClient() as http:
+            reply = await http.post(factory.calls[0]["mcp"].url, json={
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "ask_user", "arguments": {
+                    "request_id": "late", "question": "Late?", "assumption": "", "blocking": False}}})
+        await run
+    finally:
+        await service.stop()
+    assert reply.status_code == 404 and reply.json()["error"]["code"] == -32001
+    assert QuestionStore(store.root, 50).load().questions == []
+
+
+@pytest.mark.asyncio
+async def test_the_url_expires_when_setup_fails_after_launch(tmp_path, mcp_for_fake, monkeypatch) -> None:
+    service = McpService()
+    await service.start()
+    try:
+        manager, factory, project_id, session_ids, _store = auto_manager_fixture(
+            tmp_path, [PlannedOutput("one", sleep=True), PlannedOutput("two")],
+            agents=("fake-mcp", "fake"), mcp=service)
+        def boom(*args, **kwargs):
+            raise RuntimeError("status publication failed")
+        monkeypatch.setattr(manager, "publish_current_status", boom)
+        with contextlib.suppress(Exception):
+            await _one_cycle(manager, project_id, session_ids, max_cycles=1)
+        url = factory.calls[0]["mcp"].url
+        async with httpx.AsyncClient() as http:
+            reply = await http.post(url, json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
+    finally:
+        await service.stop()
+    assert reply.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_listener_loss_while_waiting_for_locks_uses_files(tmp_path, mcp_for_fake, monkeypatch) -> None:
+    service = McpService()
+    await service.start()
+    try:
+        manager, factory, project_id, session_ids, _store = auto_manager_fixture(
+            tmp_path, [PlannedOutput("one"), PlannedOutput("two")],
+            agents=("fake-mcp", "fake"), mcp=service)
+        # The pre-lock choice says MCP; the listener is gone by registration (R2 B8: this test
+        # must reach the recheck, not an unavailable listener from the outset).
+        monkeypatch.setattr("app.request_channels.turn_channel",
+                            lambda *args, **kwargs: request_channels.ChannelChoice("mcp"))
+        await service.stop()
+        _, terminal = await _one_cycle(manager, project_id, session_ids, max_cycles=1)
+    finally:
+        await service.stop()
+    assert "mcp" not in factory.calls[0]
+    assert "listener is not running" in terminal.discussion[0].warning
+    assert "/questions/outbox" in factory.calls[0]["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_claude_turn_ends_the_run_and_saves_nothing(tmp_path, monkeypatch) -> None:
+    # Agent name "claude" so verify_init is on; the adapter is still the recording fake.
+    monkeypatch.setattr("app.request_channels.MCP_QUALIFIED", {("claude", "macos"): "1.0.0"})
+    monkeypatch.setattr("app.request_channels.host_key", lambda host=None: "macos")
+    monkeypatch.setattr("app.request_channels.read_request_channels", lambda home: {"claude": "mcp"})
+    async def version(self, agent):
+        return "1.0.0"
+    monkeypatch.setattr("app.runner.RunManager.cli_version", version)
+    service = McpService()
+    await service.start()
+    try:
+        manager, factory, project_id, session_ids, store = auto_manager_fixture(
+            tmp_path,
+            [PlannedOutput("one", failure_mode="refuse-then-ask", mcp_calls=(
+                {"request_id": "q1", "question": "Leak?", "assumption": "", "blocking": False},)),
+             PlannedOutput("two")],
+            agents=("claude", "fake"), mcp=service)
+        _, terminal = await _one_cycle(manager, project_id, session_ids, max_cycles=1)
+    finally:
+        await service.stop()
+    assert terminal.status == "error"
+    assert QuestionStore(store.root, 50).load().questions == []

@@ -295,6 +295,7 @@ def create_app(
                 provider_commands=commands,
                 docker=docker_controller,
                 downloads=download_manager,
+                mcp=mcp,
             )
             app.state.registry = registry
             app.state.locks = locks

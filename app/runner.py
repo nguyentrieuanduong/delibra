@@ -1329,6 +1329,12 @@ class RunManager:
             await self._finalize_safely_locked(active, None)
             return
 
+        if auto_request is not None and auto_request.mcp_turn is not None:
+            spawned = active.process
+            # Calls are admitted only while the CLI itself runs (R3 B3): McpTurn.admits() reads
+            # this at the HTTP entry and again under the lock, so there is no polling window.
+            auto_request.mcp_turn.alive = lambda: spawned.returncode is None
+
         if spools is not None:
             active.access_turn = AccessTurn(
                 store, spools.requests, session_id=session_id,
@@ -1919,6 +1925,11 @@ class RunManager:
             returncode = process.returncode
         if active.shell:
             self._kill_leftovers(process.pid)
+        mcp_turn = active.auto_request.mcp_turn if active.auto_request is not None else None
+        if mcp_turn is not None:
+            # No call after the CLI exits; a started one finishes and is recorded first. No
+            # lock is held here, so a started call that holds the project lock can finish.
+            await mcp_turn.close()
         await self._finalize(active, returncode)
 
     @staticmethod
