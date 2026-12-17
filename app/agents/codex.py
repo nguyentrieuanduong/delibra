@@ -12,6 +12,7 @@ from app.agents.base import (
     AgentEvent,
     CodingContext,
     Command,
+    McpLaunch,
     NESTED_PRIVATE,
     build_command_environment,
     shell_only_environment,
@@ -282,6 +283,18 @@ def _chat_sandbox_args(context: RunContext) -> list[str]:
             for token in ("--config", override)]
 
 
+def mcp_options(mcp: McpLaunch | None) -> list[str]:
+    """Global options (before `exec`): the server, and per-tool approval, without which
+    `codex exec` cancels the call (spike S2 control, 0.174.0)."""
+
+    if mcp is None:
+        return []
+    options = ["--config", f"mcp_servers.delibra.url={json.dumps(mcp.url)}"]
+    for name in mcp.tools:
+        options += ["--config", f'mcp_servers.delibra.tools.{name}.approval_mode="approve"']
+    return options
+
+
 class CodexAdapter:
     EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh"]
     RESUME_AFTER_CONFIG_CHANGE = True
@@ -301,7 +314,8 @@ class CodexAdapter:
             else context.user_prompt
         )
         if context.coding is not None:
-            return Command(argv=self._code_turn_argv(config, context), stdin=prompt)
+            argv = self._code_turn_argv(config, context)
+            return Command(argv=[argv[0], *mcp_options(context.mcp), *argv[1:]], stdin=prompt)
         global_options = [
             self.executable,
             *model_option(config.model),
@@ -352,7 +366,7 @@ class CodexAdapter:
             ]
         else:
             argv = [*global_options, "exec", *common_exec, "-"]
-        return Command(argv=argv, stdin=prompt)
+        return Command(argv=[argv[0], *mcp_options(context.mcp), *argv[1:]], stdin=prompt)
 
     def _code_turn_argv(self, config: SessionConfig, context: RunContext) -> list[str]:
         """Code execution: the build profile re-anchored on the workspace (the

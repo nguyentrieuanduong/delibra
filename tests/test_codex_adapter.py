@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from app.agents.base import (
-    CodingContext, DockerAccess, RunContext, build_command_environment, shell_only_environment,
+    CodingContext, DockerAccess, McpLaunch, RunContext, build_command_environment, shell_only_environment,
 )
 from app.agents.codex import BUILD_DISABLED_FEATURES, CodexAdapter, codex_code_overrides
 from app.models import SessionConfig
@@ -831,3 +831,29 @@ def test_chat_uses_full_access_only_with_a_linux_opt_out(monkeypatch, resume, sy
         assert any(".delibra" in arg for arg in argv)
     else:
         assert "--sandbox" not in argv and any(arg.startswith("default_permissions=") for arg in argv)
+
+
+MCP_URL = "http://127.0.0.1:40123/mcp/P/A/round-2-abcdefgh"
+
+
+def test_codex_mcp_turn_adds_the_server_and_approves_each_tool() -> None:
+    turn = replace(context("Hi."), mcp=McpLaunch(MCP_URL, ("ask_user",)))
+    argv = CodexAdapter(executable="codex").build_command(config(), turn).argv
+    assert argv[1:5] == ["--config", f'mcp_servers.delibra.url="{MCP_URL}"',
+                         "--config", 'mcp_servers.delibra.tools.ask_user.approval_mode="approve"']
+    assert "--ignore-user-config" in argv and argv.index("exec") > 4
+
+
+def test_codex_resume_and_code_turns_get_the_same_options() -> None:
+    mcp = McpLaunch(MCP_URL, ("ask_user",))
+    for turn in (replace(context("Hi.", resume_id="t1"), mcp=mcp), replace(code_context(), mcp=mcp)):
+        argv = CodexAdapter(executable="codex").build_command(config(), turn).argv
+        assert argv[1:5] == ["--config", f'mcp_servers.delibra.url="{MCP_URL}"',
+                             "--config", 'mcp_servers.delibra.tools.ask_user.approval_mode="approve"']
+
+
+def test_codex_without_mcp_is_unchanged() -> None:
+    for turn in (context("Hi."), code_context()):
+        argv = CodexAdapter(executable="codex").build_command(config(), turn).argv
+        assert not any("mcp_servers" in token for token in argv)
+

@@ -153,6 +153,14 @@ def shell_only_environment(coding: CodingContext) -> dict[str, str]:
 
 
 @dataclass(frozen=True)
+class McpLaunch:
+    """Delibra's MCP server for one turn: its URL and the exact tool names offered."""
+
+    url: str
+    tools: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class RunContext:
     user_prompt: str
     resume_id: str | None
@@ -174,6 +182,8 @@ class RunContext:
     global_instruction: str = ""
     # The turn's resolved prompt templates (project override, global, built-in).
     prompts: Prompts = BUILT_IN
+    # Delibra's MCP server for this turn (MCP step 1); None: the turn uses files.
+    mcp: McpLaunch | None = None
 
 
 def _global_section(context: RunContext) -> str:
