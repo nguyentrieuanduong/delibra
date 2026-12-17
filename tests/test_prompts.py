@@ -535,3 +535,16 @@ def test_questions_ask_overrides_render_once_per_channel(tmp_path, scope) -> Non
     tool = questions_prompt(tmp_path / "q.json", None, pause_enabled=True, prompts=stored(edited), tool=True)
     assert "EDITED call the ask_user tool" in tool and "per file" not in tool
 
+
+
+@pytest.mark.parametrize("edit", [False, True])
+def test_the_questions_ask_preview_shows_what_the_turn_sends(tmp_path, edit) -> None:
+    from app.prompts import CATALOGUE, Prompts, preview
+    from app.questions import questions_prompt
+
+    spec = CATALOGUE["questions_ask"]
+    text = spec.default.replace("Do not ask what", "Never ask what") if edit else spec.default
+    turn = questions_prompt(tmp_path / "q.json", tmp_path / "o", pause_enabled=True,
+                            prompts=Prompts({"questions_ask": text}, {}))
+    shown = preview(spec, text)
+    assert ("Prefer one question per file" in shown) == ("Prefer one question per file" in turn) == (not edit)

@@ -266,15 +266,19 @@ Accepted risks of Delibra tools (MCP step 1, 2026-12-17):
 
 - **The turn URL is the only credential.** It has a random part and expires
   with its turn, but there is no other authentication: programs running as
-  you can see it in `ps` (it is on the CLI's command line) and could ask
+  you can see it in `ps` (it is on the CLI's command line; on Linux, every
+  local account can, unless `/proc` is mounted with `hidepid`) and could ask
   questions as that turn until it ends. The private listener's access-log
-  lines are dropped; a refused request to an expired URL is logged.
+  lines are dropped; Delibra's own log lines name a turn without the URL's
+  random part.
 - **Containers.** Where containers reach this machine's `127.0.0.1` (Lima
   2.2.x, local Docker; see [Docker for code execution](#docker-for-code-execution)),
   a container that learns a live turn URL can do the same.
 - **Old prompt overrides.** A `questions_ask` prompt override saved before this
   change keeps the sentence "Prefer one question per file" on MCP turns
-  (Settings → Prompts shows it); edit or reset it to drop it.
+  (Settings → Prompts shows it); edit or reset it to drop it. Any edited
+  `questions_ask` text gets the earlier Files rules, without that sentence;
+  the Prompts preview shows exactly what a Files turn receives.
 - **Idle connections.** uvicorn has no header-read timeout and applies its
   connection limit only after a request's headers arrive, so a local program
   can hold any number of idle connections open on the private listener, as it
@@ -1208,7 +1212,10 @@ finished process.
 
 ## Auto questions
 
-An Auto agent that needs something only you can decide writes it as a new
+An Auto agent that needs something only you can decide asks through its
+provider's request channel (Settings → Agents): with **Delibra tools (MCP)** it
+calls the `ask_user` tool, one call per question, and the question is saved at
+once; with **Files** it writes the question as a new
 JSON file in the `questions/outbox/` directory in its workspace. File names
 use letters, digits, `-` and `_` and end in `.json`; each file holds
 `{"questions": [{"question": "...", "assumption": "...", "blocking": false}]}`,
@@ -1221,9 +1228,8 @@ that would pass 64 questions, is dropped with a warning on that turn.
 Questions from a failed or stopped turn stay, labelled in red
 "From failed turn" or "From stopped turn", and never pause the run. If the
 watch cannot start, the turn says so and its questions arrive at turn end.
-An agent whose provider uses **Delibra tools** (Settings → Agents → **Request
-channel**) asks through Delibra's `ask_user` tool instead: same store, ids,
-limits and Questions panel, each question saved when the call arrives.
+Questions asked through `ask_user` share the same store, ids, limits and
+Questions panel.
 
 If the agents have not settled a substantive disagreement within 3 cycles of it
 first being raised, the next agent asks you about it as a blocking question giving

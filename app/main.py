@@ -86,10 +86,11 @@ SETTINGS_LOCK_POLL = re.compile(r"/projects/[^/]+/settings-lock")
 
 
 class QuietPollFilter(logging.Filter):
-    """Drop uvicorn access lines for the settings lock poll (every 5 s per open tab).
+    """Drop uvicorn access lines for the settings lock poll (every 5 s per open tab) and
+    for the private MCP listener (a turn's URL stays out of the log).
 
-    Only a successful GET of exactly that path: uvicorn logs (client, method,
-    path with query, HTTP version, status), and every other request is kept.
+    The poll: only a successful GET of exactly that path. uvicorn logs (client, method,
+    path with query, HTTP version, status); every other request is kept.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:

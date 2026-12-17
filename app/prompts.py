@@ -453,7 +453,8 @@ _SPECS = (
                variants=(("Files", QUESTION_FILE.format(spool="/path/to/questions/outbox")),
                          ("Delibra tools (MCP)", QUESTION_TOOL))),
             _p("file_rules", "the channel's rules", locked=True, sample=QUESTION_FILE_RULES,
-               variants=(("Files", QUESTION_FILE_RULES), ("Delibra tools (MCP)", QUESTION_TOOL_RULES))),
+               variants=(("Files, built-in text", QUESTION_FILE_RULES), ("Files, edited text", FILE_RULES),
+                         ("Delibra tools (MCP)", QUESTION_TOOL_RULES))),
             _p("max_questions", "the per-turn limit", sample="3"),
             _p("pause", "what a blocking question does", locked=True, sample=PAUSE_ON,
                variants=(("Pause on", PAUSE_ON), ("Pause off", PAUSE_OFF))),
@@ -708,7 +709,18 @@ def sample_values(spec: PromptSpec) -> dict[str, str]:
 def preview(spec: PromptSpec, template: str) -> str:
     """The text an agent would receive, with sample values; raises PromptError."""
 
-    return render_template(spec, validate_template(spec, template), sample_values(spec))
+    values = sample_values(spec)
+    if spec.id == "questions_ask":
+        values["file_rules"] = question_file_rules(template)
+    return render_template(spec, validate_template(spec, template), values)
+
+
+def question_file_rules(template: str) -> str:
+    """The Files rules for a questions_ask text. The built-in moved the per-file preference
+    into these rules; any other text keeps the earlier rules, so a stored override renders
+    exactly as before (R2 Q4). Keyed by the text, so the preview and the turn agree."""
+
+    return QUESTION_FILE_RULES if template == CATALOGUE["questions_ask"].default else FILE_RULES
 
 
 def display_prompts(home: Path, store: ProjectStore | None = None) -> tuple[Prompts, str | None]:

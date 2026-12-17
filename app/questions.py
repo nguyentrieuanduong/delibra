@@ -20,8 +20,8 @@ import stat
 from typing import Any
 
 from app.prompts import (
-    BUILT_IN, FILE_RULES, PAUSE_OFF, PAUSE_ON, QUESTION_FILE, QUESTION_FILE_RULES, QUESTION_TOOL,
-    QUESTION_TOOL_RULES, Prompts,
+    BUILT_IN, PAUSE_OFF, PAUSE_ON, QUESTION_FILE, QUESTION_TOOL, QUESTION_TOOL_RULES, Prompts,
+    question_file_rules,
 )
 from app.storage import (
     ConflictError,
@@ -779,17 +779,10 @@ def questions_prompt(
     return read_view + " " + prompts.render(
         "questions_ask",
         question_file=QUESTION_TOOL if tool else QUESTION_FILE.format(spool=spool_dir.as_posix()),
-        file_rules=QUESTION_TOOL_RULES if tool else _file_rules(prompts),
+        file_rules=QUESTION_TOOL_RULES if tool else question_file_rules(prompts.template("questions_ask")),
         max_questions=str(TURN_MAX_QUESTIONS),
         pause=PAUSE_ON if pause_enabled else PAUSE_OFF,
     )
-
-
-def _file_rules(prompts: Prompts) -> str:
-    """The built-in template moved the per-file preference into the rules; a stored override
-    keeps today's rules, so its Files text renders exactly as before (R2 Q4)."""
-
-    return QUESTION_FILE_RULES if prompts.source("questions_ask") == "built-in" else FILE_RULES
 
 
 def outbox_rule_expressible(outbox_dir: Path) -> bool:

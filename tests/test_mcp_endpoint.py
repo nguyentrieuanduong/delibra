@@ -472,3 +472,64 @@ def test_a_failed_bind_leaves_the_service_unavailable(monkeypatch) -> None:
         return service.available
 
     assert asyncio.run(scenario()) is False
+
+
+def test_a_verify_timeout_warns_that_the_call_failed(monkeypatch) -> None:
+    monkeypatch.setattr("app.mcp_endpoint.VERIFY_SECONDS", 0.05)
+    service = McpService()
+    service.port = PORT
+    turn = service.register(project_name="P", agent_name="A", project_id="p", session_id="s", round_n=1,
+                            tools={"ask": Tool("ask", "Ask.", {}, lambda a: {"id": "Q1"})},
+                            lock=no_lock, force=True, verify_init=True)
+    turn.initialized = turn.listed = True
+    asyncio.run(call_tool(turn, "ask", {"request_id": "r1"}))
+    assert turn.warnings() == ["Delibra tool call failed: ask"]  # a lost question is never silent
+
+
+def test_logs_never_carry_a_turns_random_suffix(caplog) -> None:
+    def handler(arguments):
+        raise OSError("disk full")
+
+    service, turn = service_with_turn([Tool("ask", "Ask.", {}, handler)])
+    suffix = turn.path.rsplit("-", 1)[1]
+    with caplog.at_level(logging.DEBUG, logger="app.mcp_endpoint"):
+        asyncio.run(call_tool(turn, "ask", {"request_id": "r1"}))
+        client(service).post(path_of(turn) + "x", json=rpc("ping"))
+    assert caplog.records and all(suffix not in record.getMessage() for record in caplog.records)
+    assert any("round-3" in record.getMessage() for record in caplog.records)
+
+
+def test_a_client_that_disconnects_mid_body_is_dropped_quietly(caplog) -> None:
+    service, turn = service_with_turn()
+    messages = iter([{"type": "http.request", "body": b"{", "more_body": True}, {"type": "http.disconnect"}])
+    sent = []
+
+    async def receive():
+        return next(messages)
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "method": "POST", "path": turn.path, "raw_path": turn.path.encode(),
+             "query_string": b"", "headers": [(b"host", f"127.0.0.1:{PORT}".encode())],
+             "client": ("127.0.0.1", 5), "server": ("127.0.0.1", PORT), "scheme": "http",
+             "http_version": "1.1", "root_path": ""}
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(build_app(service)(scope, receive, send))
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+def test_a_listener_that_fails_to_start_logs_why(monkeypatch, caplog) -> None:
+    async def broken(self, sockets=None):
+        raise RuntimeError("cause-of-failure-XYZ")
+
+    monkeypatch.setattr("app.mcp_endpoint._QuietServer.serve", broken)
+
+    async def scenario():
+        service = McpService()
+        await service.start()
+        return service.available
+
+    with caplog.at_level(logging.WARNING, logger="app.mcp_endpoint"):
+        assert asyncio.run(scenario()) is False
+    assert any(record.exc_info and "cause-of-failure-XYZ" in str(record.exc_info[1]) for record in caplog.records)

@@ -131,6 +131,7 @@ def _utc_now() -> datetime:
 
 
 LOGGER = logging.getLogger(__name__)
+TERMINATE_GRACE_SECONDS = 5.0  # SIGTERM, then SIGKILL to the group
 DEVELOPER_TOOLS_TTL_SECONDS = 300.0
 STATELESS_CONTINUATION_WARNING = (
     "Native context was reset or unavailable; bounded staged history supplied "
@@ -1923,6 +1924,10 @@ class RunManager:
             active.errors.append(f"agent runner failed: {exc}")
             await self._terminate(active)
             returncode = process.returncode
+        if active.stopping is not None and not active.stopping.done():
+            active.stopping.cancel()  # a refusal's stop; _terminate above already ended the CLI
+        if active.stopping is not None:
+            await asyncio.gather(active.stopping, return_exceptions=True)
         if active.shell:
             self._kill_leftovers(process.pid)
         mcp_turn = active.auto_request.mcp_turn if active.auto_request is not None else None
@@ -2328,7 +2333,7 @@ class RunManager:
             return
         await self._signal_process(active, signal.SIGTERM)
         try:
-            await asyncio.wait_for(process.wait(), timeout=5)
+            await asyncio.wait_for(process.wait(), timeout=TERMINATE_GRACE_SECONDS)
         except TimeoutError:
             await self._signal_group(process, signal.SIGKILL)
             await process.wait()

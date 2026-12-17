@@ -3937,6 +3937,7 @@ async def test_a_refused_mcp_turn_is_final_permanent_and_bounded(tmp_path, monke
     from app.mcp_endpoint import TurnClosing, call_tool
 
     monkeypatch.setattr("app.mcp_endpoint.VERIFY_SECONDS", 0.2)
+    monkeypatch.setattr("app.runner.TERMINATE_GRACE_SECONDS", 0.5)  # keeps the suite fast
     started = time.monotonic()
     manager, key, turn, saved, *_ = await start_mcp_discussion(tmp_path, "refuse-ignore-term")
     waiting = asyncio.create_task(call_tool(turn, "ask_user", {"request_id": "r1"}))
@@ -3947,7 +3948,7 @@ async def test_a_refused_mcp_turn_is_final_permanent_and_bounded(tmp_path, monke
     assert turn.state in {"closing", "closed"}  # revoked as soon as the refuse event arrived
     record = await manager.wait(key)
     outcome = (await asyncio.gather(waiting, return_exceptions=True))[0]
-    assert time.monotonic() - started < 10  # TERM ignored, KILL after 5 s
+    assert time.monotonic() - started < 4  # TERM ignored, KILL after the grace
     assert record.status == "error" and record.error_category == "permanent"  # not quota
     assert isinstance(outcome, TurnClosing) or outcome[1] is True
     assert saved == []

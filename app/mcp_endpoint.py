@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 import contextlib
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -24,9 +24,10 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 from starlette.applications import Starlette
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
+from starlette.types import Receive, Scope, Send
 import uvicorn
 
 
@@ -250,6 +251,7 @@ class McpService:
         )
         self._server = _QuietServer(config)
         self._task = asyncio.create_task(self._server.serve(sockets=[sock]), name="delibra-mcp-listener")
+        self._task.add_done_callback(_log_failure)
         for _ in range(250):  # at most 5 s
             if self._server.started or self._task.done():
                 break
@@ -269,7 +271,7 @@ class McpService:
         if self._task is not None:
             try:
                 await asyncio.wait_for(asyncio.shield(self._task), timeout=5)
-            except (TimeoutError, Exception):
+            except (TimeoutError, Exception):  # a failure was logged when it happened
                 self._task.cancel()
                 await asyncio.gather(self._task, return_exceptions=True)
         self._server = self._task = None
@@ -295,6 +297,8 @@ def build_app(service: McpService) -> Starlette:
                         return Response("Request body too large", status_code=413)
         except TimeoutError:
             return Response("Request body too slow", status_code=408)
+        except ClientDisconnect:  # the CLI was stopped mid-request: nobody reads a reply
+            return Response(status_code=400)
         try:
             message = json.loads(body, parse_constant=_no_constant)
         except (ValueError, RecursionError):
@@ -315,7 +319,7 @@ def build_app(service: McpService) -> Starlette:
         path = request.scope["path"]
         turn = service.turn(path)
         if turn is None or not turn.admits():
-            LOGGER.info("MCP request for an inactive turn refused: %s", path)
+            LOGGER.info("MCP request for an inactive turn refused: %s", log_label(path))
             return _error(request_id, TURN_NOT_ACTIVE, "turn not active", 404)
         if "id" not in message:
             return Response(status_code=202)
@@ -335,7 +339,7 @@ def build_app(service: McpService) -> Starlette:
                 listing = [tool.listing() for tool in turn.tools.values()]
             except Exception:
                 turn.list_failed = True
-                LOGGER.exception("MCP tools/list failed for %s", turn.path)
+                LOGGER.exception("MCP tools/list failed for %s", log_label(turn.path))
                 return _error(request_id, -32603, "tools unavailable", 500)
             turn.listed = True
             return _result(request_id, {"tools": listing})
@@ -360,7 +364,7 @@ def build_app(service: McpService) -> Starlette:
         reaches the peer/Host/Origin checks and the 405 above (R3 Q8). A function endpoint
         gets a router-level 405 first, before the Host check, advertising its method list."""
 
-        async def __call__(self, scope, receive, send) -> None:
+        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
             response = await endpoint(Request(scope, receive))
             await response(scope, receive, send)
 
@@ -392,6 +396,7 @@ async def call_tool(turn: McpTurn, name: str, arguments: Any) -> tuple[dict[str,
             async with asyncio.timeout(VERIFY_SECONDS):
                 await turn.verified.wait()
         except TimeoutError:
+            turn.failed.setdefault(name, None)  # the question is lost: the turn warns (data completeness)
             return {"error": "Delibra has not verified this turn's CLI; the call was not recorded"}, True
     async with turn.lock():
         if not turn.admits():  # closing, closed, or the CLI has exited (R3 B3)
@@ -408,7 +413,7 @@ async def call_tool(turn: McpTurn, name: str, arguments: Any) -> tuple[dict[str,
         except ToolError as exc:
             return {"error": str(exc)}, True
         except Exception:
-            LOGGER.exception("Delibra tool %s failed in %s", name, turn.path)
+            LOGGER.exception("Delibra tool %s failed in %s", name, log_label(turn.path))
             turn.failed.setdefault(name, None)
             return {"error": "Delibra could not record this call"}, True
         finally:
@@ -423,6 +428,20 @@ async def call_tool(turn: McpTurn, name: str, arguments: Any) -> tuple[dict[str,
             LOGGER.warning("live update after %s failed", name, exc_info=True)
             turn.ui_stale = True
     return result, False
+
+
+def log_label(path: str) -> str:
+    """A turn path for the log: the random suffix is the URL's only secret, so it is cut."""
+
+    head, sep, suffix = path.rpartition("-")
+    return head + sep + "…" if sep and "/" not in suffix else path
+
+
+def _log_failure(task: asyncio.Task[None]) -> None:
+    """The listener's own error, at start or later; turns then fall back to files."""
+
+    if not task.cancelled() and task.exception() is not None:
+        LOGGER.warning("Delibra's tool listener failed; agent requests use files", exc_info=task.exception())
 
 
 def _bind_listener() -> socket.socket:
@@ -440,5 +459,5 @@ class _QuietServer(uvicorn.Server):
     """uvicorn without its own signal handlers: Delibra's main server keeps SIGINT/SIGTERM."""
 
     @contextlib.contextmanager
-    def capture_signals(self):  # type: ignore[override]
+    def capture_signals(self) -> Iterator[None]:  # type: ignore[override]
         yield
