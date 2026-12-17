@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from app.agents.base import CodingContext, DockerAccess, RunContext
+from app.agents.base import CodingContext, DockerAccess, McpLaunch, RunContext
 from app.agents.claude import ClaudeAdapter
 from app.models import SessionConfig
 
@@ -967,3 +967,80 @@ def test_an_integer_past_pythons_digit_limit_is_malformed_jsonl_not_a_crash() ->
     events = ClaudeAdapter().parse_line(line)
 
     assert [event.kind for event in events] == ["error"]
+
+
+MCP_URL = "http://127.0.0.1:40123/mcp/P/A/round-2-abcdefgh"
+MCP = McpLaunch(MCP_URL, ("ask_user",))
+
+
+def chat_context(mcp: McpLaunch | None = None) -> RunContext:
+    return RunContext(user_prompt="Hi", resume_id=None, resume_strategy="native", staged_history=[],
+                      staged_source=None, mcp=mcp)
+
+
+def test_claude_mcp_turn_replaces_the_server_list_and_drops_safe_mode() -> None:
+    for context in (chat_context(MCP), replace(shell_context(), mcp=MCP),
+                    replace(chat_context(MCP), resume_id="sid")):
+        argv = ClaudeAdapter().build_command(config(), context).argv
+        assert json.loads(argv[argv.index("--mcp-config") + 1]) == {
+            "mcpServers": {"delibra": {"type": "http", "url": MCP_URL}}}
+        assert "--strict-mcp-config" in argv and "--safe-mode" not in argv
+        assert argv[argv.index("--allowedTools") + 1].endswith(",mcp__delibra__ask_user")
+
+
+def test_claude_without_mcp_keeps_safe_mode_and_no_servers() -> None:
+    for context in (chat_context(), shell_context()):
+        argv = ClaudeAdapter().build_command(config(), context).argv
+        assert "--safe-mode" in argv and argv[argv.index("--mcp-config") + 1] == '{"mcpServers":{}}'
+
+
+CLEAN_INIT = {"type": "system", "subtype": "init", "session_id": "s", "model": "m",
+              "mcp_servers": [{"name": "delibra", "status": "connected", "source": "dynamic"}],
+              "memory_paths": None, "skills": [], "slash_commands": [], "output_style": "default",
+              "plugins": [{"name": "cc-plugin-verbs", "path": "builtin"}]}
+
+
+def mcp_adapter() -> ClaudeAdapter:
+    adapter = ClaudeAdapter()
+    adapter.build_command(config(), chat_context(MCP))
+    return adapter
+
+
+@pytest.mark.parametrize("init", [
+    {"type": "system", "subtype": "init"},
+    {**CLEAN_INIT, "plugins": False},
+    {**CLEAN_INIT, "mcp_servers": 7},
+    {**CLEAN_INIT, "mcp_servers": "delibra"},
+    {k: v for k, v in CLEAN_INIT.items() if k != "memory_paths"},
+    {**CLEAN_INIT, "plugins": ["builtin"]},
+    # R3 B2: only an explicit null is clean; other falsy values are not a measured form.
+    *({**CLEAN_INIT, "memory_paths": value} for value in (False, 0, "", [], {})),
+])
+def test_a_malformed_init_is_refused_without_raising(init) -> None:
+    events = mcp_adapter().parse_line(json.dumps(init))
+    assert [e.kind for e in events] == ["init", "refuse"] and "expected form" in events[1].text
+
+
+@pytest.mark.parametrize(("change", "named"), [
+    ({"mcp_servers": [{"name": "delibra"}, {"name": "claude.ai Gmail"}]}, "other MCP servers"),
+    ({"memory_paths": {"auto": "/x"}}, "auto memory"),
+    ({"skills": ["planted"]}, "skills"),
+    ({"slash_commands": ["planted"]}, "custom commands"),
+    ({"output_style": "planted-style"}, "an output style"),
+    ({"plugins": [{"name": "p", "path": "/x"}]}, "plugins"),
+])
+def test_an_mcp_turn_that_loads_more_is_refused(change, named) -> None:
+    events = mcp_adapter().parse_line(json.dumps({**CLEAN_INIT, **change}))
+    assert [event.kind for event in events] == ["init", "refuse"]
+    assert named in events[1].text and "/x" not in events[1].text and "Gmail" not in events[1].text
+
+
+def test_a_clean_mcp_init_and_a_files_turn_are_not_checked() -> None:
+    events = mcp_adapter().parse_line(json.dumps(CLEAN_INIT))
+    assert [(e.kind, e.ok) for e in events] == [("init", None), ("verified", True)]
+    failed = {**CLEAN_INIT, "mcp_servers": [{"name": "delibra", "status": "failed"}]}
+    assert [(e.kind, e.ok) for e in mcp_adapter().parse_line(json.dumps(failed))][-1] == ("verified", False)
+    files = ClaudeAdapter()
+    files.build_command(config(), chat_context())
+    assert [e.kind for e in files.parse_line(json.dumps({**CLEAN_INIT, "skills": ["x"]}))] == ["init"]
+

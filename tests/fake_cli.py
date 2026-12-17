@@ -117,6 +117,31 @@ def main() -> int:
         sys.stderr.write(CODEX_REVOKED + "\n")
         sys.stderr.flush()
         return 1
+    if mode in {"verified-false", "verified-true"}:
+        # A Claude MCP turn's init check outcome (MCP step 1), after a call has started waiting.
+        emit({"kind": "init", "session_id": "fake-native-session"})
+        time.sleep(0.15)
+        emit({"kind": "verified", "ok": mode == "verified-true"})
+        time.sleep(0.6)
+        emit({"kind": "result", "text": "done"})
+        return 0
+    if mode == "refuse-ignore-term":
+        # A refused MCP turn whose CLI ignores SIGTERM and wrote a quota marker: the refusal
+        # must stay final (permanent) and the stop bounded (TERM, then KILL).
+        import signal
+
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        sys.stderr.write("Error: 429 rate limit exceeded for this account\n")
+        sys.stderr.flush()
+        emit({"kind": "init", "session_id": "fake-native-session"})
+        time.sleep(0.15)
+        emit({"kind": "refuse"})
+        time.sleep(60)
+        return 0
+    if mode == "print-env":
+        emit({"kind": "init", "session_id": "fake-native-session"})
+        emit({"kind": "result", "text": os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "<unset>")})
+        return 0
     if mode == "transient":
         # The exact failure reported in modifications.md:6.
         emit({"kind": "error", "text": TRANSIENT_FAILURE})

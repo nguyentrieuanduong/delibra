@@ -24,6 +24,11 @@ EventKind = Literal[
     "turn_usage",
     "context_usage",
     "rate_limit",
+    # MCP step 1: a turn refused by the CLI's init check, the check's outcome, and a
+    # Delibra tool call the CLI reported.
+    "refuse",
+    "verified",
+    "mcp_call",
 ]
 
 
@@ -44,6 +49,8 @@ class AgentEvent:
     usage: TurnUsage | None = None
     context: ContextReading | None = None
     rate_limit: RateLimitReading | None = None
+    # "verified": Delibra's server connected; "mcp_call": the call succeeded.
+    ok: bool | None = None
 
 
 @dataclass(frozen=True)
