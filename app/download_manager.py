@@ -983,6 +983,15 @@ class DownloadManager:
 
         return self._queue.slot_busy_elsewhere()
 
+    async def wait_for_documents(self) -> None:
+        """Return once nothing holds the conversion slot: no document conversion runs and
+        no converter models action. Takes its turn behind the queued ones and gives the
+        slot back at once, so a document never waits for the caller (U4 decision
+        2026-12-17: a Linux image conversion waits while a document converts)."""
+
+        async with self._convert_slot:
+            pass
+
     def converting(self) -> bool:
         """A conversion holds the server's one slot right now."""
 

@@ -2,8 +2,11 @@
 """U4 Task 9.4: the real ImageService (one Linux job) next to a real document conversion.
 Run in ubuntu-dev from the checkout:
 envs/bin/python -I spike/u4_images/integrated.py ~/u4/samples ~/delibra/tmp/u3/samples/user-b-20.pdf \
-    [--image-nice N] > spike/u4_images/integrated.txt
+    [--image-nice N | --wait-for-document] > spike/u4_images/integrated.txt
 --image-nice is an experiment only: each image step lowers its own CPU priority before bwrap.
+--wait-for-document gives ImageService the wait Delibra now has (U4 decision 2026-12-17): an
+encode waits while the document converts; here the document is a child process, so the wait
+polls for its exit instead of the server's conversion slot.
 A measurement script: stdout is its report; the exit status says whether every check passed.
 
 Review B3 (Codex, 2026-12-17): the sampler is a thread, so it keeps sampling while the event
@@ -147,6 +150,14 @@ async def main() -> int:
                                  "--models", str(Path.home() / ".delibra/models/docling"), str(pdf)],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     sampler = Sampler(document.pid, work / "cache", work / "scratch", earlier)
+    if "--wait-for-document" in sys.argv[3:]:
+        async def wait_for_document() -> None:
+            while running(document.pid):
+                await asyncio.sleep(0.2)
+
+        service.backend = "vips"
+        service.wait_for_documents = wait_for_document
+        print("mode: image encodes wait while the document converts")
     sampler.start()
     try:
         ok = await measure(service, project, work, document, sampler)

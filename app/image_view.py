@@ -9,6 +9,7 @@ text output; it never decodes image data itself.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 import functools
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -431,6 +432,10 @@ class ImageService:
         self._locks = [asyncio.Lock() for _ in range(_LOCKS)]
         self._hevc: bool | None = None  # the HEVC probe's answer, kept until restart
         self._hevc_lock = asyncio.Lock()
+        # Set at startup to the download manager's: a Linux encode waits while a document
+        # converts. Ten back-to-back passes of large images made a concurrent Docling
+        # conversion time out (U4 decision 2026-12-17, spike/FINDINGS.md); macOS is unchanged.
+        self.wait_for_documents: Callable[[], Awaitable[None]] | None = None
 
     def _can_convert(self) -> bool:
         return Path(self.sandbox).is_file()
@@ -661,6 +666,8 @@ class ImageService:
         async with self._lock(name):
             descriptor = self.cache.open(name)
             if descriptor is None:
+                if self.backend == "vips" and self.wait_for_documents is not None:
+                    await self.wait_for_documents()
                 # One snapshot per conversion: dimensions, pixel limit and alpha are checked
                 # again on the copy that is encoded, even when cached info exists (Codex B2).
                 async with self._slots:

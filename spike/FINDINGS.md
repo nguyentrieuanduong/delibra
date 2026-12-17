@@ -1613,8 +1613,15 @@ libheif-plugin-libde265 1.17.6-1ubuntu4.11.
   361 s timeout, document 719 CPU s. Not measured, likely: Docling's OpenMP threads
   (`OMP_NUM_THREADS=4` on 4 vCPUs) lose most of their work to contention, beyond the share
   the image steps take. One pass of real viewing does not show it; a long browse of very large
-  images during a scanned-PDF conversion does. The job count stays at one (U4-D7); a fix is a
-  design decision (recorded in the U4 plan's follow-ups).
+  images during a scanned-PDF conversion does. The job count stays at one (U4-D7).
+  **Decided (user, 2026-12-17): image conversions wait while a document converts.** On Linux
+  an encode waits for the server's conversion slot (a document conversion or a converter
+  models action) and gives it back at once; header reads, the probe, cached variants and
+  browser formats do not wait. Remeasured with that wait
+  ([output](u4_images/integrated-wait.txt), the wait polls the document child): the document
+  converted as expected in 126.0 s (Docling 236 CPU s, against 662 CPU s unfinished under
+  contention), the first image waited (preview 131 s), all 12 converted after it, same-sample
+  total 2,446 MiB, RESULT PASS.
 - **Launch failure vs the command's exit (Codex review B2, bwrap 0.9.0, 2026-12-17).** With
   `--json-status-fd`, bwrap writes `{ "child-pid": … }` at once and `{ "exit-code": N }` only
   after its setup succeeded and the command started: a missing bind source or a missing

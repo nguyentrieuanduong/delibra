@@ -805,6 +805,47 @@ async def test_linux_missing_libvips_names_the_install_line(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_linux_encodes_wait_while_a_document_converts(tmp_path, monkeypatch) -> None:
+    """U4 decision 2026-12-17: sustained image work made a concurrent Docling conversion time
+    out (FINDINGS), so a Linux encode waits for the conversion slot; header reads, cached
+    variants and browser formats do not."""
+    import asyncio
+    root = _project(tmp_path)
+    (root / "b.png").write_bytes(PNG)
+    calls: list = []
+    service = _linux_service(tmp_path, monkeypatch, _fake_vips(_vips_head(30, 20, 3, "tiffload"), calls))
+    documents_done, waits = asyncio.Event(), []
+
+    async def wait_for_documents():
+        waits.append(True)
+        await documents_done.wait()
+
+    service.wait_for_documents = wait_for_documents
+    assert (await service.info("p" * 32, root, "a.tiff")).width == 30    # header read: no wait
+    _body(await service.serve("p" * 32, root, "b.png", "full"))          # browser format: no wait
+    assert waits == []
+    task = asyncio.create_task(service.serve("p" * 32, root, "a.tiff", "full"))
+    await asyncio.sleep(0.05)
+    assert waits == [True] and not task.done() and [c[0] for c in calls] == ["vips-info"]
+    documents_done.set()
+    assert _body(await asyncio.wait_for(task, 5)) == JPEG
+    _body(await service.serve("p" * 32, root, "a.tiff", "full"))        # cached: no wait
+    assert waits == [True]
+
+
+@pytest.mark.asyncio
+async def test_macos_encodes_never_wait_for_documents(tmp_path, monkeypatch) -> None:
+    root = _project(tmp_path)
+    service = _converting_service(tmp_path, monkeypatch, _fake_sips())
+
+    async def never():
+        raise AssertionError("sips does not wait")
+
+    service.wait_for_documents = never
+    assert _body(await service.serve("p" * 32, root, "a.tiff", "preview"))
+
+
+@pytest.mark.asyncio
 async def test_linux_runs_one_image_job_at_a_time(tmp_path, monkeypatch) -> None:
     import asyncio
     root = tmp_path / "p"
