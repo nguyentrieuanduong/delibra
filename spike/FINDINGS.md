@@ -1588,13 +1588,40 @@ libheif-plugin-libde265 1.17.6-1ubuntu4.11.
 - **TIFF rotation streams**: `vips autorot` on 8000 × 6000 and 12000 × 9000 TIFFs with
   orientation 6 peaked at 49–59 MiB (also as one deflate strip), so the memory-cap test uses
   a 16 MiB cap.
-- **Integrated** ([script](u4_images/integrated.py), [output](u4_images/integrated.txt)):
-  the real ImageService (one job) converting huge.heic (196 MP), photo48.heic, photo48.tiff,
-  photo16.exr, photo16.jp2 and the iPhone photo, both variants, next to a real Docling
-  conversion of a 20-page scanned PDF. Image times 0.5–7.6 s; all 12 succeeded. Peaks
-  (sampled every 50 ms, per component at different moments): server 61 MiB, image steps
-  1185 MiB, document 1932 MiB, total 2256 MiB, 59 threads; cache 66 MB. A cancelled
-  full-size huge.heic left no vips process and an empty scratch. The document converted as
-  expected in 140.9 s (alone: 128.3 s). An earlier run timed out at 360 s because two crashed
-  runs had left their Docling children running; the script now kills its document child on
-  any exit. The job count stays at one (U4-D7).
+- **Integrated, remeasured 2026-12-17** (Codex review B3; [script](u4_images/integrated.py),
+  [output](u4_images/integrated.txt)). The first run (2026-12-16) undercounted: its sampler
+  was an asyncio task, so it stopped while the event loop was blocked in
+  `document.communicate()` (after ~34 s of image work, while the PDF took 141 s) and during
+  synchronous output assembly. Its "server 61 MiB" was a miss (script max RSS ~178 MiB), its
+  document peak came from the document script (2,319 MiB) and exceeded its own "total"
+  (2,256 MiB), and its 66 MB cache figure was read after the JPEGs were deleted. The new
+  script samples from a thread every 50 ms through the document's exit, repeats the 12 image
+  conversions (huge.heic 196 MP, photo48.heic, photo48.tiff, photo16.exr, photo16.jp2, the
+  iPhone photo, both variants; 207,477,583 B of output per pass) until the document is done,
+  reads cache and scratch before any cleanup, and checks the document's exit and the
+  cancellation. Same-sample peaks: **total 3,368 MiB** (server 172, image steps 1,185,
+  document up to 2,409 MiB at its own peak), 71 threads (server 9, image steps 18, document
+  48); cache 198 MiB, image scratch 156 MiB, document scratch 5 MiB. A cancelled full-size
+  huge.heic left no image process and an empty scratch. Memory stays inside the budget
+  (images: the 196 MP HEIC is the documented ~1.16 GB worst case).
+- **Sustained image load delays document conversion (2026-12-17, open).** With ten back-to-back
+  passes of those 12 conversions (6 minutes, image steps 561 CPU s), the 20-page scanned PDF
+  timed out at 361 s in Docling and fell back to pypdf ("no text found"); alone it converted
+  in 139.6 s just before (128.3 s on 2026-12-16), and next to one pass of images in 140.9 s.
+  The machine was 3.52 of 4 cores busy; the document used 662 CPU s without finishing. Image
+  steps at `nice 10` ([output](u4_images/integrated-nice10.txt), experiment only) did not help:
+  361 s timeout, document 719 CPU s. Not measured, likely: Docling's OpenMP threads
+  (`OMP_NUM_THREADS=4` on 4 vCPUs) lose most of their work to contention, beyond the share
+  the image steps take. One pass of real viewing does not show it; a long browse of very large
+  images during a scanned-PDF conversion does. The job count stays at one (U4-D7); a fix is a
+  design decision (recorded in the U4 plan's follow-ups).
+- **Launch failure vs the command's exit (Codex review B2, bwrap 0.9.0, 2026-12-17).** With
+  `--json-status-fd`, bwrap writes `{ "child-pid": … }` at once and `{ "exit-code": N }` only
+  after its setup succeeded and the command started: a missing bind source or a missing
+  command gives exit status 1 and no `exit-code`; `false` gives `exit-code` 1; a command
+  killed by SIGKILL gives 137; `vips avg` on the probe without the HEVC plugin prints
+  0.000000 with `exit-code` 0. The status fd is not open inside the sandbox.
+- **Image steps mount no Python install (Codex review B1, 2026-12-17).** A file under a custom
+  Python prefix (`<prefix>/bin/python3` as the server's interpreter) is not visible to an image
+  step (`cat` swapped in for the vips command: exit 1), while the staged snapshot is; every
+  real-format test passed with only `/usr`, the snapshot and scratch mounted.

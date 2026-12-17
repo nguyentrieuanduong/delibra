@@ -11,7 +11,7 @@ import pytest
 
 from app import image_view
 from app.storage import ProjectFileSecurityError, open_project_file
-from tests.platform_marks import MAC, VIPS, converter_not_qualified
+from tests.platform_marks import MAC, VIPS, converter_not_qualified, real_vips
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 24
 AVIF_MIF1 = (24).to_bytes(4, "big") + b"ftypmif1" + b"\0\0\0\0" + b"mif1avif"
@@ -572,6 +572,13 @@ async def test_a_short_copy_is_refused_without_a_process(tmp_path: Path, monkeyp
     assert calls == [] and not list((tmp_path / "scratch").iterdir())
 
 
+def _assert_released(service, tmp_path: Path) -> None:
+    """After a cancelled request: the slot is free, the work folder gone, nothing cached."""
+    assert not service._slots.locked()
+    assert not list((tmp_path / "scratch").iterdir())
+    assert not list((tmp_path / "cache").glob("*.jpg"))
+
+
 @pytest.mark.asyncio
 async def test_cancelling_during_the_copy_waits_for_it(tmp_path: Path, monkeypatch) -> None:
     """Codex H2: the slot, the work folder and the descriptor outlive the copy thread."""
@@ -598,8 +605,7 @@ async def test_cancelling_during_the_copy_waits_for_it(tmp_path: Path, monkeypat
     release.set()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert not service._slots.locked() and not list((tmp_path / "scratch").iterdir())
-    assert not list((tmp_path / "cache").glob("*.jpg"))
+    _assert_released(service, tmp_path)
 
 
 @pytest.mark.asyncio
@@ -621,8 +627,7 @@ async def test_cancelling_during_the_encode_caches_nothing(tmp_path: Path, monke
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert not service._slots.locked() and not list((tmp_path / "scratch").iterdir())
-    assert not list((tmp_path / "cache").glob("*.jpg"))
+    _assert_released(service, tmp_path)
 
 
 @pytest.mark.asyncio
@@ -654,14 +659,17 @@ def _vips_head(width: int, height: int, bands: int, loader: str, compression: st
             f"interpretation: srgb\nvips-loader: {loader}\n{extra}").encode()
 
 
+Out = image_view.doc_convert.StepOutput
+
+
 def _fake_vips(header: bytes, calls: list):
     async def run_vips(staged, kind, **kw):
         calls.append((kind, kw.get("args", ()), kw.get("block_untrusted", False)))
         if kind == "vips-info":
-            return header, None
+            return Out(header)
         if kind == "vips-probe":
-            return b"84.851562\n", None
-        return (PNG if kw["output_name"].endswith(".png") else JPEG), None
+            return Out(b"84.851562\n")
+        return Out(PNG if kw["output_name"].endswith(".png") else JPEG)
     return run_vips
 
 
@@ -810,7 +818,7 @@ async def test_linux_runs_one_image_job_at_a_time(tmp_path, monkeypatch) -> None
         peak[0] = max(peak[0], running[0])
         await asyncio.sleep(0.05)
         running[0] -= 1
-        return (_vips_head(30, 20, 3, "tiffload"), None) if kind == "vips-info" else (JPEG, None)
+        return Out(_vips_head(30, 20, 3, "tiffload") if kind == "vips-info" else JPEG)
 
     service = _linux_service(tmp_path, monkeypatch, run_vips)
     await asyncio.gather(*(service.serve("p" * 32, root, f"{n}.tiff", "full") for n in range(3)))
@@ -828,7 +836,7 @@ def _heic_service(tmp_path, monkeypatch, probe_results: list, calls: list, **kw)
             await asyncio.sleep(0.02)
             return next(results)
         loader, compression = ("heifload", "hevc") if staged.suffix == ".heic" else ("tiffload", None)
-        return (_vips_head(30, 20, 3, loader, compression), None) if kind == "vips-info" else (JPEG, None)
+        return Out(_vips_head(30, 20, 3, loader, compression) if kind == "vips-info" else JPEG)
 
     return _linux_service(tmp_path, monkeypatch, run_vips, **kw)
 
@@ -842,7 +850,8 @@ def _heic_project(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("missing", [(b"0.000000\n", None), (None, "converter exited with 1")])
+@pytest.mark.parametrize("missing", [Out(b"0.000000\n", exit_code=0),
+                                     Out(None, "converter exited with 1", exit_code=1)])
 async def test_a_confirmed_missing_decoder_is_kept_until_restart(tmp_path, monkeypatch, missing) -> None:
     root, calls = _heic_project(tmp_path), []
     service = _heic_service(tmp_path, monkeypatch, [missing], calls)
@@ -851,17 +860,24 @@ async def test_a_confirmed_missing_decoder_is_kept_until_restart(tmp_path, monke
             await service.info("p" * 32, root, "a.heic")
     assert calls.count("vips-probe") == 1
     assert (await service.info("p" * 32, root, "b.tiff")).width == 30
-    restarted = _heic_service(tmp_path, monkeypatch, [(b"84.851562\n", None)], calls)
+    restarted = _heic_service(tmp_path, monkeypatch, [Out(b"84.851562\n")], calls)
     assert (await restarted.info("p" * 32, root, "a.heic")).width == 30
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unexpected", [b"x", b"12.5", b"nan", b"inf", b"85\n0"])
-async def test_other_probe_failures_keep_their_reason_and_are_retried(tmp_path, monkeypatch, unexpected) -> None:
+@pytest.mark.parametrize("failed", [
+    Out(None, "timed out after 60 s"),
+    # Review B2: bubblewrap never started vips (a missing bind, no user namespace left).
+    Out(None, "the converter could not be started"),
+    Out(None, "converter error: stopped by signal 9"),   # e.g. the kernel's OOM killer
+])
+async def test_other_probe_failures_keep_their_reason_and_are_retried(tmp_path, monkeypatch, unexpected,
+                                                                      failed) -> None:
     root, calls = _heic_project(tmp_path), []
-    service = _heic_service(tmp_path, monkeypatch, [(None, "timed out after 60 s"), (unexpected, None),
-                                                    (b"84.851562\n", None)], calls)
-    with pytest.raises(image_view.ImageRefused, match=re.escape("(timed out after 60 s)")):
+    service = _heic_service(tmp_path, monkeypatch, [failed, Out(unexpected, exit_code=0),
+                                                    Out(b"84.851562\n", exit_code=0)], calls)
+    with pytest.raises(image_view.ImageRefused, match=re.escape(f"({failed.reason})")):
         await service.info("p" * 32, root, "a.heic")
     with pytest.raises(image_view.ImageRefused, match="the HEVC check gave no result"):
         await service.info("p" * 32, root, "a.heic")
@@ -871,11 +887,26 @@ async def test_other_probe_failures_keep_their_reason_and_are_retried(tmp_path, 
 
 
 @pytest.mark.asyncio
+async def test_a_probe_that_cannot_be_copied_is_refused_without_a_path_and_retried(tmp_path, monkeypatch) -> None:
+    """Review Q1 (Codex, 2026-12-17): a missing probe file was a raw FileNotFoundError (a 500)."""
+    root, calls = _heic_project(tmp_path), []
+    service = _heic_service(tmp_path, monkeypatch, [Out(b"84.851562\n")], calls)
+    probe = image_view.PROBE_HEIC
+    monkeypatch.setattr(image_view, "PROBE_HEIC", tmp_path / "gone.heic")
+    with pytest.raises(image_view.ImageRefused) as refused:
+        await service.info("p" * 32, root, "a.heic")
+    assert str(refused.value) == "This image cannot be displayed (the HEVC check could not be prepared)."
+    assert service._hevc is None and "vips-probe" not in calls
+    monkeypatch.setattr(image_view, "PROBE_HEIC", probe)
+    assert (await service.info("p" * 32, root, "a.heic")).width == 30
+
+
+@pytest.mark.asyncio
 async def test_concurrent_first_heic_requests_probe_once(tmp_path, monkeypatch) -> None:
     import asyncio
     root, calls = _heic_project(tmp_path), []
     (root / "c.heic").write_bytes(HEIC_HEAD + b"1" * 64)
-    service = _heic_service(tmp_path, monkeypatch, [(b"84.851562\n", None)], calls, slots=2)
+    service = _heic_service(tmp_path, monkeypatch, [Out(b"84.851562\n")], calls, slots=2)
     await asyncio.gather(service.info("p" * 32, root, "a.heic"), service.info("p" * 32, root, "c.heic"))
     assert calls.count("vips-probe") == 1
 
@@ -950,10 +981,8 @@ def _corners(image) -> list:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("filename", ["pattern.jxl", "pattern-box.jxl", "pattern.exr"])
 async def test_real_vips_rejects_over_limit_before_encode(tmp_path, monkeypatch, filename) -> None:
-    from app import doc_convert as dc, platform_support as ps
-    monkeypatch.setattr(ps, "current_system", lambda: "linux")
-    ps.configure_sandbox_off((), False)
-    assert await ps.sandbox_problem() is None
+    from app import doc_convert as dc
+    await real_vips(monkeypatch)
     root = tmp_path / "p"
     root.mkdir()
     shutil.copyfile(FIXTURES / filename, root / filename)
@@ -982,10 +1011,7 @@ async def test_real_vips_rejects_over_limit_before_encode(tmp_path, monkeypatch,
 @pytest.mark.parametrize("variant", ["preview", "full"])
 async def test_real_libvips_format_gate(tmp_path, monkeypatch, case, variant) -> None:
     from PIL import Image
-    from app import platform_support as ps
-    monkeypatch.setattr(ps, "current_system", lambda: "linux")
-    ps.configure_sandbox_off((), False)
-    assert await ps.sandbox_problem() is None
+    await real_vips(monkeypatch, hevc=case.endswith("pattern.heic"))
     root = tmp_path / "p"
     root.mkdir()
     name, expected = _write_case(root, case)
@@ -1011,23 +1037,60 @@ async def test_real_libvips_format_gate(tmp_path, monkeypatch, case, variant) ->
 @VIPS
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sandbox_off", [False, True])
-async def test_real_heic_in_both_modes_and_with_no_decoder(tmp_path, monkeypatch, sandbox_off) -> None:
-    import functools
-    from app import doc_convert as dc, platform_support as ps
-    monkeypatch.setattr(ps, "current_system", lambda: "linux")
-    ps.configure_sandbox_off((), False, images=sandbox_off)
-    if not sandbox_off:
-        assert await ps.sandbox_problem() is None
-    root = tmp_path / "p"
-    root.mkdir()
-    shutil.copyfile(FIXTURES / "pattern.heic", root / "a.heic")
+async def test_real_heic_in_both_modes(tmp_path, monkeypatch, sandbox_off) -> None:
+    await real_vips(monkeypatch, sandbox_off=sandbox_off, hevc=True)
+    root = _real_heic_project(tmp_path)
     served = await _service(tmp_path).serve("p" * 32, root, "a.heic", "full")
     assert served.media_type == "image/jpeg" and _body(served)[:3] == b"\xff\xd8\xff"
+
+
+@VIPS
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sandbox_off", [False, True])
+async def test_real_heic_with_no_decoder_shows_the_install_sentence(tmp_path, monkeypatch, sandbox_off) -> None:
+    """Independent of the host's decoder (review Q2): libheif finds no plugin at all."""
+    import functools
+    from app import doc_convert as dc
+    await real_vips(monkeypatch, sandbox_off=sandbox_off)
+    root = _real_heic_project(tmp_path)
     monkeypatch.setattr(image_view.doc_convert, "run_vips",
                         functools.partial(dc.run_vips, extra_env={"LIBHEIF_PLUGIN_PATH": "/nonexistent"}))
     with pytest.raises(image_view.ImageRefused, match=re.escape(image_view.HEVC_MISSING)):
         await _service(tmp_path).serve("p" * 32, root, "a.heic", "preview")
 
+
+@VIPS
+@pytest.mark.asyncio
+async def test_real_failed_sandbox_launch_is_retried_on_the_same_service(tmp_path, monkeypatch) -> None:
+    """Review B2 (Codex, 2026-12-17): bubblewrap fails before libvips runs on the first HEIC
+    request; that is no missing decoder, and the next request on the same service converts."""
+    from app import converter_bwrap
+    await real_vips(monkeypatch, hevc=True)
+    root = _real_heic_project(tmp_path)
+    real, broken = converter_bwrap.argv, [True]
+
+    def argv(*args, **kwargs):
+        command = real(*args, **kwargs)
+        if broken[0]:  # one bind whose source is gone: bwrap exits 1 during setup
+            command[1:1] = ["--ro-bind", str(tmp_path / "gone"), "/gone"]
+        return command
+
+    monkeypatch.setattr(converter_bwrap, "argv", argv)
+    service = _service(tmp_path)
+    with pytest.raises(image_view.ImageRefused) as refused:
+        await service.serve("p" * 32, root, "a.heic", "full")
+    assert str(refused.value) == "This image cannot be displayed (the converter could not be started)."
+    assert service._hevc is None   # the probe was what failed; nothing was kept
+    broken[0] = False
+    served = await service.serve("p" * 32, root, "a.heic", "full")
+    assert served.media_type == "image/jpeg" and _body(served)[:3] == b"\xff\xd8\xff"
+
+
+def _real_heic_project(tmp_path):
+    root = tmp_path / "p"
+    root.mkdir()
+    shutil.copyfile(FIXTURES / "pattern.heic", root / "a.heic")
+    return root
 
 
 @pytest.mark.asyncio
@@ -1067,7 +1130,7 @@ async def test_cancelling_during_the_probe_copy_waits_for_it(tmp_path, monkeypat
         return real(source, destination, *args, **kwargs)
 
     monkeypatch.setattr(image_view.shutil, "copyfile", slow_copy)
-    service = _heic_service(tmp_path, monkeypatch, [(b"84.851562\n", None)], calls, slots=1)
+    service = _heic_service(tmp_path, monkeypatch, [Out(b"84.851562\n")], calls, slots=1)
     task = asyncio.create_task(service.info("p" * 32, root, "a.heic"))
     assert await asyncio.to_thread(started.wait, 5)
     task.cancel()
@@ -1077,5 +1140,5 @@ async def test_cancelling_during_the_probe_copy_waits_for_it(tmp_path, monkeypat
     release.set()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert not service._slots.locked() and not list((tmp_path / "scratch").iterdir())
+    _assert_released(service, tmp_path)
     assert "vips-probe" not in calls

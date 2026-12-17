@@ -1,0 +1,44 @@
+# 2026-12-17, as integrated.txt, with --image-nice 10 (experiment only)
+experiment: image steps at nice 10
+huge.heic preview image/jpeg 2028143 B 16.46 s
+huge.heic full image/jpeg 78970656 B 14.06 s
+photo48.heic preview image/jpeg 2346134 B 3.83 s
+photo48.heic full image/jpeg 19409517 B 2.30 s
+photo48.tiff preview image/jpeg 2391548 B 0.77 s
+photo48.tiff full image/jpeg 20055100 B 0.61 s
+photo16.exr preview image/png 33140747 B 8.98 s
+photo16.exr full image/png 33140747 B 6.35 s
+photo16.jp2 preview image/jpeg 4548154 B 1.96 s
+photo16.jp2 full image/jpeg 5786313 B 2.57 s
+iphone.heic preview image/jpeg 2381345 B 1.36 s
+iphone.heic full image/jpeg 3279179 B 0.83 s
+pass 1: 12 outputs, 207477583 B, cache 204199032 B peak so far
+pass 2: 12 outputs, 207477583 B, cache 204199032 B peak so far
+pass 3: 12 outputs, 207477583 B, cache 204199032 B peak so far
+pass 4: 12 outputs, 207477583 B, cache 204199032 B peak so far
+pass 5: 12 outputs, 207477583 B, cache 207478211 B peak so far
+pass 6: 12 outputs, 207477583 B, cache 207478211 B peak so far
+pass 7: 12 outputs, 207477583 B, cache 207478211 B peak so far
+pass 8: 12 outputs, 207477583 B, cache 207478211 B peak so far
+pass 9: 12 outputs, 207477583 B, cache 207478211 B peak so far
+cancel: cancelled True, image processes left [], scratch left []
+binds: (none) | longest conversion 30 min | memory cap 4 GiB
+sample0.pdf: converted 361.1s tree peak 2285 MiB worker HWM 2183 MiB check 5.5 ms out 564 B structure lost; converted with pypdf (Docling: timed out after 360 s); no text found; the file may be scanned images NOT AS EXPECTED
+SOME SAMPLES NOT AS EXPECTED
+
+document exit 1; image passes 9
+wall 386.5 s; sampled CPU s: server 55.9, document 718.9, image steps 529.7; machine busy 1316.9 CPU s = 3.41 of 4 cores
+6773 samples every 50 ms; peaks:
+  server RSS: 131 MiB
+  server threads: 10
+  image steps RSS: 1185 MiB
+  image steps threads: 18
+  document RSS: 2313 MiB
+  document threads: 50
+  total RSS (same sample): 3523 MiB
+  total threads (same sample): 77
+  cache bytes: 198 MiB
+  image scratch bytes: 156 MiB
+  document scratch bytes: 5 MiB
+script maxrss 197456 KiB
+RESULT FAIL

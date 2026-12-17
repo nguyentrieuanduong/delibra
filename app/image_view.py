@@ -308,7 +308,6 @@ CHANGED = "This image changed while it was being shown. Reload to see it."
 PROBE_HEIC = Path(__file__).with_name("converter") / "probe.heic"
 HEVC_MISSING = ("HEIC needs the HEVC decoder: sudo apt-get install --no-install-recommends "
                 "libheif-plugin-libde265, then restart Delibra.")
-_EXITED = re.compile(r"converter exited with \d+")  # the probe ran and vips refused it
 
 
 def _probe_result(body: bytes) -> bool | None:
@@ -463,18 +462,23 @@ class ImageService:
         async with self._hevc_lock:
             if self._hevc is None:
                 staged = work / "probe.heic"
-                await _in_thread(shutil.copyfile, PROBE_HEIC, staged)
-                body, reason = await doc_convert.run_vips(
+                try:
+                    await _in_thread(shutil.copyfile, PROBE_HEIC, staged)
+                except OSError as exc:  # no path in the sentence; tried again next time (review Q1)
+                    raise ImageRefused(
+                        "This image cannot be displayed (the HEVC check could not be prepared).") from exc
+                out = await doc_convert.run_vips(
                     staged, "vips-probe", python=self.python, scratch_root=work / "probe-scratch",
                     private_root=self.private_root, output_name="avg.txt", max_bytes=64,
                     limit=CONVERT_SECONDS, memory_limit=self._memory_limit(), block_untrusted=True)
-                if body is not None:
-                    self._hevc = _probe_result(body)
-                elif reason is not None and _EXITED.fullmatch(reason):
+                if out.body is not None:
+                    self._hevc = _probe_result(out.body)
+                elif out.exit_code is not None and out.exit_code > 0:
+                    # vips itself ran and refused the file; a failed launch never counts (review B2)
                     self._hevc = False
                 if self._hevc is None:
                     raise ImageRefused(
-                        f"This image cannot be displayed ({reason or 'the HEVC check gave no result'}).")
+                        f"This image cannot be displayed ({out.reason or 'the HEVC check gave no result'}).")
             if not self._hevc:
                 raise ImageRefused(HEVC_MISSING)
 
@@ -541,8 +545,9 @@ class ImageService:
         if self.backend == "sips":
             body, reason = await doc_convert.run_sips(staged, kind, sandbox=self.sandbox, **common)
         else:
-            body, reason = await doc_convert.run_vips(
+            out = await doc_convert.run_vips(
                 staged, kind, memory_limit=self._memory_limit(), block_untrusted=block_untrusted, **common)
+            body, reason = out.body, out.reason
         if body is None:
             raise ImageRefused(f"This image cannot be displayed ({reason}).")
         if len(body) > max_bytes:
