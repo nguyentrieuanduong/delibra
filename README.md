@@ -242,8 +242,10 @@ retry with the same `request_id` and arguments is saved once). Defaults:
 Claude **Files**, Codex **Delibra tools**; saved as `request_channels` in
 `config.json`, used from each agent's next turn. Delibra tools are offered
 only for a CLI version that passed Delibra's MCP spike on this system, or a
-newer release of the same major version (tested: Codex 0.174.0 on macOS);
-the option is disabled where no version is tested. Any other version, or a
+newer release of the same major version (tested: on macOS, Codex 0.174.0 and
+Claude 2.1.348; on Ubuntu 24.04 arm64, Claude 2.1.348 and Codex 0.177.4, for
+research turns only until code execution reaches Linux); the option is disabled
+where no version is tested. Any other version, or a
 private listener that is not running, uses files for that turn, and the turn
 shows why. The tools are served by a private listener on `127.0.0.1` with a
 port the OS picks, inside Delibra's own process, whatever `--host` Delibra
