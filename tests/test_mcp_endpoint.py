@@ -482,8 +482,29 @@ def test_a_verify_timeout_warns_that_the_call_failed(monkeypatch) -> None:
                             tools={"ask": Tool("ask", "Ask.", {}, lambda a: {"id": "Q1"})},
                             lock=no_lock, force=True, verify_init=True)
     turn.initialized = turn.listed = True
-    asyncio.run(call_tool(turn, "ask", {"request_id": "r1"}))
+    asyncio.run(call_tool(turn, "ask", {"request_id": "r1", "question": "Lost?"}))
     assert turn.warnings() == ["Delibra tool call failed: ask"]  # a lost question is never silent
+    turn.verified.set()  # verified late; the agent retries the same question with a new request_id
+    assert asyncio.run(call_tool(turn, "ask", {"request_id": "r2", "question": "Other?"}))[1] is False
+    assert turn.warnings() == ["Delibra tool call failed: ask"]  # a different question: still lost
+    assert asyncio.run(call_tool(turn, "ask", {"request_id": "r2b", "question": "Lost?"}))[1] is False
+    assert turn.warnings() == []  # the lost question was saved after all
+
+
+@pytest.mark.parametrize("path", [
+    "/mcp/P/A/round-3-abcdefgh/", "/mcp/P/A/round-3-abcdefgh/x", "/mcp/a-b/round-12-0a1b2c3d",
+])
+def test_log_labels_cut_every_suffix(path) -> None:
+    from app.mcp_endpoint import log_label
+
+    assert not any(secret in log_label(path) for secret in ("abcdefgh", "0a1b2c3d"))
+
+
+def test_log_labels_show_control_characters_escaped() -> None:
+    from app.mcp_endpoint import log_label
+
+    label = log_label("/mcp/x\r2099 ERROR/\x1b[2Kforged\n")
+    assert label.isprintable() and "forged" in label
 
 
 def test_logs_never_carry_a_turns_random_suffix(caplog) -> None:

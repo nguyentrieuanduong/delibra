@@ -46,6 +46,7 @@ WARN_UI_STALE = "a question was saved but the page did not update live; reload t
 VERIFY_SECONDS = 10
 LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1"})
 _AUTHORITY = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})")
+_SUFFIX_IN_PATH = re.compile(r"(round-[0-9]+-)[a-z0-9]{8}")
 LockFactory = Callable[[], contextlib.AbstractAsyncContextManager[Any]]
 
 
@@ -101,6 +102,9 @@ class McpTurn:
     verified: asyncio.Event = field(default_factory=asyncio.Event)
     # request_id -> (arguments digest, result): retries return the same result.
     results: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
+    # Calls refused before Delibra verified the CLI, by their content without request_id:
+    # a later saved call with the same content (a retry) clears one.
+    lost: dict[str, str] = field(default_factory=dict)
     started: int = 0
     idle: asyncio.Event = field(default_factory=asyncio.Event)
     # The CLI process's liveness, bound by the runner right after spawn (R3 B3); None before.
@@ -127,6 +131,8 @@ class McpTurn:
         if not self.initialized or not self.listed or self.list_failed or self.cli_unavailable:
             return [WARN_UNAVAILABLE]
         failed = dict(self.failed)
+        for name in self.lost.values():
+            failed.setdefault(name, None)
         for name, count in self.cli_failed.items():
             # A failed call that never reached Delibra: the CLI saw more calls than arrived.
             # Totals, not failures only, so one received call cannot mask a later cancel.
@@ -390,13 +396,14 @@ async def call_tool(turn: McpTurn, name: str, arguments: Any) -> tuple[dict[str,
     except UnicodeEncodeError:  # a lone surrogate (R1 B6)
         return {"error": "arguments must be valid Unicode text"}, True
     digest = sha256(canonical).hexdigest()
+    content = _content_digest(arguments)
     if not turn.verified.is_set():
         # Claude without --safe-mode: no write before its init passed the check (R1 B2).
         try:
             async with asyncio.timeout(VERIFY_SECONDS):
                 await turn.verified.wait()
         except TimeoutError:
-            turn.failed.setdefault(name, None)  # the question is lost: the turn warns (data completeness)
+            turn.lost[content] = name  # the turn warns unless a retry saves it (data completeness)
             return {"error": "Delibra has not verified this turn's CLI; the call was not recorded"}, True
     async with turn.lock():
         if not turn.admits():  # closing, closed, or the CLI has exited (R3 B3)
@@ -421,6 +428,7 @@ async def call_tool(turn: McpTurn, name: str, arguments: Any) -> tuple[dict[str,
             if turn.started == 0:
                 turn.idle.set()
         turn.results[request_id] = (digest, result)
+        turn.lost.pop(content, None)
     if tool.after is not None:
         try:
             tool.after()
@@ -431,10 +439,16 @@ async def call_tool(turn: McpTurn, name: str, arguments: Any) -> tuple[dict[str,
 
 
 def log_label(path: str) -> str:
-    """A turn path for the log: the random suffix is the URL's only secret, so it is cut."""
+    """A turn path for the log: every random suffix (the URL's only secret) is cut, and
+    control characters are escaped so a sender cannot forge log lines."""
 
-    head, sep, suffix = path.rpartition("-")
-    return head + sep + "…" if sep and "/" not in suffix else path
+    label = _SUFFIX_IN_PATH.sub(r"\1…", path)
+    return "".join(char if char.isprintable() else ascii(char)[1:-1] for char in label)
+
+
+def _content_digest(arguments: dict[str, Any]) -> str:
+    rest = {key: value for key, value in arguments.items() if key != "request_id"}
+    return sha256(json.dumps(rest, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def _log_failure(task: asyncio.Task[None]) -> None:

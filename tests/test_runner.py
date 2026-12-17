@@ -3981,3 +3981,29 @@ async def test_cli_reported_mcp_calls_reach_the_turn(tmp_path) -> None:
     await manager.wait(key)
     assert turn.cli_reported["ask_user"] == 1 and turn.cli_failed["ask_user"] == 1
 
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_run_settles_a_refusals_stuck_stop(tmp_path, monkeypatch) -> None:
+    from app.runner import RunManager
+
+    monkeypatch.setattr("app.runner.TERMINATE_GRACE_SECONDS", 0.5)
+    real, stuck = RunManager._terminate, asyncio.Event()
+
+    async def terminate(self, active):
+        if active.stopping is not None and asyncio.current_task() is active.stopping:
+            await stuck.wait()  # the refusal's own stop hangs; never set
+        return await real(self, active)
+
+    monkeypatch.setattr(RunManager, "_terminate", terminate)
+    manager, key, turn, *_ = await start_mcp_discussion(tmp_path, "refuse-ignore-term")
+    active = manager._active[key]
+    for _ in range(100):
+        if active.stopping is not None:
+            break
+        await asyncio.sleep(0.02)
+    assert active.stopping is not None
+    active.task.cancel()
+    await asyncio.wait_for(manager.wait(key), 10)
+    assert active.stopping.done()  # cancelled and awaited, never left running
+    assert active.process.returncode is not None
