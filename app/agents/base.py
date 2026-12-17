@@ -24,6 +24,11 @@ EventKind = Literal[
     "turn_usage",
     "context_usage",
     "rate_limit",
+    # MCP step 1: a turn refused by the CLI's init check, the check's outcome, and a
+    # Delibra tool call the CLI reported.
+    "refuse",
+    "verified",
+    "mcp_call",
 ]
 
 
@@ -44,6 +49,8 @@ class AgentEvent:
     usage: TurnUsage | None = None
     context: ContextReading | None = None
     rate_limit: RateLimitReading | None = None
+    # "verified": Delibra's server connected; "mcp_call": the call succeeded.
+    ok: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -153,6 +160,14 @@ def shell_only_environment(coding: CodingContext) -> dict[str, str]:
 
 
 @dataclass(frozen=True)
+class McpLaunch:
+    """Delibra's MCP server for one turn: its URL and the exact tool names offered."""
+
+    url: str
+    tools: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class RunContext:
     user_prompt: str
     resume_id: str | None
@@ -174,6 +189,8 @@ class RunContext:
     global_instruction: str = ""
     # The turn's resolved prompt templates (project override, global, built-in).
     prompts: Prompts = BUILT_IN
+    # Delibra's MCP server for this turn (MCP step 1); None: the turn uses files.
+    mcp: McpLaunch | None = None
 
 
 def _global_section(context: RunContext) -> str:

@@ -232,6 +232,62 @@ a blank one (only spaces) is refused. Defaults never change existing agents;
 in an agent's edit form, clearing the model switches that agent to the CLI
 default. The Delibra downloads model check keeps its own setting.
 
+**Request channel.** The **Agents** tab also chooses, per provider, how Auto
+agents send their questions: **Files** (JSON files in the turn's question
+outbox, see [Auto questions](#auto-questions)) or **Delibra tools (MCP)**: the
+agent calls Delibra's `ask_user` tool, which checks each question when it
+arrives, saves it under the same project lock, caps and store as a file, and
+answers with its id (or the exact error, so the agent can fix and retry; a
+retry with the same `request_id` and arguments is saved once). Defaults:
+Claude **Files**, Codex **Delibra tools**; saved as `request_channels` in
+`config.json`, used from each agent's next turn. Delibra tools are offered
+only for a CLI version that passed Delibra's MCP spike on this system, or a
+newer release of the same major version (tested: on macOS, Codex 0.174.0 and
+Claude 2.1.348; on Ubuntu 24.04 arm64, Claude 2.1.348 and Codex 0.177.4, for
+research turns only until code execution reaches Linux); the option is disabled
+where no version is tested. Any other version, or a
+private listener that is not running, uses files for that turn, and the turn
+shows why. The tools are served by a private listener on `127.0.0.1` with a
+port the OS picks, inside Delibra's own process, whatever `--host` Delibra
+binds; each turn gets its own URL, which stops answering when the turn ends.
+A turn whose tools were never reached ("Delibra tools were unavailable in this
+turn") or whose call failed ("Delibra tool call failed: ask_user") says so.
+With Delibra tools, Claude runs without its `--safe-mode` (which drops every
+MCP server), still with no setting sources, only Delibra's server
+(`--strict-mcp-config`), no slash commands and no auto memory
+(`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`). Delibra checks Claude's start-up
+report on every such turn and stops the turn, saving nothing, if Claude
+loaded anything else (other MCP servers, memory, skills, custom commands, an
+output style, non-built-in plugins) or if the report is not in the form
+Delibra checks; no question is saved before that check passes. The file
+channel stays maintained.
+
+Accepted risks of Delibra tools (MCP step 1, 2026-12-17):
+
+- **The turn URL is the only credential.** It has a random part and expires
+  with its turn, but there is no other authentication: programs running as
+  you can see it in `ps` (it is on the CLI's command line; on Linux, every
+  local account can, unless `/proc` is mounted with `hidepid`) and could ask
+  questions as that turn until it ends. The private listener's access-log
+  lines are dropped; Delibra's own log lines name a turn without the URL's
+  random part.
+- **Containers.** Where containers reach this machine's `127.0.0.1` (Lima
+  2.2.x, local Docker; see [Docker for code execution](#docker-for-code-execution)),
+  a container that learns a live turn URL can do the same.
+- **Old prompt overrides.** A `questions_ask` prompt override saved before this
+  change keeps the sentence "Prefer one question per file" on MCP turns
+  (Settings → Prompts shows it); edit or reset it to drop it. Any edited
+  `questions_ask` text gets the earlier Files rules, without that sentence;
+  the Prompts preview shows exactly what a Files turn receives.
+- **Idle connections.** uvicorn has no header-read timeout and applies its
+  connection limit only after a request's headers arrive, so a local program
+  can hold any number of idle connections open on the private listener, as it
+  already can on Delibra's main listener. Both share one process and its
+  file-descriptor limit, so enough idle sockets can make tool calls fail (the
+  turns warn) and also stop Delibra from accepting connections or opening
+  files until that program lets go. Only programs on this machine reach the
+  private listener, so it adds no new exposure.
+
 **Global instruction.** The **Instruction** tab holds one instruction text (at most
 64 KB, saved to `$DELIBRA_HOME/instructions.md`) added to the system prompt
 of every agent turn (chat and Auto discussion) before the
@@ -1156,7 +1212,10 @@ finished process.
 
 ## Auto questions
 
-An Auto agent that needs something only you can decide writes it as a new
+An Auto agent that needs something only you can decide asks through its
+provider's request channel (Settings → Agents): with **Delibra tools (MCP)** it
+calls the `ask_user` tool, one call per question, and the question is saved at
+once; with **Files** it writes the question as a new
 JSON file in the `questions/outbox/` directory in its workspace. File names
 use letters, digits, `-` and `_` and end in `.json`; each file holds
 `{"questions": [{"question": "...", "assumption": "...", "blocking": false}]}`,
@@ -1169,6 +1228,8 @@ that would pass 64 questions, is dropped with a warning on that turn.
 Questions from a failed or stopped turn stay, labelled in red
 "From failed turn" or "From stopped turn", and never pause the run. If the
 watch cannot start, the turn says so and its questions arrive at turn end.
+Questions asked through `ask_user` share the same store, ids, limits and
+Questions panel.
 
 If the agents have not settled a substantive disagreement within 3 cycles of it
 first being raised, the next agent asks you about it as a blocking question giving
@@ -1626,6 +1687,9 @@ not look for these after a turn:
    turn (nothing can be created beneath it); Delibra does not detect it afterwards.
 4. **Commands left running after a turn** ("When a turn ends", above): unchanged.
 
+Delibra tools (MCP) have their own accepted risks, listed after **Request channel** in
+[Reaching Delibra from another machine](#reaching-delibra-from-another-machine).
+
 Optional protection, yours to choose: `git config --global safe.bareRepository
 explicit` (git 2.38 or later) makes git refuse a repository it finds without a `.git`
 unless you name it. Normal repositories and submodules are unaffected; a bare mirror
@@ -1746,7 +1810,7 @@ Residual risks (the UI repeats them):
 
 | Risk | Lima 2.2.x | Lima ≥ 2.3 | Local Docker |
 |---|---|---|---|
-| Containers reach this machine's 127.0.0.1, including Delibra (no authentication) | yes | no (probe-verified; Delibra must bind loopback only) | yes |
+| Containers reach this machine's 127.0.0.1, including Delibra and its private MCP listener (no authentication; a container that learns a live turn URL can ask questions as that turn until the turn ends) | yes | no (probe-verified; Delibra must bind loopback only) | yes |
 | Containers reach the LAN and services bound to `*` | yes | yes | yes |
 | Container internet egress (the command allowlist does not apply) | unrestricted | unrestricted | unrestricted |
 | Project secrets (e.g. `.env`) readable by containers, and sendable through their egress | yes | yes | yes |

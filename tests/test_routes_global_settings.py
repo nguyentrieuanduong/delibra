@@ -1631,3 +1631,55 @@ def test_macos_ignores_the_image_switch(tmp_path) -> None:
     assert app.state.settings.allowed_clients == ("192.168.1.0/24",)
     log = (tmp_path / "home" / LOG_DIRNAME / LOG_FILENAME).read_text()
     assert "unsandboxed_images are ignored on macOS" in log
+
+
+def test_request_channels_save_and_show(tmp_path, monkeypatch) -> None:
+    from app.config import read_request_channels
+
+    monkeypatch.setattr("app.request_channels.host_key", lambda host=None: "macos")
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        before = client.get("/settings/agents").text
+        reply = client.post("/settings/request-channels", data={"channel_claude": "files", "channel_codex": "files"},
+                            follow_redirects=False)
+        after = client.get("/settings/agents").text
+    assert re.search(r'name="channel_codex".*?<option value="mcp" selected', before, re.S)
+    assert reply.status_code == 303 and reply.headers["location"] == "/settings/agents"
+    assert read_request_channels(tmp_path / "home") == {"claude": "files", "codex": "files"}
+    assert re.search(r'name="channel_codex".*?<option value="files" selected>', after, re.S)
+
+
+def test_request_channels_refuse_mcp_without_evidence(tmp_path, monkeypatch) -> None:
+    from app.config import read_request_channels
+
+    monkeypatch.setattr("app.request_channels.MCP_QUALIFIED", {})
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        reply = client.post("/settings/request-channels", data={"channel_claude": "mcp", "channel_codex": "files"})
+    assert reply.status_code == 422
+    assert "<div hidden data-page-alert>Nothing was saved: No MCP evidence for Claude" in reply.text
+    assert read_request_channels(tmp_path / "home")["claude"] == "files"
+
+
+def test_a_failed_request_channels_save_keeps_both_choices_and_the_old_config(tmp_path, monkeypatch) -> None:
+    from app.config import read_request_channels
+    from app.storage import StorageError
+
+    def fail(*args, **kwargs):
+        raise StorageError("disk full")
+
+    monkeypatch.setattr("app.request_channels.host_key", lambda host=None: "macos")
+    monkeypatch.setattr("app.routes.settings.save_request_channels", fail)
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        reply = client.post("/settings/request-channels", data={"channel_claude": "files", "channel_codex": "files"})
+    assert reply.status_code == 422
+    assert "<div hidden data-page-alert>Nothing was saved: Disk full</div>" in reply.text
+    assert read_request_channels(tmp_path / "home") == {"claude": "files", "codex": "mcp"}
+    assert re.search(r'name="channel_codex".*?<option value="files" selected>', reply.text, re.S)  # typed kept
+
+
+def test_request_channels_are_local_only(tmp_path) -> None:
+    app = make_app(tmp_path)
+    with TestClient(app, base_url="http://localhost", client=LAN) as client:
+        assert client.post("/settings/request-channels", data={"channel_codex": "files"}).status_code == 403

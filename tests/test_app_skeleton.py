@@ -3,6 +3,7 @@ from __future__ import annotations
 from urllib.parse import quote
 
 from fastapi.testclient import TestClient
+import pytest
 
 from app.config import Settings
 from app.main import create_app
@@ -212,3 +213,35 @@ def test_image_conversions_wait_on_the_servers_conversion_slot(tmp_path) -> None
                      provider_commands={"claude": "/missing/claude", "codex": "/missing/codex"})
     with TestClient(app, base_url="http://localhost"):
         assert app.state.image_service.documents_busy == app.state.download_manager.converting
+
+
+@pytest.mark.asyncio
+async def test_a_failed_startup_stops_the_listener_and_a_restart_works(tmp_path, monkeypatch) -> None:
+    from app import converter_env
+    from app.mcp_endpoint import McpService
+
+    seen = []
+    real_start = McpService.start
+
+    async def recording_start(self):
+        await real_start(self)
+        seen.append((self, self._server, self._task))
+
+    async def broken_probe():
+        raise RuntimeError("probe failed")
+
+    commands = {"claude": "/definitely/missing/claude", "codex": "/definitely/missing/codex"}
+    monkeypatch.setattr(McpService, "start", recording_start)
+    monkeypatch.setattr(converter_env, "probe_main_env", broken_probe)
+    app = create_app(settings_override=Settings(home=tmp_path / "home"), provider_commands=commands)
+    with pytest.raises(RuntimeError, match="probe failed"):
+        async with app.router.lifespan_context(app):
+            pass
+    service, server, task = seen[0]
+    assert server.started and task.done()  # it did start, and the outer finally stopped it
+    assert all(not listening.is_serving() for listening in server.servers)  # no port reuse race
+    assert not service.available and service.port is None and app.state.mcp is None
+    monkeypatch.undo()  # the real probe and start again
+    again = create_app(settings_override=Settings(home=tmp_path / "home2"), provider_commands=commands)
+    async with again.router.lifespan_context(again):
+        assert again.state.mcp.available

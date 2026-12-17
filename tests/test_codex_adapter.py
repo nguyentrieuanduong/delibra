@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from app.agents.base import (
-    CodingContext, DockerAccess, RunContext, build_command_environment, shell_only_environment,
+    CodingContext, DockerAccess, McpLaunch, RunContext, build_command_environment, shell_only_environment,
 )
 from app.agents.codex import BUILD_DISABLED_FEATURES, CodexAdapter, codex_code_overrides
 from app.models import SessionConfig
@@ -831,3 +831,42 @@ def test_chat_uses_full_access_only_with_a_linux_opt_out(monkeypatch, resume, sy
         assert any(".delibra" in arg for arg in argv)
     else:
         assert "--sandbox" not in argv and any(arg.startswith("default_permissions=") for arg in argv)
+
+
+MCP_URL = "http://127.0.0.1:40123/mcp/P/A/round-2-abcdefgh"
+
+
+def test_codex_mcp_turn_adds_the_server_and_approves_each_tool() -> None:
+    turn = replace(context("Hi."), mcp=McpLaunch(MCP_URL, ("ask_user",)))
+    argv = CodexAdapter(executable="codex").build_command(config(), turn).argv
+    assert argv[1:5] == ["--config", f'mcp_servers.delibra.url="{MCP_URL}"',
+                         "--config", 'mcp_servers.delibra.tools.ask_user.approval_mode="approve"']
+    assert "--ignore-user-config" in argv and argv.index("exec") > 4
+
+
+def test_codex_resume_and_code_turns_get_the_same_options() -> None:
+    mcp = McpLaunch(MCP_URL, ("ask_user",))
+    for turn in (replace(context("Hi.", resume_id="t1"), mcp=mcp), replace(code_context(), mcp=mcp)):
+        argv = CodexAdapter(executable="codex").build_command(config(), turn).argv
+        assert argv[1:5] == ["--config", f'mcp_servers.delibra.url="{MCP_URL}"',
+                             "--config", 'mcp_servers.delibra.tools.ask_user.approval_mode="approve"']
+
+
+def test_codex_without_mcp_is_unchanged() -> None:
+    for turn in (context("Hi."), code_context()):
+        argv = CodexAdapter(executable="codex").build_command(config(), turn).argv
+        assert not any("mcp_servers" in token for token in argv)
+
+
+def test_codex_reports_delibra_mcp_call_outcomes() -> None:
+    adapter = CodexAdapter(executable="codex")
+    failed = {"type": "item.completed", "item": {"id": "i1", "type": "mcp_tool_call", "server": "delibra",
+              "tool": "ask_user", "result": None, "status": "failed",
+              "error": {"message": "MCP tool call cancelled: interactive approval is unavailable in exec mode"}}}
+    ok = {"type": "item.completed", "item": {"id": "i2", "type": "mcp_tool_call", "server": "delibra",
+          "tool": "ask_user", "result": {"content": []}, "error": None, "status": "completed"}}
+    other = {"type": "item.completed", "item": {"id": "i3", "type": "mcp_tool_call", "server": "x",
+             "tool": "t", "status": "failed"}}
+    calls = [e for line in (failed, ok, other) for e in adapter.parse_line(json.dumps(line)) if e.kind == "mcp_call"]
+    assert [(e.text, e.ok) for e in calls] == [("ask_user", False), ("ask_user", True)]
+

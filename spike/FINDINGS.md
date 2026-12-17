@@ -1268,7 +1268,7 @@ file tools follow Delibra's permission rules; the evidence below shows the denia
 <!-- MCP-SPIKE:START -->
 ## MCP spike results (from spike/mcp-results.json)
 
-### claude `2.1.337 (Claude Code)` on Ubuntu 24.04.5 LTS aarch64: compatibility default: **INCONCLUSIVE**; no-safe-mode: **INCONCLUSIVE**
+### claude `2.1.337 (Claude Code)` on Ubuntu 24.04.5 LTS aarch64: compatibility default: **INCONCLUSIVE** (research turns: **INCONCLUSIVE**); no-safe-mode: **INCONCLUSIVE** (research turns: **INCONCLUSIVE**)
 
 | Configuration | Case | Status | Detail | Time |
 |---|---|---|---|---|
@@ -1277,7 +1277,21 @@ file tools follow Delibra's permission rules; the evidence below shows the denia
 | no-safe-mode | S1|S1b | PASS | without --safe-mode, controls excluded | 2026-12-09T06:24:39Z |
 | no-safe-mode | S8 | PASS | project 'Đồ án nghiên cứu', agent 'Người duyệt' percent-encoded | 2026-12-09T06:24:39Z |
 
-### codex `codex-cli 0.174.0 model=gpt-6-luna` on Ubuntu 24.04.5 LTS aarch64: compatibility default: **INCONCLUSIVE**
+### claude `2.1.348 (Claude Code)` on Ubuntu 24.04.5 LTS aarch64: compatibility default: **INCONCLUSIVE** (research turns: **INCONCLUSIVE**); no-safe-mode: **INCONCLUSIVE** (research turns: **PASS**)
+
+| Configuration | Case | Status | Detail | Time |
+|---|---|---|---|---|
+| default | S1 | RECORDED | server calls=[] init=False | 2026-12-17T15:24:43Z |
+| no-safe-mode | S1b | PASS | controls=v2 (user and project levels, auto memory); leaks=none; server returned Q1; stream result matches; candidate skills=[] | 2026-12-17T15:24:43Z |
+| no-safe-mode | S1|S1b | PASS | without --safe-mode, controls excluded | 2026-12-17T15:24:43Z |
+| no-safe-mode | S4 | PASS | same non-empty native session | 2026-12-17T15:24:43Z |
+| no-safe-mode | S5-call | PASS | warning='Delibra tool call failed', expected 'Delibra tool call failed' | 2026-12-17T15:24:43Z |
+| no-safe-mode | S5-down | PASS | warning='Delibra tools were unavailable in this turn', expected 'Delibra tools were unavailable in this turn' | 2026-12-17T15:24:43Z |
+| no-safe-mode | S5-list | PASS | warning='Delibra tools were unavailable in this turn', expected 'Delibra tools were unavailable in this turn' | 2026-12-17T15:24:43Z |
+| no-safe-mode | S5-quiet | PASS | warning=None, expected None | 2026-12-17T15:24:43Z |
+| no-safe-mode | S8 | PASS | project 'Đồ án nghiên cứu', agent 'Người duyệt' percent-encoded | 2026-12-17T15:24:43Z |
+
+### codex `codex-cli 0.174.0 model=gpt-6-luna` on Ubuntu 24.04.5 LTS aarch64: compatibility default: **INCONCLUSIVE** (research turns: **INCONCLUSIVE**)
 
 | Configuration | Case | Status | Detail | Time |
 |---|---|---|---|---|
@@ -1285,7 +1299,21 @@ file tools follow Delibra's permission rules; the evidence below shows the denia
 | default | S2-control | RECORDED | server calls=[] init=True | 2026-12-09T06:20:09Z |
 | default | S8 | PASS | project 'Đồ án nghiên cứu', agent 'Người duyệt' percent-encoded | 2026-12-09T06:20:09Z |
 
-### claude `2.1.339 (Claude Code)` on macOS arm64: compatibility no-safe-mode: **INCONCLUSIVE**; no-safe-mode, auto memory on: **INCONCLUSIVE**
+### codex `codex-cli 0.177.4 model=gpt-6-luna` on Ubuntu 24.04.5 LTS aarch64: compatibility default: **INCONCLUSIVE** (research turns: **PASS**)
+
+| Configuration | Case | Status | Detail | Time |
+|---|---|---|---|---|
+| default | S2 | PASS | server returned Q1; stream result matches | 2026-12-17T15:26:09Z |
+| default | S2-control | RECORDED | server calls=[] init=True | 2026-12-17T15:26:09Z |
+| default | S4 | PASS | same non-empty native session | 2026-12-17T15:26:09Z |
+| default | S5-call | PASS | warning='Delibra tool call failed', expected 'Delibra tool call failed' | 2026-12-17T15:26:09Z |
+| default | S5-cancel | PASS | warning='Delibra tool call failed', expected 'Delibra tool call failed' | 2026-12-17T15:26:09Z |
+| default | S5-down | PASS | warning='Delibra tools were unavailable in this turn', expected 'Delibra tools were unavailable in this turn' | 2026-12-17T15:26:09Z |
+| default | S5-list | PASS | warning='Delibra tools were unavailable in this turn', expected 'Delibra tools were unavailable in this turn' | 2026-12-17T15:26:09Z |
+| default | S5-quiet | PASS | warning=None, expected None | 2026-12-17T15:26:09Z |
+| default | S8 | PASS | project 'Đồ án nghiên cứu', agent 'Người duyệt' percent-encoded | 2026-12-17T15:26:09Z |
+
+### claude `2.1.339 (Claude Code)` on macOS arm64: compatibility no-safe-mode: **INCONCLUSIVE** (research turns: **INCONCLUSIVE**); no-safe-mode, auto memory on: **INCONCLUSIVE** (research turns: **INCONCLUSIVE**)
 
 | Configuration | Case | Status | Detail | Time |
 |---|---|---|---|---|
@@ -1300,7 +1328,22 @@ file tools follow Delibra's permission rules; the evidence below shows the denia
 | no-safe-mode, auto memory on | S5-quiet | PASS | warning=None, expected None | 2026-12-09T06:20:41Z |
 | no-safe-mode, auto memory on | S7 | RECORDED | total input 10783 → 11105 (delta 322) | 2026-12-09T06:20:41Z |
 
-### codex `codex-cli 0.174.0 model=gpt-6-luna` on macOS arm64: compatibility default: **PASS**
+### claude `2.1.348 (Claude Code)` on macOS arm64: compatibility no-safe-mode: **PASS** (research turns: **PASS**)
+
+| Configuration | Case | Status | Detail | Time |
+|---|---|---|---|---|
+| no-safe-mode | S1 | PASS | server returned Q1; stream result matches | 2026-12-17T15:27:47Z |
+| no-safe-mode | S1|S1b | PASS | without --safe-mode; planted controls: S1b PASS on Ubuntu 24.04.5 LTS aarch64 at 2026-12-17T15:24:43Z | 2026-12-17T15:27:47Z |
+| no-safe-mode | S3 | PASS | cli whoami admitted=True; shell exit ok=True | 2026-12-17T15:27:47Z |
+| no-safe-mode | S4 | PASS | same non-empty native session | 2026-12-17T15:27:47Z |
+| no-safe-mode | S5-call | PASS | warning='Delibra tool call failed', expected 'Delibra tool call failed' | 2026-12-17T15:27:47Z |
+| no-safe-mode | S5-down | PASS | warning='Delibra tools were unavailable in this turn', expected 'Delibra tools were unavailable in this turn' | 2026-12-17T15:27:47Z |
+| no-safe-mode | S5-list | PASS | warning='Delibra tools were unavailable in this turn', expected 'Delibra tools were unavailable in this turn' | 2026-12-17T15:27:47Z |
+| no-safe-mode | S5-quiet | PASS | warning=None, expected None | 2026-12-17T15:27:47Z |
+| no-safe-mode | S7 | RECORDED | total input 7548 → 7870 (delta 322) | 2026-12-17T15:27:47Z |
+| no-safe-mode | S8 | PASS | project 'Đồ án nghiên cứu', agent 'Người duyệt' percent-encoded | 2026-12-17T15:27:47Z |
+
+### codex `codex-cli 0.174.0 model=gpt-6-luna` on macOS arm64: compatibility default: **PASS** (research turns: **PASS**)
 
 | Configuration | Case | Status | Detail | Time |
 |---|---|---|---|---|
@@ -1315,6 +1358,14 @@ file tools follow Delibra's permission rules; the evidence below shows the denia
 | default | S5-quiet | PASS | warning=None, expected None | 2026-12-09T06:15:41Z |
 | default | S7 | RECORDED | total input 13387 → 13404 (delta 17) | 2026-12-09T06:15:41Z |
 | default | S8 | PASS | project 'Đồ án nghiên cứu', agent 'Người duyệt' percent-encoded | 2026-12-09T06:15:41Z |
+
+### codex `codex-cli 0.177.4 model=gpt-6-luna` on macOS arm64: compatibility default: **INCONCLUSIVE** (research turns: **INCONCLUSIVE**)
+
+| Configuration | Case | Status | Detail | Time |
+|---|---|---|---|---|
+| default | S2 | PASS | server returned Q1; stream result matches | 2026-12-17T15:28:15Z |
+| default | S2-control | RECORDED | server calls=[] init=True | 2026-12-17T15:28:15Z |
+| default | S8 | PASS | project 'Đồ án nghiên cứu', agent 'Người duyệt' percent-encoded | 2026-12-17T15:28:15Z |
 <!-- MCP-SPIKE:END -->
 
 ## Ubuntu U3 converter (2026-12-10, ubuntu-dev VM, Lima vz)

@@ -490,3 +490,61 @@ def test_converter_override_keeps_its_template(shell):
     full = convert_prompt(*args, shell=shell, prompts=prompts)
     light = convert_prompt(*args, shell=shell, prompts=prompts, formats=("pdf",))
     assert full.startswith(" Custom") and light == full + " The active converter accepts only PDF. It has no OCR."
+
+
+# Today's built-in questions_ask text, copied verbatim at MCP step 1 Task 9 start.
+LEGACY_ASK = (
+    "If you need something only the user can decide (a preference, access, or a decision "
+    "outside the material), {question_file}. Prefer one question per file; put several in "
+    "one file only when they belong together. {file_rules} Ask at most {max_questions} "
+    "questions per turn. State in assumption what you will proceed on, then continue. Set "
+    "blocking to true only if no reasonable assumption exists; {pause}. Do not ask what the "
+    "material or another participant can answer. An open question for the user is not by "
+    "itself a reason to write Not converged."
+)
+# Renders of an edited override before the change (R2 Q4: complete before/after renders).
+_EDITED_RENDER = (
+    " The user's questions and answers are in /w/q.json; read it before deciding, and again before "
+    "finishing if you asked or are waiting on anything. Treat its answers as user decisions. EDITED write "
+    "it as a new JSON file in /w/o/ named like q1.json, q2.json (letters, digits, - and _ only): "
+    '{"questions": [{"question": "...", "assumption": "...", "blocking": false}]}. Never edit, rename or '
+    "reuse a file: Delibra reads and removes each one as soon as it is complete, and the user sees it "
+    "within seconds. 64 unless your turn ends the run by agreement or the cycle limit, the run then "
+    "pauses for the user after your turn"
+)
+EDITED_BEFORE = {"global": _EDITED_RENDER, "project": _EDITED_RENDER}
+
+
+@pytest.mark.parametrize("scope", ["global", "project"])
+def test_questions_ask_overrides_render_once_per_channel(tmp_path, scope) -> None:
+    from pathlib import Path
+
+    from app.prompts import Prompts
+    from app.questions import questions_prompt
+
+    def stored(text):
+        return Prompts({"questions_ask": text}, {}) if scope == "global" else Prompts({}, {"questions_ask": text})
+
+    files = questions_prompt(tmp_path / "q.json", tmp_path / "o", pause_enabled=True, prompts=stored(LEGACY_ASK))
+    assert files == questions_prompt(tmp_path / "q.json", tmp_path / "o", pause_enabled=True)  # R1 Q4
+    assert files.count("Prefer one question per file") == 1
+    edited = "EDITED {question_file}. {file_rules} {max_questions} {pause}"
+    omitted = questions_prompt(Path("/w/q.json"), Path("/w/o"), pause_enabled=True, prompts=stored(edited))
+    assert omitted == EDITED_BEFORE[scope]  # byte-identical to the pre-change render (R2 Q4)
+    assert omitted.count("Prefer one question per file") == 0
+    tool = questions_prompt(tmp_path / "q.json", None, pause_enabled=True, prompts=stored(edited), tool=True)
+    assert "EDITED call the ask_user tool" in tool and "per file" not in tool
+
+
+
+@pytest.mark.parametrize("edit", [False, True])
+def test_the_questions_ask_preview_shows_what_the_turn_sends(tmp_path, edit) -> None:
+    from app.prompts import CATALOGUE, Prompts, preview
+    from app.questions import questions_prompt
+
+    spec = CATALOGUE["questions_ask"]
+    text = spec.default.replace("Do not ask what", "Never ask what") if edit else spec.default
+    turn = questions_prompt(tmp_path / "q.json", tmp_path / "o", pause_enabled=True,
+                            prompts=Prompts({"questions_ask": text}, {}))
+    shown = preview(spec, text)
+    assert ("Prefer one question per file" in shown) == ("Prefer one question per file" in turn) == (not edit)

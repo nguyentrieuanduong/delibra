@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from app.agents.base import CodingContext, DockerAccess, RunContext
+from app.agents.base import CodingContext, DockerAccess, McpLaunch, RunContext
 from app.agents.claude import ClaudeAdapter
 from app.models import SessionConfig
 
@@ -967,3 +967,113 @@ def test_an_integer_past_pythons_digit_limit_is_malformed_jsonl_not_a_crash() ->
     events = ClaudeAdapter().parse_line(line)
 
     assert [event.kind for event in events] == ["error"]
+
+
+MCP_URL = "http://127.0.0.1:40123/mcp/P/A/round-2-abcdefgh"
+MCP = McpLaunch(MCP_URL, ("ask_user",))
+
+
+def chat_context(mcp: McpLaunch | None = None) -> RunContext:
+    return RunContext(user_prompt="Hi", resume_id=None, resume_strategy="native", staged_history=[],
+                      staged_source=None, mcp=mcp)
+
+
+def test_claude_mcp_turn_replaces_the_server_list_and_drops_safe_mode() -> None:
+    for context in (chat_context(MCP), replace(shell_context(), mcp=MCP),
+                    replace(chat_context(MCP), resume_id="sid")):
+        argv = ClaudeAdapter().build_command(config(), context).argv
+        assert json.loads(argv[argv.index("--mcp-config") + 1]) == {
+            "mcpServers": {"delibra": {"type": "http", "url": MCP_URL}}}
+        assert "--strict-mcp-config" in argv and "--safe-mode" not in argv
+        assert argv[argv.index("--allowedTools") + 1].endswith(",mcp__delibra__ask_user")
+
+
+def test_claude_without_mcp_keeps_safe_mode_and_no_servers() -> None:
+    for context in (chat_context(), shell_context()):
+        argv = ClaudeAdapter().build_command(config(), context).argv
+        assert "--safe-mode" in argv and argv[argv.index("--mcp-config") + 1] == '{"mcpServers":{}}'
+
+
+# As measured on Claude 2.1.337-2.1.348 with auto memory off: no memory_paths key at all
+# (Task 0.7, 2026-12-17); it is a populated object when memory loads.
+CLEAN_INIT = {"type": "system", "subtype": "init", "session_id": "s", "model": "m",
+              "mcp_servers": [{"name": "delibra", "status": "connected", "source": "dynamic"}],
+              "skills": [], "slash_commands": [], "output_style": "default",
+              "plugins": [{"name": "cc-plugin-verbs", "path": "builtin"}]}
+
+
+def mcp_adapter() -> ClaudeAdapter:
+    adapter = ClaudeAdapter()
+    adapter.build_command(config(), chat_context(MCP))
+    return adapter
+
+
+@pytest.mark.parametrize("init", [
+    {"type": "system", "subtype": "init"},
+    {**CLEAN_INIT, "plugins": False},
+    {**CLEAN_INIT, "mcp_servers": 7},
+    {**CLEAN_INIT, "mcp_servers": "delibra"},
+    {**CLEAN_INIT, "plugins": ["builtin"]},
+    # R3 B2 as amended (user 2026-12-17): absent or null is clean; other falsy values are not.
+    *({**CLEAN_INIT, "memory_paths": value} for value in (False, 0, "", [], {})),
+])
+def test_a_malformed_init_is_refused_without_raising(init) -> None:
+    events = mcp_adapter().parse_line(json.dumps(init))
+    assert [e.kind for e in events] == ["init", "refuse"] and "expected form" in events[1].text
+
+
+@pytest.mark.parametrize(("change", "named"), [
+    ({"mcp_servers": [{"name": "delibra"}, {"name": "claude.ai Gmail"}]}, "other MCP servers"),
+    ({"memory_paths": {"auto": "/x"}}, "auto memory"),
+    ({"skills": ["planted"]}, "skills"),
+    ({"slash_commands": ["planted"]}, "custom commands"),
+    ({"output_style": "planted-style"}, "an output style"),
+    ({"plugins": [{"name": "p", "path": "/x"}]}, "plugins"),
+])
+def test_an_mcp_turn_that_loads_more_is_refused(change, named) -> None:
+    events = mcp_adapter().parse_line(json.dumps({**CLEAN_INIT, **change}))
+    assert [event.kind for event in events] == ["init", "refuse"]
+    assert named in events[1].text and "/x" not in events[1].text and "Gmail" not in events[1].text
+
+
+def test_a_clean_mcp_init_and_a_files_turn_are_not_checked() -> None:
+    for clean in (CLEAN_INIT, {**CLEAN_INIT, "memory_paths": None}):
+        events = mcp_adapter().parse_line(json.dumps(clean))
+        assert [(e.kind, e.ok) for e in events] == [("init", None), ("verified", True)]
+    failed = {**CLEAN_INIT, "mcp_servers": [{"name": "delibra", "status": "failed"}]}
+    assert [(e.kind, e.ok) for e in mcp_adapter().parse_line(json.dumps(failed))][-1] == ("verified", False)
+    files = ClaudeAdapter()
+    files.build_command(config(), chat_context())
+    assert [e.kind for e in files.parse_line(json.dumps({**CLEAN_INIT, "skills": ["x"]}))] == ["init"]
+
+
+MCP_USE = {"type": "assistant", "message": {"content": [
+    {"type": "tool_use", "id": "t1", "name": "mcp__delibra__ask_user", "input": {}},
+    {"type": "tool_use", "id": "t2", "name": "Read", "input": {}}]}}
+MCP_RESULT = {"type": "user", "message": {"content": [
+    {"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": "x"},
+    {"type": "tool_result", "tool_use_id": "t2", "content": "y"}]}}
+
+
+def test_claude_reports_delibra_mcp_call_outcomes() -> None:
+    # R3 B13: the offered tools come from build_command, so configure the turn first.
+    adapter = mcp_adapter()
+    events = adapter.parse_line(json.dumps(MCP_USE)) + adapter.parse_line(json.dumps(MCP_RESULT))
+    assert [(e.kind, e.text, e.ok) for e in events if e.kind == "mcp_call"] == [("mcp_call", "ask_user", False)]
+    files = ClaudeAdapter()  # Files control: no tools offered, so no MCP outcome
+    files.build_command(config(), chat_context())
+    assert not [e for line in (MCP_USE, MCP_RESULT) for e in files.parse_line(json.dumps(line)) if e.kind == "mcp_call"]
+    assert not [e for e in ClaudeAdapter().parse_line(json.dumps(MCP_RESULT)) if e.kind == "mcp_call"]  # unconfigured
+
+
+def test_claude_tracks_at_most_256_pending_delibra_calls() -> None:
+    adapter = mcp_adapter()
+    events = []
+    for index in range(300):
+        events += adapter.parse_line(json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": f"u{index}", "name": "mcp__delibra__ask_user", "input": {}},
+            {"type": "tool_use", "id": f"n{index}", "name": "mcp__delibra__request_commit", "input": {}}]}}))
+    assert len(adapter._mcp_uses) == 256 and all(name == "ask_user" for name in adapter._mcp_uses.values())
+    assert [e.text for e in events if e.kind == "warning"] == [
+        "Delibra stopped tracking this turn's tool calls (too many without results)"]
+

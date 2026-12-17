@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import asynccontextmanager
 from typing import Awaitable, Callable
 from unittest.mock import AsyncMock, Mock
 
@@ -130,6 +131,12 @@ class FakeAdapter:
         if kind == "result":
             self._final = payload.get("text", "")
             return [AgentEvent("result", self._final)]
+        if kind == "verified":
+            return [AgentEvent("verified", ok=payload["ok"])]
+        if kind == "refuse":
+            return [AgentEvent("refuse", "Claude loaded skills outside Delibra's control")]
+        if kind == "mcp_call":
+            return [AgentEvent("mcp_call", payload["tool"], ok=payload["ok"])]
         return [AgentEvent("warning", "fake unknown event")]
 
     def final_text(self) -> str:
@@ -228,6 +235,7 @@ def create_runner_auto_record(
     *,
     status: str,
     agent: str = "fake",
+    model: str = "success",
 ) -> AutoRunRecord:
     second_id = "b" * 32
     store.create_session(session(second_id))
@@ -247,7 +255,7 @@ def create_runner_auto_record(
                 session_id,
                 f"runner test {session_id[:4]}",
                 agent,
-                "success",
+                model,
                 "low",
             ),
             AutoParticipant(
@@ -2779,7 +2787,7 @@ def code_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, version: st
     async def cli_version(agent: str) -> str | None:
         return version
 
-    monkeypatch.setattr(manager, "_cli_version", cli_version)
+    monkeypatch.setattr(manager, "cli_version", cli_version)
     return manager, project_id, session_id, store, contexts
 
 
@@ -3118,7 +3126,7 @@ async def test_a_claude_code_turn_gets_the_env_path_through_a_delibra_owned_env_
     async def cli_version(agent: str) -> str | None:
         return "1"
 
-    monkeypatch.setattr(manager, "_cli_version", cli_version)
+    monkeypatch.setattr(manager, "cli_version", cli_version)
     spawned = record_spawns(monkeypatch)
 
     await manager.wait(await manager.start(project_id, session_id, "Plot it"))
@@ -3877,3 +3885,125 @@ async def test_codex_chat_with_blocked_bwrap_needs_opt_out(tmp_path, monkeypatch
     (manager.settings.codex_home / "auth.json").write_text("{}")
     await manager.wait(await manager.start(project, session, "Hi"))
     assert len(contexts) == 1 and contexts[0].coding is None
+
+
+def mcp_turn_for(project_id: str, session_id: str, saved: list, *, verify_init: bool):
+    from app.mcp_endpoint import McpService, Tool
+
+    @asynccontextmanager
+    async def no_lock():
+        yield
+
+    service = McpService()
+    service.port = 40123
+    tool = Tool("ask_user", "Ask.", {}, lambda arguments: saved.append(arguments["request_id"]) or {"id": "Q1"})
+    return service.register(project_name="Runner", agent_name="runner test", project_id=project_id,
+                            session_id=session_id, round_n=1, tools={"ask_user": tool}, lock=no_lock,
+                            force=True, verify_init=verify_init)
+
+
+async def start_mcp_discussion(tmp_path: Path, mode: str, *, verify_init: bool = True, agent: str = "claude",
+                               with_mcp: bool = True):
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, mode=mode, contexts=contexts, agent=agent)
+    auto_record = create_runner_auto_record(store, session_id, status="discussing", agent=agent, model=mode)
+    saved: list = []
+    turn = mcp_turn_for(project_id, session_id, saved, verify_init=verify_init) if with_mcp else None
+    request = replace(auto_run_request(store, auto_record, phase="discussion"), mcp_turn=turn)
+    async with manager.locks.registry_project_sessions(project_id, [session_id]):
+        key = await manager.start_auto_locked(project_id, session_id, request)
+    return manager, key, turn, saved, contexts, store, session_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ok", [False, True])
+async def test_only_a_clean_verified_event_opens_a_claude_mcp_turns_writes(tmp_path, monkeypatch, ok) -> None:
+    from app.mcp_endpoint import call_tool
+
+    monkeypatch.setattr("app.mcp_endpoint.VERIFY_SECONDS", 0.4)
+    manager, key, turn, saved, *_ = await start_mcp_discussion(tmp_path, f"verified-{str(ok).lower()}")
+    result, is_error = await call_tool(turn, "ask_user", {"request_id": "r1"})  # waits on `verified`
+    await manager.wait(key)
+    assert turn.cli_unavailable is (not ok)
+    assert turn.verified.is_set() is ok
+    if ok:
+        assert (result, is_error) == ({"id": "Q1"}, False) and saved == ["r1"]
+    else:
+        assert is_error and "not verified" in result["error"] and saved == []
+
+
+@pytest.mark.asyncio
+async def test_a_refused_mcp_turn_is_final_permanent_and_bounded(tmp_path, monkeypatch) -> None:
+    from app.mcp_endpoint import TurnClosing, call_tool
+
+    monkeypatch.setattr("app.mcp_endpoint.VERIFY_SECONDS", 0.2)
+    monkeypatch.setattr("app.runner.TERMINATE_GRACE_SECONDS", 0.5)  # keeps the suite fast
+    started = time.monotonic()
+    manager, key, turn, saved, *_ = await start_mcp_discussion(tmp_path, "refuse-ignore-term")
+    waiting = asyncio.create_task(call_tool(turn, "ask_user", {"request_id": "r1"}))
+    for _ in range(100):
+        if turn.state != "open":
+            break
+        await asyncio.sleep(0.02)
+    assert turn.state in {"closing", "closed"}  # revoked as soon as the refuse event arrived
+    record = await manager.wait(key)
+    outcome = (await asyncio.gather(waiting, return_exceptions=True))[0]
+    assert time.monotonic() - started < 4  # TERM ignored, KILL after the grace
+    assert record.status == "error" and record.error_category == "permanent"  # not quota
+    assert isinstance(outcome, TurnClosing) or outcome[1] is True
+    assert saved == []
+
+
+@pytest.mark.asyncio
+async def test_a_claude_mcp_turn_gets_the_memory_variable_and_its_url(tmp_path) -> None:
+    manager, key, turn, _, contexts, store, session_id = await start_mcp_discussion(
+        tmp_path, "print-env", verify_init=False)
+    record = await manager.wait(key)
+    assert record.status == "complete"
+    assert (store.rounds_dir(session_id) / "round-01.md").read_text() == "1"
+    assert contexts[0].mcp is not None and contexts[0].mcp.url == turn.url
+
+
+@pytest.mark.asyncio
+async def test_a_files_turn_keeps_auto_memory_unset_and_no_mcp(tmp_path) -> None:
+    manager, key, _, _, contexts, store, session_id = await start_mcp_discussion(
+        tmp_path, "print-env", with_mcp=False)
+    record = await manager.wait(key)
+    assert record.status == "complete"
+    assert (store.rounds_dir(session_id) / "round-01.md").read_text() == "<unset>"
+    assert contexts[0].mcp is None
+
+
+@pytest.mark.asyncio
+async def test_cli_reported_mcp_calls_reach_the_turn(tmp_path) -> None:
+    manager, key, turn, *_ = await start_mcp_discussion(tmp_path, "mcp-call-failed", verify_init=False,
+                                                        agent="fake")
+    await manager.wait(key)
+    assert turn.cli_reported["ask_user"] == 1 and turn.cli_failed["ask_user"] == 1
+
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_run_settles_a_refusals_stuck_stop(tmp_path, monkeypatch) -> None:
+    from app.runner import RunManager
+
+    monkeypatch.setattr("app.runner.TERMINATE_GRACE_SECONDS", 0.5)
+    real, stuck = RunManager._terminate, asyncio.Event()
+
+    async def terminate(self, active):
+        if active.stopping is not None and asyncio.current_task() is active.stopping:
+            await stuck.wait()  # the refusal's own stop hangs; never set
+        return await real(self, active)
+
+    monkeypatch.setattr(RunManager, "_terminate", terminate)
+    manager, key, turn, *_ = await start_mcp_discussion(tmp_path, "refuse-ignore-term")
+    active = manager._active[key]
+    for _ in range(100):
+        if active.stopping is not None:
+            break
+        await asyncio.sleep(0.02)
+    assert active.stopping is not None
+    active.task.cancel()
+    await asyncio.wait_for(manager.wait(key), 10)
+    assert active.stopping.done()  # cancelled and awaited, never left running
+    assert active.process.returncode is not None

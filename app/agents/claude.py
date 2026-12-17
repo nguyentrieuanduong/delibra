@@ -9,6 +9,7 @@ from typing import Any
 from app.agents.base import (
     AgentEvent,
     Command,
+    McpLaunch,
     NESTED_PRIVATE,
     RunContext,
     system_instructions,
@@ -241,6 +242,86 @@ def _classify_result(event: dict[str, Any], message: str) -> ProviderErrorInfo:
 WORKSPACE_NESTED_DENY = ("Edit(/**/.git/**)", "Edit(/**/.delibra/**)")
 
 
+MCP_REFUSED = ("Claude loaded {items} outside Delibra's control in a turn that uses Delibra tools, so the "
+               "turn was stopped. Remove them from Claude's configuration, or set Claude's request "
+               "channel to Files in Settings, Agents.")
+
+
+def isolation_problems(init: dict[str, Any]) -> list[str]:
+    """What a Claude turn without --safe-mode loaded beyond Delibra's server (amendment M2).
+    Measured clean on 2.1.339 and the Task 0 version: only `delibra`, no memory paths,
+    skills or slash commands, the default output style, built-in plugins. Categories
+    only: server names and paths may be personal."""
+
+    problems: list[str] = []
+    servers = init.get("mcp_servers") or []
+    if any(not isinstance(item, dict) or item.get("name") != "delibra" for item in servers):
+        problems.append("other MCP servers")
+    if init.get("memory_paths") is not None:  # init_shape_ok admits only absent/None or a populated object
+        problems.append("auto memory")
+    if init.get("skills"):
+        problems.append("skills")
+    if init.get("slash_commands"):
+        problems.append("custom commands")
+    if init.get("output_style") not in (None, "default"):
+        problems.append("an output style")
+    if any(not isinstance(item, dict) or item.get("path") != "builtin" for item in init.get("plugins") or []):
+        problems.append("plugins")
+    return problems
+
+
+# The init fields the isolation check reads, with the types measured in Task 0.7 (R2 B2):
+# a report without them cannot be checked, so the turn is refused (fail closed).
+_INIT_SHAPE: dict[str, type] = {"mcp_servers": list, "skills": list, "slash_commands": list,
+                                "plugins": list, "output_style": str}
+
+
+def init_shape_ok(init: dict[str, Any]) -> bool:
+    memory = init.get("memory_paths")
+    # Measured on 2.1.337-2.1.348 (Task 0.7): the key is absent when auto memory is off and a
+    # non-empty object when it loads (refused by name in isolation_problems). An explicit null
+    # also counts as off (user 2026-12-17); False, 0, "", [] and {} are not forms Claude
+    # reports, so the turn is refused (R3 B2).
+    if memory is not None and not (isinstance(memory, dict) and memory):
+        return False
+    if any(not isinstance(init.get(key), kind) for key, kind in _INIT_SHAPE.items()):
+        return False
+    return all(isinstance(item, dict) for key in ("mcp_servers", "plugins") for item in init[key])
+
+
+MCP_UNCHECKABLE = ("Claude's start-up report did not have the expected form, so Delibra could not check "
+                   "what Claude loaded in a turn that uses Delibra tools; the turn was stopped. Set "
+                   "Claude's request channel to Files in Settings, Agents, until Delibra supports this "
+                   "Claude version.")
+
+
+def _delibra_connected(init: dict[str, Any]) -> bool:
+    """Claude's own view of Delibra's server at startup (R1 B7: a CLI-side startup failure)."""
+
+    return any(isinstance(item, dict) and item.get("name") == "delibra" and item.get("status") == "connected"
+               for item in init.get("mcp_servers") or [])
+
+
+MCP_TOOL_PREFIX = "mcp__delibra__"
+# Unmatched Delibra tool_use ids kept per turn (R2 B10: bounded state).
+MCP_PENDING_MAX = 256
+MCP_UNTRACKED = "Delibra stopped tracking this turn's tool calls (too many without results)"
+
+
+def with_mcp(argv: list[str], mcp: McpLaunch | None) -> list[str]:
+    if mcp is None:
+        return argv
+    out = list(argv)
+    out[out.index("--mcp-config") + 1] = json.dumps(
+        {"mcpServers": {"delibra": {"type": "http", "url": mcp.url}}}, separators=(",", ":"))
+    if "--strict-mcp-config" not in out:
+        raise ValueError("Delibra's Claude argv lost --strict-mcp-config")
+    allowed = out.index("--allowedTools") + 1
+    out[allowed] += "".join(f",{MCP_TOOL_PREFIX}{name}" for name in mcp.tools)
+    out.remove("--safe-mode")  # spike S1: --safe-mode drops even an explicit --mcp-config
+    return out
+
+
 class ClaudeAdapter:
     EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"]
     RESUME_AFTER_CONFIG_CHANGE = True
@@ -251,12 +332,21 @@ class ClaudeAdapter:
         self._final = ""
         self._resolved_model: str | None = None
         self._final_assistant_usage: dict[str, Any] | None = None
+        # MCP step 1: set per turn by build_command.
+        self._isolation_check = False
+        # The turn's offered Delibra tools (R3 B13: never unset), and tool_use ids awaiting results.
+        self._mcp_tools: frozenset[str] = frozenset()
+        self._mcp_uses: dict[str, str] = {}
+        self._mcp_overflowed = False
 
     def build_command(self, config: SessionConfig, context: RunContext) -> Command:
         if config.effort not in self.EFFORT_LEVELS:
             raise ValueError(f"unsupported Claude effort: {config.effort}")
+        # Without --safe-mode (an MCP turn) the init report is checked (amendment M2).
+        self._isolation_check = context.mcp is not None
+        self._mcp_tools = frozenset(context.mcp.tools) if context.mcp is not None else frozenset()
         if context.coding is not None:
-            argv = self._code_turn_argv(config, context)
+            argv = with_mcp(self._code_turn_argv(config, context), context.mcp)
             if context.resume_strategy == "native" and context.resume_id:
                 argv.extend(["--resume", context.resume_id])
             prompt = (
@@ -322,6 +412,7 @@ class ClaudeAdapter:
             "--disable-slash-commands",
             "--no-chrome",
         ]
+        argv = with_mcp(argv, context.mcp)
         if context.resume_strategy == "native" and context.resume_id:
             argv.extend(["--resume", context.resume_id])
 
@@ -433,12 +524,18 @@ class ClaudeAdapter:
         if event_type == "system" and event.get("subtype") == "init":
             session_id = event.get("session_id")
             self._resolved_model = _optional_str(event.get("model"))
-            return [
-                AgentEvent(
-                    "init",
-                    cli_session_id=session_id if isinstance(session_id, str) else None,
-                )
-            ]
+            events = [AgentEvent("init", cli_session_id=session_id if isinstance(session_id, str) else None)]
+            if self._isolation_check:
+                if not init_shape_ok(event):
+                    events.append(AgentEvent("refuse", MCP_UNCHECKABLE))
+                    return events
+                problems = isolation_problems(event)
+                if problems:
+                    events.append(AgentEvent("refuse", MCP_REFUSED.format(items=", ".join(problems))))
+                else:
+                    # R1 B2: the runner opens the turn's writes only on this event.
+                    events.append(AgentEvent("verified", ok=_delibra_connected(event)))
+            return events
         if event_type == "stream_event":
             return self._parse_stream_event(event.get("event"))
         if event_type == "result":
@@ -462,10 +559,41 @@ class ClaudeAdapter:
             return _rate_limit_events(event.get("rate_limit_info"))
         if event_type == "assistant":
             self._observe_assistant(event.get("message"))
-            return []
-        if event_type in {"user", "system"}:
+            return self._mcp_calls_started(event.get("message"))
+        if event_type == "user":
+            return self._mcp_results(event.get("message"))
+        if event_type == "system":
             return []
         return [AgentEvent("warning", "Claude emitted an unknown event type")]
+
+    def _mcp_calls_started(self, message: Any) -> list[AgentEvent]:
+        """Remember each offered Delibra tool's tool_use id until its result arrives (bounded)."""
+
+        content = message.get("content") if isinstance(message, dict) else None
+        events: list[AgentEvent] = []
+        for block in content if isinstance(content, list) else []:
+            if not (isinstance(block, dict) and block.get("type") == "tool_use"):
+                continue
+            name = block.get("name")
+            tool = name.removeprefix(MCP_TOOL_PREFIX) if isinstance(name, str) and name.startswith(MCP_TOOL_PREFIX) else None
+            if tool is None or tool not in self._mcp_tools:
+                continue
+            if len(self._mcp_uses) < MCP_PENDING_MAX:
+                self._mcp_uses[str(block.get("id"))] = tool
+            elif not self._mcp_overflowed:
+                self._mcp_overflowed = True
+                events.append(AgentEvent("warning", MCP_UNTRACKED))
+        return events
+
+    def _mcp_results(self, message: Any) -> list[AgentEvent]:
+        content = message.get("content") if isinstance(message, dict) else None
+        events = []
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                name = self._mcp_uses.pop(str(block.get("tool_use_id")), None)
+                if name is not None:
+                    events.append(AgentEvent("mcp_call", name, ok=not block.get("is_error", False)))
+        return events
 
     def _observe_assistant(self, message: Any) -> None:
         """Keep the newest usage the primary model reported.

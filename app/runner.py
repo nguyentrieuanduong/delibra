@@ -19,7 +19,7 @@ import shlex
 import shutil
 import signal
 import time
-from typing import Any, Callable, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Protocol
 from uuid import uuid4
 
 from app.agents.base import (
@@ -28,6 +28,7 @@ from app.agents.base import (
     CodingContext,
     Command,
     DockerAccess,
+    McpLaunch,
     RunContext,
     build_command_environment,
     shell_only_environment,
@@ -121,12 +122,16 @@ from app.storage import (
 from app.codex_quota import read_codex_account_rate_limits
 from app.usage import UsageMonitor, quota_verdict
 
+if TYPE_CHECKING:
+    from app.mcp_endpoint import McpTurn
+
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
 LOGGER = logging.getLogger(__name__)
+TERMINATE_GRACE_SECONDS = 5.0  # SIGTERM, then SIGKILL to the group
 DEVELOPER_TOOLS_TTL_SECONDS = 300.0
 STATELESS_CONTINUATION_WARNING = (
     "Native context was reset or unavailable; bounded staged history supplied "
@@ -213,6 +218,9 @@ class ActiveRun:
     # lives in the thread's own rollout, and every Auto turn -- exactly where
     # pause decisions matter -- discards the resumable session id.
     provider_thread_id: str | None = None
+    # MCP step 1: the CLI's init check refused the turn, and the stop that follows.
+    refused: bool = False
+    stopping: asyncio.Task[None] | None = None
     usage: TurnUsage | None = None
     context_reading: ContextReading | None = None
     cancel_requested: bool = False
@@ -277,6 +285,8 @@ class AutoRunRequest:
     # scope is the one the turn's Code execution note names.
     code_execution: bool = False
     code_scope: CodeScope | None = None
+    # MCP step 1: the turn's registered Delibra tools; None when it uses files.
+    mcp_turn: McpTurn | None = None
 
 
 class RunManager:
@@ -390,7 +400,7 @@ class RunManager:
         policy = store.coding_policy().docker
         if not (local and config.code_execution and policy.enabled and code_execution_in_effect(store, config)):
             return None, None
-        version = await self._cli_version(config.agent)
+        version = await self.cli_version(config.agent)
         if not docker_capable(config.agent, version):
             found = version if version is not None else "(version probe failed)"
             return None, f"Docker unavailable: {config.agent} CLI {found} is not verified for Docker"
@@ -737,7 +747,7 @@ class RunManager:
             else ""
         )
 
-    async def _cli_version(self, agent: str) -> str | None:
+    async def cli_version(self, agent: str) -> str | None:
         """A fresh `--version` of the CLI this turn launches (never the health cache)."""
 
         executable = self._provider_commands.get(agent)
@@ -751,7 +761,7 @@ class RunManager:
 
         if not code_execution_in_effect(store, config):
             return None
-        version = await self._cli_version(config.agent)
+        version = await self.cli_version(config.agent)
         if not build_capable(config.agent, version):
             found = version if version is not None else "(version probe failed)"
             raise StorageError(
@@ -819,7 +829,7 @@ class RunManager:
             raise ConflictError(CLEARED_CONTEXT)
         # Ubuntu U1: on Linux only evidence-qualified providers run, checked before a round exists.
         if admission_needed():
-            refusal = await research_admission(config.agent, await self._cli_version(config.agent))
+            refusal = await research_admission(config.agent, await self.cli_version(config.agent))
             if refusal is not None:
                 raise StorageError(f"{config.name}: {refusal}")
 
@@ -1132,6 +1142,11 @@ class RunManager:
             system_note=system_note,
             global_instruction=global_instruction,
             prompts=prompts,
+            mcp=(
+                McpLaunch(auto_request.mcp_turn.url, tuple(auto_request.mcp_turn.tools))
+                if auto_request is not None and auto_request.mcp_turn is not None
+                else None
+            ),
         )
         try:
             adapter = self.adapter_factory(config)
@@ -1294,7 +1309,8 @@ class RunManager:
         key, store, auto_request = active.key, active.store, active.auto_request
         project_id, session_id, round_n = key.project_id, key.session_id, key.round_n
         try:
-            environment = self._subprocess_environment(config, workspace, coding=context.coding)
+            environment = self._subprocess_environment(
+                config, workspace, coding=context.coding, mcp=context.mcp is not None)
             active.process = await asyncio.create_subprocess_exec(
                 *command.argv,
                 cwd=workspace,
@@ -1313,6 +1329,12 @@ class RunManager:
             active.errors.append(message)
             await self._finalize_safely_locked(active, None)
             return
+
+        if auto_request is not None and auto_request.mcp_turn is not None:
+            spawned = active.process
+            # Calls are admitted only while the CLI itself runs (R3 B3): McpTurn.admits() reads
+            # this at the HTTP entry and again under the lock, so there is no polling window.
+            auto_request.mcp_turn.alive = lambda: spawned.returncode is None
 
         if spools is not None:
             active.access_turn = AccessTurn(
@@ -1760,6 +1782,7 @@ class RunManager:
         workspace: Path,
         *,
         coding: CodingContext | None = None,
+        mcp: bool = False,
     ) -> dict[str, str]:
         environment = inherited_environment()
         tmpdir = workspace / ".tmp"
@@ -1775,6 +1798,10 @@ class RunManager:
             environment.update(build_command_environment(coding))
             if config.agent == "claude":
                 environment["CLAUDE_ENV_FILE"] = str(self._write_claude_env_file(config.id, coding))
+        if mcp and config.agent == "claude":
+            # Spike 2026-12-09: without --safe-mode, auto memory loads the user's real memory
+            # folder, and --setting-sources "" does not stop it.
+            environment["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
         return environment
 
     @staticmethod
@@ -1835,6 +1862,10 @@ class RunManager:
         dropped, so incidental noise cannot outrank a proven retryable event.
         """
 
+        if active.refused:
+            # A refused MCP turn is final: quota or auth text on stderr must not turn it into
+            # a resumable pause (fold_categories ranks quota above permanent).
+            return "permanent"
         evidence = [*active.error_categories]
         evidence.append(classify_text(raw_stderr))
         evidence.append(classify_text(error or ""))
@@ -1882,6 +1913,8 @@ class RunManager:
                 if exception is not None:
                     active.errors.append(f"agent stream failed: {exception}")
                     await self._terminate(active)
+            if active.stopping is not None:
+                await active.stopping
             returncode = process.returncode
         except asyncio.CancelledError:
             active.cancel_requested = True
@@ -1891,8 +1924,17 @@ class RunManager:
             active.errors.append(f"agent runner failed: {exc}")
             await self._terminate(active)
             returncode = process.returncode
+        if active.stopping is not None and not active.stopping.done():
+            active.stopping.cancel()  # a refusal's stop; _terminate above already ended the CLI
+        if active.stopping is not None:
+            await asyncio.gather(active.stopping, return_exceptions=True)
         if active.shell:
             self._kill_leftovers(process.pid)
+        mcp_turn = active.auto_request.mcp_turn if active.auto_request is not None else None
+        if mcp_turn is not None:
+            # No call after the CLI exits; a started one finishes and is recorded first. No
+            # lock is held here, so a started call that holds the project lock can finish.
+            await mcp_turn.close()
         await self._finalize(active, returncode)
 
     @staticmethod
@@ -1996,6 +2038,29 @@ class RunManager:
                 return
 
     async def _handle_agent_event(self, active: ActiveRun, event: AgentEvent) -> bool:
+        turn = active.auto_request.mcp_turn if active.auto_request is not None else None
+        if event.kind == "verified":
+            if turn is not None:
+                turn.cli_unavailable = not event.ok
+                if event.ok:  # Claude says Delibra's server is not connected: the gate stays shut (R2 B2)
+                    turn.verified.set()
+            return True
+        if event.kind == "mcp_call":
+            if turn is not None:
+                turn.note_cli_call(event.text, bool(event.ok))
+            return True
+        if event.kind == "refuse":
+            # A turn whose CLI loaded something outside Delibra's control (R1 B2): revoke the
+            # turn's writes now, record a final permanent failure, and stop the CLI with the
+            # bounded TERM-then-KILL while the stream keeps draining.
+            if turn is not None:
+                turn.state = "closing"
+            active.refused = True
+            active.errors.append(event.text)
+            active.error_categories.append("permanent")
+            self._publish(active, "error", event.text)
+            active.stopping = asyncio.create_task(self._terminate(active))
+            return False
         if event.kind == "init":
             if event.cli_session_id:
                 active.provider_thread_id = event.cli_session_id
@@ -2268,7 +2333,7 @@ class RunManager:
             return
         await self._signal_process(active, signal.SIGTERM)
         try:
-            await asyncio.wait_for(process.wait(), timeout=5)
+            await asyncio.wait_for(process.wait(), timeout=TERMINATE_GRACE_SECONDS)
         except TimeoutError:
             await self._signal_group(process, signal.SIGKILL)
             await process.wait()

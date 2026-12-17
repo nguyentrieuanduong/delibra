@@ -128,7 +128,7 @@ def test_chat_continue_becomes_available_when_the_reply_that_filed_the_request_e
     async def cli_version(self, agent: str) -> str:
         return "1"
 
-    monkeypatch.setattr(RunManager, "_cli_version", cli_version)
+    monkeypatch.setattr(RunManager, "cli_version", cli_version)
     app["run"](app["app"].state.manager.start(app["project_id"], alpha, "Crawl it"))
     wait_for(lambda: bool(RequestStore(store).load().requests))
 

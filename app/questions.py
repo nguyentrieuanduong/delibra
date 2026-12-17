@@ -19,7 +19,10 @@ import re
 import stat
 from typing import Any
 
-from app.prompts import BUILT_IN, FILE_RULES, PAUSE_OFF, PAUSE_ON, QUESTION_FILE, Prompts
+from app.prompts import (
+    BUILT_IN, PAUSE_OFF, PAUSE_ON, QUESTION_FILE, QUESTION_TOOL, QUESTION_TOOL_RULES, Prompts,
+    question_file_rules,
+)
 from app.storage import (
     ConflictError,
     NotFoundError,
@@ -78,15 +81,17 @@ def parse_outbox(data: bytes) -> list[ProposedQuestion]:
         raise OutboxError('"questions" must be a list')
     if len(items) > TURN_MAX_QUESTIONS:
         raise OutboxError(f"outbox has more than {TURN_MAX_QUESTIONS} questions")
-    return [_proposal(index, item) for index, item in enumerate(items, start=1)]
+    return [proposal(item, label=f"question {index}") for index, item in enumerate(items, start=1)]
 
 
-def _proposal(index: int, item: Any) -> ProposedQuestion:
+def proposal(item: Any, *, label: str) -> ProposedQuestion:
+    """One question's fields, validated; `label` names it in errors ("question 2")."""
+
     if not isinstance(item, dict):
-        raise OutboxError(f"question {index} must be an object")
+        raise OutboxError(f"{label} must be an object")
     unknown = sorted(set(item) - _OUTBOX_KEYS)
     if unknown:
-        raise OutboxError(f"question {index} has unknown keys: {', '.join(unknown)}")
+        raise OutboxError(f"{label} has unknown keys: {', '.join(unknown)}")
     question = item.get("question")
     assumption = item.get("assumption", "")
     blocking = item.get("blocking", False)
@@ -97,7 +102,7 @@ def _proposal(index: int, item: Any) -> ProposedQuestion:
         or "\x00" in question
     ):
         raise OutboxError(
-            f"question {index} needs 1 to {QUESTION_MAX_CHARS} characters of text"
+            f"{label} needs 1 to {QUESTION_MAX_CHARS} characters of text"
         )
     if (
         not isinstance(assumption, str)
@@ -105,11 +110,11 @@ def _proposal(index: int, item: Any) -> ProposedQuestion:
         or "\x00" in assumption
     ):
         raise OutboxError(
-            f"question {index} assumption must be text of at most "
+            f"{label} assumption must be text of at most "
             f"{ASSUMPTION_MAX_CHARS} characters"
         )
     if not isinstance(blocking, bool):
-        raise OutboxError(f"question {index} blocking must be true or false")
+        raise OutboxError(f"{label} blocking must be true or false")
     return ProposedQuestion(question.strip(), assumption.strip(), blocking)
 
 
@@ -763,17 +768,18 @@ def remove_spool_entry(spool_dir: Path, name: str) -> None:
 
 
 def questions_prompt(
-    view_path: Path, spool_dir: Path | None, *, pause_enabled: bool, prompts: Prompts = BUILT_IN
+    view_path: Path, spool_dir: Path | None, *, pause_enabled: bool, prompts: Prompts = BUILT_IN,
+    tool: bool = False,
 ) -> str:
-    """Read answers on every turn; ask only when a spool is available."""
+    """Read answers on every turn; ask through the tool, or when a spool is available."""
 
     read_view = " " + prompts.render("questions_read", view_path=view_path.as_posix())
-    if spool_dir is None:
+    if not tool and spool_dir is None:
         return read_view
     return read_view + " " + prompts.render(
         "questions_ask",
-        question_file=QUESTION_FILE.format(spool=spool_dir.as_posix()),
-        file_rules=FILE_RULES,
+        question_file=QUESTION_TOOL if tool else QUESTION_FILE.format(spool=spool_dir.as_posix()),
+        file_rules=QUESTION_TOOL_RULES if tool else question_file_rules(prompts.template("questions_ask")),
         max_questions=str(TURN_MAX_QUESTIONS),
         pause=PAUSE_ON if pause_enabled else PAUSE_OFF,
     )

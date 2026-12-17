@@ -805,3 +805,20 @@ def test_prepare_spool_replaces_a_planted_symlink(tmp_path) -> None:
     assert not (tmp_path / "downloads").is_symlink()
     assert spool.is_dir()
     assert list(target.iterdir()) == []
+
+
+def test_the_files_prompt_text_is_unchanged_by_the_tool_variant(tmp_path) -> None:
+    from app.questions import questions_prompt
+
+    text = questions_prompt(tmp_path / "q.json", tmp_path / "o", pause_enabled=True)
+    assert "{question_file}" not in text
+    assert "Prefer one question per file; put several in one file only when they belong together. Never edit" in text
+
+
+def test_the_tool_prompt_names_the_tool_and_no_file(tmp_path) -> None:
+    from app.questions import questions_prompt
+
+    text = questions_prompt(tmp_path / "q.json", None, pause_enabled=False, tool=True)
+    assert "ask_user" in text and "request_id" in text
+    assert "outbox" not in text and "per file" not in text
+

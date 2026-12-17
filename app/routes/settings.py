@@ -12,7 +12,7 @@ from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from app import converter_formats as cf
-from app import converter_env, converter_install, converter_models, platform_support
+from app import converter_env, converter_install, converter_models, platform_support, request_channels
 from app.code_execution import (
     CONFIG_KEY as CODE_ROOTS_KEY,
     global_code_roots_view,
@@ -51,6 +51,7 @@ from app.config import (
     read_config_file,
     read_converter_device,
     read_longest_conversion_minutes,
+    save_request_channels,
     save_converter_device,
     save_longest_conversion_minutes,
     write_config_file,
@@ -278,6 +279,7 @@ def _settings_page(
     instruction_refused: bool = False,
     code_roots_typed: str | None = None,
     lan_code_typed: bool | None = None,
+    request_channel_typed: dict[str, str] | None = None,
 ):
     if rows is None:
         # The Instruction tab carries the presets form: every rendering of it, a refused
@@ -326,6 +328,10 @@ def _settings_page(
             **(prompts_view or {}),
             **(_code_roots_context(request.app.state.settings.home, code_roots_typed) if tab == "agents" else {}),
             "docker_orphans": _docker_orphans(request) if tab == "agents" else [],
+            "request_channel_rows": (
+                _request_channel_rows(request.app.state.settings.home, request_channel_typed)
+                if tab == "agents" else []
+            ),
             "lan_code_execution": (
                 lan_code_typed
                 if lan_code_typed is not None
@@ -825,6 +831,35 @@ async def save_agent_default_settings(request: Request):
                 agent_rows=_agent_rows(typed),
             )
     return RedirectResponse("/settings/agents", status_code=303)
+
+
+@router.post("/settings/request-channels")
+async def save_request_channel_settings(request: Request):
+    _require_local(request)
+    form = await request.form()
+    typed = {provider: str(form.get(f"channel_{provider}", "files")) for provider in ("claude", "codex")}
+    async with request.app.state.global_settings_lock:
+        settings = request.app.state.settings
+        try:
+            request_channels.validate_choice(typed)
+            await asyncio.to_thread(save_request_channels, settings.home, typed)
+        except (ValueError, StorageError, OSError) as exc:  # atomic writes raise StorageError (R1 Q3)
+            return _settings_page(
+                request, "agents", None, settings.allowed_clients, settings.allowed_hosts,
+                error=f"Nothing was saved: {_sentence(str(exc))}", status_code=422,
+                request_channel_typed=typed,
+            )
+    return RedirectResponse("/settings/agents", status_code=303)
+
+
+def _request_channel_rows(home: Path, typed: dict[str, str] | None) -> list[dict[str, object]]:
+    """The page's rows; a refused form keeps what was chosen."""
+
+    rows = request_channels.settings_rows(home)
+    for row in rows:
+        if typed is not None and row["provider"] in typed:
+            row["channel"] = typed[row["provider"]]
+    return rows
 
 
 def _code_roots_context(home: Path, typed: str | None) -> dict[str, object]:

@@ -41,7 +41,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app import platform_support  # noqa: E402
-from app.agents.base import AgentEvent, CodingContext, DockerAccess, RunContext  # noqa: E402
+from app.agents.base import AgentEvent, CodingContext, DockerAccess, McpLaunch, RunContext  # noqa: E402
 from app.agents.claude import ClaudeAdapter  # noqa: E402
 from app.agents.codex import CodexAdapter  # noqa: E402
 from app.download_model_check import claude_argv, codex_argv  # noqa: E402
@@ -361,6 +361,14 @@ def argv_variants(provider: str, executable: str, root: Path) -> dict[str, list[
         "code execution with Docker": adapter.build_command(session, _code(root, docker=True)).argv,
         "code execution resume": adapter.build_command(session, _code(root, resume=resume)).argv,
     }
+    # MCP step 1 (R1 Q5): Delibra's tool server on Auto turns; the file variants above stay as controls.
+    mcp = McpLaunch("http://127.0.0.1:9/mcp/P/A/round-1-abcdefgh", ("ask_user",))
+    variants.update({
+        "Auto discussion, Delibra tools": adapter.build_command(session, replace(_chat(root, stateless=True), mcp=mcp)).argv,
+        "Auto discussion resume, Delibra tools": adapter.build_command(
+            session, replace(_chat(root, resume=resume), mcp=mcp)).argv,
+        "code execution, Delibra tools": adapter.build_command(session, replace(_code(root), mcp=mcp)).argv,
+    })
     if provider == "codex":
         with patch.object(platform_support, "current_system", return_value="linux"), \
                 patch.object(platform_support, "_sandbox_policy", None):

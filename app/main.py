@@ -33,6 +33,7 @@ from app.health import checking_health, probe_all
 from app.image_view import ImageService
 from app.log_setup import LOG_DIRNAME, LOG_FILENAME, install_logging
 from app.markdown import render_markdown
+from app.mcp_endpoint import McpService
 from app.project_list import DEFAULT_SORT
 from app.remove_build_runs import remove_build_runs_locked
 from app.project_routing import CanonicalProjectMiddleware, request_project
@@ -85,10 +86,11 @@ SETTINGS_LOCK_POLL = re.compile(r"/projects/[^/]+/settings-lock")
 
 
 class QuietPollFilter(logging.Filter):
-    """Drop uvicorn access lines for the settings lock poll (every 5 s per open tab).
+    """Drop uvicorn access lines for the settings lock poll (every 5 s per open tab) and
+    for the private MCP listener (a turn's URL stays out of the log).
 
-    Only a successful GET of exactly that path: uvicorn logs (client, method,
-    path with query, HTTP version, status), and every other request is kept.
+    The poll: only a successful GET of exactly that path. uvicorn logs (client, method,
+    path with query, HTTP version, status); every other request is kept.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
@@ -97,6 +99,10 @@ class QuietPollFilter(logging.Filter):
             return True
         _client, method, full_path, _version, status = args
         path = str(full_path).split("?", 1)[0]
+        if path.startswith("/mcp/"):
+            # The private MCP listener's lines (the main app has no /mcp routes): a turn's
+            # URL stays out of the log.
+            return False
         if "/conversions/" in path and path.rstrip("/").endswith("/unlock"):
             record.args = (_client, method, path, _version, status)
         quiet = (
@@ -259,6 +265,9 @@ def create_app(
             # The page channel (`GET /events`): quota is account-wide, so a
             # change reaches every open page, in every project.
             events = EventHub()
+            mcp = McpService()
+            app.state.mcp = mcp  # before start: the outermost cleanup must see it (R2 Q2)
+            await mcp.start()
             usage_monitor.on_change = functools.partial(events.publish, "usage")
             manager = RunManager(
                 registry=registry,
@@ -287,6 +296,7 @@ def create_app(
                 provider_commands=commands,
                 docker=docker_controller,
                 downloads=download_manager,
+                mcp=mcp,
             )
             app.state.registry = registry
             app.state.locks = locks
@@ -403,11 +413,16 @@ def create_app(
                     await auto_manager.shutdown()
                     await download_manager.shutdown()
                     await manager.shutdown()
+                    await mcp.stop()
                 finally:
                     # Last, so every run has recorded its quota readings; and
                     # even when a step above failed.
                     usage_monitor.flush()
         finally:
+            # Every path, including a failed startup (R1 Q2); stop() is idempotent.
+            if app.state.mcp is not None:
+                await app.state.mcp.stop()
+                app.state.mcp = None
             LOGGER.info("Delibra stopped")
             uninstall_logging()
 
@@ -440,6 +455,7 @@ def create_app(
     app.state.converter_models_lock = asyncio.Lock()
     app.state.usage_monitor = None
     app.state.events = None
+    app.state.mcp = None
     app.state.templates = templates
     app.state.health = []
     app.state.coding_env_tasks = {}
