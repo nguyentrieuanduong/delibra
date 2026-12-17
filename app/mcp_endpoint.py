@@ -324,7 +324,61 @@ def build_app(service: McpService) -> Starlette:
 
 
 async def call_tool(turn: McpTurn, name: str, arguments: Any) -> tuple[dict[str, Any], bool]:
-    raise NotImplementedError  # Task 2
+    """(structured result, is_error); raises TurnClosing when the turn ended first.
+
+    The handler runs under the turn's lock (the project lock the file harvest uses), after
+    the closing check, so a queued call never mutates once the turn is closing, and a
+    started call always finishes and is recorded before close() returns.
+    """
+
+    tool = turn.tools[name]
+    if not isinstance(arguments, dict):
+        return {"error": "arguments must be an object"}, True
+    request_id = arguments.get("request_id")
+    if not isinstance(request_id, str) or REQUEST_ID.fullmatch(request_id) is None:
+        return {"error": "request_id must be 1 to 64 letters, digits, - or _"}, True
+    try:
+        canonical = json.dumps(arguments, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:  # a lone surrogate (R1 B6)
+        return {"error": "arguments must be valid Unicode text"}, True
+    digest = sha256(canonical).hexdigest()
+    if not turn.verified.is_set():
+        # Claude without --safe-mode: no write before its init passed the check (R1 B2).
+        try:
+            async with asyncio.timeout(VERIFY_SECONDS):
+                await turn.verified.wait()
+        except TimeoutError:
+            return {"error": "Delibra has not verified this turn's CLI; the call was not recorded"}, True
+    async with turn.lock():
+        if not turn.admits():  # closing, closed, or the CLI has exited (R3 B3)
+            raise TurnClosing
+        previous = turn.results.get(request_id)
+        if previous is not None:
+            if previous[0] != digest:
+                return {"error": "request_id was already used with other arguments"}, True
+            return previous[1], False
+        turn.started += 1
+        turn.idle.clear()
+        try:
+            result = tool.handler(arguments)
+        except ToolError as exc:
+            return {"error": str(exc)}, True
+        except Exception:
+            LOGGER.exception("Delibra tool %s failed in %s", name, turn.path)
+            turn.failed.setdefault(name, None)
+            return {"error": "Delibra could not record this call"}, True
+        finally:
+            turn.started -= 1
+            if turn.started == 0:
+                turn.idle.set()
+        turn.results[request_id] = (digest, result)
+    if tool.after is not None:
+        try:
+            tool.after()
+        except Exception:  # the call is saved: never report it as failed (R1 B5)
+            LOGGER.warning("live update after %s failed", name, exc_info=True)
+            turn.ui_stale = True
+    return result, False
 
 
 class _QuietServer(uvicorn.Server):  # Task 3

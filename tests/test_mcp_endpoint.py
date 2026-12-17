@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 
 import pytest
 from starlette.testclient import TestClient
 
-from app.mcp_endpoint import McpService, Tool, ToolError, build_app
+from app.mcp_endpoint import McpService, Tool, ToolError, TurnClosing, build_app, call_tool
 
 PORT = 40123
 
@@ -228,3 +229,184 @@ def test_generated_envelopes_are_answered_or_refused_never_crash() -> None:
         body = _json.dumps(message).encode() if rng.random() < 0.9 else rng.randbytes(rng.randint(0, 40))
         reply = http.post(path_of(turn), content=body, headers={"content-type": "application/json"})
         assert reply.status_code in (200, 202, 400, 404), (message, reply.status_code)
+
+
+def test_a_call_returns_the_handlers_result_and_a_bad_call_the_error() -> None:
+    service, turn = service_with_turn()
+    ok = client(service).post(path_of(turn), json=rpc("tools/call", {"name": "echo", "arguments": {"request_id": "a", "text": "hi"}}))
+    assert ok.json()["result"]["structuredContent"] == {"echo": "hi"} and ok.json()["result"]["isError"] is False
+    bad = client(service).post(path_of(turn), json=rpc("tools/call", {"name": "echo", "arguments": {"request_id": "b", "fail": True}}))
+    assert bad.json()["result"] == {"content": [{"type": "text", "text": '{"error": "fail was set"}'}],
+                                    "structuredContent": {"error": "fail was set"}, "isError": True}
+    assert turn.warnings() == ["Delibra tools were unavailable in this turn"]  # no initialize in this test
+
+
+def test_a_missing_or_bad_request_id_is_a_tool_error() -> None:
+    service, turn = service_with_turn()
+    for arguments in ({}, {"request_id": "has space"}, {"request_id": "x" * 65}):
+        result, is_error = asyncio.run(call_tool(turn, "echo", arguments))
+        assert is_error and "request_id" in result["error"]
+
+
+def test_a_lost_reply_then_a_retry_mutates_once_and_returns_the_same_result() -> None:
+    calls = []
+
+    def handler(arguments):
+        calls.append(arguments)
+        return {"id": f"Q{len(calls)}"}
+
+    service, turn = service_with_turn([Tool("ask", "Ask.", {}, handler)])
+    first = asyncio.run(call_tool(turn, "ask", {"request_id": "r1", "q": "x"}))
+    again = asyncio.run(call_tool(turn, "ask", {"request_id": "r1", "q": "x"}))
+    other = asyncio.run(call_tool(turn, "ask", {"request_id": "r1", "q": "y"}))
+    assert first == again == ({"id": "Q1"}, False) and len(calls) == 1
+    assert other[1] is True and "already used" in other[0]["error"]
+
+
+def test_concurrent_calls_against_a_cap_admit_exactly_the_cap() -> None:
+    saved = []
+
+    def handler(arguments):
+        if len(saved) >= 2:
+            raise ToolError("this turn already asked 2 questions")
+        saved.append(arguments["request_id"])
+        return {"id": f"Q{len(saved)}"}
+
+    lock = asyncio.Lock()
+
+    async def scenario():
+        service, turn = service_with_turn([Tool("ask", "Ask.", {}, handler)])
+        turn.lock = lambda: lock
+        return await asyncio.gather(*(call_tool(turn, "ask", {"request_id": f"r{i}"}) for i in range(5)))
+
+    results = asyncio.run(scenario())
+    assert len(saved) == 2 and sum(not is_error for _, is_error in results) == 2
+
+
+def test_at_turn_end_a_started_call_is_recorded_and_a_queued_one_refused() -> None:
+    mutations = []
+
+    async def scenario():
+        lock = asyncio.Lock()
+        release = asyncio.Event()
+        service, turn = service_with_turn()
+
+        @contextlib.asynccontextmanager
+        async def slow_lock():
+            async with lock:
+                yield
+                if not release.is_set():
+                    await release.wait()  # the first call holds the lock past closing
+
+        def handler(arguments):
+            mutations.append(arguments["request_id"])
+            return {"rev": arguments["request_id"]}
+
+        turn.tools = {"commit": Tool("commit", "Commit.", {}, handler)}
+        turn.lock = slow_lock
+        first = asyncio.create_task(call_tool(turn, "commit", {"request_id": "c1"}))
+        await asyncio.sleep(0.01)
+        second = asyncio.create_task(call_tool(turn, "commit", {"request_id": "c2"}))
+        await asyncio.sleep(0.01)
+        closing = asyncio.create_task(turn.close())
+        await asyncio.sleep(0.01)
+        release.set()
+        await closing
+        return await first, await asyncio.gather(second, return_exceptions=True), turn
+
+    first, second, turn = asyncio.run(scenario())
+    assert first == ({"rev": "c1"}, False)
+    assert isinstance(second[0], TurnClosing)
+    assert mutations == ["c1"] and turn.state == "closed"
+
+
+def test_a_cli_exit_refuses_queued_and_new_calls_at_once() -> None:
+    # R3 B3: the CLI exits while a call waits for the lock; no poll or close() has run yet.
+    saved, cli = [], {"alive": True}
+
+    def handler(arguments):
+        saved.append(arguments["request_id"])
+        return {"id": f"Q{len(saved)}"}
+
+    service, turn = service_with_turn([Tool("ask", "Ask.", {}, handler)])
+    turn.alive = lambda: cli["alive"]
+
+    async def queued_call():
+        lock = asyncio.Lock()
+        turn.lock = lambda: lock
+        await lock.acquire()
+        call = asyncio.create_task(call_tool(turn, "ask", {"request_id": "q1"}))
+        await asyncio.sleep(0.01)
+        cli["alive"] = False
+        lock.release()
+        return await asyncio.gather(call, return_exceptions=True)
+
+    assert isinstance(asyncio.run(queued_call())[0], TurnClosing)
+    turn.lock = no_lock
+    reply = client(service).post(path_of(turn), json=rpc("tools/call", {"name": "ask", "arguments": {"request_id": "q2"}}))
+    assert reply.status_code == 404 and reply.json()["error"]["code"] == -32001
+    assert saved == [] and turn.state == "open"  # refused by liveness alone
+
+
+def test_a_handler_crash_is_recorded_as_a_failed_call() -> None:
+    def handler(arguments):
+        raise OSError("disk full")
+
+    service, turn = service_with_turn([Tool("ask", "Ask.", {}, handler)])
+    turn.initialized = turn.listed = True  # discovery done; otherwise the turn reads as unavailable (R2 B11)
+    result, is_error = asyncio.run(call_tool(turn, "ask", {"request_id": "r1"}))
+    assert is_error and result == {"error": "Delibra could not record this call"}
+    assert turn.warnings() == ["Delibra tool call failed: ask"]
+
+
+def test_a_cli_reported_failure_that_never_reached_delibra_warns() -> None:
+    service, turn = service_with_turn()
+    turn.initialized = turn.listed = True
+    turn.note_cli_call("echo", False)
+    assert turn.warnings() == ["Delibra tool call failed: echo"]
+    turn.received["echo"] = 1  # it did reach Delibra: a validation error the agent can fix
+    assert turn.warnings() == []
+    turn.note_cli_call("echo", True)   # one received call, then a cancelled one (R1 declined item)
+    turn.note_cli_call("echo", False)
+    assert turn.warnings() == ["Delibra tool call failed: echo"]
+    turn.note_cli_call("not-offered", False)
+    assert "not-offered" not in turn.cli_reported
+
+
+def test_initialized_but_never_listed_is_unavailable() -> None:
+    service, turn = service_with_turn()
+    turn.initialized = True
+    assert turn.warnings() == ["Delibra tools were unavailable in this turn"]
+    turn.listed = True
+    assert turn.warnings() == []
+
+
+def test_a_failing_live_update_keeps_the_saved_result() -> None:
+    saved = []
+
+    def handler(arguments):
+        saved.append(arguments["request_id"])
+        return {"id": "Q1"}
+
+    def after():
+        raise OSError("store unreadable")
+
+    service, turn = service_with_turn([Tool("ask", "Ask.", {}, handler, after)])
+    turn.initialized = turn.listed = True
+    assert asyncio.run(call_tool(turn, "ask", {"request_id": "r1"})) == ({"id": "Q1"}, False)
+    assert asyncio.run(call_tool(turn, "ask", {"request_id": "r1"})) == ({"id": "Q1"}, False)
+    assert saved == ["r1"]
+    assert turn.warnings() == ["a question was saved but the page did not update live; reload to see it"]
+
+
+def test_an_unverified_turn_never_writes(monkeypatch) -> None:
+    monkeypatch.setattr("app.mcp_endpoint.VERIFY_SECONDS", 0.05)
+    saved = []
+    service = McpService()
+    service.port = PORT
+    turn = service.register(project_name="P", agent_name="A", project_id="p", session_id="s", round_n=1,
+                            tools={"ask": Tool("ask", "Ask.", {}, lambda a: saved.append(1) or {"id": "Q1"})},
+                            lock=no_lock, force=True, verify_init=True)
+    result, is_error = asyncio.run(call_tool(turn, "ask", {"request_id": "r1"}))
+    assert is_error and "not verified" in result["error"] and saved == [] and not turn.results
+    assert client(service).post(path_of(turn), json=rpc("tools/list")).status_code == 200  # discovery ok
