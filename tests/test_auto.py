@@ -6897,7 +6897,7 @@ async def test_codex_auto_start_and_resume_with_blocked_bwrap(tmp_path, monkeypa
         return "codex-cli 0.175.0"
 
     monkeypatch.setattr(manager, "_build_version", version)
-    monkeypatch.setattr(manager.runner, "_cli_version", version)
+    monkeypatch.setattr(manager.runner, "cli_version", version)
     with pytest.raises(StorageError) as error:
         await start_discussion(manager, project, sessions)
     assert blocked_codex.BWRAP_BLOCKED in str(error.value)

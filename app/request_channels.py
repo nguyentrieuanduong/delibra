@@ -1,0 +1,66 @@
+"""Per turn: Delibra's MCP tools or files for an agent's requests (MCP design, "Transport
+per provider"; amendment 2026-12-17). MCP only where the provider and CLI version passed
+the spike on this system; otherwise files, with the reason on the turn."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from app import platform_support
+from app.coding import cli_version_compatible
+from app.config import read_request_channels
+from app.platform_support import Host
+
+# Spike-verified CLI versions (spike/FINDINGS.md "MCP spike results"); a newer release of
+# the same major qualifies too. Filled only from PASS groups (plan Task 0.8).
+MCP_QUALIFIED: dict[tuple[str, str], str] = {
+    ("codex", "macos"): "0.174.0",
+}
+LISTENER_DOWN = "Delibra's tool listener is not running, so {label} used files this turn"
+NOT_QUALIFIED = ("{label} {version} is not qualified for Delibra's request tools on this system, "
+                 "so it used files this turn")
+
+
+@dataclass(frozen=True)
+class ChannelChoice:
+    channel: Literal["files", "mcp"]
+    warning: str | None = None
+
+
+def label(provider: str) -> str:
+    return {"claude": "Claude", "codex": "Codex"}.get(provider, provider)
+
+
+def host_key(host: Host | None = None) -> str | None:
+    system = platform_support.current_system()
+    if system == "darwin":
+        return "macos"
+    if system.startswith("linux"):
+        host = platform_support.read_host() if host is None else host
+        if host.os_id == "ubuntu":
+            return f"ubuntu-{host.version_id}-{host.machine}"
+    return None
+
+
+def verified_version(provider: str, host: Host | None = None) -> str | None:
+    key = host_key(host)
+    return None if key is None else MCP_QUALIFIED.get((provider, key))
+
+
+def mcp_refusal(provider: str, cli_version: str | None, *, host: Host | None = None) -> str | None:
+    verified = verified_version(provider, host)
+    if verified is not None and cli_version_compatible(verified, cli_version):
+        return None
+    return NOT_QUALIFIED.format(label=label(provider), version=cli_version or "(version probe failed)")
+
+
+def turn_channel(home: Path, provider: str, cli_version: str | None, *, listener_up: bool,
+                 host: Host | None = None) -> ChannelChoice:
+    if read_request_channels(home).get(provider) != "mcp":
+        return ChannelChoice("files")
+    if not listener_up:
+        return ChannelChoice("files", LISTENER_DOWN.format(label=label(provider)))
+    refusal = mcp_refusal(provider, cli_version, host=host)
+    return ChannelChoice("files", refusal) if refusal is not None else ChannelChoice("mcp")

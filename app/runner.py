@@ -390,7 +390,7 @@ class RunManager:
         policy = store.coding_policy().docker
         if not (local and config.code_execution and policy.enabled and code_execution_in_effect(store, config)):
             return None, None
-        version = await self._cli_version(config.agent)
+        version = await self.cli_version(config.agent)
         if not docker_capable(config.agent, version):
             found = version if version is not None else "(version probe failed)"
             return None, f"Docker unavailable: {config.agent} CLI {found} is not verified for Docker"
@@ -737,7 +737,7 @@ class RunManager:
             else ""
         )
 
-    async def _cli_version(self, agent: str) -> str | None:
+    async def cli_version(self, agent: str) -> str | None:
         """A fresh `--version` of the CLI this turn launches (never the health cache)."""
 
         executable = self._provider_commands.get(agent)
@@ -751,7 +751,7 @@ class RunManager:
 
         if not code_execution_in_effect(store, config):
             return None
-        version = await self._cli_version(config.agent)
+        version = await self.cli_version(config.agent)
         if not build_capable(config.agent, version):
             found = version if version is not None else "(version probe failed)"
             raise StorageError(
@@ -819,7 +819,7 @@ class RunManager:
             raise ConflictError(CLEARED_CONTEXT)
         # Ubuntu U1: on Linux only evidence-qualified providers run, checked before a round exists.
         if admission_needed():
-            refusal = await research_admission(config.agent, await self._cli_version(config.agent))
+            refusal = await research_admission(config.agent, await self.cli_version(config.agent))
             if refusal is not None:
                 raise StorageError(f"{config.name}: {refusal}")
 

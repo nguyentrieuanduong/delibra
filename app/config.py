@@ -221,6 +221,29 @@ def save_longest_conversion_minutes(home: Path, minutes: object) -> None:
     _save_setting(home, CONVERSION_MINUTES_KEY, minutes, _conversion_minutes_ok, CONVERSION_MINUTES_REFUSED)
 
 
+# Which channel agents' requests use, per provider (MCP design, amendment 2026-12-17 M4).
+REQUEST_CHANNELS_KEY = "request_channels"
+REQUEST_CHANNEL_PROVIDERS = ("claude", "codex")
+REQUEST_CHANNEL_VALUES = ("files", "mcp")
+REQUEST_CHANNELS_DEFAULT = {"claude": "files", "codex": "mcp"}
+REQUEST_CHANNELS_REFUSED = "request channels must be files or mcp, for claude and codex"
+
+
+def _request_channels_ok(value: object) -> bool:
+    return (isinstance(value, dict) and set(value) <= set(REQUEST_CHANNEL_PROVIDERS)
+            and all(item in REQUEST_CHANNEL_VALUES for item in value.values()))
+
+
+def read_request_channels(home: Path) -> dict[str, str]:
+    """The saved choice over the defaults; the defaults when absent, invalid or unreadable."""
+
+    return {**REQUEST_CHANNELS_DEFAULT, **_read_setting(home, REQUEST_CHANNELS_KEY, _request_channels_ok, {})}
+
+
+def save_request_channels(home: Path, channels: dict[str, str]) -> None:
+    _save_setting(home, REQUEST_CHANNELS_KEY, dict(channels), _request_channels_ok, REQUEST_CHANNELS_REFUSED)
+
+
 # The converter's memory cap (U3 A2.2, user decision M4): config.json only, no Settings field.
 # Measured peaks with batches of 1 stay under the default (AGENTS.md "Known figures").
 CONVERTER_MEMORY_KEY = "converter_memory_limit_gib"

@@ -2779,7 +2779,7 @@ def code_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, version: st
     async def cli_version(agent: str) -> str | None:
         return version
 
-    monkeypatch.setattr(manager, "_cli_version", cli_version)
+    monkeypatch.setattr(manager, "cli_version", cli_version)
     return manager, project_id, session_id, store, contexts
 
 
@@ -3118,7 +3118,7 @@ async def test_a_claude_code_turn_gets_the_env_path_through_a_delibra_owned_env_
     async def cli_version(agent: str) -> str | None:
         return "1"
 
-    monkeypatch.setattr(manager, "_cli_version", cli_version)
+    monkeypatch.setattr(manager, "cli_version", cli_version)
     spawned = record_spawns(monkeypatch)
 
     await manager.wait(await manager.start(project_id, session_id, "Plot it"))
