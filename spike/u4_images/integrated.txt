@@ -1,22 +1,44 @@
-50a09381f257f52e1797f85b1e5c6beb97b1c48b
-huge.heic preview image/jpeg 2028143 B 6.93 s
-huge.heic full image/jpeg 78970656 B 7.55 s
-photo48.heic preview image/jpeg 2346134 B 1.73 s
-photo48.heic full image/jpeg 19409517 B 1.82 s
-photo48.tiff preview image/jpeg 2391548 B 0.62 s
-photo48.tiff full image/jpeg 20055100 B 0.58 s
-photo16.exr preview image/png 33140747 B 5.81 s
-photo16.exr full image/png 33140747 B 4.82 s
-photo16.jp2 preview image/jpeg 4548154 B 1.36 s
-photo16.jp2 full image/jpeg 5786313 B 1.74 s
+# 2026-12-17, ubuntu-dev, develop a7ac688d plus the review fixes (feature/u4-review-fixes, before commit); document alone just before: 139.6 s, as expected, tree peak 2388 MiB
+huge.heic preview image/jpeg 2028143 B 7.69 s
+huge.heic full image/jpeg 78970656 B 8.91 s
+photo48.heic preview image/jpeg 2346134 B 2.23 s
+photo48.heic full image/jpeg 19409517 B 2.32 s
+photo48.tiff preview image/jpeg 2391548 B 0.72 s
+photo48.tiff full image/jpeg 20055100 B 0.54 s
+photo16.exr preview image/png 33140747 B 5.50 s
+photo16.exr full image/png 33140747 B 5.59 s
+photo16.jp2 preview image/jpeg 4548154 B 1.93 s
+photo16.jp2 full image/jpeg 5786313 B 1.59 s
 iphone.heic preview image/jpeg 2381345 B 0.66 s
-iphone.heic full image/jpeg 3279179 B 0.53 s
-vips processes after cancel: []
-scratch after cancel: []
+iphone.heic full image/jpeg 3279179 B 0.62 s
+pass 1: 12 outputs, 207477583 B, cache 207478211 B peak so far
+pass 2: 12 outputs, 207477583 B, cache 207478211 B peak so far
+pass 3: 12 outputs, 207477583 B, cache 207478211 B peak so far
+pass 4: 12 outputs, 207477583 B, cache 207478211 B peak so far
+pass 5: 12 outputs, 207477583 B, cache 207478211 B peak so far
+pass 6: 12 outputs, 207477583 B, cache 207478211 B peak so far
+pass 7: 12 outputs, 207477583 B, cache 207478211 B peak so far
+pass 8: 12 outputs, 207477583 B, cache 207478211 B peak so far
+pass 9: 12 outputs, 207477583 B, cache 207478211 B peak so far
+pass 10: 12 outputs, 207477583 B, cache 207478211 B peak so far
+cancel: cancelled True, image processes left [], scratch left []
 binds: (none) | longest conversion 30 min | memory cap 4 GiB
-sample0.pdf: converted 140.9s tree peak 2319 MiB worker HWM 2236 MiB check 4.5 ms out 37172 B  as expected
-all as expected
+sample0.pdf: converted 361.1s tree peak 2356 MiB worker HWM 2214 MiB check 5.8 ms out 564 B structure lost; converted with pypdf (Docling: timed out after 360 s); no text found; the file may be scanned images NOT AS EXPECTED
+SOME SAMPLES NOT AS EXPECTED
 
-{'server': '61 MiB', 'image steps': '1185 MiB', 'document': '1932 MiB', 'threads': 59, 'total': '2256 MiB'}
-cache bytes: 66282122
-script wall 141.89 s maxrss 182488 KiB
+document exit 1; image passes 10
+wall 365.5 s; sampled CPU s: server 48.1, document 661.5, image steps 561.2; machine busy 1287.9 CPU s = 3.52 of 4 cores
+6312 samples every 50 ms; peaks:
+  server RSS: 172 MiB
+  server threads: 9
+  image steps RSS: 1185 MiB
+  image steps threads: 18
+  document RSS: 2409 MiB
+  document threads: 48
+  total RSS (same sample): 3368 MiB
+  total threads (same sample): 71
+  cache bytes: 198 MiB
+  image scratch bytes: 156 MiB
+  document scratch bytes: 5 MiB
+script maxrss 195816 KiB
+RESULT FAIL
