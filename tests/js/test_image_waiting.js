@@ -65,6 +65,33 @@ test("an image ready by the time it is checked loads again at once", async funct
   assert.equal(img.getAttribute("src"), URL_SRC + "&retry=1");
 });
 
+test("an image that loads 200 but cannot be shown reloads once, not forever", async function () {
+  // Security review S2: e.g. a corrupt PNG or an SVG without xmlns is served 200.
+  const img = fakeImage(URL_SRC);
+  let requests = 0;
+  const fetchFn = async () => { requests += 1; return { status: 200, text: async () => "" }; };
+  for (let error = 0; error < 50; error += 1) {   // each reload fails again in the browser
+    await checkWaitingImage(img, fetchFn);
+  }
+  assert.equal(img.getAttribute("src"), URL_SRC + "&retry=1");
+  assert.equal(requests, 50);                       // one status check per browser error, no more
+  await checkWaitingImage(img, async () => ({ status: 503, text: async () => "Waiting" }));
+  assert.equal(img.dataset.imageReadyReload, undefined);   // a new wait may reload once again
+});
+
+test("an image is waiting before its sentence has arrived", async function () {
+  // Review F5: a conversions event while the 503's body is still read must find it.
+  const img = fakeImage(URL_SRC);
+  let release;
+  const body = new Promise((resolve) => { release = resolve; });
+  const checking = checkWaitingImage(img, async () => ({ status: 503, text: () => body }));
+  await new Promise((resolve) => setImmediate(resolve));
+  const root = { querySelectorAll: () => (img.dataset.imageWaiting ? [img] : []) };
+  assert.equal(retryWaitingImages(root), 1);
+  release("Waiting");
+  assert.equal(await checking, true);
+});
+
 test("an image that stops waiting but fails otherwise loses its note", async function () {
   const img = fakeImage(URL_SRC);
   await checkWaitingImage(img, async () => ({ status: 503, text: async () => "Waiting" }));

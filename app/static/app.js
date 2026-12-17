@@ -1959,7 +1959,9 @@ function reloadImage(img) {
   img.setAttribute("src", imageRetryUrl(img.getAttribute("src"), n));
 }
 
-// After an image failed to load: true when it waits for a document conversion.
+// After an image failed to load: true when it waits for a document conversion. The status is
+// read by asking again (an <img> error carries none); for an image whose conversion failed
+// that runs its checks once more, bounded by one per browser error (review F6, accepted).
 async function checkWaitingImage(img, fetchFn) {
   let response;
   try {
@@ -1971,13 +1973,18 @@ async function checkWaitingImage(img, fetchFn) {
     if (img.dataset.imageWaiting) {
       clearWaitingImage(img);
     }
-    if (response && response.status === 200) {
-      reloadImage(img);  // the conversion ended meanwhile; the image is ready now
+    // The conversion ended meanwhile: load it again, once. An image served 200 that the
+    // browser cannot show (a corrupt PNG, an SVG without xmlns) would otherwise reload
+    // forever (review F4/S2); a successful load or a new wait allows it again.
+    if (response && response.status === 200 && !img.dataset.imageReadyReload) {
+      img.dataset.imageReadyReload = "1";
+      reloadImage(img);
     }
     return false;
   }
+  img.dataset.imageWaiting = "1";  // before the body: a conversions event may come meanwhile (F5)
+  delete img.dataset.imageReadyReload;
   const text = await response.text();
-  img.dataset.imageWaiting = "1";
   const existing = waitingNote(img);
   if (existing) {
     existing.textContent = text;
@@ -2340,8 +2347,11 @@ if (typeof document !== "undefined") {
   }, true);
   document.addEventListener("load", function (event) {
     const img = event.target;
-    if (img && img.dataset && img.dataset.imageWaiting) {
-      clearWaitingImage(img);
+    if (img && img.dataset && isProjectImage(img)) {
+      delete img.dataset.imageReadyReload;
+      if (img.dataset.imageWaiting) {
+        clearWaitingImage(img);
+      }
     }
   }, true);
   // BeforeMessage: the transfer panels cancel the swap, so htmx:sseMessage never follows.

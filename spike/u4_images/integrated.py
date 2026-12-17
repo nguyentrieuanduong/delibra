@@ -152,6 +152,7 @@ async def main() -> int:
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     sampler = Sampler(document.pid, work / "cache", work / "scratch", earlier)
     if "--wait-for-document" in sys.argv[3:]:
+        assert service.backend == "vips"  # Linux: the check applies to libvips encodes only
         service.documents_busy = lambda: running(document.pid)
         print("mode: image encodes are answered waiting while the document converts")
     sampler.start()
