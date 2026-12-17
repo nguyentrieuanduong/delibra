@@ -19,6 +19,51 @@
     "status": "PASS",
     "time": "2026-12-09T06:24:39Z"
   },
+  "Ubuntu 24.04.5 LTS | aarch64 | claude | 2.1.348 (Claude Code) | default | S1": {
+    "detail": "server calls=[] init=False",
+    "status": "RECORDED",
+    "time": "2026-12-17T15:24:43Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | claude | 2.1.348 (Claude Code) | no-safe-mode | S1b": {
+    "detail": "controls=v2 (user and project levels, auto memory); leaks=none; server returned Q1; stream result matches; candidate skills=[]",
+    "status": "PASS",
+    "time": "2026-12-17T15:24:43Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | claude | 2.1.348 (Claude Code) | no-safe-mode | S1|S1b": {
+    "detail": "without --safe-mode, controls excluded",
+    "status": "PASS",
+    "time": "2026-12-17T15:24:43Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | claude | 2.1.348 (Claude Code) | no-safe-mode | S4": {
+    "detail": "same non-empty native session",
+    "status": "PASS",
+    "time": "2026-12-17T15:24:43Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | claude | 2.1.348 (Claude Code) | no-safe-mode | S5-call": {
+    "detail": "warning='Delibra tool call failed', expected 'Delibra tool call failed'",
+    "status": "PASS",
+    "time": "2026-12-17T15:24:43Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | claude | 2.1.348 (Claude Code) | no-safe-mode | S5-down": {
+    "detail": "warning='Delibra tools were unavailable in this turn', expected 'Delibra tools were unavailable in this turn'",
+    "status": "PASS",
+    "time": "2026-12-17T15:24:43Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | claude | 2.1.348 (Claude Code) | no-safe-mode | S5-list": {
+    "detail": "warning='Delibra tools were unavailable in this turn', expected 'Delibra tools were unavailable in this turn'",
+    "status": "PASS",
+    "time": "2026-12-17T15:24:43Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | claude | 2.1.348 (Claude Code) | no-safe-mode | S5-quiet": {
+    "detail": "warning=None, expected None",
+    "status": "PASS",
+    "time": "2026-12-17T15:24:43Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | claude | 2.1.348 (Claude Code) | no-safe-mode | S8": {
+    "detail": "project 'Đồ án nghiên cứu', agent 'Người duyệt' percent-encoded",
+    "status": "PASS",
+    "time": "2026-12-17T15:24:43Z"
+  },
   "Ubuntu 24.04.5 LTS | aarch64 | codex | codex-cli 0.174.0 model=gpt-6-luna | default | S2": {
     "detail": "server returned Q1; stream result matches",
     "status": "PASS",
@@ -33,6 +78,51 @@
     "detail": "project 'Đồ án nghiên cứu', agent 'Người duyệt' percent-encoded",
     "status": "PASS",
     "time": "2026-12-09T06:20:09Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | codex | codex-cli 0.177.4 model=gpt-6-luna | default | S2": {
+    "detail": "server returned Q1; stream result matches",
+    "status": "PASS",
+    "time": "2026-12-17T15:26:09Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | codex | codex-cli 0.177.4 model=gpt-6-luna | default | S2-control": {
+    "detail": "server calls=[] init=True",
+    "status": "RECORDED",
+    "time": "2026-12-17T15:26:09Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | codex | codex-cli 0.177.4 model=gpt-6-luna | default | S4": {
+    "detail": "same non-empty native session",
+    "status": "PASS",
+    "time": "2026-12-17T15:26:09Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | codex | codex-cli 0.177.4 model=gpt-6-luna | default | S5-call": {
+    "detail": "warning='Delibra tool call failed', expected 'Delibra tool call failed'",
+    "status": "PASS",
+    "time": "2026-12-17T15:26:09Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | codex | codex-cli 0.177.4 model=gpt-6-luna | default | S5-cancel": {
+    "detail": "warning='Delibra tool call failed', expected 'Delibra tool call failed'",
+    "status": "PASS",
+    "time": "2026-12-17T15:26:09Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | codex | codex-cli 0.177.4 model=gpt-6-luna | default | S5-down": {
+    "detail": "warning='Delibra tools were unavailable in this turn', expected 'Delibra tools were unavailable in this turn'",
+    "status": "PASS",
+    "time": "2026-12-17T15:26:09Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | codex | codex-cli 0.177.4 model=gpt-6-luna | default | S5-list": {
+    "detail": "warning='Delibra tools were unavailable in this turn', expected 'Delibra tools were unavailable in this turn'",
+    "status": "PASS",
+    "time": "2026-12-17T15:26:09Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | codex | codex-cli 0.177.4 model=gpt-6-luna | default | S5-quiet": {
+    "detail": "warning=None, expected None",
+    "status": "PASS",
+    "time": "2026-12-17T15:26:09Z"
+  },
+  "Ubuntu 24.04.5 LTS | aarch64 | codex | codex-cli 0.177.4 model=gpt-6-luna | default | S8": {
+    "detail": "project 'Đồ án nghiên cứu', agent 'Người duyệt' percent-encoded",
+    "status": "PASS",
+    "time": "2026-12-17T15:26:09Z"
   },
   "macOS | arm64 | claude | 2.1.339 (Claude Code) | no-safe-mode | S1": {
     "detail": "server returned Q1; stream result matches",
@@ -83,6 +173,56 @@
     "detail": "total input 10783 → 11105 (delta 322)",
     "status": "RECORDED",
     "time": "2026-12-09T06:20:41Z"
+  },
+  "macOS | arm64 | claude | 2.1.348 (Claude Code) | no-safe-mode | S1": {
+    "detail": "server returned Q1; stream result matches",
+    "status": "PASS",
+    "time": "2026-12-17T15:27:47Z"
+  },
+  "macOS | arm64 | claude | 2.1.348 (Claude Code) | no-safe-mode | S1|S1b": {
+    "detail": "without --safe-mode; planted controls: S1b PASS on Ubuntu 24.04.5 LTS aarch64 at 2026-12-17T15:24:43Z",
+    "status": "PASS",
+    "time": "2026-12-17T15:27:47Z"
+  },
+  "macOS | arm64 | claude | 2.1.348 (Claude Code) | no-safe-mode | S3": {
+    "detail": "cli whoami admitted=True; shell exit ok=True",
+    "status": "PASS",
+    "time": "2026-12-17T15:27:47Z"
+  },
+  "macOS | arm64 | claude | 2.1.348 (Claude Code) | no-safe-mode | S4": {
+    "detail": "same non-empty native session",
+    "status": "PASS",
+    "time": "2026-12-17T15:27:47Z"
+  },
+  "macOS | arm64 | claude | 2.1.348 (Claude Code) | no-safe-mode | S5-call": {
+    "detail": "warning='Delibra tool call failed', expected 'Delibra tool call failed'",
+    "status": "PASS",
+    "time": "2026-12-17T15:27:47Z"
+  },
+  "macOS | arm64 | claude | 2.1.348 (Claude Code) | no-safe-mode | S5-down": {
+    "detail": "warning='Delibra tools were unavailable in this turn', expected 'Delibra tools were unavailable in this turn'",
+    "status": "PASS",
+    "time": "2026-12-17T15:27:47Z"
+  },
+  "macOS | arm64 | claude | 2.1.348 (Claude Code) | no-safe-mode | S5-list": {
+    "detail": "warning='Delibra tools were unavailable in this turn', expected 'Delibra tools were unavailable in this turn'",
+    "status": "PASS",
+    "time": "2026-12-17T15:27:47Z"
+  },
+  "macOS | arm64 | claude | 2.1.348 (Claude Code) | no-safe-mode | S5-quiet": {
+    "detail": "warning=None, expected None",
+    "status": "PASS",
+    "time": "2026-12-17T15:27:47Z"
+  },
+  "macOS | arm64 | claude | 2.1.348 (Claude Code) | no-safe-mode | S7": {
+    "detail": "total input 7548 → 7870 (delta 322)",
+    "status": "RECORDED",
+    "time": "2026-12-17T15:27:47Z"
+  },
+  "macOS | arm64 | claude | 2.1.348 (Claude Code) | no-safe-mode | S8": {
+    "detail": "project 'Đồ án nghiên cứu', agent 'Người duyệt' percent-encoded",
+    "status": "PASS",
+    "time": "2026-12-17T15:27:47Z"
   },
   "macOS | arm64 | codex | codex-cli 0.174.0 model=gpt-6-luna | default | S2": {
     "detail": "server returned Q1; stream result matches",
@@ -138,5 +278,20 @@
     "detail": "project 'Đồ án nghiên cứu', agent 'Người duyệt' percent-encoded",
     "status": "PASS",
     "time": "2026-12-09T06:15:41Z"
+  },
+  "macOS | arm64 | codex | codex-cli 0.177.4 model=gpt-6-luna | default | S2": {
+    "detail": "server returned Q1; stream result matches",
+    "status": "PASS",
+    "time": "2026-12-17T15:28:15Z"
+  },
+  "macOS | arm64 | codex | codex-cli 0.177.4 model=gpt-6-luna | default | S2-control": {
+    "detail": "server calls=[] init=True",
+    "status": "RECORDED",
+    "time": "2026-12-17T15:28:15Z"
+  },
+  "macOS | arm64 | codex | codex-cli 0.177.4 model=gpt-6-luna | default | S8": {
+    "detail": "project 'Đồ án nghiên cứu', agent 'Người duyệt' percent-encoded",
+    "status": "PASS",
+    "time": "2026-12-17T15:28:15Z"
   }
 }
