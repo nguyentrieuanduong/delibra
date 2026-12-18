@@ -119,6 +119,37 @@ def main() -> int:
         sys.stderr.write(CODEX_REVOKED + "\n")
         sys.stderr.flush()
         return 1
+    if mode in {"refuse-with-files", "noinit-with-files", "unconnected-with-files", "refuse-marks-dir"}:
+        # MCP step 2 (R11): a Claude MCP turn that leaves access, commit and note-mark files.
+        project = Path.cwd().parents[3]  # as "commit-request": cwd is the agent workspace
+        (project / "figures").mkdir(exist_ok=True)
+        (project / "figures" / "out.txt").write_text("chart\n", encoding="utf-8")
+        for folder, name, body in (
+                ("requests/outbox", "r1.json", {"access": [{"host": "api.example.org", "reason": "x"}]}),
+                ("commits/outbox", "c1.json", {"message": "Add", "paths": ["figures/out.txt"]})):
+            Path(folder).mkdir(parents=True, exist_ok=True)
+            Path(folder, name).write_text(json.dumps(body), encoding="utf-8")
+        if mode == "refuse-marks-dir":
+            Path("delibra-notes-read.json").mkdir()  # a cleanup that cannot remove a file (round 2, F2)
+        else:
+            Path("delibra-notes-read.json").write_text(json.dumps({"read": ["N1"]}), encoding="utf-8")
+        Path("questions").mkdir(exist_ok=True)  # an Auto turn's marks file, beside its questions spool
+        Path("questions", "notes-read.json").write_text(json.dumps({"read": ["N1"]}), encoding="utf-8")
+        if mode == "noinit-with-files":
+            sys.stderr.write("Error: 429 Too Many Requests\n")  # quota text must not make it a pause
+            sys.stderr.flush()
+        else:
+            emit({"kind": "init", "session_id": "refused-native-session"})
+        if mode in {"refuse-with-files", "refuse-marks-dir"}:
+            time.sleep(0.3)  # the live watchers would have run by now
+            emit({"kind": "refuse"})
+            time.sleep(5)
+            return 0
+        if mode == "unconnected-with-files":
+            emit({"kind": "verified", "ok": False})
+            time.sleep(0.3)
+        emit({"kind": "result", "text": "done"})
+        return 0
     if mode in {"mcp-ask", "refuse-then-ask", "mcp-ask-claude"}:
         # A real MCP client over HTTP (stdlib only): discovery, then one tools/call per item.
         import urllib.error
@@ -185,6 +216,7 @@ def main() -> int:
         return 0
     if mode == "print-env":
         emit({"kind": "init", "session_id": "fake-native-session"})
+        emit({"kind": "verified", "ok": True})  # a Claude MCP turn's clean init (R11 round 2)
         emit({"kind": "result", "text": os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "<unset>")})
         return 0
     if mode == "transient":

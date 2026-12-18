@@ -61,7 +61,7 @@ from app.download_tools import DownloadTools
 from app import request_channels
 from app.live_questions import watch_spool
 from app.download_rules import CONVERT_DIR, CONVERT_SPOOL, DOWNLOAD_SPOOL, DOWNLOADS_DIR
-from app.questions import QUESTIONS_DIR, SPOOL_NAME
+from app.questions import QUESTIONS_DIR, SPOOL_NAME, discard_entry, discard_spool
 from app.models import (
     AutoQuotaOverride,
     AutoRoundDescriptor,
@@ -79,7 +79,7 @@ from app.models import (
     TimeoutRecord,
     TurnUsage,
 )
-from app.notes import chat_note_store, notes_prompt
+from app.notes import CHAT_MARKS_NAME, MARKS_NAME, chat_note_store, notes_prompt
 from app.skill_folders import chat_skills_note, refresh_skill_folder, skill_folder, skill_index_path
 from app.project_git import git_reserved
 from app.code_execution import (
@@ -138,6 +138,12 @@ DEVELOPER_TOOLS_TTL_SECONDS = 300.0
 STATELESS_CONTINUATION_WARNING = (
     "Native context was reset or unavailable; bounded staged history supplied "
     "a stateless continuation."
+)
+# MCP step 2 (R11): a Claude turn without --safe-mode whose start-up check did not pass.
+ISOLATION_REFUSED = "file requests were not processed: Claude's startup was refused"
+MCP_NO_INIT = (
+    "Claude ended before its start-up report, so Delibra could not check what Claude loaded in a "
+    "turn that uses Delibra tools; its output was not used."
 )
 # MCP step 2 (R16 round 2, F8): a Claude MCP chat whose setting is files again.
 CLAUDE_CHANNEL_FILES = (
@@ -230,6 +236,10 @@ class ActiveRun:
     mcp_turn: McpTurn | None = None
     # The request channel this turn used ("files" | "mcp"), recorded with a new native session (R16).
     request_channel: str = "files"
+    # Claude MCP turns (no --safe-mode): "pending" until the init check, then "clean" (file
+    # requests are processed) or "refused" (none are, R11). "none": no check applies.
+    isolation: str = "none"
+    isolation_settled: bool = False
     stopping: asyncio.Task[None] | None = None
     usage: TurnUsage | None = None
     context_reading: ContextReading | None = None
@@ -297,6 +307,12 @@ class AutoRunRequest:
     code_scope: CodeScope | None = None
     # MCP step 1: the turn's registered Delibra tools; None when it uses files.
     mcp_turn: McpTurn | None = None
+
+
+def _files_allowed(active: ActiveRun) -> bool:
+    """Whether this turn's file requests (access, commit, note marks) may be processed (R11)."""
+
+    return active.isolation in ("none", "clean")
 
 
 class RunManager:
@@ -1360,6 +1376,7 @@ class RunManager:
             download_turn=chat_download_turn,
             mcp_turn=mcp_turn,
             request_channel="mcp" if mcp_turn is not None else "files",
+            isolation="pending" if mcp_turn is not None and not mcp_turn.verified.is_set() else "none",
         )
         self._active[key] = active
         if docker_lease is not None:
@@ -1432,7 +1449,8 @@ class RunManager:
                 cycle=auto_request.cycle if auto_request is not None else None,
                 round_n=round_n, global_roots=await asyncio.to_thread(global_code_roots, self.settings.home),
             )
-            active.access_watch = self._start_access_watch(project_id, active.access_turn)
+            active.access_watch = self._start_access_watch(
+                project_id, active.access_turn, partial(_files_allowed, active))
             excluded = project_download_excludes(store)
             active.commit_turn = CommitTurn(
                 store.project_path, spools.commits, spools.commit_results,
@@ -1445,7 +1463,7 @@ class RunManager:
                 agent=config.name, auto_id=auto_request.auto_id if auto_request is not None else None,
                 lock=self._commit_locks.setdefault(project_id, asyncio.Lock()),
             )
-            active.commit_watch = self._start_commit_watch(active.commit_turn)
+            active.commit_watch = self._start_commit_watch(active.commit_turn, partial(_files_allowed, active))
         active.task = asyncio.create_task(
             self._run_active(active, command.stdin),
             name=f"delibra-run-{session_id}-{round_n}",
@@ -2119,6 +2137,10 @@ class RunManager:
     async def _handle_agent_event(self, active: ActiveRun, event: AgentEvent) -> bool:
         turn = active.mcp_turn
         if event.kind == "verified":
+            if active.isolation == "pending":
+                # A clean init: file requests may be processed, even when Claude reports
+                # Delibra's server as not connected (that is the "unavailable" warning, R11).
+                active.isolation = "clean"
             if turn is not None:
                 turn.cli_unavailable = not event.ok
                 if event.ok:  # Claude says Delibra's server is not connected: the gate stays shut (R2 B2)
@@ -2134,6 +2156,8 @@ class RunManager:
             # bounded TERM-then-KILL while the stream keeps draining.
             if turn is not None:
                 turn.state = "closing"
+            if active.isolation != "none":
+                active.isolation = "refused"  # R11: no file request of this turn is processed
             active.refused = True
             active.errors.append(event.text)
             active.error_categories.append("permanent")
@@ -2444,11 +2468,13 @@ class RunManager:
             raise
 
     def _start_access_watch(
-        self, project_id: str, turn: AccessTurn
+        self, project_id: str, turn: AccessTurn, allowed: Callable[[], bool] = lambda: True,
     ) -> tuple[asyncio.Event, asyncio.Task[None]]:
         stop = asyncio.Event()
 
         async def harvest() -> None:
+            if not allowed():
+                return  # R11: the files wait in the spool until Claude's init check passes
             # Git is read off the event loop and outside the lock, once per harvest.
             reserved = await asyncio.to_thread(git_reserved, turn.store.project_path)
             async with self.locks.project_lock(project_id):
@@ -2464,11 +2490,14 @@ class RunManager:
         ))
 
     @staticmethod
-    def _start_commit_watch(turn: CommitTurn) -> tuple[asyncio.Event, asyncio.Task[None]]:
+    def _start_commit_watch(
+        turn: CommitTurn, allowed: Callable[[], bool] = lambda: True,
+    ) -> tuple[asyncio.Event, asyncio.Task[None]]:
         stop = asyncio.Event()
 
         async def harvest() -> None:
-            await turn.harvest(final=False)
+            if allowed():  # R11: none before Claude's init check passes
+                await turn.harvest(final=False)
 
         return stop, asyncio.create_task(watch_spool(
             turn.spool_dir, harvest, stop,
@@ -2484,6 +2513,8 @@ class RunManager:
             stop.set()
             await asyncio.gather(task, return_exceptions=True)
             active.commit_watch = None
+        if not _files_allowed(active):
+            return  # the refusal discarded the spool (R11)
         await turn.harvest(final=True)
         active.warnings.extend(turn.warnings)
 
@@ -2508,6 +2539,8 @@ class RunManager:
             stop.set()
             await asyncio.gather(task, return_exceptions=True)
             active.access_watch = None
+        if not _files_allowed(active):
+            return  # the refusal discarded the spool (R11)
         reserved = await asyncio.to_thread(git_reserved, turn.store.project_path)
         async with self.locks.project_lock(active.key.project_id):
             added = turn.harvest(final=True, reserved=reserved)
@@ -2517,7 +2550,39 @@ class RunManager:
             self.downloads.publish(active.key.project_id)
         active.warnings.extend(turn.warnings)
 
+    def _settle_isolation(self, active: ActiveRun) -> None:
+        """Decide once, first, on every finalize path (R11/R12, round 3 F1): a Claude MCP turn
+        that ended without a clean init is refused. A refusal clears both native ids in memory
+        before any fallible step, discards the turn's request files and warns once. Never raises."""
+
+        if active.isolation_settled:
+            return
+        active.isolation_settled = True
+        if active.isolation == "pending":
+            if active.process is None:
+                active.isolation = "none"  # the CLI never ran: nothing to check, nothing written
+                return
+            active.isolation = "refused"
+            active.errors.append(MCP_NO_INIT)
+            active.error_categories.append("permanent")
+        if active.isolation != "refused":
+            return
+        active.refused = True  # _fold_error_category: permanent, never a quota or auth pause
+        active.cli_session_id = None
+        active.config.cli_session_id = None
+        active.config.cli_session_channel = None
+        active.warnings.append(ISOLATION_REFUSED)
+        for turn in (active.access_turn, active.commit_turn):
+            if turn is not None:
+                discard_spool(turn.spool_dir)
+        workspace = active.store.workspace_dir(active.key.session_id)
+        if active.auto_request is None:
+            discard_entry(workspace, CHAT_MARKS_NAME)
+        else:
+            discard_entry(workspace / QUESTIONS_DIR, MARKS_NAME)
+
     async def _finalize(self, active: ActiveRun, returncode: int | None) -> None:
+        self._settle_isolation(active)
         try:
             await self._finish_access_turn(active)
         except Exception:
@@ -2569,6 +2634,7 @@ class RunManager:
         """
 
         try:
+            self._settle_isolation(active)  # _abort_setup and spawn failures skip _finalize
             await self._finalize_locked(active, returncode)
         except Exception as exc:
             LOGGER.exception("Finalizing %s failed", active.key)
@@ -2577,7 +2643,7 @@ class RunManager:
             active.record.error_category = "permanent"
             active.config.status = "error"
             try:
-                active.store.save_session(active.config)
+                active.store.save_session(active.config, replace_recovery=active.isolation == "refused")
             except Exception:
                 LOGGER.exception("Could not record the failed round %s", active.key)
             self._active.pop(active.key, None)
@@ -2649,7 +2715,7 @@ class RunManager:
             active.auto_request is not None
             and active.auto_request.ignore_returned_session
         )
-        if not active.cli_session_id and not suppress_native_warning:
+        if not active.cli_session_id and not suppress_native_warning and active.isolation != "refused":
             active.warnings.append("provider did not return a native session id")
 
         auto_discussion = (
@@ -2694,7 +2760,7 @@ class RunManager:
                 active.context_reading = None
 
         chat_credit = False
-        if status == "complete" and active.chat_notes_seen is not None:
+        if status == "complete" and active.chat_notes_seen is not None and _files_allowed(active):
             try:
                 notes = chat_note_store(active.store, active.key.session_id)
                 marked, note_warnings = notes.read_credit()
@@ -2767,8 +2833,19 @@ class RunManager:
                 record.error_category = "permanent"
                 active.config.status = "error"
                 LOGGER.exception("Failed to commit compaction for %s", active.key)
+        refused = active.isolation == "refused"
         try:
-            active.store.save_session(active.config)
+            try:
+                # A refusal replaces both recovery copies: an ordinary save would rotate the
+                # old native id into .bak, from which recovery could restore it (R12).
+                active.store.save_session(active.config, replace_recovery=refused)
+            except Exception:
+                if not refused:
+                    raise
+                # Round 3, F2: the pair writes .bak first; retry once so a transient failure of
+                # the primary write cannot leave the refused session resumable.
+                LOGGER.warning("Retrying the refused turn's save for %s", active.key, exc_info=True)
+                active.store.save_session(active.config, replace_recovery=True)
             metadata_persisted = True
         except Exception as exc:
             status = "error"

@@ -2634,6 +2634,9 @@ class RecordingDownloads:
     def end_turn(self, turn) -> None:
         self.events.append(("end", turn))
 
+    def publish(self, project_id) -> None:
+        self.events.append(("publish", project_id))
+
 
 @pytest.mark.asyncio
 async def test_a_chat_reply_gets_downloads_when_they_are_on(tmp_path: Path) -> None:
@@ -3693,8 +3696,8 @@ async def test_a_failure_after_spawn_kills_the_process_group_and_stops_the_watch
         spawned.append(process)
         return process
 
-    def recording_watch(project_id, turn):
-        watch = real_watch(project_id, turn)
+    def recording_watch(project_id, turn, allowed=lambda: True):
+        watch = real_watch(project_id, turn, allowed)
         watches.append(watch[1])
         return watch
 
@@ -4222,3 +4225,309 @@ async def test_a_no_tools_turn_keeps_the_mcp_channel_of_its_session(tmp_path, mo
     policy.downloads = DownloadPolicy(convert=True); store.replace_coding_policy(policy)
     await manager.wait(await manager.start(project_id, session_id, "Three"))
     assert contexts[2].mcp is not None and contexts[2].resume_strategy == "native"
+
+
+# ----- MCP step 2: file channels behind Claude's isolation check (R11, R12)
+ISOLATION = "file requests were not processed: Claude's startup was refused"
+
+
+def git_init(monkeypatch, tmp_path: Path, root: Path) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True)
+
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "no-xdg-config"))
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Tester")
+    git("config", "user.email", "tester@example.com")
+    (root / "README.md").write_text("readme\n")
+    git("add", "README.md")
+    git("commit", "-qm", "init")
+
+
+def git_commits(root: Path) -> int:
+    out = subprocess.run(["git", "-C", str(root), "rev-list", "--count", "HEAD"],
+                         check=True, capture_output=True, text=True).stdout
+    return int(out.strip())
+
+
+def set_mode(store: ProjectStore, session_id: str, mode: str) -> None:
+    config = store.load_session(session_id)
+    config.model = mode
+    store.save_session(config)
+
+
+def seed_mcp_resume(store: ProjectStore, session_id: str, native: str = "earlier-session") -> None:
+    config = store.load_session(session_id)
+    config.cli_session_id, config.cli_session_channel = native, "mcp"
+    store.save_session(config)
+
+
+def saved_native_ids(store: ProjectStore, session_id: str) -> list:
+    folder = store.session_dir(session_id)
+    return [json.loads((folder / name).read_text()).get("cli_session_id") for name in ("config.json", "config.json.bak")
+            if (folder / name).exists()]
+
+
+def claude_chat_on_mcp(tmp_path, monkeypatch, service, *, mode, contexts=None):
+    qualify_chat_for_mcp(monkeypatch, "claude")
+    manager, project_id, session_id, store = setup_manager(
+        tmp_path, mode=mode, contexts=contexts, agent="claude",
+        settings_transform=lambda settings: replace(settings, run_timeout=15))
+    manager.downloads = RecordingDownloads()
+    manager.mcp = service
+    return manager, project_id, session_id, store
+
+
+def code_chat_on_mcp(tmp_path, monkeypatch, service, *, mode, contexts):
+    """A Claude code-execution chat on MCP: one version, "1.0.0", qualifies both."""
+
+    from app.coding import CODE_EXECUTION_VERIFIED_VERSIONS
+
+    manager, project_id, session_id, store = claude_chat_on_mcp(tmp_path, monkeypatch, service, mode=mode,
+                                                                contexts=contexts)
+    store.set_coding_enabled(True)
+    store.set_coding_env(CodingEnvState(status="ready", tool="venv", dir=".venv"))
+    (store.project_path / ".venv" / "bin").mkdir(parents=True)
+    (store.project_path / "figures").mkdir()
+    config = store.load_session(session_id)
+    config.code_execution = True
+    store.save_session(config)
+    monkeypatch.setitem(CODE_EXECUTION_VERIFIED_VERSIONS, "claude", "1.0.0")
+    git_init(monkeypatch, tmp_path, store.project_path)
+    return manager, project_id, session_id, store
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["refuse-with-files", "noinit-with-files"])
+async def test_an_unverified_claude_turn_processes_no_file_requests(tmp_path, monkeypatch, mcp_service, mode):
+    from app.access_requests import RequestStore
+    from app.notes import chat_note_store
+
+    monkeypatch.setattr("app.runner.TERMINATE_GRACE_SECONDS", 0.5)
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = code_chat_on_mcp(tmp_path, monkeypatch, mcp_service, mode=mode,
+                                                              contexts=contexts)
+    chat_note_store(store, session_id).add("Read me", name="user")
+    record = await manager.wait(await manager.start(project_id, session_id, "Work"))
+    assert contexts[0].mcp is not None                     # the turn really launched on MCP
+    assert record.status == "error" and record.error_category == "permanent"  # never a quota pause
+    assert RequestStore(store).load().requests == []       # zero access records
+    assert git_commits(store.project_path) == 1            # only the initial commit
+    assert record.warnings.count(ISOLATION) == 1
+    workspace = store.workspace_dir(session_id)
+    assert not (workspace / "requests" / "outbox" / "r1.json").exists()
+    assert not (workspace / "commits" / "outbox" / "c1.json").exists()
+    assert not (workspace / "delibra-notes-read.json").exists()
+    assert store.load_session(session_id).cli_session_id is None
+
+
+@pytest.mark.asyncio
+async def test_a_refused_research_chat_warns_once_without_watchers(tmp_path, monkeypatch, mcp_service):
+    monkeypatch.setattr("app.runner.TERMINATE_GRACE_SECONDS", 0.5)
+    manager, project_id, session_id, store = claude_chat_on_mcp(tmp_path, monkeypatch, mcp_service,
+                                                                mode="refuse-with-files")
+    record = await manager.wait(await manager.start(project_id, session_id, "Hi"))
+    assert record.warnings.count(ISOLATION) == 1
+    assert not (store.workspace_dir(session_id) / "delibra-notes-read.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_clean_init_without_delibra_connected_still_processes_files(tmp_path, monkeypatch, mcp_service):
+    from app.access_requests import RequestStore
+
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = code_chat_on_mcp(tmp_path, monkeypatch, mcp_service,
+                                                              mode="unconnected-with-files", contexts=contexts)
+    record = await manager.wait(await manager.start(project_id, session_id, "Work"))
+    assert contexts[0].mcp is not None
+    assert record.status == "complete"
+    assert len(RequestStore(store).load().requests) == 1
+    assert git_commits(store.project_path) == 2           # the requested commit ran
+    assert "Delibra tools were unavailable in this turn" in record.warnings
+    assert ISOLATION not in record.warnings
+
+
+@pytest.mark.asyncio
+async def test_a_refused_turn_forgets_the_native_session(tmp_path, monkeypatch, mcp_service):
+    monkeypatch.setattr("app.runner.TERMINATE_GRACE_SECONDS", 0.5)
+    contexts: list[RunContext] = []
+    # "print-env" reports a clean init (a Claude MCP turn without one is refused).
+    manager, project_id, session_id, store = claude_chat_on_mcp(tmp_path, monkeypatch, mcp_service,
+                                                                mode="print-env", contexts=contexts)
+    first = await manager.wait(await manager.start(project_id, session_id, "One"))  # a completed round to stage
+    assert first.status == "complete"
+    seed_mcp_resume(store, session_id)
+    set_mode(store, session_id, "refuse-ignore-term")
+    await manager.wait(await manager.start(project_id, session_id, "Two"))
+    assert contexts[1].mcp is not None and contexts[1].resume_id == "earlier-session"
+    assert saved_native_ids(store, session_id) == [None, None]  # neither copy keeps an id
+    set_mode(store, session_id, "print-env")
+    await manager.wait(await manager.start(project_id, session_id, "Three"))
+    assert contexts[2].resume_id is None and contexts[2].resume_strategy == "stateless"
+    staged = "".join(path.read_text() for path in
+                     (store.workspace_dir(session_id) / p for p in contexts[2].staged_history))
+    assert "One" in staged
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_survives_a_failed_cleanup(tmp_path, monkeypatch, mcp_service):
+    # Round 2/3, F2: the marks path is a directory the child made; the refusal still lands.
+    monkeypatch.setattr("app.runner.TERMINATE_GRACE_SECONDS", 0.5)
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = claude_chat_on_mcp(tmp_path, monkeypatch, mcp_service,
+                                                                mode="refuse-marks-dir", contexts=contexts)
+    seed_mcp_resume(store, session_id)
+    record = await manager.wait(await manager.start(project_id, session_id, "One"))
+    assert record.warnings.count(ISOLATION) == 1
+    assert saved_native_ids(store, session_id) == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_a_transient_save_failure_still_forgets_the_refused_session(tmp_path, monkeypatch, mcp_service):
+    # Round 3, F2: the recovery pair writes .bak first; a failed primary write is retried.
+    import app.storage as storage
+
+    monkeypatch.setattr("app.runner.TERMINATE_GRACE_SECONDS", 0.5)
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = claude_chat_on_mcp(tmp_path, monkeypatch, mcp_service,
+                                                                mode="refuse-ignore-term", contexts=contexts)
+    seed_mcp_resume(store, session_id)
+    real = storage.atomic_write_bytes
+    failed: list[Path] = []
+
+    def flaky(path, data, *args, **kwargs):
+        if path.name == "config.json" and b'"cli_session_id": null' in data and not failed:
+            failed.append(path)
+            raise StorageError("disk")
+        return real(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(storage, "atomic_write_bytes", flaky)
+    await manager.wait(await manager.start(project_id, session_id, "One"))
+    assert failed and saved_native_ids(store, session_id) == [None, None]
+    set_mode(store, session_id, "print-env")
+    await manager.wait(await manager.start(project_id, session_id, "Two"))
+    assert contexts[1].resume_id is None and contexts[1].resume_strategy == "stateless"
+
+
+@pytest.mark.asyncio
+async def test_a_failure_after_spawn_on_a_refused_resume_settles_once(tmp_path, monkeypatch, mcp_service):
+    # Round 3, F1: _abort_setup skips _finalize; the refusal decision still runs.
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = code_chat_on_mcp(tmp_path, monkeypatch, mcp_service,
+                                                              mode="sleep", contexts=contexts)
+    seed_mcp_resume(store, session_id)
+    workspace = store.workspace_dir(session_id)
+
+    def broken_commit_turn(*args, **kwargs):
+        (workspace / "requests" / "outbox" / "r1.json").write_text('{"access": []}')
+        (workspace / "delibra-notes-read.json").write_text('{"read": []}')
+        raise RuntimeError("commit spool unreadable")
+
+    monkeypatch.setattr("app.runner.CommitTurn", broken_commit_turn)
+    with pytest.raises(RuntimeError, match="commit spool unreadable"):
+        await manager.start(project_id, session_id, "Chart it")
+    assert contexts[0].mcp is not None and contexts[0].resume_id == "earlier-session"
+    [record] = [r for r in store.load_session(session_id).rounds if r.n == 1]
+    assert record.warnings.count(ISOLATION) == 1 and record.error_category == "permanent"
+    assert not (workspace / "requests" / "outbox" / "r1.json").exists()
+    assert not (workspace / "delibra-notes-read.json").exists()
+    assert saved_native_ids(store, session_id) == [None, None]
+    assert mcp_service._turns == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["refuse-with-files", "noinit-with-files"])
+async def test_an_unverified_claude_auto_turn_drops_its_marks_and_warns_once(tmp_path, monkeypatch, mode):
+    import app.runner as runner_module
+
+    monkeypatch.setattr("app.runner.TERMINATE_GRACE_SECONDS", 0.5)
+    present: list[bool] = []
+    real_discard = runner_module.discard_entry
+
+    def discard(root, name):
+        present.append((root / name).exists())  # the fake wrote it before its refusal or exit
+        real_discard(root, name)
+
+    monkeypatch.setattr(runner_module, "discard_entry", discard)
+    manager, key, turn, saved, contexts, store, session_id = await start_mcp_discussion(tmp_path, mode)
+    marks = store.workspace_dir(session_id) / "questions" / "notes-read.json"
+    record = await manager.wait(key)
+    assert contexts[0].mcp is not None and present == [True]
+    assert record.status == "error" and record.error_category == "permanent"
+    assert record.warnings.count(ISOLATION) == 1
+    assert not marks.exists()
+
+
+async def mcp_post(url: str, method: str, params: dict | None = None):
+    import httpx
+
+    async with httpx.AsyncClient() as http:
+        return await http.post(url, json={"jsonrpc": "2.0", "id": 9, "method": method, "params": params or {}})
+
+
+@pytest.mark.asyncio
+async def test_a_chat_call_after_the_cli_exits_is_refused(tmp_path, monkeypatch, mcp_service):
+    from app.download_store import DownloadStore
+
+    qualify_chat_for_mcp(monkeypatch, "fake")
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
+    enable_chat_downloads(store)
+    manager.downloads = RecordingDownloads(); manager.mcp = mcp_service
+    held, release = asyncio.Event(), asyncio.Event()
+    real = RunManager._finalize
+
+    async def hold(self, *args, **kwargs):
+        held.set()
+        await release.wait()
+        return await real(self, *args, **kwargs)
+
+    monkeypatch.setattr(RunManager, "_finalize", hold)
+    key = await manager.start(project_id, session_id, "Hi")
+    await asyncio.wait_for(held.wait(), 10)
+    reply = await mcp_post(contexts[0].mcp.url, "tools/call", {"name": "request_download", "arguments": {
+        "request_id": "late", "url": "https://arxiv.org/pdf/1", "purpose": ""}})
+    release.set()
+    await manager.wait(key)
+    assert reply.status_code == 404 and reply.json()["error"]["code"] == -32001
+    assert DownloadStore(store.root).load().requests == []
+    assert (await mcp_post(contexts[0].mcp.url, "ping")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_a_chat_tool_failure_is_a_tool_error_and_a_turn_warning(tmp_path, monkeypatch, mcp_service):
+    from app.download_manager import DownloadManager
+    from tests.test_auto import StubFetcher
+
+    qualify_chat_for_mcp(monkeypatch, "fake")
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, mode="mcp-ask", contexts=contexts)
+    enable_chat_downloads(store)
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+    manager.mcp = mcp_service
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("store exploded")
+
+    monkeypatch.setattr(manager.downloads, "accept_download", broken)
+    monkeypatch.setattr(sys.modules[__name__], "MCP_CALLS", [
+        {"__tool": "request_download", "request_id": "r1", "url": "https://arxiv.org/pdf/1", "purpose": "p"}])
+    record = await manager.wait(await manager.start(project_id, session_id, "Find it"))
+    assert json.loads(record_output(store, session_id, record.n)) == [{"error": "Delibra could not record this call"}]
+    assert "Delibra tool call failed: request_download" in record.warnings
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_chat_turn_expires_its_url(tmp_path, monkeypatch, mcp_service):
+    qualify_chat_for_mcp(monkeypatch, "fake")
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, mode="sleep", contexts=contexts)
+    manager.downloads = RecordingDownloads(); manager.mcp = mcp_service
+    key = await manager.start(project_id, session_id, "Hi")
+    assert contexts[0].mcp is not None and mcp_service._turns
+    await manager.cancel(key)
+    record = await manager.wait(key)
+    assert record.status == "cancelled" and mcp_service._turns == {}
+    assert (await mcp_post(contexts[0].mcp.url, "ping")).status_code == 404

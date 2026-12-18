@@ -694,6 +694,33 @@ def take_outbox(
             os.close(descriptor)
 
 
+def discard_spool(spool_dir: Path) -> None:
+    """Remove a refused turn's unread spool files (MCP step 2, R11). Never raises."""
+
+    try:
+        for entry in scan_spool(spool_dir):
+            remove_spool_entry(spool_dir, entry.name)
+    except FileNotFoundError:
+        return
+    except Exception:
+        LOGGER.warning("could not discard the spool %s", spool_dir, exc_info=True)
+
+
+def discard_entry(root: Path, name: str) -> None:
+    """Remove one file or directory under `root` without following links. Never raises."""
+
+    try:
+        descriptor = _open_directory(root)
+    except Exception:
+        return
+    try:
+        _remove_entry(descriptor, name)
+    except Exception:
+        LOGGER.warning("could not remove %s in %s", name, root, exc_info=True)
+    finally:
+        os.close(descriptor)
+
+
 def discard_outbox(root: Path, *, name: str) -> None:
     """Drop a failed or cancelled turn's per-turn file unread."""
 
