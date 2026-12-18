@@ -131,24 +131,34 @@ def display_name(name: str) -> str:
 
 def turn_spool_notes(
     temp_root: Path, policy: DownloadPolicy, *, agent: str, code_execution: bool = False,
-    prompts: Prompts = BUILT_IN,
+    prompts: Prompts = BUILT_IN, channel: str = "files",
 ) -> tuple[str, ...]:
-    """Prepare this turn's workspace spools and describe how the agent can read their status."""
+    """Prepare this turn's workspace spools and describe how the agent can read their status.
+
+    A tools turn (`channel="mcp"`, MCP step 2) gets no spool: both are cleared whatever is
+    enabled (R14), and the notes name Delibra's tools instead of the request files.
+    """
 
     shell = code_execution or agent == "codex"
+    tool = channel == "mcp"
+    if tool:
+        clear_request_spools(temp_root)
     notes: list[str] = []
     if policy.enabled:
         directory = temp_root / DOWNLOADS_DIR
-        prepare_spool(temp_root, DOWNLOADS_DIR, DOWNLOAD_SPOOL, extra_names=(STATUS_NAME,))
+        if not tool:
+            prepare_spool(temp_root, DOWNLOADS_DIR, DOWNLOAD_SPOOL, extra_names=(STATUS_NAME,))
         notes.append(downloads_prompt(directory / STATUS_NAME, directory / DOWNLOAD_SPOOL,
-                                      manual=policy.approval == "manual", shell=shell, prompts=prompts))
+                                      manual=policy.approval == "manual", shell=shell, prompts=prompts,
+                                      tool=tool))
     if policy.convert:
         selected = converter_env.current_state().selected
         directory = temp_root / CONVERT_DIR
-        prepare_spool(temp_root, CONVERT_DIR, CONVERT_SPOOL, extra_names=(STATUS_NAME,))
+        if not tool:
+            prepare_spool(temp_root, CONVERT_DIR, CONVERT_SPOOL, extra_names=(STATUS_NAME,))
         notes.append(convert_prompt(directory / STATUS_NAME, directory / CONVERT_SPOOL,
                                     f"{policy.folder}/converted", shell=shell, prompts=prompts,
-                                    formats=selected.formats if selected else None))
+                                    formats=selected.formats if selected else None, tool=tool))
     return tuple(notes)
 
 

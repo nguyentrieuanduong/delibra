@@ -1481,3 +1481,16 @@ def test_stray_names_are_bounded_and_safe_to_show(tmp_path):
     assert warning.endswith(", …)") and warning.count(".json") == 3
     (spool / ("x" * 200)).write_text("{}")
     assert all(len(name) <= 64 for name in warning.split("(")[1].split(", "))
+
+
+def test_tool_turn_notes_name_the_tools_and_leave_no_spool(tmp_path) -> None:
+    from app.download_manager import turn_spool_notes
+
+    (tmp_path / "downloads" / "requests").mkdir(parents=True)
+    (tmp_path / "downloads" / "requests" / "d9.json").write_text("{}")
+    notes = "".join(turn_spool_notes(tmp_path, DownloadPolicy(enabled=True, convert=True), agent="codex",
+                                     channel="mcp"))
+    assert "request_download tool" in notes and "request_conversion tool" in notes
+    assert "requests/" not in notes
+    assert not (tmp_path / "downloads" / "requests").exists() and not (tmp_path / "convert" / "requests").exists()
+    assert (tmp_path / "downloads").is_dir() and (tmp_path / "convert").is_dir()
