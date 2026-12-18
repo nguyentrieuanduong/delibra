@@ -545,7 +545,7 @@ _SPECS = (
             _p("request_file", "where and how to write a request", locked=True,
                sample=f"{_DOWNLOAD_FILES}. {DOWNLOAD_FILE_RULE}",
                variants=(("Files, built-in text", f"{_DOWNLOAD_FILES}. {DOWNLOAD_FILE_RULE}"),
-                         ("Files, edited text", _DOWNLOAD_FILES),
+                         ("Files, text that states its own file rule", _DOWNLOAD_FILES),
                          ("Delibra tools (MCP)", DOWNLOAD_TOOL))),
             _p("status_path", "the status file", sample="/path/to/downloads/status.json"),
             _p("wait", "how to wait for a result", locked=True, sample=_DOWNLOAD_LOOP_SAMPLE,
@@ -579,7 +579,7 @@ _SPECS = (
             _p("request_file", "where and how to write a request", locked=True,
                sample=f"{_CONVERT_FILES}. {CONVERT_FILE_RULE}",
                variants=(("Files, built-in text", f"{_CONVERT_FILES}. {CONVERT_FILE_RULE}"),
-                         ("Files, edited text", _CONVERT_FILES),
+                         ("Files, text that states its own file rule", _CONVERT_FILES),
                          ("Delibra tools (MCP)", CONVERT_TOOL))),
             _p("output_folder", "where conversions are saved", sample="raw/converted"),
             _p("status_path", "the status file", sample="/path/to/convert/status.json"),
@@ -777,19 +777,24 @@ def question_file_rules(template: str) -> str:
     return QUESTION_FILE_RULES if template == CATALOGUE["questions_ask"].default else FILE_RULES
 
 
+# An override saved before MCP step 2 states the file rule itself (review round 1).
+_OWN_FILE_RULE = "never edit, rename or reuse"
+
+
 def download_request_file(template: str, spool: str) -> str:
-    """The Files request text. The built-in moved its file rule here; any other text keeps the
-    earlier form, so a stored override renders exactly as before (MCP step 2, R8)."""
+    """The Files request text. The built-in moved its file rule here; a text that already states
+    the rule (an override saved before) renders exactly as before; any other text gets the rule
+    (MCP step 2, R8; review round 1)."""
 
     text = DOWNLOAD_REQUEST_FILE.format(spool=spool)
-    return f"{text}. {DOWNLOAD_FILE_RULE}" if template == CATALOGUE["downloads"].default else text
+    return text if _OWN_FILE_RULE in template.casefold() else f"{text}. {DOWNLOAD_FILE_RULE}"
 
 
 def convert_request_file(template: str, spool: str) -> str:
     """As download_request_file, for conversion requests."""
 
     text = CONVERT_REQUEST_FILE.format(spool=spool)
-    return f"{text}. {CONVERT_FILE_RULE}" if template == CATALOGUE["convert"].default else text
+    return text if _OWN_FILE_RULE in template.casefold() else f"{text}. {CONVERT_FILE_RULE}"
 
 
 def display_prompts(home: Path, store: ProjectStore | None = None) -> tuple[Prompts, str | None]:

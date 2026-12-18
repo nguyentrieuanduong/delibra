@@ -365,3 +365,22 @@ def test_a_stored_override_keeps_its_files_text(tmp_path) -> None:
         "{request_file}.", "{request_file}. One URL per file; never edit, rename or reuse a file.")
     note = downloads_prompt(tmp_path / "s.json", tmp_path / "r", manual=True, prompts=Prompts({}, {"downloads": old}))
     assert note.count("One URL per file") == 1
+
+
+@pytest.mark.parametrize("prompt_id, rule", [
+    ("downloads", "One URL per file; never edit, rename or reuse a file"),
+    ("convert", "One file per request; never edit, rename or reuse a file"),
+])
+def test_text_edited_from_the_new_default_keeps_the_file_rule(tmp_path, prompt_id, rule) -> None:
+    # Review round 1: only a text that already states the rule (an override saved before MCP step 2)
+    # goes without it; any other edit still tells a Files turn never to edit, rename or reuse a file.
+    from app.download_rules import convert_prompt, downloads_prompt
+    from app.prompts import CATALOGUE, Prompts
+
+    edited = CATALOGUE[prompt_id].default.replace("Delibra", "Delibra (the app)", 1)
+    prompts = Prompts({}, {prompt_id: edited})
+    if prompt_id == "downloads":
+        note = downloads_prompt(tmp_path / "s.json", tmp_path / "r", manual=True, prompts=prompts)
+    else:
+        note = convert_prompt(tmp_path / "s.json", tmp_path / "r", "raw", shell=True, prompts=prompts)
+    assert note.count(rule) == 1
