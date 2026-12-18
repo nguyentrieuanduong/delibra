@@ -1703,9 +1703,9 @@ private mock server on loopback through the test-only resolver (automatic approv
 
 User's own Auto run (2026-12-18, real project, Claude Code 2.1.352 `opus` on Delibra tools, Manual approval): the
 Claude discussion turn called `request_download` (its own request id), no warning, no refusal; the download was
-approved, fetched (arxiv, 2.2 MB) and converted automatically. The run was stopped before Codex's turn; no
-`request_conversion` call was needed. Codex in Auto on Delibra tools rests on step 1 (`ask_user`) and the scripted
-real-app runs.
+approved, fetched (arxiv, 2.2 MB) and converted automatically. A second run with codex-cli 0.179.0
+`gpt-6.2-sol`: the Codex turn requested a download (`request_download`) and a conversion (`request_conversion`, its own
+request id), both completed, no warning; Claude's turn did the same. Chat and Auto pass for both providers.
 
 No `/mcp/` access-log lines, no log warnings or errors. Negative control: the production address policy
 with the same resolver refuses the fetch ("the host resolves to a non-public address"). Copied Codex

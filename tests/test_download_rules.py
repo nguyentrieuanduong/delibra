@@ -323,9 +323,15 @@ def _notes(tool: bool = False) -> dict[str, str]:
 
 
 def test_the_files_notes_render_exactly_as_before() -> None:
-    # MCP step 2 (R8): moving the file-only sentence into {request_file} changes no byte.
+    # MCP step 2 (R8): moving the file-only sentence into {request_file} changes no byte. The one
+    # later change (follow-up): the wait loop quotes a status path that needs it, as the tool loops do.
     fixture = Path(__file__).parent / "fixtures" / "prompts" / "files-notes-before-mcp-step2.json"
-    assert _notes() == json.loads(fixture.read_text(encoding="utf-8"))
+    expected = {
+        key: note.replace(" /w/a b/downloads/status.json ||", " '/w/a b/downloads/status.json' ||")
+                 .replace(" /w/a b/convert/status.json ||", " '/w/a b/convert/status.json' ||")
+        for key, note in json.loads(fixture.read_text(encoding="utf-8")).items()
+    }
+    assert _notes() == expected
 
 
 def test_the_tool_notes_name_the_tools_and_wait_by_id() -> None:
@@ -384,3 +390,26 @@ def test_text_edited_from_the_new_default_keeps_the_file_rule(tmp_path, prompt_i
     else:
         note = convert_prompt(tmp_path / "s.json", tmp_path / "r", "raw", shell=True, prompts=prompts)
     assert note.count(rule) == 1
+
+
+@pytest.mark.parametrize("kind", ["downloads", "convert"])
+def test_a_files_wait_loop_quotes_an_unusual_status_path(tmp_path, kind) -> None:
+    # MCP step 2 follow-up: agent names may hold spaces, quotes or $(...); the Files loop takes the
+    # path as one shell word and never runs it (as the tool loops do since round 3, F19).
+    import re
+    import subprocess
+
+    from app.download_rules import convert_prompt, downloads_prompt
+
+    folder = tmp_path / "an agent $(touch pwned)"
+    folder.mkdir()
+    status = folder / "status.json"
+    if kind == "downloads":
+        status.write_text('{"id": "D1", "request": "d1.json", "state": "downloaded"}\n')
+        note = downloads_prompt(status, folder / "requests", manual=False)
+    else:
+        status.write_text('{"id": "C1", "request": "c1.json", "state": "converted"}\n')
+        note = convert_prompt(status, folder / "requests", "raw/converted", shell=True)
+    loop = re.search(r"until grep .*? done", note).group(0)
+    subprocess.run(["/bin/sh", "-c", loop], check=True, timeout=10, cwd=tmp_path)  # never the 110 s bound
+    assert not (tmp_path / "pwned").exists()
