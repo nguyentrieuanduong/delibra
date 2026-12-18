@@ -1689,3 +1689,18 @@ libheif-plugin-libde265 1.17.6-1ubuntu4.11.
   Python prefix (`<prefix>/bin/python3` as the server's interpreter) is not visible to an image
   step (`cat` swapped in for the vips command: exit 1), while the staged snapshot is; every
   real-format test passed with only `/usr`, the snapshot and scratch mounted.
+
+## MCP step 2 live check (2026-12-18, macOS arm64, Task 15)
+
+Real CLIs through the real app, scratch home, both providers on Delibra tools; downloads fetched from a
+private mock server on loopback through the test-only resolver (automatic approval).
+
+| Turn | CLI | Result |
+|---|---|---|
+| Chat | codex-cli 0.179.0, gpt-6-luna | `request_download` → D1, `request_conversion` → C1; no warning; channel kept `mcp`; D1 fetched and converted, C1 converted |
+| Chat | claude 2.1.352, haiku (no `--safe-mode`) | init check passed; `request_download` → D2, `request_conversion` → C2 (request id chosen by the model); no warning, no refusal; D2 fetched and converted, C2 reused C1's output (unchanged file) |
+| Auto discussion | both, 1 cycle | converged, no warnings, **no tool calls**: both agents treated the topic's "request X" as untrusted staged material and declined (research-prompt design, not a tool fault) |
+
+No `/mcp/` access-log lines, no log warnings or errors. Negative control: the production address policy
+with the same resolver refuses the fetch ("the host resolves to a non-public address"). Copied Codex
+login deleted after the run.
