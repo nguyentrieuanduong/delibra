@@ -280,3 +280,25 @@ def test_only_enabled_formats_are_advertised():
     assert "from an Excel (.xls, .xlsx) file" in note and "Word" not in note and "PDF" not in note
     assert cf.label(("pdf", "excel")) == "PDF or Excel (.xls, .xlsx)"
     assert "/w/status" in note and "untrusted" in note
+
+
+def test_a_tool_download_uses_the_file_rules() -> None:
+    from app.download_rules import RequestError, parse_request, proposed_download
+
+    assert proposed_download({"url": " https://arxiv.org/pdf/1 ", "purpose": " paper "}) == \
+        parse_request(b'{"url": "https://arxiv.org/pdf/1", "purpose": "paper"}')
+    for value, message in (({"url": ""}, "url must be"), ({"url": "https://a.org/x.exe"}, "executable"),
+                           ({"url": "https://a.org/x", "extra": 1}, "request must be"),
+                           ({"url": "https://a.org/x", "purpose": 3}, "must be text")):
+        with pytest.raises(RequestError, match=message):
+            proposed_download(value)
+
+
+def test_a_tool_conversion_path_uses_the_file_rules() -> None:
+    from app.download_rules import RequestError, convert_path, parse_convert_request
+
+    assert convert_path("raw/a.pdf") == parse_convert_request(b'{"path": "raw/a.pdf"}')
+    assert convert_path("../a.pdf") == "../a.pdf"  # shape only; the worker refuses it (parity, R5)
+    for value in ("", "  ", 3, "x" * 1025, "\ud800"):
+        with pytest.raises(RequestError):
+            convert_path(value)

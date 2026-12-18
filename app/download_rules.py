@@ -180,6 +180,12 @@ def parse_request(data: bytes) -> ProposedDownload:
     # ValueError: also an integer past Python's 4300-digit limit.
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         raise RequestError("request file is not UTF-8 JSON") from exc
+    return proposed_download(value)
+
+
+def proposed_download(value: object) -> ProposedDownload:
+    """The fields of one download request, file or tool (MCP step 2: one rule set)."""
+
     if not isinstance(value, dict) or "url" not in value or set(value) - _REQUEST_KEYS:
         raise RequestError('request must be {"url", "purpose", "filename"}')
     url, purpose, filename = value["url"], value.get("purpose", ""), value.get("filename")
@@ -337,7 +343,13 @@ def parse_convert_request(data: bytes) -> str:
         raise RequestError("request is not JSON") from exc
     if not isinstance(value, dict) or set(value) != {"path"}:
         raise RequestError('request must be {"path": "..."}')
-    path = value["path"]
+    return convert_path(value["path"])
+
+
+def convert_path(path: object) -> str:
+    """A conversion request's path, file or tool (shape only: the worker refuses a path
+    outside the project or not convertible, MCP step 2 R5)."""
+
     if not isinstance(path, str) or not path.strip() or len(path) > 1024:
         raise RequestError("path must be a non-empty project-relative path")
     try:
