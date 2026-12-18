@@ -2675,11 +2675,15 @@ class RunManager:
             await self._release_docker(active)
 
     async def _end_download_turn(self, active: ActiveRun) -> None:
+        """The fallback finalize path: keep what the agent requested, then end the turn."""
+
         active.download_ended = True
         try:
             await self.downloads.stop_watch(active.download_turn)
+            if _files_allowed(active):
+                self.downloads.harvest(active.download_turn, final=True)  # review round 2: requests kept
         except Exception:
-            LOGGER.exception("Could not stop the download watch of %s", active.key)
+            LOGGER.exception("Could not finish the download turn of %s", active.key)
         self.downloads.end_turn(active.download_turn)
 
     async def _release_docker(self, active: ActiveRun) -> None:

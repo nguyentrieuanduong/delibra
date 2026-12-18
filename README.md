@@ -273,8 +273,9 @@ Delibra checks; no request is saved before that check passes. Until then Delibra
 the turn's access, commit and note-read files, and if the check fails it
 discards them, marks the turn failed and forgets the chat's native session,
 so the next turn starts from the saved history. A turn cancelled or timed out
-before the check is handled the same way (it says so, without calling it a
-refusal), and so is one interrupted by a Delibra restart. Request files an agent writes
+before the check also has its files discarded and its native session
+forgotten (it stays cancelled or timed out, and says the check never ran), and
+so does one interrupted by a Delibra restart. Request files an agent writes
 on a Delibra tools turn are not read: the turn warns, naming the first few.
 The file channel stays maintained.
 
@@ -300,7 +301,8 @@ Accepted risks of Delibra tools (MCP step 1, 2026-12-17):
   (Settings → Prompts shows it); edit or reset it to drop it. Likewise a saved
   `downloads` or `convert` override keeps "never edit, rename or reuse a file"
   on Delibra tools turns (MCP step 2, 2026-12-18); on Files turns a text that
-  says it is used as written, and any other text gets that rule added. Any edited
+  already states that rule is used as written, and any other text gets the
+  rule added. Any edited
   `questions_ask` text gets the earlier Files rules, without that sentence;
   the Prompts preview shows exactly what a Files turn receives.
 - **Idle connections.** uvicorn has no header-read timeout and applies its

@@ -2655,7 +2655,7 @@ async def test_a_failed_finalize_still_ends_the_chat_download_turn(tmp_path: Pat
     key = await manager.start(project_id, session_id, "Find the paper")
     with pytest.raises(RuntimeError):
         await manager.wait(key)
-    assert [kind for kind, _ in downloads.events] == ["begin", "stop", "end"]
+    assert [kind for kind, _ in downloads.events] == ["begin", "stop", "harvest", "end"]  # requests kept
 
 
 @pytest.mark.asyncio
@@ -4341,6 +4341,41 @@ async def test_an_unverified_claude_turn_processes_no_file_requests(tmp_path, mo
     assert not (workspace / "commits" / "outbox" / "c1.json").exists()
     assert not (workspace / "delibra-notes-read.json").exists()
     assert store.load_session(session_id).cli_session_id is None
+
+
+@pytest.mark.asyncio
+async def test_a_request_held_for_the_startup_check_is_taken_when_it_passes(tmp_path, monkeypatch, mcp_service):
+    # Review round 2: the runner wakes the access watcher on "verified" (not only watch_spool's own test).
+    from app.access_requests import RequestStore
+
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = code_chat_on_mcp(tmp_path, monkeypatch, mcp_service,
+                                                              mode="access-before-verified", contexts=contexts)
+    record = await manager.wait(await manager.start(project_id, session_id, "Work"))
+    assert record.status == "complete"
+    assert (store.rounds_dir(session_id) / f"round-{record.n:02d}.md").read_text().strip() == "taken live"
+    assert len(RequestStore(store).load().requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_timeout_before_the_startup_report_is_not_called_a_refusal(tmp_path, monkeypatch, mcp_service):
+    # Review round 2: the timeout branch of the unchecked case.
+    from app.runner import ISOLATION_UNCHECKED, MCP_NO_INIT
+
+    qualify_chat_for_mcp(monkeypatch, "claude")
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(
+        tmp_path, mode="sleep", contexts=contexts, agent="claude",
+        settings_transform=lambda settings: replace(settings, run_timeout=1))
+    manager.downloads = RecordingDownloads()
+    manager.mcp = mcp_service
+    seed_mcp_resume(store, session_id)
+    record = await manager.wait(await manager.start(project_id, session_id, "One"))
+    assert contexts[0].mcp is not None
+    assert record.status == "error" and "timed out" in (record.error or "")
+    assert MCP_NO_INIT not in (record.error or "")
+    assert record.warnings.count(ISOLATION_UNCHECKED) == 1 and ISOLATION not in record.warnings
+    assert saved_native_ids(store, session_id) == [None, None]
 
 
 @pytest.mark.asyncio
