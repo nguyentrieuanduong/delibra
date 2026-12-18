@@ -330,7 +330,8 @@ def downloads_prompt(
         wait = DOWNLOAD_TOOL_WAIT_LOOP.format(pattern=tool_wait_pattern("D1"),
                                               status=shlex.quote(status_path.as_posix()))
     elif shell:
-        wait = DOWNLOAD_WAIT_LOOP.format(pattern=wait_pattern("d1.json"), status=status_path.as_posix())
+        # One shell word whatever the agent name holds (a plain path renders exactly as before).
+        wait = DOWNLOAD_WAIT_LOOP.format(pattern=wait_pattern("d1.json"), status=shlex.quote(status_path.as_posix()))
     else:
         # Claude chat and discussion turns have no shell (design Part A).
         wait = prompts.render("downloads_reread")
@@ -381,7 +382,7 @@ def convert_prompt(
     if shell and tool:
         wait = CONVERT_TOOL_WAIT_LOOP.format(status=shlex.quote(status_path.as_posix()))
     elif shell:
-        wait = CONVERT_WAIT_LOOP.format(status=status_path.as_posix())
+        wait = CONVERT_WAIT_LOOP.format(status=shlex.quote(status_path.as_posix()))
     else:
         wait = prompts.render("convert_reread")
     note = " " + prompts.render(
