@@ -7116,3 +7116,148 @@ async def test_a_refused_claude_turn_ends_the_run_and_saves_nothing(tmp_path, mc
     _, terminal = await _one_cycle(manager, project_id, session_ids, max_cycles=1)
     assert terminal.status == "error"
     assert QuestionStore(store.root, 50).load().questions == []
+
+
+# ------------------------------------------------------------------ MCP step 2 (downloads, conversions)
+class BudgetStubFetcher:
+    """StubFetcher that charges the run budget it is given (round 2, F12)."""
+
+    def __init__(self):
+        self.reserved: list[int] = []
+        self.keys: set[str] = set()
+
+    async def fetch(self, url, *, check_first, project_root, folder, filename, request_id, budget):
+        self.reserved.append(await budget.reserve(3))
+        self.keys.add(budget.budget_key)
+        return FetchResult(url, f"{folder}/a.org/{request_id}.pdf", "ab" * 32, 3, "pdf")
+
+
+@pytest.mark.asyncio
+async def test_mixed_channels_request_downloads_into_one_store(tmp_path, mcp_service, mcp_for_fake, monkeypatch) -> None:
+    from app.download_manager import DownloadManager
+    from app.download_store import DownloadStore
+
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path,
+        [PlannedOutput("first", mcp_calls=({"__tool": "request_download", "request_id": "r1",
+                                            "url": "https://arxiv.org/pdf/1", "purpose": "p"},)),
+         PlannedOutput("second", downloads=(request_file("https://arxiv.org/pdf/2"),))],
+        agents=("fake-mcp", "fake"), mcp=mcp_service)
+    enable_downloads(store, approval="automatic")  # manual would pause the run at D1
+    monkeypatch.setattr("app.download_tools.TURN_MAX_REQUESTS", 1)    # a shared per-turn counter
+    monkeypatch.setattr("app.download_manager.TURN_MAX_REQUESTS", 1)  # would refuse the second
+    fetcher = BudgetStubFetcher()
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=fetcher)
+    _, terminal = await _one_cycle(manager, project_id, session_ids, max_cycles=1)
+    await manager.downloads.idle()
+    records = DownloadStore(store.root).load().requests
+    assert [(r.id, r.agent) for r in records] == [("D1", session_ids[0]), ("D2", session_ids[1])]
+    assert {r.state for r in records} == {"downloaded"}
+    key = str(terminal.number)
+    assert records[0].budget_key == records[1].budget_key == key  # one run budget
+    assert fetcher.reserved == [3, 3] and fetcher.keys == {key}
+    assert DownloadStore(store.root).load().run_bytes[key] == 6
+    assert factory.calls[0]["mcp"].tools == ("ask_user", "request_download", "request_conversion")
+    assert "downloads/requests" not in factory.calls[0]["prompt"] and "downloads/requests" in factory.calls[1]["prompt"]
+    assert not terminal.discussion[0].warning
+    workspace = store.workspace_dir(session_ids[0])
+    assert json.loads((workspace / "downloads" / "status.json").read_text())["requests"][0]["request"] == "r1"
+
+
+@pytest.mark.asyncio
+async def test_an_auto_tools_turn_has_its_status_views_before_launch(tmp_path, mcp_service, mcp_for_fake) -> None:
+    from app.download_manager import DownloadManager
+
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("one", mcp_calls=()), PlannedOutput("two")],
+        agents=("fake-mcp", "fake"), mcp=mcp_service)
+    enable_downloads(store, convert=True)
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+    seen = []
+    workspace = store.workspace_dir(session_ids[0])
+    factory.on_call = lambda index: seen.append(
+        (workspace / "convert" / "status.json").is_file() and (workspace / "downloads" / "status.json").is_file()
+        and not (workspace / "downloads" / "requests").exists()) if index == 0 else None
+    await _one_cycle(manager, project_id, session_ids, max_cycles=1)
+    assert seen == [True] and "mcp" in factory.calls[0]
+
+
+@pytest.mark.asyncio
+async def test_auto_listener_loss_before_the_decision_uses_files(tmp_path, mcp_service, mcp_for_fake, monkeypatch) -> None:
+    from app import request_channels
+    from app.download_manager import DownloadManager
+
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("one"), PlannedOutput("two")], agents=("fake-mcp", "fake"), mcp=mcp_service)
+    enable_downloads(store, convert=True)
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+    # The pre-lock choice says MCP; the listener is gone by the in-lock decision.
+    monkeypatch.setattr("app.request_channels.turn_channel",
+                        lambda *args, **kwargs: request_channels.ChannelChoice("mcp"))
+    await mcp_service.stop()
+    _, terminal = await _one_cycle(manager, project_id, session_ids, max_cycles=1)
+    assert "mcp" not in factory.calls[0]
+    assert "/convert/requests/" in factory.calls[0]["prompt"] and "request_conversion" not in factory.calls[0]["prompt"]
+    assert "listener is not running" in terminal.discussion[0].warning
+
+
+@pytest.mark.asyncio
+async def test_a_files_save_while_auto_waits_wins(tmp_path, mcp_service, mcp_for_fake, monkeypatch) -> None:
+    # Round 3, F15: the setting is read again inside the setup lock.
+    channels = {"fake-mcp": "mcp"}
+    monkeypatch.setattr("app.request_channels.read_request_channels", lambda home: dict(channels))
+    real = request_channels.turn_channel
+
+    def decided_then_saved(*args, **kwargs):
+        choice = real(*args, **kwargs)  # the pre-lock decision: MCP
+        channels["fake-mcp"] = "files"  # the user saves Files while the turn waits for the locks
+        return choice
+
+    monkeypatch.setattr("app.request_channels.turn_channel", decided_then_saved)
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("one"), PlannedOutput("two")], agents=("fake-mcp", "fake"), mcp=mcp_service)
+    _, terminal = await _one_cycle(manager, project_id, session_ids, max_cycles=1)
+    assert "mcp" not in factory.calls[0] and mcp_service._turns == {}
+    assert not terminal.discussion[0].warning
+
+
+@pytest.mark.asyncio
+async def test_a_failed_start_ends_the_download_turn(tmp_path, mcp_service, mcp_for_fake, monkeypatch) -> None:
+    from app.download_manager import DownloadManager
+
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("one"), PlannedOutput("two")], agents=("fake-mcp", "fake"), mcp=mcp_service)
+    enable_downloads(store, convert=True)
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+    begun = []
+    real_begin = manager.downloads.begin_turn
+    monkeypatch.setattr(manager.downloads, "begin_turn", lambda turn: begun.append(turn) or real_begin(turn))
+
+    async def refuse(*args, **kwargs):
+        raise StorageError("could not start")
+
+    monkeypatch.setattr(manager.runner, "start_auto_locked", refuse)
+    with contextlib.suppress(Exception):
+        await _one_cycle(manager, project_id, session_ids, max_cycles=1)
+    assert begun and manager.downloads._turns == {} and mcp_service._turns == {}
+
+
+@pytest.mark.asyncio
+async def test_a_question_only_tools_turn_clears_and_scans_both_spools(tmp_path, mcp_service, mcp_for_fake) -> None:
+    # Round 3, F10: both features off; the turn still offers ask_user over MCP.
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path,
+        [PlannedOutput("one", mcp_calls=(), shell="mkdir -p convert/requests && echo {} > convert/requests/c1.json"),
+         PlannedOutput("two")],
+        agents=("fake-mcp", "fake"), mcp=mcp_service)
+    policy = store.coding_policy()
+    policy.downloads = DownloadPolicy(enabled=False, convert=False)
+    store.replace_coding_policy(policy)
+    stale = store.workspace_dir(session_ids[0]) / "downloads" / "requests"
+    stale.mkdir(parents=True)
+    (stale / "d9.json").write_text("{}")
+    _, terminal = await _one_cycle(manager, project_id, session_ids, max_cycles=1)
+    assert factory.calls[0]["mcp"].tools == ("ask_user",)
+    assert not stale.exists()
+    assert terminal.discussion[0].warning == (
+        "convert request files were ignored: this turn used Delibra's tools (c1.json)")
