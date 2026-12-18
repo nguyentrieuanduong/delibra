@@ -601,13 +601,14 @@ def _remove_entry(descriptor: int, name: str) -> None:
 
 
 def prepare_spool(
-    root: Path, directory: str, spool: str, extra_names: Sequence[str] = ()
+    root: Path, directory: str, spool: str, extra_names: Sequence[str] = (), *, create: bool = True
 ) -> Path:
     """Give this turn an empty spool under root/directory, dropping a previous turn's files.
 
     ``extra_names`` are other per-turn files the directory holds beside the spool; a
     previous turn's copy of each is removed too. A planted symlink or file named
-    ``directory`` is replaced, never followed.
+    ``directory`` is replaced, never followed. ``create=False`` leaves no spool behind
+    (MCP step 2: a tools turn has nowhere to write request files).
     """
 
     root_descriptor = _open_directory(root)
@@ -626,12 +627,20 @@ def prepare_spool(
         try:
             for name in (spool, *extra_names):
                 _remove_entry(descriptor, name)
-            os.mkdir(spool, mode=0o700, dir_fd=descriptor)
+            if create:
+                os.mkdir(spool, mode=0o700, dir_fd=descriptor)
         finally:
             os.close(descriptor)
     finally:
         os.close(root_descriptor)
     return root / directory / spool
+
+
+def clear_spool(root: Path, directory: str, spool: str, extra_names: Sequence[str] = ()) -> Path:
+    """A previous turn's spool and files removed, and no new spool (MCP turns, step 2)."""
+
+    prepare_spool(root, directory, spool, extra_names, create=False)
+    return root / directory
 
 
 def prepare_outbox(root: Path, extra_names: Sequence[str] = ()) -> Path:

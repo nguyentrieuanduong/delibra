@@ -11,12 +11,14 @@ from functools import partial
 import logging
 import os
 import hashlib
+import itertools
 import json
 import re
 from pathlib import Path
 import shutil
 import tempfile
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
+import unicodedata
 
 from watchfiles import awatch
 
@@ -49,7 +51,9 @@ from app.download_store import (
     write_project_file, write_turn_status,
 )
 from app.prompts import BUILT_IN, PromptError, Prompts
-from app.questions import OutboxError, prepare_spool, read_spool_file, remove_spool_entry, scan_spool
+from app.questions import (
+    OutboxError, clear_spool, prepare_spool, read_spool_file, remove_spool_entry, scan_spool,
+)
 from app.storage import ProjectStore, RegistryStore, StorageError, open_project_file
 from app.models import Project
 from app.platform_support import converter_host_ready
@@ -69,7 +73,60 @@ UNEXPECTED = "unexpected error"
 REUSED = "reused"
 # A Cancel waits this long for the record to say so; the panel's stream shows a later end.
 CANCEL_WAIT_SECONDS = 10
+# MCP step 2 (S2-2): request files an agent writes on a tools turn are named, never read.
+STRAY_NAMES = 3
+STRAY_NAME_CHARS = 64
+STRAY = "{kind} request files were ignored: this turn used Delibra's tools ({names})"
 T = TypeVar("T")
+
+
+def clear_request_spools(temp_root: Path) -> None:
+    """A tools turn starts with neither request spool nor an earlier status file (R14:
+    both kinds whatever is enabled, so a stale file is never reported). Never raises."""
+
+    for directory, spool in ((DOWNLOADS_DIR, DOWNLOAD_SPOOL), (CONVERT_DIR, CONVERT_SPOOL)):
+        try:
+            clear_spool(temp_root, directory, spool, extra_names=(STATUS_NAME,))
+        except Exception:
+            LOGGER.warning("could not clear the %s spool", directory, exc_info=True)
+
+
+def stray_request_warnings(temp_root: Path) -> list[str]:
+    """S2-2: one warning per kind naming request files written on a tools turn."""
+
+    warnings: list[str] = []
+    for kind, spool in (("download", temp_root / DOWNLOADS_DIR / DOWNLOAD_SPOOL),
+                        ("convert", temp_root / CONVERT_DIR / CONVERT_SPOOL)):
+        names = _first_names(spool, STRAY_NAMES + 1)
+        if names:
+            shown = ", ".join(names[:STRAY_NAMES]) + (", …" if len(names) > STRAY_NAMES else "")
+            warnings.append(STRAY.format(kind=kind, names=shown))
+    return warnings
+
+
+def _first_names(spool: Path, limit: int) -> list[str]:
+    """At most `limit` entry names, read without following links or sorting the whole
+    directory (round 3, F18); each safe to store and render."""
+
+    try:
+        descriptor = os.open(spool, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return []  # absent, or not a directory: no request file was written there
+    try:
+        with os.scandir(descriptor) as items:
+            return [display_name(item.name) for item in itertools.islice(items, limit)]
+    except OSError:
+        return []
+    finally:
+        os.close(descriptor)
+
+
+def display_name(name: str) -> str:
+    """A file name as text any page can show: undecodable bytes as \\xNN, control and
+    other non-printing characters as ?, at most STRAY_NAME_CHARS characters."""
+
+    text = os.fsencode(name).decode("utf-8", "backslashreplace")
+    return "".join("?" if unicodedata.category(char)[0] == "C" else char for char in text)[:STRAY_NAME_CHARS]
 
 
 def turn_spool_notes(
@@ -189,6 +246,8 @@ class DownloadTurn:
     convert_unparsable: dict[str, tuple[int, int]] = field(default_factory=dict)
     # Read on each model check, so a prompt edit applies from the next check (design).
     prompts_loader: Callable[[], Prompts] = field(default=lambda: BUILT_IN)
+    # MCP step 2: "mcp" turns take requests through Delibra's tools; no spool is read.
+    channel: Literal["files", "mcp"] = "files"
 
     @property
     def spool(self) -> Path:
@@ -307,8 +366,11 @@ class DownloadManager:
     def begin_turn(self, turn: DownloadTurn) -> None:
         self._turns[(turn.project_id, turn.session_id)] = turn
         self._refresh(turn.project_id, turn.project_root, DownloadStore(turn.store_root))
-        stop = asyncio.Event()
-        turn.watch = (stop, asyncio.create_task(self._watch(turn, stop)))
+        if turn.convert:
+            self._write_convert_status(turn)  # R14: before launch, whatever the channel
+        if turn.channel == "files":
+            stop = asyncio.Event()
+            turn.watch = (stop, asyncio.create_task(self._watch(turn, stop)))
 
     async def _watch(self, turn: DownloadTurn, stop: asyncio.Event) -> None:
         try:
@@ -336,6 +398,10 @@ class DownloadManager:
             del self._turns[key]
 
     def harvest(self, turn: DownloadTurn, *, final: bool) -> None:
+        if turn.channel == "mcp":
+            if final:
+                turn.warnings.extend(stray_request_warnings(turn.temp_dir))
+            return
         if turn.policy.enabled:
             self._harvest_downloads(turn, final=final)
         if turn.convert:

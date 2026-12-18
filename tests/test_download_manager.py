@@ -1400,3 +1400,84 @@ async def test_a_failed_check_start_leaves_no_stranded_batch(tmp_path, monkeypat
         task.cancel()
     await asyncio.gather(*turn.checks, return_exceptions=True)
     await manager.stop_watch(turn)
+
+
+# ----- MCP step 2: tools turns (R14, S2-2)
+def _mcp_turn(turn: DownloadTurn) -> DownloadTurn:
+    from app.download_manager import clear_request_spools
+
+    clear_request_spools(turn.temp_dir)
+    return replace(turn, channel="mcp", files={}, convert_files={})
+
+
+@pytest.mark.asyncio
+async def test_an_mcp_turn_shows_earlier_records_at_start_and_starts_no_watch(tmp_path):
+    converter = GatedConverter()
+    manager = DownloadManager(settings_for(tmp_path), {}, converter=converter)
+    first = chat_turn(tmp_path, session="s" * 32, round_n=1, convert=True)
+    convert_project(tmp_path, "a.pdf")
+    manager.begin_turn(first); request_conversions(first, "a.pdf"); manager.harvest(first, final=True)
+    await manager.stop_watch(first); manager.end_turn(first)
+    second = _mcp_turn(chat_turn(tmp_path, session="s" * 32, round_n=2, convert=True, fresh=False))
+    assert not second.spool.exists() and not second.convert_spool.exists()
+    manager.begin_turn(second)
+    assert second.watch is None
+    assert set(convert_status(second)) == {"C1"}
+    manager.harvest(second, final=True)
+    assert manager.turn_warnings(second) == []
+    manager.end_turn(second)
+    converter.release.set()
+    await drain(manager)
+
+
+@pytest.mark.asyncio
+async def test_a_request_file_on_an_mcp_turn_is_ignored_with_a_warning(tmp_path):
+    manager, turn = setup(tmp_path, approval="automatic")
+    turn = _mcp_turn(turn)
+    manager.begin_turn(turn)
+    turn.spool.mkdir()  # the agent made it
+    drop(turn, "d1", url="https://arxiv.org/pdf/1", purpose="p")
+    manager.harvest(turn, final=True)
+    assert DownloadStore(turn.store_root).load().requests == []
+    assert manager.turn_warnings(turn) == [
+        "download request files were ignored: this turn used Delibra's tools (d1.json)"]
+
+
+@pytest.mark.asyncio
+async def test_a_conversion_only_mcp_turn_clears_and_scans_both_spools(tmp_path):
+    # Round 2, F10: a stale download file is cleared at start; a new one is named at exit.
+    manager = DownloadManager(settings_for(tmp_path), {}, converter=GatedConverter())
+    files_turn = chat_turn(tmp_path, session="s" * 32, round_n=1, convert=True)
+    (files_turn.spool / "d9.json").write_text("{}")
+    turn = _mcp_turn(replace(files_turn, policy=replace(files_turn.policy, enabled=False)))
+    manager.begin_turn(turn)
+    manager.harvest(turn, final=True)
+    assert manager.turn_warnings(turn) == []
+    turn.spool.mkdir()
+    (turn.spool / "d1.json").write_text("{}")
+    manager.harvest(turn, final=True)
+    assert manager.turn_warnings(turn) == [
+        "download request files were ignored: this turn used Delibra's tools (d1.json)"]
+    manager.end_turn(turn)
+
+
+def test_stray_names_are_bounded_and_safe_to_show(tmp_path):
+    # Round 3, F18: undecodable bytes and controls never reach a page; at most three names.
+    import os
+
+    from app.download_manager import display_name, stray_request_warnings
+
+    # Linux allows undecodable names (APFS refuses them with EILSEQ): checked on the function.
+    assert display_name(os.fsdecode(b"bad\xff\x1b.json")) == "bad\\xff?.json"
+    spool = tmp_path / "convert" / "requests"
+    spool.mkdir(parents=True)
+    (spool / "bad\x1b\u202e.json").write_text("{}")
+    [warning] = stray_request_warnings(tmp_path)
+    assert "bad??.json" in warning
+    assert json.loads(json.dumps(warning)) == warning and warning.encode("utf-8")
+    for n in range(5):
+        (spool / f"c{n}.json").write_text("{}")
+    [warning] = stray_request_warnings(tmp_path)
+    assert warning.endswith(", …)") and warning.count(".json") == 3
+    (spool / ("x" * 200)).write_text("{}")
+    assert all(len(name) <= 64 for name in warning.split("(")[1].split(", "))
