@@ -4159,3 +4159,66 @@ async def test_a_claude_chat_turn_on_tools_gets_the_memory_variable(tmp_path, mo
     manager.downloads = RecordingDownloads(); manager.mcp = mcp_service
     record = await manager.wait(await manager.start(project_id, session_id, "Hi"))
     assert record_output(store, session_id, record.n) == "1" and contexts[0].mcp is not None
+
+
+# ----- MCP step 2: a resumed chat keeps its channel (R16)
+@pytest.mark.asyncio
+async def test_a_resumed_files_chat_stays_on_files_until_clear(tmp_path, monkeypatch, mcp_service):
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
+    manager.downloads = RecordingDownloads(); manager.mcp = mcp_service
+    await manager.wait(await manager.start(project_id, session_id, "One"))   # files (not qualified yet)
+    assert store.load_session(session_id).cli_session_channel == "files"
+    qualify_chat_for_mcp(monkeypatch, "fake")
+    await manager.wait(await manager.start(project_id, session_id, "Two"))
+    assert contexts[1].mcp is None and contexts[1].resume_strategy == "native"
+    await manager.clear_context(project_id, session_id)
+    await manager.wait(await manager.start(project_id, session_id, "Three"))
+    assert contexts[2].mcp is not None
+    assert store.load_session(session_id).cli_session_channel == "mcp"
+
+
+@pytest.mark.asyncio
+async def test_an_mcp_chat_whose_tools_are_gone_runs_one_stateless_files_turn(tmp_path, monkeypatch, mcp_service):
+    qualify_chat_for_mcp(monkeypatch, "fake")
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
+    manager.downloads = RecordingDownloads(); manager.mcp = mcp_service
+    await manager.wait(await manager.start(project_id, session_id, "One"))
+    assert store.load_session(session_id).cli_session_channel == "mcp"
+    await mcp_service.stop()
+    second = await manager.wait(await manager.start(project_id, session_id, "Two"))
+    assert contexts[1].mcp is None and contexts[1].resume_strategy == "stateless" and contexts[1].resume_id is None
+    assert any("tool listener is not running" in w for w in second.warnings)
+    await manager.wait(await manager.start(project_id, session_id, "Three"))
+    assert contexts[2].resume_strategy == "native"
+    assert store.load_session(session_id).cli_session_channel == "files"
+
+
+@pytest.mark.asyncio
+async def test_an_mcp_chat_stays_on_mcp_when_the_setting_turns_to_files(tmp_path, monkeypatch, mcp_service):
+    qualify_chat_for_mcp(monkeypatch, "fake")
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
+    manager.downloads = RecordingDownloads(); manager.mcp = mcp_service
+    await manager.wait(await manager.start(project_id, session_id, "One"))
+    monkeypatch.setattr("app.request_channels.read_request_channels", lambda home: {"fake": "files"})
+    await manager.wait(await manager.start(project_id, session_id, "Two"))
+    assert contexts[1].mcp is not None and contexts[1].resume_strategy == "native"
+
+
+@pytest.mark.asyncio
+async def test_a_no_tools_turn_keeps_the_mcp_channel_of_its_session(tmp_path, monkeypatch, mcp_service):
+    # Round 2, F7: MCP -> both features off -> conversion on again, same native id.
+    qualify_chat_for_mcp(monkeypatch, "fake")
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
+    manager.downloads = RecordingDownloads(); manager.mcp = mcp_service
+    await manager.wait(await manager.start(project_id, session_id, "One"))       # MCP (conversion on by default)
+    policy = store.coding_policy(); policy.downloads = DownloadPolicy(convert=False); store.replace_coding_policy(policy)
+    await manager.wait(await manager.start(project_id, session_id, "Two"))       # no tools, native resume
+    assert contexts[1].mcp is None and contexts[1].resume_strategy == "native"
+    assert store.load_session(session_id).cli_session_channel == "mcp"
+    policy.downloads = DownloadPolicy(convert=True); store.replace_coding_policy(policy)
+    await manager.wait(await manager.start(project_id, session_id, "Three"))
+    assert contexts[2].mcp is not None and contexts[2].resume_strategy == "native"

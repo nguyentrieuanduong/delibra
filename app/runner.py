@@ -2745,6 +2745,11 @@ class RunManager:
             # summarization request, so a failed compaction that adopted it
             # would silently rebind the conversation to that request.
             active.config.cli_session_id = active.cli_session_id
+            if not active.resumed:
+                # R16: a new native session (fresh, stateless, after Clear or Compact) records
+                # the channel its snapshot names; a resumed one keeps the stored channel, even
+                # on a turn that offered no tools (round 2, F7).
+                active.config.cli_session_channel = active.request_channel
         current_roots = self._effective_roots(active.store, active.config)
         if current_roots is None or current_roots != active.start_roots:
             # The provider session (old or just returned) was made with other
