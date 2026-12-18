@@ -100,10 +100,11 @@ class McpTurn:
     # Mutations wait for this: set at registration, or by the runner after a clean Claude
     # init when the turn runs without --safe-mode (R1 B2). Discovery never waits.
     verified: asyncio.Event = field(default_factory=asyncio.Event)
-    # request_id -> (arguments digest, result): retries return the same result.
-    results: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
-    # Calls refused before Delibra verified the CLI, by their content without request_id:
-    # a later saved call with the same content (a retry) clears one.
+    # request_id -> (tool name, arguments digest, result): retries of the same tool and
+    # arguments return the same result; another tool or other arguments are refused (step 2, F3).
+    results: dict[str, tuple[str, str, dict[str, Any]]] = field(default_factory=dict)
+    # Calls refused before Delibra verified the CLI, by their tool and content without
+    # request_id: a later saved call of the same tool and content (a retry) clears one.
     lost: dict[str, str] = field(default_factory=dict)
     started: int = 0
     idle: asyncio.Event = field(default_factory=asyncio.Event)
@@ -396,7 +397,7 @@ async def call_tool(turn: McpTurn, name: str, arguments: Any) -> tuple[dict[str,
     except UnicodeEncodeError:  # a lone surrogate (R1 B6)
         return {"error": "arguments must be valid Unicode text"}, True
     digest = sha256(canonical).hexdigest()
-    content = _content_digest(arguments)
+    content = _content_digest(name, arguments)
     if not turn.verified.is_set():
         # Claude without --safe-mode: no write before its init passed the check (R1 B2).
         try:
@@ -410,9 +411,11 @@ async def call_tool(turn: McpTurn, name: str, arguments: Any) -> tuple[dict[str,
             raise TurnClosing
         previous = turn.results.get(request_id)
         if previous is not None:
-            if previous[0] != digest:
+            if previous[0] != name:
+                return {"error": "request_id was already used by another tool"}, True
+            if previous[1] != digest:
                 return {"error": "request_id was already used with other arguments"}, True
-            return previous[1], False
+            return previous[2], False
         turn.started += 1
         turn.idle.clear()
         try:
@@ -427,7 +430,7 @@ async def call_tool(turn: McpTurn, name: str, arguments: Any) -> tuple[dict[str,
             turn.started -= 1
             if turn.started == 0:
                 turn.idle.set()
-        turn.results[request_id] = (digest, result)
+        turn.results[request_id] = (name, digest, result)
         turn.lost.pop(content, None)
     if tool.after is not None:
         try:
@@ -446,9 +449,9 @@ def log_label(path: str) -> str:
     return "".join(char if char.isprintable() else ascii(char)[1:-1] for char in label)
 
 
-def _content_digest(arguments: dict[str, Any]) -> str:
+def _content_digest(name: str, arguments: dict[str, Any]) -> str:
     rest = {key: value for key, value in arguments.items() if key != "request_id"}
-    return sha256(json.dumps(rest, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+    return sha256(json.dumps([name, rest], sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def _log_failure(task: asyncio.Task[None]) -> None:

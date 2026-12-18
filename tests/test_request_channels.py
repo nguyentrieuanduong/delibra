@@ -55,3 +55,36 @@ def test_turn_channel_falls_back_to_files_with_a_reason(tmp_path: Path, monkeypa
     assert down.channel == "files" and "listener is not running" in down.warning
     old = turn_channel(tmp_path, "codex", "0.173.0", listener_up=True)
     assert old.channel == "files" and "0.173.0 is not qualified" in old.warning
+
+
+def test_a_resumed_session_keeps_its_channel(tmp_path, monkeypatch):
+    # MCP step 2 (R16): a native session's system part is a snapshot of its first turn.
+    from app.request_channels import wanted_channel
+
+    monkeypatch.setattr("app.request_channels.read_request_channels", lambda home: {"codex": "mcp"})
+    assert wanted_channel(tmp_path, "codex", sticky="files") == "files"
+    assert wanted_channel(tmp_path, "codex", sticky=None) == "mcp"
+    monkeypatch.setattr("app.request_channels.read_request_channels", lambda home: {"codex": "files"})
+    assert wanted_channel(tmp_path, "codex", sticky="mcp") == "mcp"
+
+
+def test_a_stored_mcp_channel_never_overrides_claudes_files_setting(tmp_path, monkeypatch):
+    # Round 2, F8: Claude's MCP drops --safe-mode; only this machine's setting turns it on.
+    from app.request_channels import wanted_channel
+
+    monkeypatch.setattr("app.request_channels.read_request_channels", lambda home: {"claude": "files"})
+    assert wanted_channel(tmp_path, "claude", sticky="mcp") == "files"
+    assert wanted_channel(tmp_path, "claude", sticky="files") == "files"
+    monkeypatch.setattr("app.request_channels.read_request_channels", lambda home: {"claude": "mcp"})
+    assert wanted_channel(tmp_path, "claude", sticky="files") == "files"   # sticky files still holds
+    assert wanted_channel(tmp_path, "claude", sticky="mcp") == "mcp"
+
+
+def test_turn_channel_takes_the_wanted_channel(tmp_path, monkeypatch):
+    from app.request_channels import ChannelChoice, turn_channel
+
+    monkeypatch.setattr("app.request_channels.MCP_QUALIFIED", {("codex", "macos"): "1.0.0"})
+    monkeypatch.setattr("app.request_channels.host_key", lambda host=None: "macos")
+    assert turn_channel(tmp_path, "codex", "1.0.0", listener_up=True, wanted="files") == ChannelChoice("files")
+    assert turn_channel(tmp_path, "codex", "1.0.0", listener_up=True, wanted="mcp") == ChannelChoice("mcp")
+    assert turn_channel(tmp_path, "codex", "1.0.0", listener_up=False, wanted="mcp").warning

@@ -248,6 +248,28 @@ async def _watching(harvest: LiveQuestions):
 
 
 @pytest.mark.asyncio
+async def test_watch_spool_harvests_once_more_when_woken(tmp_path: Path, monkeypatch) -> None:
+    # MCP step 2, review round 1: files held until Claude's start-up check passes are taken when it
+    # passes, not at turn end (no spool change follows the check).
+    monkeypatch.setattr("app.live_questions.REGISTRATION_RESCAN_SECONDS", 0.05)  # not timing-sensitive
+    harvest = live(tmp_path)
+    calls: list[float] = []
+
+    async def run() -> None:
+        calls.append(time.monotonic())
+
+    stop, wake = asyncio.Event(), asyncio.Event()
+    task = asyncio.create_task(watch_spool(harvest.spool_dir, run, stop, on_failure=lambda: None, wake=wake))
+    await asyncio.sleep(0.5)  # the first harvest and the registration rescan are done
+    before = len(calls)
+    wake.set()
+    await asyncio.sleep(0.2)
+    assert len(calls) == before + 1
+    stop.set()
+    await asyncio.wait_for(task, 5)
+
+
+@pytest.mark.asyncio
 async def test_watch_spool_saves_a_file_within_seconds_and_stops_promptly(
     tmp_path: Path,
 ) -> None:

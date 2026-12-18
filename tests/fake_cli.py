@@ -57,6 +57,20 @@ def main() -> int:
         emit({"kind": "init", "session_id": "fake-native-session"})
         emit({"kind": "result", "text": "```mermaid\nflowchart LR\n  Start --> Finish\n```\n"})
         return 0
+    if mode == "access-before-verified":
+        # A Claude MCP code turn whose access request lands before its start-up check passes
+        # (review round 2): it must be taken when the check passes, not at turn end.
+        spool = Path("requests") / "outbox"
+        (spool / "r1.json").write_text(json.dumps({"access": [{"host": "api.example.org", "reason": "api"}]}),
+                                       encoding="utf-8")
+        emit({"kind": "init", "session_id": "fake-native-session"})
+        time.sleep(1.5)  # past the watcher's registration rescan, which still sees the gate shut
+        emit({"kind": "verified", "ok": True})
+        deadline = time.monotonic() + 3
+        while (spool / "r1.json").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        emit({"kind": "result", "text": "taken live" if not (spool / "r1.json").exists() else "never taken"})
+        return 0
     if mode == "access-request-hold":
         # A chat reply that files a blocking request, then keeps replying until the
         # test writes `release` in the workspace (at most 60 s).
@@ -119,7 +133,38 @@ def main() -> int:
         sys.stderr.write(CODEX_REVOKED + "\n")
         sys.stderr.flush()
         return 1
-    if mode in {"mcp-ask", "refuse-then-ask"}:
+    if mode in {"refuse-with-files", "noinit-with-files", "unconnected-with-files", "refuse-marks-dir"}:
+        # MCP step 2 (R11): a Claude MCP turn that leaves access, commit and note-mark files.
+        project = Path.cwd().parents[3]  # as "commit-request": cwd is the agent workspace
+        (project / "figures").mkdir(exist_ok=True)
+        (project / "figures" / "out.txt").write_text("chart\n", encoding="utf-8")
+        for folder, name, body in (
+                ("requests/outbox", "r1.json", {"access": [{"host": "api.example.org", "reason": "x"}]}),
+                ("commits/outbox", "c1.json", {"message": "Add", "paths": ["figures/out.txt"]})):
+            Path(folder).mkdir(parents=True, exist_ok=True)
+            Path(folder, name).write_text(json.dumps(body), encoding="utf-8")
+        if mode == "refuse-marks-dir":
+            Path("delibra-notes-read.json").mkdir()  # a cleanup that cannot remove a file (round 2, F2)
+        else:
+            Path("delibra-notes-read.json").write_text(json.dumps({"read": ["N1"]}), encoding="utf-8")
+        Path("questions").mkdir(exist_ok=True)  # an Auto turn's marks file, beside its questions spool
+        Path("questions", "notes-read.json").write_text(json.dumps({"read": ["N1"]}), encoding="utf-8")
+        if mode == "noinit-with-files":
+            sys.stderr.write("Error: 429 Too Many Requests\n")  # quota text must not make it a pause
+            sys.stderr.flush()
+        else:
+            emit({"kind": "init", "session_id": "refused-native-session"})
+        if mode in {"refuse-with-files", "refuse-marks-dir"}:
+            time.sleep(0.3)  # the live watchers would have run by now
+            emit({"kind": "refuse"})
+            time.sleep(5)
+            return 0
+        if mode == "unconnected-with-files":
+            emit({"kind": "verified", "ok": False})
+            time.sleep(0.3)
+        emit({"kind": "result", "text": "done"})
+        return 0
+    if mode in {"mcp-ask", "refuse-then-ask", "mcp-ask-claude"}:
         # A real MCP client over HTTP (stdlib only): discovery, then one tools/call per item.
         import urllib.error
         import urllib.request
@@ -138,13 +183,16 @@ def main() -> int:
         if mode == "refuse-then-ask":
             emit({"kind": "refuse"})
         emit({"kind": "init", "session_id": "fake-native-session"})  # real CLIs report init first
+        if mode == "mcp-ask-claude":
+            emit({"kind": "verified", "ok": True})  # Claude's init passed the isolation check
         post({"jsonrpc": "2.0", "id": 1, "method": "initialize",
               "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                          "clientInfo": {"name": "fake", "version": "1"}}})
         post({"jsonrpc": "2.0", "method": "notifications/initialized"})
         post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        # MCP step 2: an item may name its tool ("__tool"); the default is ask_user.
         answers = [post({"jsonrpc": "2.0", "id": 3 + index, "method": "tools/call",
-                         "params": {"name": "ask_user", "arguments": arguments}})
+                         "params": {"name": arguments.pop("__tool", "ask_user"), "arguments": arguments}})
                    for index, arguments in enumerate(json.loads(args.mcp_calls or "[]"))]
         emit({"kind": "result", "text": json.dumps([a.get("result", {}).get("structuredContent") for a in answers])})
         return 0
@@ -182,6 +230,7 @@ def main() -> int:
         return 0
     if mode == "print-env":
         emit({"kind": "init", "session_id": "fake-native-session"})
+        emit({"kind": "verified", "ok": True})  # a Claude MCP turn's clean init (R11 round 2)
         emit({"kind": "result", "text": os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "<unset>")})
         return 0
     if mode == "transient":

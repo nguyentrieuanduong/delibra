@@ -19,8 +19,8 @@
 <form method="post" action="/settings/request-channels" class="global-settings">
   <section aria-labelledby="request-channel-heading">
     <h2 id="request-channel-heading">Request channel</h2>
-    {{ takes_effect("next_turn") }}
-    <p class="hint">How Auto agents send questions to Delibra: as files in their workspace, or through Delibra's own tools (MCP), which check each question when it arrives and answer with its id. Delibra tools are offered only for a CLI version tested on this system or a newer release of the same major version; any other version uses files for that turn and the turn shows why. With Delibra tools, Claude runs without its safe mode; Delibra stops the turn if Claude loads anything else (other tool servers, memory, skills, plugins).</p>
+    {{ takes_effect("new_session") }}
+    <p class="hint">How agents send requests to Delibra: questions (Auto), downloads and conversions (chat and Auto), as files in their workspace or through Delibra's own tools (MCP), which check each request when it arrives and answer with its id. An ongoing chat keeps its channel until Compact or Clear context, except a Claude chat on Delibra tools: switching Claude to files starts it again from the saved history, which can drop earlier context. Delibra tools are offered only for a CLI version tested on this system or a newer release of the same major version; any other version uses files for that turn and the turn shows why. With Delibra tools, Claude runs without its safe mode; Delibra stops the turn if Claude loads anything else (other tool servers, memory, skills, plugins).</p>
     {% for row in request_channel_rows %}
       <label>{{ row.label }}
         <select name="channel_{{ row.provider }}">

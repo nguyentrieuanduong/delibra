@@ -37,7 +37,10 @@ from app.code_execution import (
     render_code_execution_note,
 )
 from app.config import Settings
-from app.download_manager import DownloadManager, DownloadTurn, turn_spool_notes
+from app.download_manager import (
+    DownloadManager, DownloadTurn, clear_request_spools, stray_request_warnings, turn_spool_notes,
+)
+from app.download_tools import DownloadTools
 from app.docker_backend import DockerController, DockerUnavailable, TurnLease, setup_owner, shown_reason
 from app.health import probe_build_version
 from app.platform_support import admission_needed, research_admission, turn_download_policy
@@ -2112,6 +2115,9 @@ class AutoManager:
         )
         question_tool: QuestionTool | None = None
         mcp_turn: McpTurn | None = None
+        download_turn: DownloadTurn | None = None
+        download_ended = False
+        stray_warnings: list[str] = []
         try:
             try:
                 async with self.locks.registry_project_sessions(
@@ -2122,14 +2128,19 @@ class AutoManager:
                     if self._halted_locked(store, current):
                         terminal = current
                     else:
+                        # The final channel decision (R15), before anything reads it; no await
+                        # from here to the registration below.
+                        channel = self._recheck_channel(channel, participant.agent)
                         # Before the round exists, so a failure here orphans nothing.
                         view, view_path, spool_dir = self._prepare_questions_locked(store, outbox_root)
                         turn_cycle = current.current_cycle
                         if download_policy is not None:
                             spool_notes = "".join(turn_spool_notes(
                                 outbox_root, download_policy, agent=participant.agent,
-                                code_execution=coding_turn, prompts=prompts,
+                                code_execution=coding_turn, prompts=prompts, channel=channel.channel,
                             ))
+                        elif channel.channel == "mcp":
+                            clear_request_spools(outbox_root)  # R14 / round 3 F10: question-only tools turn
                         notes_view, notes_path, notes_live = self._prepare_notes_locked(
                             store, current, view_path
                         )
@@ -2161,12 +2172,16 @@ class AutoManager:
                                 else ""
                             )
                         round_n = store.allocate_round(participant.session_id)
-                        if channel.channel == "mcp" and not (self.mcp is not None and self.mcp.available):
-                            # The listener stopped while this turn waited for the locks (R1 B8):
-                            # registration is the final decision, and files are still prepared.
-                            channel = request_channels.ChannelChoice(
-                                "files",
-                                request_channels.LISTENER_DOWN.format(label=request_channels.label(participant.agent)),
+                        if download_policy is not None and self.downloads is not None:
+                            # R9: begun before the CLI starts, so no tool call precedes its turn.
+                            download_turn = DownloadTurn(
+                                project_id=record.project_id, project_root=store.project_path,
+                                store_root=store.root, temp_dir=outbox_root,
+                                auto_run=record.number, cycle=turn_cycle, round_n=round_n,
+                                agent=participant.session_id, agent_name=participant.name,
+                                session_id=participant.session_id, policy=download_policy,
+                                convert=download_policy.convert, channel=channel.channel,
+                                prompts_loader=partial(load_prompts, self.settings.home, store),
                             )
                         if channel.channel == "mcp":
                             assert self.mcp is not None
@@ -2175,12 +2190,16 @@ class AutoManager:
                                 asked_by=participant.session_id, asked_by_name=participant.name,
                                 auto_run=record.number, cycle=turn_cycle, round_n=round_n,
                             )
+                            tools = {"ask_user": question_tool.tool(
+                                after=partial(self.publish_questions, record.project_id, record.id))}
+                            if download_turn is not None:
+                                assert self.downloads is not None
+                                tools.update(DownloadTools(self.downloads, download_turn).tools())
                             mcp_turn = self.mcp.register(
                                 project_name=store.project.name, agent_name=participant.name,
                                 project_id=record.project_id, session_id=participant.session_id,
                                 round_n=round_n,
-                                tools={"ask_user": question_tool.tool(
-                                    after=partial(self.publish_questions, record.project_id, record.id))},
+                                tools=tools,
                                 lock=partial(self.locks.project_sessions, record.project_id, [participant.session_id]),
                                 # Claude MCP turns run without --safe-mode: no write before a clean init (R1 B2).
                                 verify_init=participant.agent == "claude",
@@ -2228,6 +2247,9 @@ class AutoManager:
                             ignore_returned_session=True,
                             mcp_turn=mcp_turn,
                         )
+                        if download_turn is not None:
+                            assert self.downloads is not None
+                            self.downloads.begin_turn(download_turn)  # R14: views before launch
                         key = await self.runner.start_auto_locked(
                             record.project_id,
                             participant.session_id,
@@ -2259,28 +2281,24 @@ class AutoManager:
             self.publish_current_status(record.project_id, record.id)
             watch = self._start_question_watch(
                 record, participant.session_id, live if isinstance(live, LiveQuestions) else None)
-            download_turn = None
-            if download_policy is not None and self.downloads is not None:
-                download_turn = DownloadTurn(
-                    project_id=record.project_id, project_root=store.project_path,
-                    store_root=store.root, temp_dir=outbox_root,
-                    auto_run=record.number, cycle=turn_cycle, round_n=key.round_n,
-                    agent=participant.session_id, agent_name=participant.name,
-                    session_id=participant.session_id, policy=download_policy,
-                    convert=download_policy.convert,
-                    prompts_loader=partial(load_prompts, self.settings.home, store),
-                )
-                self.downloads.begin_turn(download_turn)
             try:
                 result = await self.runner.wait(key)
             finally:
                 await self._stop_question_watch(watch)
                 if download_turn is not None:
+                    assert self.downloads is not None
                     await self.downloads.stop_watch(download_turn)
                     # Every outcome keeps what the agent requested, as for questions.
                     self.downloads.harvest(download_turn, final=True)
                     self.downloads.end_turn(download_turn)
+                    download_ended = True
+                elif mcp_turn is not None:
+                    stray_warnings = stray_request_warnings(outbox_root)  # R14 / round 3 F10
         finally:
+            if download_turn is not None and not download_ended and self.downloads is not None:
+                # A setup failure after the turn was begun (R9): end it on every path.
+                await self.downloads.stop_watch(download_turn)
+                self.downloads.end_turn(download_turn)
             if mcp_turn is not None:
                 await mcp_turn.close()  # no-op when the runner already closed it at CLI exit
                 assert self.mcp is not None
@@ -2353,6 +2371,7 @@ class AutoManager:
                                     if download_turn is not None
                                     else ()
                                 ),
+                                *stray_warnings,
                                 *(live.warnings if live is not None else ()),
                                 marks_warning,
                                 note_warning,
@@ -3050,6 +3069,21 @@ class AutoManager:
             "stopped",
             f"paused: {participant.name} waiting for download approval ({', '.join(awaiting)})",
         )
+
+    def _recheck_channel(
+        self, channel: request_channels.ChannelChoice, agent: str,
+    ) -> request_channels.ChannelChoice:
+        """The pre-lock choice checked again under the setup lock (R15): the listener may have
+        stopped (R1 B8) and the user may have saved Files (round 3, F15) while the turn waited."""
+
+        if channel.channel != "mcp":
+            return channel
+        if request_channels.read_request_channels(self.settings.home).get(agent) != "mcp":
+            return request_channels.ChannelChoice("files")
+        if not (self.mcp is not None and self.mcp.available):
+            return request_channels.ChannelChoice(
+                "files", request_channels.LISTENER_DOWN.format(label=request_channels.label(agent)))
+        return channel
 
     def _download_policy(self, store: ProjectStore) -> DownloadPolicy | None:
         if self.downloads is None:

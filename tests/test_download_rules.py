@@ -280,3 +280,107 @@ def test_only_enabled_formats_are_advertised():
     assert "from an Excel (.xls, .xlsx) file" in note and "Word" not in note and "PDF" not in note
     assert cf.label(("pdf", "excel")) == "PDF or Excel (.xls, .xlsx)"
     assert "/w/status" in note and "untrusted" in note
+
+
+def test_a_tool_download_uses_the_file_rules() -> None:
+    from app.download_rules import RequestError, parse_request, proposed_download
+
+    assert proposed_download({"url": " https://arxiv.org/pdf/1 ", "purpose": " paper "}) == \
+        parse_request(b'{"url": "https://arxiv.org/pdf/1", "purpose": "paper"}')
+    for value, message in (({"url": ""}, "url must be"), ({"url": "https://a.org/x.exe"}, "executable"),
+                           ({"url": "https://a.org/x", "extra": 1}, "request must be"),
+                           ({"url": "https://a.org/x", "purpose": 3}, "must be text")):
+        with pytest.raises(RequestError, match=message):
+            proposed_download(value)
+
+
+def test_a_tool_conversion_path_uses_the_file_rules() -> None:
+    from app.download_rules import RequestError, convert_path, parse_convert_request
+
+    assert convert_path("raw/a.pdf") == parse_convert_request(b'{"path": "raw/a.pdf"}')
+    assert convert_path("../a.pdf") == "../a.pdf"  # shape only; the worker refuses it (parity, R5)
+    for value in ("", "  ", 3, "x" * 1025, "\ud800"):
+        with pytest.raises(RequestError):
+            convert_path(value)
+
+
+def _notes(tool: bool = False) -> dict[str, str]:
+    from pathlib import Path as P
+
+    from app.download_rules import convert_prompt, downloads_prompt
+
+    status, spool = P("/w/a b/downloads/status.json"), P("/w/a b/downloads/requests")
+    cstatus, cspool = P("/w/a b/convert/status.json"), P("/w/a b/convert/requests")
+    extra = {"tool": True} if tool else {}
+    out = {}
+    for manual, shell in ((True, True), (False, True), (False, False)):
+        out[f"dl-{manual}-{shell}"] = downloads_prompt(status, spool, manual=manual, shell=shell, **extra)
+    for shell in (True, False):
+        for formats in (None, ("pdf",)):
+            out[f"cv-{shell}-{formats}"] = convert_prompt(cstatus, cspool, "raw/converted", shell=shell,
+                                                          formats=formats, **extra)
+    return out
+
+
+def test_the_files_notes_render_exactly_as_before() -> None:
+    # MCP step 2 (R8): moving the file-only sentence into {request_file} changes no byte.
+    fixture = Path(__file__).parent / "fixtures" / "prompts" / "files-notes-before-mcp-step2.json"
+    assert _notes() == json.loads(fixture.read_text(encoding="utf-8"))
+
+
+def test_the_tool_notes_name_the_tools_and_wait_by_id() -> None:
+    for key, note in _notes(tool=True).items():
+        assert "/w/a b/downloads/requests" not in note and "/w/a b/convert/requests" not in note, key
+        assert "never edit" not in note, key
+        assert ("request_download tool" if key.startswith("dl") else "request_conversion tool") in note, key
+    assert '"id": "D1",.*"state": "(downloaded|refused|failed)"' in _notes(tool=True)["dl-False-True"]
+    assert "'/w/a b/downloads/status.json'" in _notes(tool=True)["dl-False-True"]  # quoted (round 3, F19)
+    convert = _notes(tool=True)["cv-True-None"]
+    assert '"id": "C1",' in convert and "'/w/a b/convert/status.json'" in convert
+
+
+def test_the_tool_wait_loop_waits_for_its_own_id(tmp_path) -> None:
+    # Round 3, F19: one shell word for a path with spaces; D1 never matches D10.
+    import shlex
+    import subprocess
+
+    from app.prompts import tool_wait_pattern
+
+    status = tmp_path / "an agent" / "status.json"
+    status.parent.mkdir()
+    status.write_text('{"id": "D10", "state": "downloaded"}\n')
+    loop = (f"until grep -Eq {shlex.quote(tool_wait_pattern('D1'))} {shlex.quote(status.as_posix())} "
+            "|| [ $SECONDS -ge 2 ]; do sleep 0.2; done; grep -c '\"D1\"' "
+            f"{shlex.quote(status.as_posix())} || true")
+    assert subprocess.run(["bash", "-c", loop], capture_output=True, text=True, timeout=10).stdout.strip() == "0"
+    status.write_text('{"id": "D10", "state": "downloaded"}\n{"id": "D1", "state": "failed"}\n')
+    assert subprocess.run(["bash", "-c", loop], capture_output=True, text=True, timeout=10).stdout.strip() == "1"
+
+
+def test_a_stored_override_keeps_its_files_text(tmp_path) -> None:
+    from app.download_rules import downloads_prompt
+    from app.prompts import CATALOGUE, Prompts
+
+    old = CATALOGUE["downloads"].default.replace(
+        "{request_file}.", "{request_file}. One URL per file; never edit, rename or reuse a file.")
+    note = downloads_prompt(tmp_path / "s.json", tmp_path / "r", manual=True, prompts=Prompts({}, {"downloads": old}))
+    assert note.count("One URL per file") == 1
+
+
+@pytest.mark.parametrize("prompt_id, rule", [
+    ("downloads", "One URL per file; never edit, rename or reuse a file"),
+    ("convert", "One file per request; never edit, rename or reuse a file"),
+])
+def test_text_edited_from_the_new_default_keeps_the_file_rule(tmp_path, prompt_id, rule) -> None:
+    # Review round 1: only a text that already states the rule (an override saved before MCP step 2)
+    # goes without it; any other edit still tells a Files turn never to edit, rename or reuse a file.
+    from app.download_rules import convert_prompt, downloads_prompt
+    from app.prompts import CATALOGUE, Prompts
+
+    edited = CATALOGUE[prompt_id].default.replace("Delibra", "Delibra (the app)", 1)
+    prompts = Prompts({}, {prompt_id: edited})
+    if prompt_id == "downloads":
+        note = downloads_prompt(tmp_path / "s.json", tmp_path / "r", manual=True, prompts=prompts)
+    else:
+        note = convert_prompt(tmp_path / "s.json", tmp_path / "r", "raw", shell=True, prompts=prompts)
+    assert note.count(rule) == 1

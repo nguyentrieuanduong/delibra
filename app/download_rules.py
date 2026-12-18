@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import ipaddress
 import json
+import shlex
 from pathlib import Path, PurePosixPath
 import re
 import unicodedata
@@ -14,7 +15,9 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 from app import converter_formats as cf
 from app.prompts import (
     FULL_CONVERT_LIST,
-    BUILT_IN, CONVERT_REQUEST_FILE, CONVERT_WAIT_LOOP, DOWNLOAD_REQUEST_FILE, DOWNLOAD_WAIT_LOOP, Prompts,
+    BUILT_IN, CONVERT_TOOL, CONVERT_TOOL_WAIT_LOOP, CONVERT_WAIT_LOOP, DOWNLOAD_TOOL,
+    DOWNLOAD_TOOL_WAIT_LOOP, DOWNLOAD_WAIT_LOOP, Prompts, convert_request_file, download_request_file,
+    tool_wait_pattern,
     wait_pattern,
 )
 
@@ -180,6 +183,12 @@ def parse_request(data: bytes) -> ProposedDownload:
     # ValueError: also an integer past Python's 4300-digit limit.
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         raise RequestError("request file is not UTF-8 JSON") from exc
+    return proposed_download(value)
+
+
+def proposed_download(value: object) -> ProposedDownload:
+    """The fields of one download request, file or tool (MCP step 2: one rule set)."""
+
     if not isinstance(value, dict) or "url" not in value or set(value) - _REQUEST_KEYS:
         raise RequestError('request must be {"url", "purpose", "filename"}')
     url, purpose, filename = value["url"], value.get("purpose", ""), value.get("filename")
@@ -309,12 +318,17 @@ def detect_type(head: bytes) -> str:
 
 
 def downloads_prompt(
-    status_path: Path, spool_path: Path, *, manual: bool, shell: bool = True, prompts: Prompts = BUILT_IN
+    status_path: Path, spool_path: Path, *, manual: bool, shell: bool = True, prompts: Prompts = BUILT_IN,
+    tool: bool = False,
 ) -> str:
-    """The download note: how to request a download and see its result."""
+    """The download note: how to request a download (a file, or Delibra's tool when `tool`)
+    and see its result."""
 
     if manual:
         wait = prompts.render("downloads_manual")
+    elif shell and tool:
+        wait = DOWNLOAD_TOOL_WAIT_LOOP.format(pattern=tool_wait_pattern("D1"),
+                                              status=shlex.quote(status_path.as_posix()))
     elif shell:
         wait = DOWNLOAD_WAIT_LOOP.format(pattern=wait_pattern("d1.json"), status=status_path.as_posix())
     else:
@@ -322,7 +336,8 @@ def downloads_prompt(
         wait = prompts.render("downloads_reread")
     return " " + prompts.render(
         "downloads",
-        request_file=DOWNLOAD_REQUEST_FILE.format(spool=spool_path.as_posix()),
+        request_file=DOWNLOAD_TOOL if tool else download_request_file(
+            prompts.template("downloads"), spool_path.as_posix()),
         status_path=status_path.as_posix(),
         wait=wait,
     )
@@ -337,8 +352,17 @@ def parse_convert_request(data: bytes) -> str:
         raise RequestError("request is not JSON") from exc
     if not isinstance(value, dict) or set(value) != {"path"}:
         raise RequestError('request must be {"path": "..."}')
-    path = value["path"]
-    if not isinstance(path, str) or not path.strip() or len(path) > 1024:
+    return convert_path(value["path"])
+
+
+CONVERT_PATH_MAX_CHARS = 1024  # shared with the request_conversion schema
+
+
+def convert_path(path: object) -> str:
+    """A conversion request's path, file or tool (shape only: the worker refuses a path
+    outside the project or not convertible, MCP step 2 R5)."""
+
+    if not isinstance(path, str) or not path.strip() or len(path) > CONVERT_PATH_MAX_CHARS:
         raise RequestError("path must be a non-empty project-relative path")
     try:
         path.encode("utf-8")  # a JSON escape can decode to a lone surrogate (review B1)
@@ -349,18 +373,21 @@ def parse_convert_request(data: bytes) -> str:
 
 def convert_prompt(
     status_path: Path, spool_path: Path, output_folder: str, *, shell: bool, prompts: Prompts = BUILT_IN,
-    formats: tuple[str, ...] | None = None,
+    formats: tuple[str, ...] | None = None, tool: bool = False,
 ) -> str:
-    """The conversion note: how to ask Delibra for Markdown of a project document."""
+    """The conversion note: how to ask Delibra for Markdown of a project document (a file, or
+    Delibra's tool when `tool`)."""
 
-    wait = (
-        CONVERT_WAIT_LOOP.format(status=status_path.as_posix())
-        if shell
-        else prompts.render("convert_reread")
-    )
+    if shell and tool:
+        wait = CONVERT_TOOL_WAIT_LOOP.format(status=shlex.quote(status_path.as_posix()))
+    elif shell:
+        wait = CONVERT_WAIT_LOOP.format(status=status_path.as_posix())
+    else:
+        wait = prompts.render("convert_reread")
     note = " " + prompts.render(
         "convert",
-        request_file=CONVERT_REQUEST_FILE.format(spool=spool_path.as_posix()),
+        request_file=CONVERT_TOOL if tool else convert_request_file(
+            prompts.template("convert"), spool_path.as_posix()),
         output_folder=output_folder,
         status_path=status_path.as_posix(),
         wait=wait,

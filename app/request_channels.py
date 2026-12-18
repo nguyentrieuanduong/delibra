@@ -64,9 +64,24 @@ def mcp_refusal(provider: str, cli_version: str | None, *, host: Host | None = N
     return NOT_QUALIFIED.format(label=label(provider), version=cli_version or "(version probe failed)")
 
 
+def wanted_channel(home: Path, provider: str, *, sticky: str | None) -> str:
+    """The channel a turn asks for (MCP step 2, R16). A resumed native chat keeps the one its
+    session started with (`sticky`: its system instructions are a snapshot); otherwise the
+    setting. A stored "mcp" never overrides Claude's files setting (round 2, F8): that is the
+    switch that drops --safe-mode, and only this machine's setting may turn it on."""
+
+    setting = read_request_channels(home).get(provider, "files")
+    if sticky == "mcp" and provider == "claude" and setting != "mcp":
+        return "files"  # the caller runs this turn stateless
+    return sticky if sticky in ("files", "mcp") else setting
+
+
 def turn_channel(home: Path, provider: str, cli_version: str | None, *, listener_up: bool,
-                 host: Host | None = None) -> ChannelChoice:
-    if read_request_channels(home).get(provider) != "mcp":
+                 host: Host | None = None, wanted: str | None = None) -> ChannelChoice:
+    """`wanted` (from wanted_channel) defaults to the setting."""
+
+    wanted = wanted if wanted is not None else read_request_channels(home).get(provider)
+    if wanted != "mcp":
         return ChannelChoice("files")
     if not listener_up:
         return ChannelChoice("files", LISTENER_DOWN.format(label=label(provider)))

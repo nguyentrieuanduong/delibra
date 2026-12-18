@@ -11,12 +11,14 @@ from functools import partial
 import logging
 import os
 import hashlib
+import itertools
 import json
 import re
 from pathlib import Path
 import shutil
 import tempfile
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
+import unicodedata
 
 from watchfiles import awatch
 
@@ -39,7 +41,7 @@ from app.convert_store import PASSWORD_REASONS, ConversionRecord, ConversionStor
 from app.download_rules import (
     CONVERT_DIR, CONVERT_REQUEST_MAX_BYTES, CONVERT_SPOOL, DOWNLOAD_SPOOL, DOWNLOADS_DIR, REQUEST_FILE_MAX_BYTES,
     STATUS_NAME, TURN_MAX_CONVERSIONS, TURN_MAX_REQUESTS, RequestError, convert_prompt, converted_output,
-    downloads_prompt, parse_convert_request, parse_request, url_flags,
+    ProposedDownload, downloads_prompt, parse_convert_request, parse_request, url_flags,
 )
 from app.events import EventHub
 from app.health import probe_build_version
@@ -49,7 +51,9 @@ from app.download_store import (
     write_project_file, write_turn_status,
 )
 from app.prompts import BUILT_IN, PromptError, Prompts
-from app.questions import OutboxError, prepare_spool, read_spool_file, remove_spool_entry, scan_spool
+from app.questions import (
+    OutboxError, clear_spool, open_spool, prepare_spool, read_spool_file, remove_spool_entry, scan_spool,
+)
 from app.storage import ProjectStore, RegistryStore, StorageError, open_project_file
 from app.models import Project
 from app.platform_support import converter_host_ready
@@ -69,29 +73,95 @@ UNEXPECTED = "unexpected error"
 REUSED = "reused"
 # A Cancel waits this long for the record to say so; the panel's stream shows a later end.
 CANCEL_WAIT_SECONDS = 10
+# MCP step 2 (S2-2): request files an agent writes on a tools turn are named, never read.
+STRAY_NAMES = 3
+STRAY_NAME_CHARS = 64
+STRAY = "{kind} request files were ignored: this turn used Delibra's tools ({names})"
 T = TypeVar("T")
+
+
+def clear_request_spools(temp_root: Path) -> None:
+    """A tools turn starts with neither request spool nor an earlier status file (R14:
+    both kinds whatever is enabled, so a stale file is never reported). Never raises."""
+
+    for directory, spool in ((DOWNLOADS_DIR, DOWNLOAD_SPOOL), (CONVERT_DIR, CONVERT_SPOOL)):
+        try:
+            clear_spool(temp_root, directory, spool, extra_names=(STATUS_NAME,))
+        except Exception:
+            LOGGER.warning("could not clear the %s spool", directory, exc_info=True)
+
+
+def stray_request_warnings(temp_root: Path) -> list[str]:
+    """S2-2: one warning per kind naming request files written on a tools turn."""
+
+    warnings: list[str] = []
+    for kind, spool in (("download", temp_root / DOWNLOADS_DIR / DOWNLOAD_SPOOL),
+                        ("convert", temp_root / CONVERT_DIR / CONVERT_SPOOL)):
+        names = _first_names(spool, STRAY_NAMES + 1)
+        if names:
+            shown = ", ".join(names[:STRAY_NAMES]) + (", …" if len(names) > STRAY_NAMES else "")
+            warnings.append(STRAY.format(kind=kind, names=shown))
+    return warnings
+
+
+def _first_names(spool: Path, limit: int) -> list[str]:
+    """At most `limit` entry names, read without following links (at the spool or its parent,
+    review round 1) or sorting the whole directory (round 3, F18); each safe to store and render."""
+
+    try:
+        descriptor = open_spool(spool)
+    except (OSError, OutboxError):
+        return []  # absent, or not a real directory: no request file was written there
+    names: list[str] = []
+    try:
+        with os.scandir(descriptor) as items:
+            for item in itertools.islice(items, limit):
+                names.append(display_name(item.name))
+    except OSError:
+        pass  # keep the names read so far
+    finally:
+        os.close(descriptor)
+    return names
+
+
+def display_name(name: str) -> str:
+    """A file name as text any page can show: undecodable bytes as \\xNN, control and
+    other non-printing characters as ?, at most STRAY_NAME_CHARS characters."""
+
+    text = os.fsencode(name).decode("utf-8", "backslashreplace")
+    return "".join("?" if unicodedata.category(char)[0] == "C" else char for char in text)[:STRAY_NAME_CHARS]
 
 
 def turn_spool_notes(
     temp_root: Path, policy: DownloadPolicy, *, agent: str, code_execution: bool = False,
-    prompts: Prompts = BUILT_IN,
+    prompts: Prompts = BUILT_IN, channel: str = "files",
 ) -> tuple[str, ...]:
-    """Prepare this turn's workspace spools and describe how the agent can read their status."""
+    """Prepare this turn's workspace spools and describe how the agent can read their status.
+
+    A tools turn (`channel="mcp"`, MCP step 2) gets no spool: both are cleared whatever is
+    enabled (R14), and the notes name Delibra's tools instead of the request files.
+    """
 
     shell = code_execution or agent == "codex"
+    tool = channel == "mcp"
+    if tool:
+        clear_request_spools(temp_root)
     notes: list[str] = []
     if policy.enabled:
         directory = temp_root / DOWNLOADS_DIR
-        prepare_spool(temp_root, DOWNLOADS_DIR, DOWNLOAD_SPOOL, extra_names=(STATUS_NAME,))
+        if not tool:
+            prepare_spool(temp_root, DOWNLOADS_DIR, DOWNLOAD_SPOOL, extra_names=(STATUS_NAME,))
         notes.append(downloads_prompt(directory / STATUS_NAME, directory / DOWNLOAD_SPOOL,
-                                      manual=policy.approval == "manual", shell=shell, prompts=prompts))
+                                      manual=policy.approval == "manual", shell=shell, prompts=prompts,
+                                      tool=tool))
     if policy.convert:
         selected = converter_env.current_state().selected
         directory = temp_root / CONVERT_DIR
-        prepare_spool(temp_root, CONVERT_DIR, CONVERT_SPOOL, extra_names=(STATUS_NAME,))
+        if not tool:
+            prepare_spool(temp_root, CONVERT_DIR, CONVERT_SPOOL, extra_names=(STATUS_NAME,))
         notes.append(convert_prompt(directory / STATUS_NAME, directory / CONVERT_SPOOL,
                                     f"{policy.folder}/converted", shell=shell, prompts=prompts,
-                                    formats=selected.formats if selected else None))
+                                    formats=selected.formats if selected else None, tool=tool))
     return tuple(notes)
 
 
@@ -189,6 +259,8 @@ class DownloadTurn:
     convert_unparsable: dict[str, tuple[int, int]] = field(default_factory=dict)
     # Read on each model check, so a prompt edit applies from the next check (design).
     prompts_loader: Callable[[], Prompts] = field(default=lambda: BUILT_IN)
+    # MCP step 2: "mcp" turns take requests through Delibra's tools; no spool is read.
+    channel: Literal["files", "mcp"] = "files"
 
     @property
     def spool(self) -> Path:
@@ -241,7 +313,10 @@ class DownloadManager:
     # ----- events
     def _publish(self, project_id: str) -> None:
         self._revisions[project_id] += 1
-        self.events.publish("transfers", project_id)
+        try:
+            self.events.publish("transfers", project_id)
+        except Exception:  # a page event never fails a saved request (MCP step 2, R13)
+            LOGGER.warning("could not publish a downloads change", exc_info=True)
 
     def publish(self, project_id: str) -> None:
         """Wake the project's pages for a change the channel also carries (access requests)."""
@@ -249,8 +324,12 @@ class DownloadManager:
         self._publish(project_id)
 
     def _publish_all(self) -> None:
-        # Every project's pages: a finished conversion moves every queue position.
-        self.events.publish("transfers")
+        # Every project's pages: a finished conversion moves every queue position. Also the
+        # conversion queue's change callback: it must never raise half-way (R13, round 2 F9).
+        try:
+            self.events.publish("transfers")
+        except Exception:
+            LOGGER.warning("could not publish a conversion queue change", exc_info=True)
 
     def revision(self, project_id: str) -> int:
         return self._revisions[project_id]
@@ -275,7 +354,8 @@ class DownloadManager:
             try:
                 write_turn_status(turn.temp_dir, render_status(
                     [r for r in records if self._turn_owns(turn, r)], turn.files))
-            except OSError:
+            except Exception:  # a display failure only warns (R13 round 2)
+                LOGGER.warning("download status could not be written", exc_info=True)
                 turn.warnings.append("download status could not be written")
         if record is not None and record.state == "downloaded":
             try:
@@ -299,8 +379,11 @@ class DownloadManager:
     def begin_turn(self, turn: DownloadTurn) -> None:
         self._turns[(turn.project_id, turn.session_id)] = turn
         self._refresh(turn.project_id, turn.project_root, DownloadStore(turn.store_root))
-        stop = asyncio.Event()
-        turn.watch = (stop, asyncio.create_task(self._watch(turn, stop)))
+        if turn.convert:
+            self._write_convert_status(turn)  # R14: before launch, whatever the channel
+        if turn.channel == "files":
+            stop = asyncio.Event()
+            turn.watch = (stop, asyncio.create_task(self._watch(turn, stop)))
 
     async def _watch(self, turn: DownloadTurn, stop: asyncio.Event) -> None:
         try:
@@ -328,6 +411,10 @@ class DownloadManager:
             del self._turns[key]
 
     def harvest(self, turn: DownloadTurn, *, final: bool) -> None:
+        if turn.channel == "mcp":
+            if final:
+                turn.warnings.extend(stray_request_warnings(turn.temp_dir))
+            return
         if turn.policy.enabled:
             self._harvest_downloads(turn, final=final)
         if turn.convert:
@@ -385,24 +472,62 @@ class DownloadManager:
                 turn.warnings.append(f"download request {name} refused: over {TURN_MAX_REQUESTS} this turn")
                 continue
             try:
-                record = store.add(
-                    proposal.url, purpose=proposal.purpose, filename=proposal.filename,
-                    flags=url_flags(proposal.url), auto_run=turn.auto_run, cycle=turn.cycle,
-                    round_n=turn.round_n, agent=turn.agent, agent_name=turn.agent_name,
-                    folder=turn.policy.folder, convert=turn.policy.convert,
-                )
+                self.accept_download(turn, proposal, request=name)
             except StorageError:
                 LOGGER.warning("download request %s could not be recorded", name, exc_info=True)
                 turn.warnings.append(f"download request {name} was not recorded: {UNREADABLE_WARNING}")
                 return
-            turn.ids.append(record.id)
-            turn.files[record.id] = name
+
+    def accept_download(self, turn: DownloadTurn, proposal: ProposedDownload, *, request: str) -> DownloadRecord:
+        """Record one download request for the turn and take its first step (file or tool).
+
+        The saved record is the acceptance (MCP step 2, R13): a later failure marks it failed
+        and never adds a second one. Raises StorageError only when nothing was saved.
+        """
+
+        store = DownloadStore(turn.store_root)
+        record = store.add(
+            proposal.url, purpose=proposal.purpose, filename=proposal.filename,
+            flags=url_flags(proposal.url), auto_run=turn.auto_run, cycle=turn.cycle,
+            round_n=turn.round_n, agent=turn.agent, agent_name=turn.agent_name,
+            folder=turn.policy.folder, convert=turn.policy.convert,
+        )
+        turn.ids.append(record.id)
+        turn.files[record.id] = request
+        try:
             if record.state == "checking":
                 if turn.policy.model_check:
                     self._queue_check(turn, record.id)
                 else:
                     record = self._after_checks(turn.project_id, turn.project_root, store, record.id, turn.policy)
+        except Exception:
+            LOGGER.exception("download request %s could not be queued", record.id)
+            record = self._mark_failed(turn, record, "download", store.update,
+                                       lambda: store.get(record.id))
+        try:
             self._refresh(turn.project_id, turn.project_root, store, record)
+        except Exception:  # never raises after the save (R13)
+            LOGGER.warning("download request %s saved; its status did not update", record.id, exc_info=True)
+        return record
+
+    @staticmethod
+    def _mark_failed(turn: DownloadTurn, record: T, kind: str,
+                     update: Callable[..., T], stored: Callable[[], T]) -> T:
+        """R13: fail a saved record whose next step failed. If that write fails too, report
+        the state actually stored (round 3, F4: a step may have saved "queued" first)."""
+
+        rid = record.id  # type: ignore[attr-defined]
+        try:
+            failed = update(rid, state="failed", reason=UNEXPECTED)
+        except Exception:
+            LOGGER.exception("request %s could not be marked failed", rid)
+            turn.warnings.append(f"{kind} request {rid} could not be queued, and could not be marked failed")
+            try:
+                return stored()
+            except Exception:
+                return record  # unreadable: the last state this call saw saved
+        turn.warnings.append(f"{kind} request {rid} could not be queued")
+        return failed
 
     def _remove(self, spool: Path, name: str) -> None:
         try:
@@ -442,29 +567,49 @@ class DownloadManager:
                 turn.warnings.append(f"convert request {name} refused: over {TURN_MAX_CONVERSIONS} this turn")
                 continue
             try:
-                record = conversions.add(path, request=name, auto_run=turn.auto_run,
-                                         round_n=turn.round_n, agent=turn.session_id)
+                self.accept_conversion(turn, path, request=name, status=False)
             except StorageError:
                 LOGGER.warning("convert request %s could not be recorded", name, exc_info=True)
                 turn.warnings.append(f"convert request {name} was not recorded: records unreadable")
                 return
-            turn.convert_files[record.id] = name
+            added = True
+        self._write_convert_status(turn)
+        if added:
+            self._publish(turn.project_id)
+
+    def accept_conversion(self, turn: DownloadTurn, path: str, *, request: str,
+                          status: bool = True) -> ConversionRecord:
+        """Record one conversion request and queue it (file or tool). The saved record is the
+        acceptance (R13); raises StorageError only when nothing was saved."""
+
+        conversions = ConversionStore(turn.store_root)
+        record = conversions.add(path, request=request, auto_run=turn.auto_run,
+                                 round_n=turn.round_n, agent=turn.session_id)
+        turn.convert_files[record.id] = request
+        job: QueueJob | None = None
+        try:
             job = self._queue.enqueue(_job_key(turn.store_root, record.id), turn.project_id)
             changed = partial(self._conversion_changed, turn, record)
             if not self._start(self._convert_request(turn.project_root, turn.store_root, turn.policy.folder,
                                                      record, job, changed)):
                 self._queue.discard(job)
-            added = True
-        self._write_convert_status(turn)
-        if added:
-            self._publish(turn.project_id)
+        except Exception:
+            LOGGER.exception("conversion request %s could not be queued", record.id)
+            if job is not None:
+                self._queue.discard(job)
+            record = self._mark_failed(turn, record, "conversion", conversions.update,
+                                       lambda: next(r for r in conversions.load() if r.id == record.id))
+        if status:
+            self._write_convert_status(turn)  # never raises after the save (R13)
+        return record
 
     def _write_convert_status(self, turn: DownloadTurn) -> None:
         try:
             records = [r for r in ConversionStore(turn.store_root).load() if self._turn_owns(turn, r)]
             write_turn_status(turn.temp_dir, render_convert_status(records, turn.convert_files),
                               directory=CONVERT_DIR)
-        except (OSError, StorageError):
+        except Exception:  # a display failure only warns; never raises after a save (R13)
+            LOGGER.warning("convert status could not be written", exc_info=True)
             turn.warnings.append("convert status could not be written")
 
     async def _run_conversion(
@@ -758,7 +903,14 @@ class DownloadManager:
         batch = self._pending.setdefault(turn, [])
         batch.append(rid)
         if len(batch) == 1 and not self._closing:
-            task = asyncio.create_task(self._run_batch(turn))
+            coroutine = self._run_batch(turn)
+            try:
+                task = asyncio.create_task(coroutine)
+            except BaseException:
+                # Round 3, F16: no batch without its task, or no later request starts a check.
+                coroutine.close()
+                self._pending.pop(turn, None)  # the batch held only this id
+                raise
             turn.checks.append(task)
             self._tasks.add(task)  # shutdown cancels checks too
             task.add_done_callback(self._tasks.discard)

@@ -822,3 +822,16 @@ def test_the_tool_prompt_names_the_tool_and_no_file(tmp_path) -> None:
     assert "ask_user" in text and "request_id" in text
     assert "outbox" not in text and "per file" not in text
 
+
+
+def test_clear_spool_drops_the_last_turns_files_without_a_new_spool(tmp_path):
+    # MCP step 2 (R14): a tools turn starts with no spool to write into.
+    from app.questions import clear_spool, prepare_spool
+
+    prepare_spool(tmp_path, "downloads", "requests", extra_names=("status.json",))
+    (tmp_path / "downloads" / "requests" / "d1.json").write_text("{}")
+    (tmp_path / "downloads" / "status.json").write_text("{}")
+    clear_spool(tmp_path, "downloads", "requests", extra_names=("status.json",))
+    assert (tmp_path / "downloads").is_dir() and list((tmp_path / "downloads").iterdir()) == []
+    clear_spool(tmp_path, "convert", "requests", extra_names=("status.json",))  # absent before: created empty
+    assert list((tmp_path / "convert").iterdir()) == []

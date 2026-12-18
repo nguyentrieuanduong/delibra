@@ -57,9 +57,11 @@ from app.commit_requests import CommitTurn
 from app.commit_requests import Scope as CommitScope
 from app.download_store import project_download_excludes
 from app.download_manager import DownloadManager, DownloadTurn, turn_spool_notes
+from app.download_tools import DownloadTools
+from app import request_channels
 from app.live_questions import watch_spool
 from app.download_rules import CONVERT_DIR, CONVERT_SPOOL, DOWNLOAD_SPOOL, DOWNLOADS_DIR
-from app.questions import QUESTIONS_DIR, SPOOL_NAME
+from app.questions import QUESTIONS_DIR, SPOOL_NAME, discard_entry, discard_spool
 from app.models import (
     AutoQuotaOverride,
     AutoRoundDescriptor,
@@ -77,7 +79,7 @@ from app.models import (
     TimeoutRecord,
     TurnUsage,
 )
-from app.notes import chat_note_store, notes_prompt
+from app.notes import CHAT_MARKS_NAME, MARKS_NAME, chat_note_store, notes_prompt
 from app.skill_folders import chat_skills_note, refresh_skill_folder, skill_folder, skill_index_path
 from app.project_git import git_reserved
 from app.code_execution import (
@@ -123,7 +125,7 @@ from app.codex_quota import read_codex_account_rate_limits
 from app.usage import UsageMonitor, quota_verdict
 
 if TYPE_CHECKING:
-    from app.mcp_endpoint import McpTurn
+    from app.mcp_endpoint import McpService, McpTurn
 
 
 def _utc_now() -> datetime:
@@ -136,6 +138,18 @@ DEVELOPER_TOOLS_TTL_SECONDS = 300.0
 STATELESS_CONTINUATION_WARNING = (
     "Native context was reset or unavailable; bounded staged history supplied "
     "a stateless continuation."
+)
+# MCP step 2 (R11): a Claude turn without --safe-mode whose start-up check did not pass.
+ISOLATION_REFUSED = "file requests were not processed: Claude's startup was refused"
+# Review round 1: a Cancel or timeout before Claude's start-up report leaves isolation unknown.
+ISOLATION_UNCHECKED = "file requests were not processed: the turn ended before Claude's startup check"
+MCP_NO_INIT = (
+    "Claude ended before its start-up report, so Delibra could not check what Claude loaded in a "
+    "turn that uses Delibra tools; its output was not used."
+)
+# MCP step 2 (R16 round 2, F8): a Claude MCP chat whose setting is files again.
+CLAUDE_CHANNEL_FILES = (
+    "Claude's request channel is files now; this turn started a new native session from the saved history"
 )
 # The only variables a provider subprocess inherits from Delibra's environment;
 # credentials such as ANTHROPIC_API_KEY never reach an agent (shared with the
@@ -189,6 +203,7 @@ class ActiveRun:
     start_roots: tuple[str, ...] | None = None
     # A chat reply's Delibra downloads turn; None when downloads are off.
     download_turn: DownloadTurn | None = None
+    download_ended: bool = False
     # A code-execution turn's access requests (P2), and their spool watch.
     access_turn: AccessTurn | None = None
     access_watch: tuple[asyncio.Event, asyncio.Task[None]] | None = None
@@ -220,6 +235,15 @@ class ActiveRun:
     provider_thread_id: str | None = None
     # MCP step 1: the CLI's init check refused the turn, and the stop that follows.
     refused: bool = False
+    # MCP: the turn's registered Delibra tools (Auto's from its request, a chat's own); None: files.
+    mcp_turn: McpTurn | None = None
+    # The request channel this turn used ("files" | "mcp"), recorded with a new native session (R16).
+    request_channel: str = "files"
+    # Claude MCP turns (no --safe-mode): "pending" until the init check, then "clean" (file
+    # requests are processed) or "refused" (none are, R11). "none": no check applies.
+    isolation: str = "none"
+    isolation_settled: bool = False
+    isolation_clean: asyncio.Event = field(default_factory=asyncio.Event)  # wakes the file watchers
     stopping: asyncio.Task[None] | None = None
     usage: TurnUsage | None = None
     context_reading: ContextReading | None = None
@@ -289,6 +313,12 @@ class AutoRunRequest:
     mcp_turn: McpTurn | None = None
 
 
+def _files_allowed(active: ActiveRun) -> bool:
+    """Whether this turn's file requests (access, commit, note marks) may be processed (R11)."""
+
+    return active.isolation in ("none", "clean")
+
+
 class RunManager:
     def __init__(
         self,
@@ -324,6 +354,8 @@ class RunManager:
         self._developer_tools_cache: tuple[Path | None, float] | None = None
         # Set by the app; chat replies get Delibra downloads only when present.
         self.downloads: DownloadManager | None = None
+        # Set by the app (MCP step 2): chat replies may request downloads through its tools.
+        self.mcp: McpService | None = None
         # Set by the app (P4): code-execution chat replies lease the project's
         # Docker VM through it, and every turn holding a lease releases it here.
         self.docker: Any | None = None
@@ -800,11 +832,54 @@ class RunManager:
             parts.append(guidance_note(folder))
         return " ".join(parts)
 
+    async def _chat_channel(
+        self, store: ProjectStore, config: SessionConfig, request: RunRequest, code_paths: CodeScope | None,
+    ) -> tuple[request_channels.ChannelChoice, bool]:
+        """A chat turn's request channel (MCP step 2, R15/R16), and whether its native session
+        must start again because the channel it started with is gone.
+
+        A resumed native chat keeps the channel its session started with (sticky); a Claude
+        session never resumes on MCP once its setting is files (F8). The setting is read again
+        after the version probe, the last await before the decision (round 3, F15)."""
+
+        home = self.settings.home
+        resuming = bool(config.cli_session_id) and not request.force_stateless and not (
+            code_paths is not None and config.agent == "codex" and not CODEX_RESUME_WITH_PROFILE)
+        sticky = (config.cli_session_channel or "files") if resuming else None
+        wanted = request_channels.wanted_channel(home, config.agent, sticky=sticky)
+        version = await self.cli_version(config.agent) if wanted == "mcp" else None
+        wanted = request_channels.wanted_channel(home, config.agent, sticky=sticky)  # F15: after the await
+        channel = request_channels.turn_channel(
+            home, config.agent, version, listener_up=self.mcp is not None and self.mcp.available,
+            wanted=wanted)
+        fresh_native = sticky == "mcp" and channel.channel == "files"  # R16: its tools are gone
+        if fresh_native and wanted == "files":
+            channel = request_channels.ChannelChoice("files", CLAUDE_CHANNEL_FILES)
+        return channel, fresh_native
+
     async def _start_locked(
         self,
         project_id: str,
         session_id: str,
         request: RunRequest,
+    ) -> RunKey:
+        registered: list[McpTurn] = []
+        try:
+            return await self._start_turn_locked(project_id, session_id, request, registered)
+        except BaseException:
+            # A chat's tools registered before its turn existed: the URL answers 404 from here.
+            # Once the turn exists, its finalize forgets them (forget is idempotent).
+            if self.mcp is not None:
+                for turn in registered:
+                    self.mcp.forget(turn)
+            raise
+
+    async def _start_turn_locked(
+        self,
+        project_id: str,
+        session_id: str,
+        request: RunRequest,
+        registered: list[McpTurn],
     ) -> RunKey:
         input_root: Path | None = None
         project = self.registry.get(project_id)
@@ -860,6 +935,9 @@ class RunManager:
         chat_notes_seen: tuple[str, ...] | None = None
         system_note = ""
         download_policy: DownloadPolicy | None = None
+        # MCP step 2: one channel decision per chat turn (R15), before anything reads it.
+        channel = request_channels.ChannelChoice("files")
+        fresh_native = False
         # Before allocate_round: an unverified CLI refuses without leaving a round.
         code_paths = (
             await self._code_execution_scope(store, config)
@@ -920,9 +998,10 @@ class RunManager:
             turn_policy = turn_download_policy(store.coding_policy().downloads)
             if self.downloads is not None and (turn_policy.enabled or turn_policy.convert):
                 download_policy = turn_policy
+                channel, fresh_native = await self._chat_channel(store, config, request, code_paths)
                 spool_notes = turn_spool_notes(
                     store.workspace_dir(session_id), turn_policy, agent=config.agent, code_execution=code_paths is not None,
-                    prompts=prompts,
+                    prompts=prompts, channel=channel.channel,
                 )
             system_note = "\n\n".join(
                 part.strip() for part in (skills_note, notes_note, *spool_notes) if part.strip()
@@ -955,11 +1034,41 @@ class RunManager:
             strategy = "stateless"
             resume_id = None
             config.cli_session_id = None
+        elif fresh_native:
+            # R16: the native session started on Delibra tools that this turn cannot offer;
+            # its snapshot names them, so this turn starts again from the saved history.
+            strategy = "stateless"
+            resume_id = None
+            config.cli_session_id = None
         else:
             strategy = (
                 "native" if round_n == 1 or config.cli_session_id else "stateless"
             )
             resume_id = config.cli_session_id
+        chat_download_turn: DownloadTurn | None = None
+        chat_mcp_turn: McpTurn | None = None
+        if download_policy is not None and self.downloads is not None:
+            chat_download_turn = DownloadTurn(
+                project_id=project_id, project_root=store.project_path, store_root=store.root,
+                temp_dir=workspace, auto_run=0, cycle=None, round_n=round_n,
+                agent=session_id, agent_name=config.name, session_id=session_id,
+                policy=download_policy, convert=download_policy.convert, channel=channel.channel,
+                prompts_loader=partial(load_prompts, self.settings.home, store),
+            )
+            if channel.channel == "mcp":
+                # No await since the channel decision: the listener state and the setting it
+                # read are the ones registered here (R15).
+                assert self.mcp is not None
+                chat_mcp_turn = self.mcp.register(
+                    project_name=store.project.name, agent_name=config.name, project_id=project_id,
+                    session_id=session_id, round_n=round_n,
+                    tools=DownloadTools(self.downloads, chat_download_turn).tools(),
+                    lock=partial(self.locks.project_sessions, project_id, [session_id]),
+                    # Claude MCP turns run without --safe-mode: no write before a clean init.
+                    verify_init=config.agent == "claude",
+                )
+                registered.append(chat_mcp_turn)  # forgotten by _start_locked if setup fails
+        mcp_turn = auto_request.mcp_turn if auto_request is not None else chat_mcp_turn
         staged_history: list[Path] = []
         staged_source: Path | None = None
         execution_prompt = prompts.render("compact") if request.compact else request.prompt
@@ -1142,11 +1251,7 @@ class RunManager:
             system_note=system_note,
             global_instruction=global_instruction,
             prompts=prompts,
-            mcp=(
-                McpLaunch(auto_request.mcp_turn.url, tuple(auto_request.mcp_turn.tools))
-                if auto_request is not None and auto_request.mcp_turn is not None
-                else None
-            ),
+            mcp=McpLaunch(mcp_turn.url, tuple(mcp_turn.tools)) if mcp_turn is not None else None,
         )
         try:
             adapter = self.adapter_factory(config)
@@ -1192,7 +1297,7 @@ class RunManager:
                 if code_paths is not None
                 else []
             ) + (list(coding_context.warnings) if coding_context is not None else [])
-            + docker_warnings,
+            + docker_warnings + ([channel.warning] if channel.warning else []),
             agent=config.agent,
             model=config.model,
             effort=config.effort,
@@ -1272,6 +1377,10 @@ class RunManager:
             private_watch=private_watch,
             change_scope=change_scope,
             changes_before=changes_before,
+            download_turn=chat_download_turn,
+            mcp_turn=mcp_turn,
+            request_channel="mcp" if mcp_turn is not None else "files",
+            isolation="pending" if mcp_turn is not None and not mcp_turn.verified.is_set() else "none",
         )
         self._active[key] = active
         if docker_lease is not None:
@@ -1282,7 +1391,6 @@ class RunManager:
             await self._spawn_and_supervise(
                 active, command, config, workspace, context,
                 spools=spools, code_paths=code_paths, auto_record=auto_record,
-                download_policy=download_policy,
             )
         except BaseException:
             # The setup owns the turn until its supervisor task exists: no
@@ -1302,12 +1410,14 @@ class RunManager:
         spools,
         code_paths: CodeScope | None,
         auto_record: AutoRunRecord | None,
-        download_policy: DownloadPolicy | None,
     ) -> None:
         """Spawn the CLI and hand the turn to its supervisor task (`_run_active`)."""
 
         key, store, auto_request = active.key, active.store, active.auto_request
         project_id, session_id, round_n = key.project_id, key.session_id, key.round_n
+        if active.download_turn is not None and self.downloads is not None:
+            # R9/R14: before the CLI starts, so no tool call arrives before its turn is begun.
+            self.downloads.begin_turn(active.download_turn)
         try:
             environment = self._subprocess_environment(
                 config, workspace, coding=context.coding, mcp=context.mcp is not None)
@@ -1330,11 +1440,11 @@ class RunManager:
             await self._finalize_safely_locked(active, None)
             return
 
-        if auto_request is not None and auto_request.mcp_turn is not None:
+        if active.mcp_turn is not None:
             spawned = active.process
             # Calls are admitted only while the CLI itself runs (R3 B3): McpTurn.admits() reads
             # this at the HTTP entry and again under the lock, so there is no polling window.
-            auto_request.mcp_turn.alive = lambda: spawned.returncode is None
+            active.mcp_turn.alive = lambda: spawned.returncode is None
 
         if spools is not None:
             active.access_turn = AccessTurn(
@@ -1343,7 +1453,8 @@ class RunManager:
                 cycle=auto_request.cycle if auto_request is not None else None,
                 round_n=round_n, global_roots=await asyncio.to_thread(global_code_roots, self.settings.home),
             )
-            active.access_watch = self._start_access_watch(project_id, active.access_turn)
+            active.access_watch = self._start_access_watch(
+                project_id, active.access_turn, partial(_files_allowed, active), active.isolation_clean)
             excluded = project_download_excludes(store)
             active.commit_turn = CommitTurn(
                 store.project_path, spools.commits, spools.commit_results,
@@ -1356,16 +1467,8 @@ class RunManager:
                 agent=config.name, auto_id=auto_request.auto_id if auto_request is not None else None,
                 lock=self._commit_locks.setdefault(project_id, asyncio.Lock()),
             )
-            active.commit_watch = self._start_commit_watch(active.commit_turn)
-        if download_policy is not None and self.downloads is not None:
-            active.download_turn = DownloadTurn(
-                project_id=project_id, project_root=store.project_path, store_root=store.root,
-                temp_dir=workspace, auto_run=0, cycle=None, round_n=round_n,
-                agent=session_id, agent_name=config.name, session_id=session_id,
-                policy=download_policy, convert=download_policy.convert,
-                prompts_loader=partial(load_prompts, self.settings.home, store),
-            )
-            self.downloads.begin_turn(active.download_turn)
+            active.commit_watch = self._start_commit_watch(
+                active.commit_turn, partial(_files_allowed, active), active.isolation_clean)
         active.task = asyncio.create_task(
             self._run_active(active, command.stdin),
             name=f"delibra-run-{session_id}-{round_n}",
@@ -1930,11 +2033,10 @@ class RunManager:
             await asyncio.gather(active.stopping, return_exceptions=True)
         if active.shell:
             self._kill_leftovers(process.pid)
-        mcp_turn = active.auto_request.mcp_turn if active.auto_request is not None else None
-        if mcp_turn is not None:
+        if active.mcp_turn is not None:
             # No call after the CLI exits; a started one finishes and is recorded first. No
             # lock is held here, so a started call that holds the project lock can finish.
-            await mcp_turn.close()
+            await active.mcp_turn.close()
         await self._finalize(active, returncode)
 
     @staticmethod
@@ -2038,8 +2140,13 @@ class RunManager:
                 return
 
     async def _handle_agent_event(self, active: ActiveRun, event: AgentEvent) -> bool:
-        turn = active.auto_request.mcp_turn if active.auto_request is not None else None
+        turn = active.mcp_turn
         if event.kind == "verified":
+            if active.isolation == "pending":
+                # A clean init: file requests may be processed, even when Claude reports
+                # Delibra's server as not connected (that is the "unavailable" warning, R11).
+                active.isolation = "clean"
+                active.isolation_clean.set()  # files written before the check are taken now
             if turn is not None:
                 turn.cli_unavailable = not event.ok
                 if event.ok:  # Claude says Delibra's server is not connected: the gate stays shut (R2 B2)
@@ -2055,6 +2162,8 @@ class RunManager:
             # bounded TERM-then-KILL while the stream keeps draining.
             if turn is not None:
                 turn.state = "closing"
+            if active.isolation != "none":
+                active.isolation = "refused"  # R11: no file request of this turn is processed
             active.refused = True
             active.errors.append(event.text)
             active.error_categories.append("permanent")
@@ -2365,11 +2474,14 @@ class RunManager:
             raise
 
     def _start_access_watch(
-        self, project_id: str, turn: AccessTurn
+        self, project_id: str, turn: AccessTurn, allowed: Callable[[], bool] = lambda: True,
+        wake: asyncio.Event | None = None,
     ) -> tuple[asyncio.Event, asyncio.Task[None]]:
         stop = asyncio.Event()
 
         async def harvest() -> None:
+            if not allowed():
+                return  # R11: the files wait in the spool until Claude's init check passes
             # Git is read off the event loop and outside the lock, once per harvest.
             reserved = await asyncio.to_thread(git_reserved, turn.store.project_path)
             async with self.locks.project_lock(project_id):
@@ -2382,18 +2494,23 @@ class RunManager:
         return stop, asyncio.create_task(watch_spool(
             turn.spool_dir, harvest, stop,
             on_failure=lambda: turn.warn("live access requests unavailable; requests arrive at turn end"),
+            wake=wake,
         ))
 
     @staticmethod
-    def _start_commit_watch(turn: CommitTurn) -> tuple[asyncio.Event, asyncio.Task[None]]:
+    def _start_commit_watch(
+        turn: CommitTurn, allowed: Callable[[], bool] = lambda: True, wake: asyncio.Event | None = None,
+    ) -> tuple[asyncio.Event, asyncio.Task[None]]:
         stop = asyncio.Event()
 
         async def harvest() -> None:
-            await turn.harvest(final=False)
+            if allowed():  # R11: none before Claude's init check passes
+                await turn.harvest(final=False)
 
         return stop, asyncio.create_task(watch_spool(
             turn.spool_dir, harvest, stop,
             on_failure=lambda: turn.warn("live commit requests unavailable; commits run at turn end"),
+            wake=wake,
         ))
 
     async def _finish_commit_turn(self, active: ActiveRun) -> None:
@@ -2405,6 +2522,8 @@ class RunManager:
             stop.set()
             await asyncio.gather(task, return_exceptions=True)
             active.commit_watch = None
+        if not _files_allowed(active):
+            return  # the refusal discarded the spool (R11)
         await turn.harvest(final=True)
         active.warnings.extend(turn.warnings)
 
@@ -2429,6 +2548,8 @@ class RunManager:
             stop.set()
             await asyncio.gather(task, return_exceptions=True)
             active.access_watch = None
+        if not _files_allowed(active):
+            return  # the refusal discarded the spool (R11)
         reserved = await asyncio.to_thread(git_reserved, turn.store.project_path)
         async with self.locks.project_lock(active.key.project_id):
             added = turn.harvest(final=True, reserved=reserved)
@@ -2438,7 +2559,48 @@ class RunManager:
             self.downloads.publish(active.key.project_id)
         active.warnings.extend(turn.warnings)
 
+    def _settle_isolation(self, active: ActiveRun) -> None:
+        """Decide once, first, on every finalize path (R11/R12, round 3 F1): a Claude MCP turn
+        that ended without a clean init is refused. A refusal clears both native ids in memory
+        before any fallible step, discards the turn's request files and warns once. Never raises."""
+
+        if active.isolation_settled:
+            return
+        active.isolation_settled = True
+        warning = ISOLATION_REFUSED
+        if active.isolation == "pending":
+            if active.process is None:
+                active.isolation = "none"  # the CLI never ran: nothing to check, nothing written
+                return
+            active.isolation = "refused"
+            if active.cancel_requested or active.timeout_claimed:
+                warning = ISOLATION_UNCHECKED  # unknown, so handled as refused, but not called one
+            else:
+                active.refused = True  # _fold_error_category: permanent, never a quota or auth pause
+                active.errors.append(MCP_NO_INIT)
+                active.error_categories.append("permanent")
+        if active.isolation != "refused":
+            return
+        active.cli_session_id = None
+        active.config.cli_session_id = None
+        active.config.cli_session_channel = None
+        active.warnings.append(warning)
+        for turn in (active.access_turn, active.commit_turn):
+            if turn is not None:
+                discard_spool(turn.spool_dir)
+        try:  # the workspace can be gone or replaced by now (review round 1): never raise here
+            workspace = active.store.workspace_dir(active.key.session_id)
+        except Exception:
+            LOGGER.warning("refused turn %s: workspace unavailable; note marks not discarded", active.key,
+                           exc_info=True)
+            return
+        if active.auto_request is None:
+            discard_entry(workspace, CHAT_MARKS_NAME)
+        else:
+            discard_entry(workspace / QUESTIONS_DIR, MARKS_NAME)
+
     async def _finalize(self, active: ActiveRun, returncode: int | None) -> None:
+        self._settle_isolation(active)
         try:
             await self._finish_access_turn(active)
         except Exception:
@@ -2490,6 +2652,7 @@ class RunManager:
         """
 
         try:
+            self._settle_isolation(active)  # _abort_setup and spawn failures skip _finalize
             await self._finalize_locked(active, returncode)
         except Exception as exc:
             LOGGER.exception("Finalizing %s failed", active.key)
@@ -2498,14 +2661,30 @@ class RunManager:
             active.record.error_category = "permanent"
             active.config.status = "error"
             try:
-                active.store.save_session(active.config)
+                active.store.save_session(active.config, replace_recovery=active.isolation == "refused")
             except Exception:
                 LOGGER.exception("Could not record the failed round %s", active.key)
             self._active.pop(active.key, None)
             if not active.completion.done():
                 active.completion.set_exception(exc)
         finally:
+            if active.mcp_turn is not None and active.auto_request is None and self.mcp is not None:
+                self.mcp.forget(active.mcp_turn)  # chat: the URL answers 404 from here, on every path
+            if active.download_turn is not None and self.downloads is not None and not active.download_ended:
+                await self._end_download_turn(active)  # the fallback path ends it too (review round 1)
             await self._release_docker(active)
+
+    async def _end_download_turn(self, active: ActiveRun) -> None:
+        """The fallback finalize path: keep what the agent requested, then end the turn."""
+
+        active.download_ended = True
+        try:
+            await self.downloads.stop_watch(active.download_turn)
+            if _files_allowed(active):
+                self.downloads.harvest(active.download_turn, final=True)  # review round 2: requests kept
+        except Exception:
+            LOGGER.exception("Could not finish the download turn of %s", active.key)
+        self.downloads.end_turn(active.download_turn)
 
     async def _release_docker(self, active: ActiveRun) -> None:
         """P4: the turn has ended; its Docker lease starts the VM's idle time."""
@@ -2568,7 +2747,7 @@ class RunManager:
             active.auto_request is not None
             and active.auto_request.ignore_returned_session
         )
-        if not active.cli_session_id and not suppress_native_warning:
+        if not active.cli_session_id and not suppress_native_warning and active.isolation != "refused":
             active.warnings.append("provider did not return a native session id")
 
         auto_discussion = (
@@ -2613,7 +2792,7 @@ class RunManager:
                 active.context_reading = None
 
         chat_credit = False
-        if status == "complete" and active.chat_notes_seen is not None:
+        if status == "complete" and active.chat_notes_seen is not None and _files_allowed(active):
             try:
                 notes = chat_note_store(active.store, active.key.session_id)
                 marked, note_warnings = notes.read_credit()
@@ -2633,6 +2812,7 @@ class RunManager:
                 # settle: a chat reply never pauses; model checks finish in the background.
                 self.downloads.harvest(turn, final=True)
             finally:
+                active.download_ended = True
                 self.downloads.end_turn(turn)
             active.warnings.extend(turn.warnings)
         if active.private_watch is not None:
@@ -2641,6 +2821,8 @@ class RunManager:
             except Exception:
                 LOGGER.exception("Nested .git/.delibra check failed for %s", active.key)
                 active.warnings.append("Nested .git/.delibra check failed; look for new ones in the roots")
+        if active.mcp_turn is not None and active.auto_request is None:
+            active.warnings.extend(active.mcp_turn.warnings())  # Auto adds its own on a completed turn
         record.warnings = list(dict.fromkeys(active.warnings))
         if active.commit_turn is not None and active.commit_turn.commits:
             record.commits = list(active.commit_turn.commits)
@@ -2662,6 +2844,11 @@ class RunManager:
             # summarization request, so a failed compaction that adopted it
             # would silently rebind the conversation to that request.
             active.config.cli_session_id = active.cli_session_id
+            if not active.resumed:
+                # R16: a new native session (fresh, stateless, after Clear or Compact) records
+                # the channel its snapshot names; a resumed one keeps the stored channel, even
+                # on a turn that offered no tools (round 2, F7).
+                active.config.cli_session_channel = active.request_channel
         current_roots = self._effective_roots(active.store, active.config)
         if current_roots is None or current_roots != active.start_roots:
             # The provider session (old or just returned) was made with other
@@ -2679,8 +2866,19 @@ class RunManager:
                 record.error_category = "permanent"
                 active.config.status = "error"
                 LOGGER.exception("Failed to commit compaction for %s", active.key)
+        refused = active.isolation == "refused"
         try:
-            active.store.save_session(active.config)
+            try:
+                # A refusal replaces both recovery copies: an ordinary save would rotate the
+                # old native id into .bak, from which recovery could restore it (R12).
+                active.store.save_session(active.config, replace_recovery=refused)
+            except Exception:
+                if not refused:
+                    raise
+                # Round 3, F2: the pair writes .bak first; retry once so a transient failure of
+                # the primary write cannot leave the refused session resumable.
+                LOGGER.warning("Retrying the refused turn's save for %s", active.key, exc_info=True)
+                active.store.save_session(active.config, replace_recovery=True)
             metadata_persisted = True
         except Exception as exc:
             status = "error"

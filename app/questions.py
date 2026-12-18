@@ -601,13 +601,14 @@ def _remove_entry(descriptor: int, name: str) -> None:
 
 
 def prepare_spool(
-    root: Path, directory: str, spool: str, extra_names: Sequence[str] = ()
+    root: Path, directory: str, spool: str, extra_names: Sequence[str] = (), *, create: bool = True
 ) -> Path:
     """Give this turn an empty spool under root/directory, dropping a previous turn's files.
 
     ``extra_names`` are other per-turn files the directory holds beside the spool; a
     previous turn's copy of each is removed too. A planted symlink or file named
-    ``directory`` is replaced, never followed.
+    ``directory`` is replaced, never followed. ``create=False`` leaves no spool behind
+    (MCP step 2: a tools turn has nowhere to write request files).
     """
 
     root_descriptor = _open_directory(root)
@@ -626,12 +627,20 @@ def prepare_spool(
         try:
             for name in (spool, *extra_names):
                 _remove_entry(descriptor, name)
-            os.mkdir(spool, mode=0o700, dir_fd=descriptor)
+            if create:
+                os.mkdir(spool, mode=0o700, dir_fd=descriptor)
         finally:
             os.close(descriptor)
     finally:
         os.close(root_descriptor)
     return root / directory / spool
+
+
+def clear_spool(root: Path, directory: str, spool: str, extra_names: Sequence[str] = ()) -> Path:
+    """A previous turn's spool and files removed, and no new spool (MCP turns, step 2)."""
+
+    prepare_spool(root, directory, spool, extra_names, create=False)
+    return root / directory
 
 
 def prepare_outbox(root: Path, extra_names: Sequence[str] = ()) -> Path:
@@ -685,6 +694,33 @@ def take_outbox(
             os.close(descriptor)
 
 
+def discard_spool(spool_dir: Path) -> None:
+    """Remove a refused turn's unread spool files (MCP step 2, R11). Never raises."""
+
+    try:
+        for entry in scan_spool(spool_dir):
+            remove_spool_entry(spool_dir, entry.name)
+    except FileNotFoundError:
+        return
+    except Exception:
+        LOGGER.warning("could not discard the spool %s", spool_dir, exc_info=True)
+
+
+def discard_entry(root: Path, name: str) -> None:
+    """Remove one file or directory under `root` without following links. Never raises."""
+
+    try:
+        descriptor = _open_directory(root)
+    except Exception:
+        return
+    try:
+        _remove_entry(descriptor, name)
+    except Exception:
+        LOGGER.warning("could not remove %s in %s", name, root, exc_info=True)
+    finally:
+        os.close(descriptor)
+
+
 def discard_outbox(root: Path, *, name: str) -> None:
     """Drop a failed or cancelled turn's per-turn file unread."""
 
@@ -703,7 +739,7 @@ class SpoolEntry:
     signature: tuple[int, int]
 
 
-def _open_spool(spool_dir: Path) -> int:
+def open_spool(spool_dir: Path) -> int:
     """Open the spool without following a symlink at it or at questions/.
 
     The agent can replace either directory mid-turn; O_NOFOLLOW on the full
@@ -724,7 +760,7 @@ def _open_spool(spool_dir: Path) -> int:
 def scan_spool(spool_dir: Path) -> list[SpoolEntry]:
     """List every spool entry, oldest first, without following symlinks."""
 
-    descriptor = _open_spool(spool_dir)
+    descriptor = open_spool(spool_dir)
     try:
         entries: list[SpoolEntry] = []
         with os.scandir(descriptor) as items:
@@ -752,7 +788,7 @@ def read_spool_file(
 ) -> bytes | None:
     """Read one spool file, one byte past the limit; None when it is gone."""
 
-    descriptor = _open_spool(spool_dir)
+    descriptor = open_spool(spool_dir)
     try:
         return _read_outbox(descriptor, name, limit)
     finally:
@@ -760,7 +796,7 @@ def read_spool_file(
 
 
 def remove_spool_entry(spool_dir: Path, name: str) -> None:
-    descriptor = _open_spool(spool_dir)
+    descriptor = open_spool(spool_dir)
     try:
         _remove_entry(descriptor, name)
     finally:
