@@ -10,6 +10,7 @@ from app.download_model_check import CheckError
 from app.doc_convert import ConvertResult
 from app.download_store import DownloadStore
 from app.questions import prepare_spool
+from app.storage import StorageError
 from tests.platform_marks import MAC
 
 class FakeFetcher:
@@ -1258,3 +1259,144 @@ async def test_manual_schedule_failure_and_reverted_source(tmp_path, monkeypatch
     with pytest.raises(StorageError):
         manager.convert_manual(*args)
     assert records.load()[-1].state == "failed" and not manager.conversion_jobs(turn.store_root)
+
+
+# ----- MCP step 2: one accepted request, the first save kept (R9, R13)
+def _proposal(n: int = 1):
+    from app.download_rules import proposed_download
+
+    return proposed_download({"url": f"https://arxiv.org/pdf/{n}", "purpose": "p"})
+
+
+def _raise(error: BaseException):
+    def fail(*args, **kwargs):
+        for value in args:
+            if asyncio.iscoroutine(value):
+                value.close()  # as _track does when it cannot start a task
+        raise error
+    return fail
+
+
+@pytest.mark.asyncio
+async def test_a_failed_queue_step_keeps_the_saved_request(tmp_path, monkeypatch):
+    manager, turn = setup(tmp_path, approval="automatic")
+    manager.begin_turn(turn)
+    monkeypatch.setattr(manager, "_start", _raise(OSError("disk")))
+    record = manager.accept_download(turn, _proposal(), request="r1")
+    await manager.stop_watch(turn)
+    assert (record.id, record.state, record.reason) == ("D1", "failed", "unexpected error")
+    assert [r.id for r in DownloadStore(turn.store_root).load().requests] == ["D1"]
+    assert turn.ids == ["D1"] and "download request D1 could not be queued" in manager.turn_warnings(turn)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_enqueue_keeps_the_saved_conversion_and_starts_no_job(tmp_path, monkeypatch):
+    manager = DownloadManager(settings_for(tmp_path), {}, converter=GatedConverter())
+    turn = chat_turn(tmp_path, session="s" * 32, round_n=1, convert=True)
+    convert_project(tmp_path, "a.pdf")
+    monkeypatch.setattr(manager._queue, "enqueue", _raise(RuntimeError("x")))
+    record = manager.accept_conversion(turn, "a.pdf", request="r1")
+    assert (record.id, record.state) == ("C1", "failed")
+    assert manager.conversion_jobs(turn.store_root) == {}
+    assert "conversion request C1 could not be queued" in manager.turn_warnings(turn)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_page_event_only_warns(tmp_path, monkeypatch):
+    manager, turn = setup(tmp_path)
+    manager.begin_turn(turn)
+    monkeypatch.setattr(manager.events, "publish", _raise(RuntimeError("x")))
+    record = manager.accept_download(turn, _proposal(), request="r1")
+    await manager.stop_watch(turn)
+    assert (record.id, record.state) == ("D1", "awaiting")
+    assert [r.id for r in DownloadStore(turn.store_root).load().requests] == ["D1"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_page_event_during_enqueue_still_runs_the_job_once(tmp_path, monkeypatch):
+    # Round 2, F9: the real publisher fails inside ConversionQueue.enqueue's change callback.
+    converter = GatedConverter()
+    manager = DownloadManager(settings_for(tmp_path), {}, converter=converter)
+    turn = chat_turn(tmp_path, session="s" * 32, round_n=1, convert=True)
+    convert_project(tmp_path, "a.pdf")
+    monkeypatch.setattr(manager.events, "publish", _raise(RuntimeError("x")))
+    record = manager.accept_conversion(turn, "a.pdf", request="r1")
+    assert record.state == "queued"
+    converter.release.set()
+    await drain(manager)
+    assert converter.calls == ["a.pdf"] and manager.conversion_jobs(turn.store_root) == {}
+    job = await manager._queue.reserve_now(("x", "y"), "p")  # the slot was released
+    assert job is not None
+    manager._queue.finish_reserved(job)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_status_write_keeps_the_request_and_warns(tmp_path, monkeypatch):
+    # Round 2, F4: a display failure never fails a request the user can still approve.
+    manager, turn = setup(tmp_path)
+    manager.begin_turn(turn)
+    monkeypatch.setattr("app.download_manager.write_turn_status", _raise(RuntimeError("disk")))
+    record = manager.accept_download(turn, _proposal(), request="r1")
+    await manager.stop_watch(turn)
+    assert (record.id, record.state) == ("D1", "awaiting")
+    assert "download status could not be written" in manager.turn_warnings(turn)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_conversion_status_write_keeps_the_request_and_warns(tmp_path, monkeypatch):
+    converter = GatedConverter()
+    manager = DownloadManager(settings_for(tmp_path), {}, converter=converter)
+    turn = chat_turn(tmp_path, session="s" * 32, round_n=1, convert=True)
+    convert_project(tmp_path, "a.pdf")
+    monkeypatch.setattr("app.download_manager.render_convert_status", _raise(RuntimeError("x")))
+    record = manager.accept_conversion(turn, "a.pdf", request="r1")
+    assert (record.id, record.state) == ("C1", "queued")
+    assert "convert status could not be written" in manager.turn_warnings(turn)
+    converter.release.set()
+    await drain(manager)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_mark_reports_the_stored_state(tmp_path, monkeypatch):
+    # Round 3, F4: _enqueue saved "queued" before its worker failed to start.
+    manager, turn = setup(tmp_path, approval="automatic")
+    manager.begin_turn(turn)
+    real_update = DownloadStore.update
+
+    def update(self, rid, **changes):
+        if changes.get("state") == "failed":
+            raise StorageError("disk")
+        return real_update(self, rid, **changes)
+
+    monkeypatch.setattr(manager, "_start", _raise(RuntimeError("no task")))
+    monkeypatch.setattr(DownloadStore, "update", update)
+    record = manager.accept_download(turn, _proposal(), request="r1")
+    await manager.stop_watch(turn)
+    assert record.state == DownloadStore(turn.store_root).get("D1").state == "queued"
+    assert ("download request D1 could not be queued, and could not be marked failed"
+            in manager.turn_warnings(turn))
+
+
+@pytest.mark.asyncio
+async def test_a_failed_check_start_leaves_no_stranded_batch(tmp_path, monkeypatch):
+    # Round 3, F16: the batch is rolled back, so the next request starts a check.
+    manager, turn = setup(tmp_path, model_check=True)
+    manager.begin_turn(turn)
+    real = asyncio.create_task
+    calls: list[int] = []
+
+    def once(coro, **kwargs):
+        if not calls and getattr(coro, "__name__", "") == "_run_batch":
+            calls.append(1)
+            raise RuntimeError("injected")
+        return real(coro, **kwargs)
+
+    monkeypatch.setattr("app.download_manager.asyncio.create_task", once)
+    first = manager.accept_download(turn, _proposal(1), request="r1")
+    second = manager.accept_download(turn, _proposal(2), request="r2")
+    assert first.state == "failed" and second.state == "checking"
+    assert manager._pending.get(turn) == ["D2"] and len(turn.checks) == 1
+    for task in turn.checks:
+        task.cancel()
+    await asyncio.gather(*turn.checks, return_exceptions=True)
+    await manager.stop_watch(turn)

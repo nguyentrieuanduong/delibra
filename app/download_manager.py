@@ -39,7 +39,7 @@ from app.convert_store import PASSWORD_REASONS, ConversionRecord, ConversionStor
 from app.download_rules import (
     CONVERT_DIR, CONVERT_REQUEST_MAX_BYTES, CONVERT_SPOOL, DOWNLOAD_SPOOL, DOWNLOADS_DIR, REQUEST_FILE_MAX_BYTES,
     STATUS_NAME, TURN_MAX_CONVERSIONS, TURN_MAX_REQUESTS, RequestError, convert_prompt, converted_output,
-    downloads_prompt, parse_convert_request, parse_request, url_flags,
+    ProposedDownload, downloads_prompt, parse_convert_request, parse_request, url_flags,
 )
 from app.events import EventHub
 from app.health import probe_build_version
@@ -241,7 +241,10 @@ class DownloadManager:
     # ----- events
     def _publish(self, project_id: str) -> None:
         self._revisions[project_id] += 1
-        self.events.publish("transfers", project_id)
+        try:
+            self.events.publish("transfers", project_id)
+        except Exception:  # a page event never fails a saved request (MCP step 2, R13)
+            LOGGER.warning("could not publish a downloads change", exc_info=True)
 
     def publish(self, project_id: str) -> None:
         """Wake the project's pages for a change the channel also carries (access requests)."""
@@ -249,8 +252,12 @@ class DownloadManager:
         self._publish(project_id)
 
     def _publish_all(self) -> None:
-        # Every project's pages: a finished conversion moves every queue position.
-        self.events.publish("transfers")
+        # Every project's pages: a finished conversion moves every queue position. Also the
+        # conversion queue's change callback: it must never raise half-way (R13, round 2 F9).
+        try:
+            self.events.publish("transfers")
+        except Exception:
+            LOGGER.warning("could not publish a conversion queue change", exc_info=True)
 
     def revision(self, project_id: str) -> int:
         return self._revisions[project_id]
@@ -275,7 +282,8 @@ class DownloadManager:
             try:
                 write_turn_status(turn.temp_dir, render_status(
                     [r for r in records if self._turn_owns(turn, r)], turn.files))
-            except OSError:
+            except Exception:  # a display failure only warns (R13 round 2)
+                LOGGER.warning("download status could not be written", exc_info=True)
                 turn.warnings.append("download status could not be written")
         if record is not None and record.state == "downloaded":
             try:
@@ -385,24 +393,62 @@ class DownloadManager:
                 turn.warnings.append(f"download request {name} refused: over {TURN_MAX_REQUESTS} this turn")
                 continue
             try:
-                record = store.add(
-                    proposal.url, purpose=proposal.purpose, filename=proposal.filename,
-                    flags=url_flags(proposal.url), auto_run=turn.auto_run, cycle=turn.cycle,
-                    round_n=turn.round_n, agent=turn.agent, agent_name=turn.agent_name,
-                    folder=turn.policy.folder, convert=turn.policy.convert,
-                )
+                self.accept_download(turn, proposal, request=name)
             except StorageError:
                 LOGGER.warning("download request %s could not be recorded", name, exc_info=True)
                 turn.warnings.append(f"download request {name} was not recorded: {UNREADABLE_WARNING}")
                 return
-            turn.ids.append(record.id)
-            turn.files[record.id] = name
+
+    def accept_download(self, turn: DownloadTurn, proposal: ProposedDownload, *, request: str) -> DownloadRecord:
+        """Record one download request for the turn and take its first step (file or tool).
+
+        The saved record is the acceptance (MCP step 2, R13): a later failure marks it failed
+        and never adds a second one. Raises StorageError only when nothing was saved.
+        """
+
+        store = DownloadStore(turn.store_root)
+        record = store.add(
+            proposal.url, purpose=proposal.purpose, filename=proposal.filename,
+            flags=url_flags(proposal.url), auto_run=turn.auto_run, cycle=turn.cycle,
+            round_n=turn.round_n, agent=turn.agent, agent_name=turn.agent_name,
+            folder=turn.policy.folder, convert=turn.policy.convert,
+        )
+        turn.ids.append(record.id)
+        turn.files[record.id] = request
+        try:
             if record.state == "checking":
                 if turn.policy.model_check:
                     self._queue_check(turn, record.id)
                 else:
                     record = self._after_checks(turn.project_id, turn.project_root, store, record.id, turn.policy)
+        except Exception:
+            LOGGER.exception("download request %s could not be queued", record.id)
+            record = self._mark_failed(turn, record, "download", store.update,
+                                       lambda: store.get(record.id))
+        try:
             self._refresh(turn.project_id, turn.project_root, store, record)
+        except Exception:  # never raises after the save (R13)
+            LOGGER.warning("download request %s saved; its status did not update", record.id, exc_info=True)
+        return record
+
+    @staticmethod
+    def _mark_failed(turn: DownloadTurn, record: T, kind: str,
+                     update: Callable[..., T], stored: Callable[[], T]) -> T:
+        """R13: fail a saved record whose next step failed. If that write fails too, report
+        the state actually stored (round 3, F4: a step may have saved "queued" first)."""
+
+        rid = record.id  # type: ignore[attr-defined]
+        try:
+            failed = update(rid, state="failed", reason=UNEXPECTED)
+        except Exception:
+            LOGGER.exception("request %s could not be marked failed", rid)
+            turn.warnings.append(f"{kind} request {rid} could not be queued, and could not be marked failed")
+            try:
+                return stored()
+            except Exception:
+                return record  # unreadable: the last state this call saw saved
+        turn.warnings.append(f"{kind} request {rid} could not be queued")
+        return failed
 
     def _remove(self, spool: Path, name: str) -> None:
         try:
@@ -442,29 +488,49 @@ class DownloadManager:
                 turn.warnings.append(f"convert request {name} refused: over {TURN_MAX_CONVERSIONS} this turn")
                 continue
             try:
-                record = conversions.add(path, request=name, auto_run=turn.auto_run,
-                                         round_n=turn.round_n, agent=turn.session_id)
+                self.accept_conversion(turn, path, request=name, status=False)
             except StorageError:
                 LOGGER.warning("convert request %s could not be recorded", name, exc_info=True)
                 turn.warnings.append(f"convert request {name} was not recorded: records unreadable")
                 return
-            turn.convert_files[record.id] = name
+            added = True
+        self._write_convert_status(turn)
+        if added:
+            self._publish(turn.project_id)
+
+    def accept_conversion(self, turn: DownloadTurn, path: str, *, request: str,
+                          status: bool = True) -> ConversionRecord:
+        """Record one conversion request and queue it (file or tool). The saved record is the
+        acceptance (R13); raises StorageError only when nothing was saved."""
+
+        conversions = ConversionStore(turn.store_root)
+        record = conversions.add(path, request=request, auto_run=turn.auto_run,
+                                 round_n=turn.round_n, agent=turn.session_id)
+        turn.convert_files[record.id] = request
+        job: QueueJob | None = None
+        try:
             job = self._queue.enqueue(_job_key(turn.store_root, record.id), turn.project_id)
             changed = partial(self._conversion_changed, turn, record)
             if not self._start(self._convert_request(turn.project_root, turn.store_root, turn.policy.folder,
                                                      record, job, changed)):
                 self._queue.discard(job)
-            added = True
-        self._write_convert_status(turn)
-        if added:
-            self._publish(turn.project_id)
+        except Exception:
+            LOGGER.exception("conversion request %s could not be queued", record.id)
+            if job is not None:
+                self._queue.discard(job)
+            record = self._mark_failed(turn, record, "conversion", conversions.update,
+                                       lambda: next(r for r in conversions.load() if r.id == record.id))
+        if status:
+            self._write_convert_status(turn)  # never raises after the save (R13)
+        return record
 
     def _write_convert_status(self, turn: DownloadTurn) -> None:
         try:
             records = [r for r in ConversionStore(turn.store_root).load() if self._turn_owns(turn, r)]
             write_turn_status(turn.temp_dir, render_convert_status(records, turn.convert_files),
                               directory=CONVERT_DIR)
-        except (OSError, StorageError):
+        except Exception:  # a display failure only warns; never raises after a save (R13)
+            LOGGER.warning("convert status could not be written", exc_info=True)
             turn.warnings.append("convert status could not be written")
 
     async def _run_conversion(
@@ -758,7 +824,16 @@ class DownloadManager:
         batch = self._pending.setdefault(turn, [])
         batch.append(rid)
         if len(batch) == 1 and not self._closing:
-            task = asyncio.create_task(self._run_batch(turn))
+            coroutine = self._run_batch(turn)
+            try:
+                task = asyncio.create_task(coroutine)
+            except BaseException:
+                # Round 3, F16: no batch without its task, or no later request starts a check.
+                coroutine.close()
+                batch.remove(rid)
+                if not batch:
+                    self._pending.pop(turn, None)
+                raise
             turn.checks.append(task)
             self._tasks.add(task)  # shutdown cancels checks too
             task.add_done_callback(self._tasks.discard)
