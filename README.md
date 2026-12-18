@@ -232,15 +232,25 @@ a blank one (only spaces) is refused. Defaults never change existing agents;
 in an agent's edit form, clearing the model switches that agent to the CLI
 default. The Delibra downloads model check keeps its own setting.
 
-**Request channel.** The **Agents** tab also chooses, per provider, how Auto
-agents send their questions: **Files** (JSON files in the turn's question
-outbox, see [Auto questions](#auto-questions)) or **Delibra tools (MCP)**: the
-agent calls Delibra's `ask_user` tool, which checks each question when it
-arrives, saves it under the same project lock, caps and store as a file, and
-answers with its id (or the exact error, so the agent can fix and retry; a
-retry with the same `request_id` and arguments is saved once). Defaults:
-Claude **Files**, Codex **Delibra tools**; saved as `request_channels` in
-`config.json`, used from each agent's next turn. Delibra tools are offered
+**Request channel.** The **Agents** tab also chooses, per provider, how
+agents send requests to Delibra: Auto questions, and downloads and
+conversions in chat and Auto. **Files** means JSON files in the turn's
+workspace (see [Auto questions](#auto-questions) and
+[Delibra downloads](#delibra-downloads-every-turn-kind)); **Delibra tools
+(MCP)** means the agent calls Delibra's `ask_user`, `request_download` or
+`request_conversion` tool, which checks each request when it arrives, saves it
+under the same project lock, caps and store as a file, and answers with its id
+(or the exact error, so the agent can fix and retry; a retry with the same
+`request_id` and arguments is saved once, and a `request_id` already used by
+another tool is refused). Defaults: Claude **Files**, Codex **Delibra tools**;
+saved as `request_channels` in `config.json`. New chats and Auto turns use it
+from their next turn; an ongoing chat keeps the channel its native session
+started with until **Compact** or **Clear context**, with two exceptions: a
+chat on Delibra tools whose tools cannot be used for a turn (an untested CLI
+version, the private listener down) runs that one turn on files without its
+native session (from the saved history), and a Claude chat on Delibra tools
+whose setting turns to **Files** does the same at once and stays on files;
+earlier native context, beyond the saved history, can be lost. Delibra tools are offered
 only for a CLI version that passed Delibra's MCP spike on this system, or a
 newer release of the same major version (tested: on macOS, Codex 0.174.0 and
 Claude 2.1.348; on Ubuntu 24.04 arm64, Claude 2.1.348 and Codex 0.177.4, for
@@ -259,8 +269,12 @@ MCP server), still with no setting sources, only Delibra's server
 report on every such turn and stops the turn, saving nothing, if Claude
 loaded anything else (other MCP servers, memory, skills, custom commands, an
 output style, non-built-in plugins) or if the report is not in the form
-Delibra checks; no question is saved before that check passes. The file
-channel stays maintained.
+Delibra checks; no request is saved before that check passes. Until then Delibra also holds
+the turn's access, commit and note-read files, and if the check fails it
+discards them, marks the turn failed and forgets the chat's native session,
+so the next turn starts from the saved history. Request files an agent writes
+on a Delibra tools turn are not read: the turn warns, naming the first few.
+The file channel stays maintained.
 
 Accepted risks of Delibra tools (MCP step 1, 2026-12-17):
 
@@ -273,10 +287,13 @@ Accepted risks of Delibra tools (MCP step 1, 2026-12-17):
   random part.
 - **Containers.** Where containers reach this machine's `127.0.0.1` (Lima
   2.2.x, local Docker; see [Docker for code execution](#docker-for-code-execution)),
-  a container that learns a live turn URL can do the same.
+  a container that learns a live turn URL can do the same: ask questions,
+  request downloads and request conversions as that turn.
 - **Old prompt overrides.** A `questions_ask` prompt override saved before this
   change keeps the sentence "Prefer one question per file" on MCP turns
-  (Settings → Prompts shows it); edit or reset it to drop it. Any edited
+  (Settings → Prompts shows it); edit or reset it to drop it. Likewise a saved
+  `downloads` or `convert` override keeps "never edit, rename or reuse a file"
+  on Delibra tools turns (MCP step 2, 2026-12-18). Any edited
   `questions_ask` text gets the earlier Files rules, without that sentence;
   the Prompts preview shows exactly what a Files turn receives.
 - **Idle connections.** uvicorn has no header-read timeout and applies its
@@ -1810,7 +1827,7 @@ Residual risks (the UI repeats them):
 
 | Risk | Lima 2.2.x | Lima ≥ 2.3 | Local Docker |
 |---|---|---|---|
-| Containers reach this machine's 127.0.0.1, including Delibra and its private MCP listener (no authentication; a container that learns a live turn URL can ask questions as that turn until the turn ends) | yes | no (probe-verified; Delibra must bind loopback only) | yes |
+| Containers reach this machine's 127.0.0.1, including Delibra and its private MCP listener (no authentication; a container that learns a live turn URL can ask questions, request downloads and request conversions as that turn until the turn ends) | yes | no (probe-verified; Delibra must bind loopback only) | yes |
 | Containers reach the LAN and services bound to `*` | yes | yes | yes |
 | Container internet egress (the command allowlist does not apply) | unrestricted | unrestricted | unrestricted |
 | Project secrets (e.g. `.env`) readable by containers, and sendable through their egress | yes | yes | yes |
@@ -1846,7 +1863,12 @@ kept.
   has its own 2 GB budget; an Auto run shares one 2 GB budget. Two agents'
   chat replies can run at once; each status file lists only that agent's
   chat requests.
-- **Agent protocol.** The agent writes one new JSON file per request,
+- **Agent protocol.** With **Delibra tools (MCP)** as the provider's request
+  channel ([Request channel](#reaching-delibra-from-another-machine)), the
+  agent calls `request_download` with `url`, `purpose`, an optional
+  `filename` and a `request_id`, and gets the request's id and state back at
+  once; its line in `downloads/status.json` names that `request_id`. With
+  **Files**, the agent writes one new JSON file per request,
   `{"url": "...", "purpose": "...", "filename": "optional"}` (at most
   16 KiB, 64 per turn). Delibra reads each file as it lands and reports every
   request of the run in `downloads/status.json`, one per line (id, the
@@ -1985,8 +2007,9 @@ Docling limits and OCR instructions below apply to Full.
   `index.md` name it. HTML, images, archives and other content are `skipped`
   with the reason (Magika's label in Full); plain text is reported as `already text;
   read it directly`. A failed conversion never fails the download.
-- **On request.** Each turn also gets `convert/requests/` beside
-  `downloads/requests/`. An agent writes `{"path": "project/relative/file.pdf"}`
+- **On request.** With Delibra tools, an agent calls `request_conversion` with
+  `path` and a `request_id` (20 per turn). With Files, each turn also gets
+  `convert/requests/` beside `downloads/requests/`. An agent writes `{"path": "project/relative/file.pdf"}`
   as a new file named like `c1.json` (at most 4 KiB, 20 per turn); Delibra
   writes `<download folder>/converted/<path>.md` and reports each request in
   `convert/status.json` (id, state, reason, output). An unchanged file is not
