@@ -554,3 +554,37 @@ def test_a_listener_that_fails_to_start_logs_why(monkeypatch, caplog) -> None:
     with caplog.at_level(logging.WARNING, logger="app.mcp_endpoint"):
         assert asyncio.run(scenario()) is False
     assert any(record.exc_info and "cause-of-failure-XYZ" in str(record.exc_info[1]) for record in caplog.records)
+
+
+def test_a_request_id_is_bound_to_its_tool() -> None:
+    # MCP step 2 (F3, R6): a request_id is bound turn-wide to its tool and arguments.
+    saved: list[str] = []
+
+    def handler(name):
+        return lambda arguments: saved.append(name) or {"id": name}
+
+    tools = [Tool(name, name, {}, handler(name)) for name in ("request_download", "request_conversion")]
+    _service, turn = service_with_turn(tools)
+    arguments = {"request_id": "r1", "url": "https://example.org/a.pdf"}
+    first = asyncio.run(call_tool(turn, "request_download", dict(arguments)))
+    again = asyncio.run(call_tool(turn, "request_download", dict(arguments)))
+    other = asyncio.run(call_tool(turn, "request_conversion", dict(arguments)))
+    assert first == again == ({"id": "request_download"}, False)
+    assert other == ({"error": "request_id was already used by another tool"}, True)
+    assert saved == ["request_download"]
+
+
+def test_a_lost_call_is_cleared_only_by_a_retry_of_the_same_tool(monkeypatch) -> None:
+    monkeypatch.setattr("app.mcp_endpoint.VERIFY_SECONDS", 0.05)
+    _service, turn = service_with_turn([echo_tool("a_tool"), echo_tool("b_tool")])
+    turn.initialized = turn.listed = True  # else warnings() reports only "unavailable"
+    turn.verified.clear()
+    asyncio.run(call_tool(turn, "a_tool", {"request_id": "r1", "x": 1}))
+    turn.verified.set()
+    assert asyncio.run(call_tool(turn, "b_tool", {"request_id": "r2", "x": 1}))[1] is False
+    assert "Delibra tool call failed: a_tool" in turn.warnings()
+    # A "not recorded" call binds nothing (R6 round 2): its id is free for another tool.
+    assert asyncio.run(call_tool(turn, "b_tool", {"request_id": "r1", "x": 2}))[1] is False
+    assert "Delibra tool call failed: a_tool" in turn.warnings()
+    asyncio.run(call_tool(turn, "a_tool", {"request_id": "r3", "x": 1}))
+    assert "Delibra tool call failed: a_tool" not in turn.warnings()
