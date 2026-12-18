@@ -119,7 +119,7 @@ def main() -> int:
         sys.stderr.write(CODEX_REVOKED + "\n")
         sys.stderr.flush()
         return 1
-    if mode in {"mcp-ask", "refuse-then-ask"}:
+    if mode in {"mcp-ask", "refuse-then-ask", "mcp-ask-claude"}:
         # A real MCP client over HTTP (stdlib only): discovery, then one tools/call per item.
         import urllib.error
         import urllib.request
@@ -138,13 +138,16 @@ def main() -> int:
         if mode == "refuse-then-ask":
             emit({"kind": "refuse"})
         emit({"kind": "init", "session_id": "fake-native-session"})  # real CLIs report init first
+        if mode == "mcp-ask-claude":
+            emit({"kind": "verified", "ok": True})  # Claude's init passed the isolation check
         post({"jsonrpc": "2.0", "id": 1, "method": "initialize",
               "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                          "clientInfo": {"name": "fake", "version": "1"}}})
         post({"jsonrpc": "2.0", "method": "notifications/initialized"})
         post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        # MCP step 2: an item may name its tool ("__tool"); the default is ask_user.
         answers = [post({"jsonrpc": "2.0", "id": 3 + index, "method": "tools/call",
-                         "params": {"name": "ask_user", "arguments": arguments}})
+                         "params": {"name": arguments.pop("__tool", "ask_user"), "arguments": arguments}})
                    for index, arguments in enumerate(json.loads(args.mcp_calls or "[]"))]
         emit({"kind": "result", "text": json.dumps([a.get("result", {}).get("structuredContent") for a in answers])})
         return 0

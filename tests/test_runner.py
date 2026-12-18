@@ -19,6 +19,7 @@ from typing import Awaitable, Callable
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+import pytest_asyncio
 
 from app.agents.base import AgentEvent, Command, DockerAccess, RunContext, shell_only_environment
 from app.coding import CodingEnvState, DownloadPolicy
@@ -61,6 +62,8 @@ from tests.platform_marks import converter_not_qualified
 
 
 FAKE_CLI = Path(__file__).with_name("fake_cli.py")
+# MCP step 2: the tool calls a chat turn's fake CLI makes ("__tool" names the tool).
+MCP_CALLS: list[dict] = []
 
 
 class FakeAdapter:
@@ -76,8 +79,10 @@ class FakeAdapter:
             self.contexts.append(context)
         if self.mode == "spawn-failure":
             return Command(["/definitely/missing/delibra-cli"], context.user_prompt)
+        mcp = (["--mcp-url", context.mcp.url, "--mcp-calls", json.dumps(MCP_CALLS)]
+               if context.mcp is not None and self.mode in ("mcp-ask", "mcp-ask-claude") else [])
         return Command(
-            [sys.executable, str(FAKE_CLI), "--mode", self.mode],
+            [sys.executable, str(FAKE_CLI), "--mode", self.mode, *mcp],
             context.user_prompt,
         )
 
@@ -4007,3 +4012,150 @@ async def test_a_cancelled_run_settles_a_refusals_stuck_stop(tmp_path, monkeypat
     await asyncio.wait_for(manager.wait(key), 10)
     assert active.stopping.done()  # cancelled and awaited, never left running
     assert active.process.returncode is not None
+
+
+
+# ----- MCP step 2: chat turns on Delibra tools (R4, R9, R15, R16, S2-1)
+def qualify_chat_for_mcp(monkeypatch, provider: str) -> None:
+    monkeypatch.setattr("app.request_channels.MCP_QUALIFIED", {(provider, "macos"): "1.0.0"})
+    monkeypatch.setattr("app.request_channels.host_key", lambda host=None: "macos")
+    monkeypatch.setattr("app.request_channels.read_request_channels", lambda home: {provider: "mcp"})
+
+    async def version(self, agent):
+        return "1.0.0"
+
+    monkeypatch.setattr("app.runner.RunManager.cli_version", version)
+
+
+def enable_chat_downloads(store: ProjectStore) -> None:
+    policy = store.coding_policy()
+    policy.downloads = DownloadPolicy(enabled=True, approval="manual", convert=True)
+    store.replace_coding_policy(policy)
+
+
+@pytest_asyncio.fixture
+async def mcp_service():
+    from app.mcp_endpoint import McpService
+
+    service = McpService()
+    await service.start()
+    try:
+        yield service
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_chat_turn_on_tools_requests_a_download_through_mcp(tmp_path, monkeypatch, mcp_service):
+    from app.download_manager import DownloadManager
+    from app.download_store import DownloadStore
+    from tests.test_auto import StubFetcher
+
+    qualify_chat_for_mcp(monkeypatch, "fake")
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, mode="mcp-ask", contexts=contexts)
+    enable_chat_downloads(store)
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+    manager.mcp = mcp_service
+    monkeypatch.setattr(sys.modules[__name__], "MCP_CALLS", [
+        {"__tool": "request_download", "request_id": "r1", "url": "https://arxiv.org/pdf/1", "purpose": "p"}])
+    record = await manager.wait(await manager.start(project_id, session_id, "Find it"))
+    workspace = store.workspace_dir(session_id)
+    assert contexts[0].mcp is not None and contexts[0].mcp.tools == ("request_download", "request_conversion")
+    assert "request_download tool" in contexts[0].system_note and "downloads/requests" not in contexts[0].system_note
+    assert not (workspace / "downloads" / "requests").exists()
+    assert DownloadStore(store.root).get("D1").state == "awaiting"
+    assert json.loads(record_output(store, session_id, record.n))[0] == {
+        "id": "D1", "state": "awaiting", "reason": "waiting for your approval"}
+    assert record.status == "complete" and not record.warnings
+    assert mcp_service._turns == {}  # the URL answers 404 after finalize
+    await manager.downloads.idle()
+
+
+def record_output(store: ProjectStore, session_id: str, n: int) -> str:
+    return (store.rounds_dir(session_id) / f"round-{n:02d}.md").read_text()
+
+
+@pytest.mark.asyncio
+async def test_a_chat_turn_without_download_tools_launches_as_before(tmp_path, monkeypatch, mcp_service):
+    qualify_chat_for_mcp(monkeypatch, "fake")
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
+    policy = store.coding_policy(); policy.downloads = DownloadPolicy(convert=False); store.replace_coding_policy(policy)
+    manager.downloads = RecordingDownloads(); manager.mcp = mcp_service
+    await manager.wait(await manager.start(project_id, session_id, "Hi"))
+    assert contexts[0].mcp is None and mcp_service._turns == {}
+
+
+@pytest.mark.asyncio
+async def test_a_claude_mcp_chat_whose_setting_turns_to_files_runs_stateless_with_safe_mode(
+        tmp_path, monkeypatch, mcp_service):
+    # Round 2, F8: also the planted-metadata case (a stored "mcp" with Claude set to files).
+    qualify_chat_for_mcp(monkeypatch, "claude")
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts, agent="claude")
+    manager.downloads = RecordingDownloads(); manager.mcp = mcp_service
+    await manager.wait(await manager.start(project_id, session_id, "Zero"))  # a round to stage
+    config = store.load_session(session_id)
+    config.cli_session_id, config.cli_session_channel = "planted-session", "mcp"
+    store.save_session(config)
+    monkeypatch.setattr("app.request_channels.read_request_channels", lambda home: {"claude": "files"})
+    record = await manager.wait(await manager.start(project_id, session_id, "Hi"))
+    assert contexts[1].mcp is None and contexts[1].resume_id is None and contexts[1].resume_strategy == "stateless"
+    assert any("Claude's request channel is files now" in w for w in record.warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_files_save_during_the_version_probe_wins(tmp_path, monkeypatch, mcp_service):
+    # Round 3, F15: the setting is read again after the last await before the decision.
+    qualify_chat_for_mcp(monkeypatch, "claude")
+    channels = {"claude": "mcp"}
+    monkeypatch.setattr("app.request_channels.read_request_channels", lambda home: dict(channels))
+
+    async def version(self, agent):
+        channels["claude"] = "files"  # the user saved Files while the probe ran
+        return "1.0.0"
+
+    monkeypatch.setattr("app.runner.RunManager.cli_version", version)
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts, agent="claude")
+    manager.downloads = RecordingDownloads(); manager.mcp = mcp_service
+    await manager.wait(await manager.start(project_id, session_id, "Hi"))
+    assert contexts[0].mcp is None and mcp_service._turns == {}
+
+
+@pytest.mark.asyncio
+async def test_listener_loss_before_the_decision_uses_files_with_the_warning(tmp_path, monkeypatch, mcp_service):
+    qualify_chat_for_mcp(monkeypatch, "fake")
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
+    manager.downloads = RecordingDownloads(); manager.mcp = mcp_service
+    await mcp_service.stop()
+    record = await manager.wait(await manager.start(project_id, session_id, "Hi"))
+    assert contexts[0].mcp is None
+    assert "/convert/requests/" in contexts[0].system_note
+    assert any("tool listener is not running" in w for w in record.warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_setup_after_registration_expires_the_url(tmp_path, monkeypatch, mcp_service):
+    qualify_chat_for_mcp(monkeypatch, "fake")
+    manager, project_id, session_id, store = setup_manager(tmp_path)
+    manager.downloads = RecordingDownloads(); manager.mcp = mcp_service
+    registered = []
+    real_register = mcp_service.register
+    monkeypatch.setattr(mcp_service, "register", lambda **kw: registered.append(real_register(**kw)) or registered[-1])
+    monkeypatch.setattr(manager, "_resolved", lambda command: (_ for _ in ()).throw(StorageError("no CLI")))
+    with pytest.raises(StorageError):
+        await manager.start(project_id, session_id, "Hi")
+    assert registered and mcp_service._turns == {}
+
+
+@pytest.mark.asyncio
+async def test_a_claude_chat_turn_on_tools_gets_the_memory_variable(tmp_path, monkeypatch, mcp_service):
+    qualify_chat_for_mcp(monkeypatch, "claude")
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, mode="print-env", contexts=contexts, agent="claude")
+    manager.downloads = RecordingDownloads(); manager.mcp = mcp_service
+    record = await manager.wait(await manager.start(project_id, session_id, "Hi"))
+    assert record_output(store, session_id, record.n) == "1" and contexts[0].mcp is not None
