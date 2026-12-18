@@ -1173,6 +1173,30 @@ def test_reconcile_interrupted_round_promotes_partial_and_session_remains_runnab
     assert not (rounds / "round-01.partial.md").exists()
 
 
+@pytest.mark.parametrize("agent, channel, kept", [
+    ("claude", "mcp", False), ("claude", "files", True), ("codex", "mcp", True),
+])
+def test_reconcile_drops_an_unchecked_claude_tools_session(tmp_path: Path, agent, channel, kept) -> None:
+    # MCP step 2, review round 1: Delibra died during a resumed Claude turn on Delibra tools, so
+    # its start-up check may never have passed; the next turn must not resume that native session.
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    store = ProjectStore(RegistryStore(tmp_path / "home").register("Alpha", project_dir))
+    session = make_session()
+    session.agent, session.status = agent, "running"
+    session.cli_session_id, session.cli_session_channel = "native-1", channel
+    session.rounds.append(RoundRecord(
+        n=1, status="running", error=None, warnings=[], agent=agent, model="sonnet", effort="high",
+        started_at="2026-07-17T00:01:00Z", finished_at=None, source=SourceDescriptor(type="user")))
+    store.create_session(session)
+    store.save_session(store.load_session(session.id))  # a .bak holding the id too
+
+    store.reconcile_session(session.id)
+    folder = store.session_dir(session.id)
+    ids = [json.loads((folder / name).read_text())["cli_session_id"] for name in ("config.json", "config.json.bak")]
+    assert ids == (["native-1", "native-1"] if kept else [None, None])
+
+
 def test_reconcile_keeps_existing_final_output_and_discards_stale_partial(
     tmp_path: Path,
 ) -> None:

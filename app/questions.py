@@ -739,7 +739,7 @@ class SpoolEntry:
     signature: tuple[int, int]
 
 
-def _open_spool(spool_dir: Path) -> int:
+def open_spool(spool_dir: Path) -> int:
     """Open the spool without following a symlink at it or at questions/.
 
     The agent can replace either directory mid-turn; O_NOFOLLOW on the full
@@ -760,7 +760,7 @@ def _open_spool(spool_dir: Path) -> int:
 def scan_spool(spool_dir: Path) -> list[SpoolEntry]:
     """List every spool entry, oldest first, without following symlinks."""
 
-    descriptor = _open_spool(spool_dir)
+    descriptor = open_spool(spool_dir)
     try:
         entries: list[SpoolEntry] = []
         with os.scandir(descriptor) as items:
@@ -788,7 +788,7 @@ def read_spool_file(
 ) -> bytes | None:
     """Read one spool file, one byte past the limit; None when it is gone."""
 
-    descriptor = _open_spool(spool_dir)
+    descriptor = open_spool(spool_dir)
     try:
         return _read_outbox(descriptor, name, limit)
     finally:
@@ -796,7 +796,7 @@ def read_spool_file(
 
 
 def remove_spool_entry(spool_dir: Path, name: str) -> None:
-    descriptor = _open_spool(spool_dir)
+    descriptor = open_spool(spool_dir)
     try:
         _remove_entry(descriptor, name)
     finally:

@@ -2639,6 +2639,26 @@ class RecordingDownloads:
 
 
 @pytest.mark.asyncio
+async def test_a_failed_finalize_still_ends_the_chat_download_turn(tmp_path: Path, monkeypatch) -> None:
+    # Review round 1 (pre-existing, now inconsistent): the fallback path ends the turn too.
+    manager, project_id, session_id, store = setup_manager(tmp_path)
+    policy = store.coding_policy()
+    policy.downloads = DownloadPolicy(enabled=True, approval="automatic")
+    store.replace_coding_policy(policy)
+    downloads = RecordingDownloads()
+    manager.downloads = downloads
+
+    async def broken(active, returncode):
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(manager, "_finalize_locked", broken)
+    key = await manager.start(project_id, session_id, "Find the paper")
+    with pytest.raises(RuntimeError):
+        await manager.wait(key)
+    assert [kind for kind, _ in downloads.events] == ["begin", "stop", "end"]
+
+
+@pytest.mark.asyncio
 async def test_a_chat_reply_gets_downloads_when_they_are_on(tmp_path: Path) -> None:
     contexts: list[RunContext] = []
     manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
@@ -3696,8 +3716,8 @@ async def test_a_failure_after_spawn_kills_the_process_group_and_stops_the_watch
         spawned.append(process)
         return process
 
-    def recording_watch(project_id, turn, allowed=lambda: True):
-        watch = real_watch(project_id, turn, allowed)
+    def recording_watch(project_id, turn, allowed=lambda: True, wake=None):
+        watch = real_watch(project_id, turn, allowed, wake)
         watches.append(watch[1])
         return watch
 
@@ -4373,14 +4393,45 @@ async def test_a_refused_turn_forgets_the_native_session(tmp_path, monkeypatch, 
 
 @pytest.mark.asyncio
 async def test_a_refusal_survives_a_failed_cleanup(tmp_path, monkeypatch, mcp_service):
-    # Round 2/3, F2: the marks path is a directory the child made; the refusal still lands.
+    # Round 2/3, F2, review round 1: the workspace is gone by finalize (its ownership check raises);
+    # the turn still ends and the refusal still lands.
     monkeypatch.setattr("app.runner.TERMINATE_GRACE_SECONDS", 0.5)
     contexts: list[RunContext] = []
     manager, project_id, session_id, store = claude_chat_on_mcp(tmp_path, monkeypatch, mcp_service,
-                                                                mode="refuse-marks-dir", contexts=contexts)
+                                                                mode="refuse-ignore-term", contexts=contexts)
     seed_mcp_resume(store, session_id)
-    record = await manager.wait(await manager.start(project_id, session_id, "One"))
+    real_finalize = manager._finalize
+
+    async def finalize_without_workspace(active, returncode):
+        shutil.rmtree(store.workspace_dir(session_id))
+        await real_finalize(active, returncode)
+
+    monkeypatch.setattr(manager, "_finalize", finalize_without_workspace)
+    key = await manager.start(project_id, session_id, "One")
+    record = await asyncio.wait_for(manager.wait(key), 10)
+    assert record.status == "error"
     assert record.warnings.count(ISOLATION) == 1
+    assert saved_native_ids(store, session_id) == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_before_the_startup_report_is_not_called_a_refusal(tmp_path, monkeypatch, mcp_service):
+    # Review round 1: a Cancel before init leaves isolation unknown: files are still discarded and the
+    # native session dropped, but the turn says why, without a refusal or MCP_NO_INIT.
+    from app.runner import ISOLATION_UNCHECKED, MCP_NO_INIT
+
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = claude_chat_on_mcp(tmp_path, monkeypatch, mcp_service,
+                                                                mode="sleep", contexts=contexts)
+    seed_mcp_resume(store, session_id)
+    key = await manager.start(project_id, session_id, "One")
+    await asyncio.sleep(0.3)
+    await manager.cancel(key)
+    record = await manager.wait(key)
+    assert contexts[0].mcp is not None
+    assert record.status == "cancelled"
+    assert record.warnings.count(ISOLATION_UNCHECKED) == 1 and ISOLATION not in record.warnings
+    assert MCP_NO_INIT not in (record.error or "")
     assert saved_native_ids(store, session_id) == [None, None]
 
 

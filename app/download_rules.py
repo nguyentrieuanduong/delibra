@@ -355,11 +355,14 @@ def parse_convert_request(data: bytes) -> str:
     return convert_path(value["path"])
 
 
+CONVERT_PATH_MAX_CHARS = 1024  # shared with the request_conversion schema
+
+
 def convert_path(path: object) -> str:
     """A conversion request's path, file or tool (shape only: the worker refuses a path
     outside the project or not convertible, MCP step 2 R5)."""
 
-    if not isinstance(path, str) or not path.strip() or len(path) > 1024:
+    if not isinstance(path, str) or not path.strip() or len(path) > CONVERT_PATH_MAX_CHARS:
         raise RequestError("path must be a non-empty project-relative path")
     try:
         path.encode("utf-8")  # a JSON escape can decode to a lone surrogate (review B1)

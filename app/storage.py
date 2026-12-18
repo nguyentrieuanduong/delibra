@@ -3832,7 +3832,13 @@ class ProjectStore:
             round_record.error = "interrupted by restart"
             round_record.finished_at = utc_now()
         config.status = "error"
-        self.save_session(config)
+        # MCP step 2 (review round 1): an interrupted Claude turn on Delibra tools may never have
+        # passed its start-up check; forget its native session in both copies, as a refusal does.
+        unchecked = config.agent == "claude" and config.cli_session_channel == "mcp"
+        if unchecked:
+            config.cli_session_id = None
+            config.cli_session_channel = None
+        self.save_session(config, replace_recovery=unchecked)
         for partial in partials_to_remove:
             partial.unlink(missing_ok=True)
         return config

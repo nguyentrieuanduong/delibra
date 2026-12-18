@@ -12,13 +12,13 @@ from typing import Any
 
 from app.download_manager import UNREADABLE_WARNING, DownloadManager, DownloadTurn
 from app.download_rules import (
-    FILENAME_MAX_CHARS, PURPOSE_MAX_CHARS, TURN_MAX_CONVERSIONS, TURN_MAX_REQUESTS, URL_MAX_CHARS,
+    CONVERT_PATH_MAX_CHARS, FILENAME_MAX_CHARS, PURPOSE_MAX_CHARS, TURN_MAX_CONVERSIONS, TURN_MAX_REQUESTS,
+    URL_MAX_CHARS,
     RequestError, convert_path, proposed_download,
 )
 from app.mcp_endpoint import Tool, ToolError
 from app.storage import StorageError
 
-PATH_MAX_CHARS = 1024
 _REQUEST_ID = {
     "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$",
     "description": "A new id you choose for this request; reuse it only to retry the same call.",
@@ -46,7 +46,7 @@ CONVERSION_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "request_id": _REQUEST_ID,
-        "path": {"type": "string", "minLength": 1, "maxLength": PATH_MAX_CHARS},
+        "path": {"type": "string", "minLength": 1, "maxLength": CONVERT_PATH_MAX_CHARS},
     },
     "required": ["request_id", "path"],
     "additionalProperties": False,

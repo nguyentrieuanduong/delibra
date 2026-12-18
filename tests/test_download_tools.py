@@ -179,3 +179,36 @@ def test_a_fault_after_the_save_keeps_one_record_and_a_retry_returns_it(tmp_path
     else:
         assert list(turn.convert_files) == ["C1"] and jobs <= 1
     assert manager.turn_warnings(turn)  # every fault is named
+
+
+@pytest.mark.parametrize("tool, store_file, warning", [
+    ("request_download", "requests.json", "download records are unreadable"),
+    ("request_conversion", "conversions.json", "conversion records are unreadable"),
+])
+def test_an_unreadable_store_saves_nothing_warns_and_a_later_retry_saves_once(tmp_path, tool, store_file, warning):
+    # Review round 1: the StorageError branch: no cached result, so a retry after recovery is saved once.
+    convert_project(tmp_path, "a.pdf")
+
+    async def run():
+        manager, turn, tools = tools_for(tmp_path)
+        mcp_turn = registered(turn, tools)
+        stored = turn.store_root / "downloads" / store_file
+        stored.parent.mkdir(parents=True, exist_ok=True)
+        stored.write_text("not json")
+        arguments = ({"request_id": "r1", "url": "https://arxiv.org/pdf/1", "purpose": "p"}
+                     if tool == "request_download" else {"request_id": "r1", "path": "a.pdf"})
+        first = await call_tool(mcp_turn, tool, dict(arguments))
+        stored.unlink()
+        again = await call_tool(mcp_turn, tool, dict(arguments))
+        manager.converter.release.set()
+        await manager.idle()
+        return manager, turn, first, again
+
+    manager, turn, first, again = asyncio.run(run())
+    assert first[1] is True                                   # an error result, not a saved record
+    assert any(text.startswith(warning) for text in manager.turn_warnings(turn))
+    assert again[1] is False and again[0]["id"] in ("D1", "C1")
+    if tool == "request_download":
+        assert [r.id for r in DownloadStore(turn.store_root).load().requests] == ["D1"]
+    else:
+        assert list(turn.convert_files) == ["C1"]

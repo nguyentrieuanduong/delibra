@@ -141,6 +141,8 @@ STATELESS_CONTINUATION_WARNING = (
 )
 # MCP step 2 (R11): a Claude turn without --safe-mode whose start-up check did not pass.
 ISOLATION_REFUSED = "file requests were not processed: Claude's startup was refused"
+# Review round 1: a Cancel or timeout before Claude's start-up report leaves isolation unknown.
+ISOLATION_UNCHECKED = "file requests were not processed: the turn ended before Claude's startup check"
 MCP_NO_INIT = (
     "Claude ended before its start-up report, so Delibra could not check what Claude loaded in a "
     "turn that uses Delibra tools; its output was not used."
@@ -201,6 +203,7 @@ class ActiveRun:
     start_roots: tuple[str, ...] | None = None
     # A chat reply's Delibra downloads turn; None when downloads are off.
     download_turn: DownloadTurn | None = None
+    download_ended: bool = False
     # A code-execution turn's access requests (P2), and their spool watch.
     access_turn: AccessTurn | None = None
     access_watch: tuple[asyncio.Event, asyncio.Task[None]] | None = None
@@ -240,6 +243,7 @@ class ActiveRun:
     # requests are processed) or "refused" (none are, R11). "none": no check applies.
     isolation: str = "none"
     isolation_settled: bool = False
+    isolation_clean: asyncio.Event = field(default_factory=asyncio.Event)  # wakes the file watchers
     stopping: asyncio.Task[None] | None = None
     usage: TurnUsage | None = None
     context_reading: ContextReading | None = None
@@ -1450,7 +1454,7 @@ class RunManager:
                 round_n=round_n, global_roots=await asyncio.to_thread(global_code_roots, self.settings.home),
             )
             active.access_watch = self._start_access_watch(
-                project_id, active.access_turn, partial(_files_allowed, active))
+                project_id, active.access_turn, partial(_files_allowed, active), active.isolation_clean)
             excluded = project_download_excludes(store)
             active.commit_turn = CommitTurn(
                 store.project_path, spools.commits, spools.commit_results,
@@ -1463,7 +1467,8 @@ class RunManager:
                 agent=config.name, auto_id=auto_request.auto_id if auto_request is not None else None,
                 lock=self._commit_locks.setdefault(project_id, asyncio.Lock()),
             )
-            active.commit_watch = self._start_commit_watch(active.commit_turn, partial(_files_allowed, active))
+            active.commit_watch = self._start_commit_watch(
+                active.commit_turn, partial(_files_allowed, active), active.isolation_clean)
         active.task = asyncio.create_task(
             self._run_active(active, command.stdin),
             name=f"delibra-run-{session_id}-{round_n}",
@@ -2141,6 +2146,7 @@ class RunManager:
                 # A clean init: file requests may be processed, even when Claude reports
                 # Delibra's server as not connected (that is the "unavailable" warning, R11).
                 active.isolation = "clean"
+                active.isolation_clean.set()  # files written before the check are taken now
             if turn is not None:
                 turn.cli_unavailable = not event.ok
                 if event.ok:  # Claude says Delibra's server is not connected: the gate stays shut (R2 B2)
@@ -2469,6 +2475,7 @@ class RunManager:
 
     def _start_access_watch(
         self, project_id: str, turn: AccessTurn, allowed: Callable[[], bool] = lambda: True,
+        wake: asyncio.Event | None = None,
     ) -> tuple[asyncio.Event, asyncio.Task[None]]:
         stop = asyncio.Event()
 
@@ -2487,11 +2494,12 @@ class RunManager:
         return stop, asyncio.create_task(watch_spool(
             turn.spool_dir, harvest, stop,
             on_failure=lambda: turn.warn("live access requests unavailable; requests arrive at turn end"),
+            wake=wake,
         ))
 
     @staticmethod
     def _start_commit_watch(
-        turn: CommitTurn, allowed: Callable[[], bool] = lambda: True,
+        turn: CommitTurn, allowed: Callable[[], bool] = lambda: True, wake: asyncio.Event | None = None,
     ) -> tuple[asyncio.Event, asyncio.Task[None]]:
         stop = asyncio.Event()
 
@@ -2502,6 +2510,7 @@ class RunManager:
         return stop, asyncio.create_task(watch_spool(
             turn.spool_dir, harvest, stop,
             on_failure=lambda: turn.warn("live commit requests unavailable; commits run at turn end"),
+            wake=wake,
         ))
 
     async def _finish_commit_turn(self, active: ActiveRun) -> None:
@@ -2558,24 +2567,33 @@ class RunManager:
         if active.isolation_settled:
             return
         active.isolation_settled = True
+        warning = ISOLATION_REFUSED
         if active.isolation == "pending":
             if active.process is None:
                 active.isolation = "none"  # the CLI never ran: nothing to check, nothing written
                 return
             active.isolation = "refused"
-            active.errors.append(MCP_NO_INIT)
-            active.error_categories.append("permanent")
+            if active.cancel_requested or active.timeout_claimed:
+                warning = ISOLATION_UNCHECKED  # unknown, so handled as refused, but not called one
+            else:
+                active.refused = True  # _fold_error_category: permanent, never a quota or auth pause
+                active.errors.append(MCP_NO_INIT)
+                active.error_categories.append("permanent")
         if active.isolation != "refused":
             return
-        active.refused = True  # _fold_error_category: permanent, never a quota or auth pause
         active.cli_session_id = None
         active.config.cli_session_id = None
         active.config.cli_session_channel = None
-        active.warnings.append(ISOLATION_REFUSED)
+        active.warnings.append(warning)
         for turn in (active.access_turn, active.commit_turn):
             if turn is not None:
                 discard_spool(turn.spool_dir)
-        workspace = active.store.workspace_dir(active.key.session_id)
+        try:  # the workspace can be gone or replaced by now (review round 1): never raise here
+            workspace = active.store.workspace_dir(active.key.session_id)
+        except Exception:
+            LOGGER.warning("refused turn %s: workspace unavailable; note marks not discarded", active.key,
+                           exc_info=True)
+            return
         if active.auto_request is None:
             discard_entry(workspace, CHAT_MARKS_NAME)
         else:
@@ -2652,7 +2670,17 @@ class RunManager:
         finally:
             if active.mcp_turn is not None and active.auto_request is None and self.mcp is not None:
                 self.mcp.forget(active.mcp_turn)  # chat: the URL answers 404 from here, on every path
+            if active.download_turn is not None and self.downloads is not None and not active.download_ended:
+                await self._end_download_turn(active)  # the fallback path ends it too (review round 1)
             await self._release_docker(active)
+
+    async def _end_download_turn(self, active: ActiveRun) -> None:
+        active.download_ended = True
+        try:
+            await self.downloads.stop_watch(active.download_turn)
+        except Exception:
+            LOGGER.exception("Could not stop the download watch of %s", active.key)
+        self.downloads.end_turn(active.download_turn)
 
     async def _release_docker(self, active: ActiveRun) -> None:
         """P4: the turn has ended; its Docker lease starts the VM's idle time."""
@@ -2780,6 +2808,7 @@ class RunManager:
                 # settle: a chat reply never pauses; model checks finish in the background.
                 self.downloads.harvest(turn, final=True)
             finally:
+                active.download_ended = True
                 self.downloads.end_turn(turn)
             active.warnings.extend(turn.warnings)
         if active.private_watch is not None:

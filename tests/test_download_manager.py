@@ -1378,6 +1378,31 @@ async def test_a_failed_mark_reports_the_stored_state(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_failed_conversion_mark_reports_the_stored_state(tmp_path, monkeypatch):
+    # Review round 1: the conversion read-back of _mark_failed (round 3, F4) is exercised too.
+    from app.convert_store import ConversionStore
+
+    convert_project(tmp_path, "a.pdf")
+    manager = DownloadManager(settings_for(tmp_path), {}, converter=GatedConverter())
+    turn = chat_turn(tmp_path, session="m" * 32, round_n=1, convert=True)
+    manager.begin_turn(turn)
+    real_update = ConversionStore.update
+
+    def update(self, cid, **changes):
+        if changes.get("state") == "failed":
+            raise StorageError("disk")
+        return real_update(self, cid, **changes)
+
+    monkeypatch.setattr(manager._queue, "enqueue", _raise(RuntimeError("no slot")))
+    monkeypatch.setattr(ConversionStore, "update", update)
+    record = manager.accept_conversion(turn, "a.pdf", request="r1")
+    assert record.state == ConversionStore(turn.store_root).load()[0].state == "queued"
+    assert ("conversion request C1 could not be queued, and could not be marked failed"
+            in manager.turn_warnings(turn))
+    manager.end_turn(turn)
+
+
+@pytest.mark.asyncio
 async def test_a_failed_check_start_leaves_no_stranded_batch(tmp_path, monkeypatch):
     # Round 3, F16: the batch is rolled back, so the next request starts a check.
     manager, turn = setup(tmp_path, model_check=True)
@@ -1479,8 +1504,24 @@ def test_stray_names_are_bounded_and_safe_to_show(tmp_path):
         (spool / f"c{n}.json").write_text("{}")
     [warning] = stray_request_warnings(tmp_path)
     assert warning.endswith(", …)") and warning.count(".json") == 3
-    (spool / ("x" * 200)).write_text("{}")
-    assert all(len(name) <= 64 for name in warning.split("(")[1].split(", "))
+    long_root = tmp_path / "long"
+    (long_root / "convert" / "requests").mkdir(parents=True)
+    (long_root / "convert" / "requests" / ("x" * 200)).write_text("{}")
+    [warning] = stray_request_warnings(long_root)  # review round 1: the only name, so it is shown
+    assert f"({'x' * 64})" in warning and "x" * 65 not in warning
+
+
+def test_stray_names_never_follow_a_linked_parent(tmp_path):
+    # Review round 1: a symlink at convert/ (not only at requests/) is never followed.
+    from app.download_manager import stray_request_warnings
+
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "requests").mkdir(parents=True)
+    (elsewhere / "requests" / "secret-name.json").write_text("{}")
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "convert").symlink_to(elsewhere, target_is_directory=True)
+    assert stray_request_warnings(root) == []
 
 
 def test_tool_turn_notes_name_the_tools_and_leave_no_spool(tmp_path) -> None:

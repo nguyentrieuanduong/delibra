@@ -52,7 +52,7 @@ from app.download_store import (
 )
 from app.prompts import BUILT_IN, PromptError, Prompts
 from app.questions import (
-    OutboxError, clear_spool, prepare_spool, read_spool_file, remove_spool_entry, scan_spool,
+    OutboxError, clear_spool, open_spool, prepare_spool, read_spool_file, remove_spool_entry, scan_spool,
 )
 from app.storage import ProjectStore, RegistryStore, StorageError, open_project_file
 from app.models import Project
@@ -105,20 +105,23 @@ def stray_request_warnings(temp_root: Path) -> list[str]:
 
 
 def _first_names(spool: Path, limit: int) -> list[str]:
-    """At most `limit` entry names, read without following links or sorting the whole
-    directory (round 3, F18); each safe to store and render."""
+    """At most `limit` entry names, read without following links (at the spool or its parent,
+    review round 1) or sorting the whole directory (round 3, F18); each safe to store and render."""
 
     try:
-        descriptor = os.open(spool, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError:
-        return []  # absent, or not a directory: no request file was written there
+        descriptor = open_spool(spool)
+    except (OSError, OutboxError):
+        return []  # absent, or not a real directory: no request file was written there
+    names: list[str] = []
     try:
         with os.scandir(descriptor) as items:
-            return [display_name(item.name) for item in itertools.islice(items, limit)]
+            for item in itertools.islice(items, limit):
+                names.append(display_name(item.name))
     except OSError:
-        return []
+        pass  # keep the names read so far
     finally:
         os.close(descriptor)
+    return names
 
 
 def display_name(name: str) -> str:
@@ -906,9 +909,7 @@ class DownloadManager:
             except BaseException:
                 # Round 3, F16: no batch without its task, or no later request starts a check.
                 coroutine.close()
-                batch.remove(rid)
-                if not batch:
-                    self._pending.pop(turn, None)
+                self._pending.pop(turn, None)  # the batch held only this id
                 raise
             turn.checks.append(task)
             self._tasks.add(task)  # shutdown cancels checks too

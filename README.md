@@ -272,7 +272,9 @@ output style, non-built-in plugins) or if the report is not in the form
 Delibra checks; no request is saved before that check passes. Until then Delibra also holds
 the turn's access, commit and note-read files, and if the check fails it
 discards them, marks the turn failed and forgets the chat's native session,
-so the next turn starts from the saved history. Request files an agent writes
+so the next turn starts from the saved history. A turn cancelled or timed out
+before the check is handled the same way (it says so, without calling it a
+refusal), and so is one interrupted by a Delibra restart. Request files an agent writes
 on a Delibra tools turn are not read: the turn warns, naming the first few.
 The file channel stays maintained.
 
@@ -282,7 +284,11 @@ Accepted risks of Delibra tools (MCP step 1, 2026-12-17):
   with its turn, but there is no other authentication: programs running as
   you can see it in `ps` (it is on the CLI's command line; on Linux, every
   local account can, unless `/proc` is mounted with `hidepid`) and could ask
-  questions as that turn until it ends. The private listener's access-log
+  questions, request downloads and request conversions as that turn until it
+  ends. Since MCP step 2 (2026-12-18), chat turns with downloads or conversion
+  on have such a URL too (Codex uses Delibra tools by default). Downloads wait
+  for your approval unless you chose Automatic; conversions of project files
+  run without approval, at most 20 per turn. The private listener's access-log
   lines are dropped; Delibra's own log lines name a turn without the URL's
   random part.
 - **Containers.** Where containers reach this machine's `127.0.0.1` (Lima
@@ -293,7 +299,8 @@ Accepted risks of Delibra tools (MCP step 1, 2026-12-17):
   change keeps the sentence "Prefer one question per file" on MCP turns
   (Settings → Prompts shows it); edit or reset it to drop it. Likewise a saved
   `downloads` or `convert` override keeps "never edit, rename or reuse a file"
-  on Delibra tools turns (MCP step 2, 2026-12-18). Any edited
+  on Delibra tools turns (MCP step 2, 2026-12-18); on Files turns a text that
+  says it is used as written, and any other text gets that rule added. Any edited
   `questions_ask` text gets the earlier Files rules, without that sentence;
   the Prompts preview shows exactly what a Files turn receives.
 - **Idle connections.** uvicorn has no header-read timeout and applies its
