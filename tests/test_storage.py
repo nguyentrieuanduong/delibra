@@ -2233,3 +2233,14 @@ def test_an_invalid_orphan_entry_is_skipped_and_never_blocks_the_registry(tmp_pa
     registry.unregister(project.id)
     assert registry.orphaned_vms() == [good]
     assert "invalid orphaned VM entry" in caplog.text
+
+
+@pytest.mark.parametrize("stored, read", [("files", "files"), ("mcp", "mcp"), ("other", None), (3, None), (None, None)])
+def test_the_native_session_channel_reads_strictly(stored, read) -> None:
+    # MCP step 2 (R16): the channel a native session started with; anything else reads as unknown.
+    data = {"id": "b" * 32, "name": "r", "agent": "codex", "model": "m", "effort": "high",
+            "role_instructions": "", "cli_session_id": "x", "status": "idle",
+            "created_at": "2026-12-18T00:00:00Z", "cli_session_channel": stored}
+    config = SessionConfig.from_dict(data)
+    assert config.cli_session_channel == read
+    assert SessionConfig.from_dict(config.to_dict()).cli_session_channel == read

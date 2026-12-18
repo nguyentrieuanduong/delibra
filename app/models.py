@@ -1371,6 +1371,10 @@ class SessionConfig:
     context_baseline_round: int = 0
     context_summary: ContextSummaryArtifact | None = None
     round_floor: int = 0
+    # The request channel ("files" | "mcp") the native session `cli_session_id` started with
+    # (MCP step 2, R16): its system part is a snapshot, so a resumed chat keeps that channel.
+    # Read only while cli_session_id is set; None (absent on older records) means files.
+    cli_session_channel: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.round_floor) is not int or self.round_floor < 0:
@@ -1412,6 +1416,11 @@ class SessionConfig:
             context_summary=(
                 ContextSummaryArtifact.from_dict(data["context_summary"])
                 if data.get("context_summary") is not None
+                else None
+            ),
+            cli_session_channel=(
+                data.get("cli_session_channel")
+                if data.get("cli_session_channel") in ("files", "mcp")
                 else None
             ),
         )
