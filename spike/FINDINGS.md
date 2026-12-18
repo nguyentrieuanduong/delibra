@@ -1701,6 +1701,12 @@ private mock server on loopback through the test-only resolver (automatic approv
 | Chat | claude 2.1.352, haiku (no `--safe-mode`) | init check passed; `request_download` → D2, `request_conversion` → C2 (request id chosen by the model); no warning, no refusal; D2 fetched and converted, C2 reused C1's output (unchanged file) |
 | Auto discussion | both, 1 cycle | converged, no warnings, **no tool calls**: both agents treated the topic's "request X" as untrusted staged material and declined (research-prompt design, not a tool fault) |
 
+User's own Auto run (2026-12-18, real project, Claude Code 2.1.352 `opus` on Delibra tools, Manual approval): the
+Claude discussion turn called `request_download` (its own request id), no warning, no refusal; the download was
+approved, fetched (arxiv, 2.2 MB) and converted automatically. The run was stopped before Codex's turn; no
+`request_conversion` call was needed. Codex in Auto on Delibra tools rests on step 1 (`ask_user`) and the scripted
+real-app runs.
+
 No `/mcp/` access-log lines, no log warnings or errors. Negative control: the production address policy
 with the same resolver refuses the fetch ("the host resolves to a non-public address"). Copied Codex
 login deleted after the run.
