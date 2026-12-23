@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterable, Awaitable, Callable
+from contextlib import suppress
 import ctypes
 from dataclasses import dataclass
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import logging
 import os
 from pathlib import Path, PurePosixPath
@@ -19,12 +20,14 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from app.download_rules import (
-    detect_type, is_executable, is_public_address, refused_extension, safe_host, sanitize_filename, url_flags,
+    DOWNLOAD_NAME_MAX_CHARS, TypeCheck, check_type, detect_type, expected_type, is_executable, is_public_address, refused_extension, safe_host,
+    safe_name, sanitize_filename, url_flags,
 )
+from app.security import ADD_FILE_MAX_BYTES
 from app.storage import StorageError, ensure_project_subdirectory, open_project_directory, writable_root_parts
 
 LOGGER = logging.getLogger(__name__)
-FILE_MAX_BYTES = 100 * 1024 * 1024
+FILE_MAX_BYTES = ADD_FILE_MAX_BYTES  # a download and an added file have one limit
 MAX_REDIRECTS = 5
 CONNECT_TIMEOUT = 15.0
 DOWNLOAD_TIMEOUT = 600.0
@@ -33,15 +36,17 @@ HEAD_BYTES = 4096
 USER_AGENT = "Delibra-Downloader/1"
 NAME_ATTEMPTS = 1000
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
-_CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+_CREATE_READABLE = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 
 Resolver = Callable[[str, int], Awaitable[list[tuple[str, int]]]]
 
 
 class FetchError(Exception):
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, *, status: int | None = None) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.status = status  # the site's HTTP answer, when that is the reason
 
 
 class Budget(Protocol):
@@ -56,6 +61,8 @@ class FetchResult:
     sha256: str
     size: int
     detected_type: str
+    type_warning: str | None = None
+    expected: str | None = None  # what the link and its redirects promised
 
 
 async def system_resolve(host: str, port: int) -> list[tuple[str, int]]:
@@ -102,7 +109,7 @@ class _PartFile:
             os.unlink(self.part, dir_fd=self.directory)
         except FileNotFoundError:
             pass
-        self.descriptor = os.open(self.part, _CREATE, 0o644, dir_fd=self.directory)
+        self.descriptor = os.open(self.part, _CREATE_READABLE, 0o644, dir_fd=self.directory)
         try:
             _quarantine(self.descriptor)
         except FetchError:
@@ -114,6 +121,10 @@ class _PartFile:
         view = memoryview(data)
         while view:
             view = view[os.write(self.descriptor, view):]
+
+    def check_type(self, expected: str | None, detected: str) -> TypeCheck:
+        with os.fdopen(os.dup(self.descriptor), "rb") as handle:
+            return check_type(expected, detected, handle)
 
     def commit(self) -> str:
         os.close(self.descriptor)
@@ -158,7 +169,7 @@ class Fetcher:
         self._resolve = resolve
         self._allowed = address_allowed
 
-    async def _vetted(self, host: str, port: int) -> tuple[str, int]:
+    async def vetted(self, host: str, port: int) -> tuple[str, int]:
         # Reasons never name the host: a hidden URL's host can be its payload (B3).
         try:
             pairs = await self._resolve(host, port)
@@ -171,18 +182,23 @@ class Fetcher:
         return pairs[0]
 
     async def fetch(self, url: str, *, check_first: bool, project_root: Path, folder: str,
-                    filename: str | None, request_id: str, budget: Budget) -> FetchResult:
+                    filename: str | None, request_id: str, budget: Budget,
+                    on_type: Callable[[str], None] = lambda kind: None) -> FetchResult:
+        """`on_type` hears the type a redirect names as soon as it is known, so that it is kept
+        however this download ends (DL1-15)."""
+
         # httpx's timeout bounds each read; this bounds the whole download, so
         # a slow-drip server cannot hold a download slot for ever.
         try:
             async with asyncio.timeout(DOWNLOAD_TIMEOUT):
-                return await self._fetch(url, check_first, project_root, folder, filename, request_id, budget)
+                return await self._fetch(url, check_first, project_root, folder, filename, request_id, budget, on_type)
         except TimeoutError as exc:
             raise FetchError("download timed out") from exc
 
     async def _fetch(self, url: str, check_first: bool, project_root: Path, folder: str,
-                     filename: str | None, request_id: str, budget: Budget) -> FetchResult:
-        current = url
+                     filename: str | None, request_id: str, budget: Budget, on_type: Callable[[str], None]) -> FetchResult:
+        current, expected = url, expected_type(filename, url)
+        hops: list[str] = []
         timeout = httpx.Timeout(DOWNLOAD_TIMEOUT, connect=CONNECT_TIMEOUT)
         async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=timeout,
                                      headers={"User-Agent": USER_AGENT}) as client:
@@ -197,7 +213,7 @@ class Fetcher:
                 parts = urlsplit(current)
                 host = (parts.hostname or "").lower()
                 https = parts.scheme == "https"
-                address, port = await self._vetted(host, parts.port or (443 if https else 80))
+                address, port = await self.vetted(host, parts.port or (443 if https else 80))
                 shown = f"[{address}]" if ":" in address else address
                 target = f"{parts.scheme}://{shown}:{port}{parts.path or '/'}" + (f"?{parts.query}" if parts.query else "")
                 request = client.build_request(
@@ -215,46 +231,87 @@ class Fetcher:
                         if not location:
                             raise FetchError("redirect without a Location")
                         current = urljoin(current, location)
+                        hops.append(current)
+                        if expected is None and (expected := expected_type(filename, url, *hops)) is not None:
+                            on_type(expected)
                         continue
                     if response.status_code != 200:
-                        raise FetchError(f"HTTP {response.status_code}")
+                        raise FetchError(f"HTTP {response.status_code}", status=response.status_code)
                     name = sanitize_filename(filename, current)
                     return await self._save(
-                        response, current, project_root, f"{folder}/{safe_host(host)}", name, request_id, budget
+                        response, current, project_root, f"{folder}/{safe_host(host)}", name, request_id, budget, expected,
                     )
                 finally:
                     await response.aclose()
             raise FetchError("too many redirects")
 
     async def _save(self, response: httpx.Response, final_url: str, project_root: Path,
-                    folder: str, name: str, request_id: str, budget: Budget) -> FetchResult:
-        length = response.headers.get("content-length", "")
-        if length.isdigit() and int(length) > FILE_MAX_BYTES:
-            raise FetchError("file is over the 100 MB limit")
-        reserved = await budget.reserve(min(int(length), FILE_MAX_BYTES) if length.isdigit() else FILE_MAX_BYTES)
-        written, digest, head = 0, sha256(), b""
-        try:
-            with _PartFile(project_root, folder, name, request_id) as part:
-                try:
-                    async for chunk in response.aiter_bytes(CHUNK):
-                        if written + len(chunk) > FILE_MAX_BYTES:
-                            raise FetchError("file is over the 100 MB limit")
-                        if written + len(chunk) > reserved:
-                            reserved += await budget.reserve(written + len(chunk) - reserved)
-                            if written + len(chunk) > reserved:
-                                raise FetchError("run download budget exhausted")
-                        if len(head) < HEAD_BYTES:
-                            head += chunk[: HEAD_BYTES - len(head)]
-                            if len(head) >= 4 and is_executable(head):
-                                raise FetchError("executable content refused")
-                        part.write(chunk)
-                        digest.update(chunk)
-                        written += len(chunk)
-                except httpx.HTTPError as exc:
-                    raise FetchError(f"download failed: {type(exc).__name__}") from exc
-                if is_executable(head):
-                    raise FetchError("executable content refused")
-                saved = part.commit()
-        finally:
+                    folder: str, name: str, request_id: str, budget: Budget,
+                    expected: str | None = None) -> FetchResult:
+        async def chunks() -> AsyncIterable[bytes]:
+            try:
+                async for chunk in response.aiter_bytes(CHUNK):
+                    yield chunk
+            except httpx.HTTPError as exc:
+                raise FetchError(f"download failed: {type(exc).__name__}") from exc
+
+        return await save_chunks(
+            chunks(), final_url, project_root, folder, name, request_id, budget,
+            length=response.headers.get("content-length", ""), expected=expected,
+            media=response.headers.get("content-type", ""),
+        )
+
+
+async def save_chunks(chunks: AsyncIterable[bytes], final_url: str, project_root: Path, folder: str, name: str,
+                      request_id: str, budget: Budget, *, length: str = "", expected: str | None = None, media: str = "",
+                      accept: Callable[[TypeCheck], None] = lambda check: None) -> FetchResult:
+    """Every file Delibra saves for a request goes through here: a direct download, the
+    hidden browser's file and one the user adds. `accept` may still refuse it by raising."""
+
+    if length.isdigit() and int(length) > FILE_MAX_BYTES:
+        raise FetchError("file is over the 100 MB limit")
+    reserved = await budget.reserve(min(int(length), FILE_MAX_BYTES) if length.isdigit() else FILE_MAX_BYTES)
+    written, digest, head = 0, sha256(), b""
+    try:
+        with _PartFile(project_root, folder, name, request_id) as part:
+            async for chunk in chunks:
+                if written + len(chunk) > FILE_MAX_BYTES:
+                    raise FetchError("file is over the 100 MB limit")
+                if written + len(chunk) > reserved:
+                    reserved += await budget.reserve(written + len(chunk) - reserved)
+                    if written + len(chunk) > reserved:
+                        raise FetchError("run download budget exhausted")
+                if len(head) < HEAD_BYTES:
+                    head += chunk[: HEAD_BYTES - len(head)]
+                    if len(head) >= 4 and is_executable(head):
+                        raise FetchError("executable content refused")
+                part.write(chunk)
+                digest.update(chunk)
+                written += len(chunk)
+            if is_executable(head):
+                raise FetchError("executable content refused")
+            detected = detect_type(head, media)
+            check = part.check_type(expected, detected)
+            if check.warning is not None and detected == "html":
+                # Named by what it is, within the length limit.
+                part.name = safe_name(f"{PurePosixPath(name).stem}.html", max_chars=DOWNLOAD_NAME_MAX_CHARS)
             await budget.release(reserved - written)
-        return FetchResult(final_url, f"{folder}/{saved}", digest.hexdigest(), written, detect_type(head))
+            reserved = written
+            accept(check)
+            saved = part.commit()  # last: nothing after it can fail or be cancelled
+    finally:
+        if reserved > written:
+            await budget.release(reserved - written)
+    return FetchResult(final_url, f"{folder}/{saved}", digest.hexdigest(), written, detected, check.warning, expected)
+
+
+def remove_saved(project_root: Path, path: str, digest: str) -> None:
+    """Remove a file just published for a record that was not updated, if it is still the same."""
+
+    folder, _, leaf = path.rpartition("/")
+    with suppress(OSError, StorageError), open_project_directory(project_root, writable_root_parts(folder)) as at:
+        descriptor = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=at)
+        with os.fdopen(descriptor, "rb") as handle:
+            same = file_digest(handle, "sha256").hexdigest() == digest
+        if same:
+            os.unlink(leaf, dir_fd=at)

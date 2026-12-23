@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from http import HTTPStatus
 import ipaddress
+import re
 from typing import Any, Awaitable, Callable, Iterable
 from urllib.parse import urlsplit
 
@@ -20,6 +21,11 @@ Scope = dict[str, Any]
 Message = dict[str, Any]
 Receive = Callable[[], Awaitable[Message]]
 Send = Callable[[Message], Awaitable[None]]
+
+
+# Add file (DL1.3): the only request that may be larger than the app-wide limit.
+_ADD_FILE_PATH = re.compile(r"/projects/[^/]+/downloads/D[1-9][0-9]{0,8}/file")
+ADD_FILE_MAX_BYTES = 100 * 1024 * 1024
 
 
 class RequestBodyTooLarge(Exception):
@@ -386,10 +392,13 @@ class LocalSecurityMiddleware:
                 await _plain_response(send, HTTPStatus.FORBIDDEN, "Forbidden Origin")
                 return
 
+        body_limit = self.body_limit
+        if scope.get("method") == "POST" and _ADD_FILE_PATH.fullmatch(str(scope.get("path", ""))):
+            body_limit = max(body_limit, ADD_FILE_MAX_BYTES)  # counted as it streams, below
         content_length = _header(scope, b"content-length")
         if content_length is not None:
             try:
-                if int(content_length) > self.body_limit:
+                if int(content_length) > body_limit:
                     await _plain_response(
                         send,
                         HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
@@ -408,7 +417,7 @@ class LocalSecurityMiddleware:
             message = await receive()
             if message.get("type") == "http.request":
                 received += len(message.get("body", b""))
-                if received > self.body_limit:
+                if received > body_limit:
                     raise RequestBodyTooLarge
             return message
 

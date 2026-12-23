@@ -9,10 +9,15 @@ import json
 import shlex
 from pathlib import Path, PurePosixPath
 import re
+from typing import BinaryIO
 import unicodedata
 from urllib.parse import parse_qsl, unquote, urlsplit
+from xml.parsers import expat
+import zipfile
+import zlib
 
 from app import converter_formats as cf
+from app.bounded_zip import ZipListTooLong, open_zip
 from app.prompts import (
     FULL_CONVERT_LIST,
     BUILT_IN, CONVERT_TOOL, CONVERT_TOOL_WAIT_LOOP, CONVERT_WAIT_LOOP, DOWNLOAD_TOOL,
@@ -59,10 +64,54 @@ _EXECUTABLE = (
     b"xar!", b"!<arch>\n", b"\xed\xab\xee\xdb",  # macOS .pkg, .deb, .rpm (2026-11-16)
 )
 _MAGIC = (
-    (b"%PDF-", "pdf"), (b"PK\x03\x04", "zip"), (b"\x1f\x8b", "gzip"),
+    (b"%PDF-", "pdf"), (b"PK\x03\x04", "zip"), (b"PK\x05\x06", "zip"), (b"\x1f\x8b", "gzip"),  # PK 5 6: empty
     (b"\x89PNG\r\n\x1a\n", "png"), (b"\xff\xd8\xff", "jpeg"),
-    (b"II*\x00", "tiff"), (b"MM\x00*", "tiff"),
+    (b"II*\x00", "tiff"), (b"MM\x00*", "tiff"), (b"GIF87a", "gif"), (b"GIF89a", "gif"),
 )
+# DL1.2: only types with a certain signature are judged; the rest are never warned about.
+_EXPECTED = {
+    "pdf": "pdf", "docx": "docx", "xlsx": "xlsx", "pptx": "pptx", "zip": "zip", "gz": "gzip", "tgz": "gzip",
+    "png": "png", "jpg": "jpeg", "jpeg": "jpeg", "tif": "tiff", "tiff": "tiff", "gif": "gif", "webp": "webp",
+}
+# What the content type of an Office file's main part names; ms-*: with macros.
+_OFFICE_MAIN = {
+    "docx": ("wordprocessingml", "ms-word"), "xlsx": ("spreadsheetml", "ms-excel"),
+    "pptx": ("presentationml", "ms-powerpoint"),
+}
+# Bytes some files have before the mark: blanks, or a printer's job header. Elsewhere it may be only a mention.
+_PDF_HEADER = re.compile(rb"(?:\xef\xbb\xbf)?[\x00\s]*(?:\x1b%-12345X[^<]*?)?%PDF-\d\.\d")
+_PDF_LINE = re.compile(rb"[^\x20-\x7e][ \t]*%PDF-\d\.\d")
+# How a page without a doctype may open. Not <p> or <div>, which Markdown files also start with.
+_HTML_OPENING = re.compile(rb"<(?:html|head|title|meta|body|script|style)[\s>/]")
+# What a page declared as one must also show: any HTML element, wherever it opens. A PDF's "<</S /URI" is none.
+_HTML_TAG = re.compile(
+    rb"<!--|(?<!<)</?(?:a|abbr|acronym|address|applet|area|article|aside|audio|b|base|basefont|bdi|bdo|big|blockquote|body|br|"
+    rb"button|canvas|caption|center|cite|code|col|colgroup|data|datalist|dd|del|details|dfn|dialog|dir|div|dl|dt|em|embed|"
+    rb"fieldset|figcaption|figure|font|footer|form|frame|frameset|h[1-6]|head|header|hgroup|hr|html|i|iframe|img|input|ins|"
+    rb"kbd|label|legend|li|link|main|map|mark|marquee|menu|meta|meter|nav|nobr|noframes|noscript|object|ol|optgroup|option|"
+    rb"output|p|param|picture|pre|progress|q|rp|rt|ruby|s|samp|script|search|section|select|slot|small|source|span|strike|"
+    rb"strong|style|sub|summary|sup|svg|table|tbody|td|template|textarea|tfoot|th|thead|time|title|tr|track|tt|u|ul|var|"
+    rb"video|wbr|[a-z][a-z0-9]*-[a-z0-9-]*)[\s>/]")
+_PAGE_MEDIA = frozenset({"text/html", "application/xhtml+xml"})
+_TYPE_NAMES = {
+    "pdf": "a PDF", "docx": "a Word file", "xlsx": "an Excel file", "pptx": "a PowerPoint file", "zip": "a zip file",
+    "gzip": "a gzip file", "png": "a PNG image", "jpeg": "a JPEG image", "tiff": "a TIFF image",
+    "gif": "a GIF image", "webp": "a WebP image", "html": "a web page", "text": "a text file",
+}
+ZIP_LIST_MAX_BYTES = 4 * 1024 * 1024
+ZIP_LIST_MAX_ENTRIES = 50_000
+CONTENT_TYPES_MAX_BYTES = 4 * 1024 * 1024
+FLAG_TEXT = {
+    "scheme": "The address does not start with http or https.",
+    "port": "The address uses an unusual port.",
+    "userinfo": "The address contains a user name or password.",
+    "host": "The address does not name a normal public website.",
+    "query-length": "The address carries a very long query, which can hide project content.",
+    "secret": "Part of the address looks like a password or access key.",
+    "email": "The address contains an email address.",
+    "encoded-blob": ("Part of the address looks like encoded data, which can hide project content. "
+                     "Many paper and file links look like this too."),
+}
 
 
 SAVED_NAME_MAX_CHARS = 64  # every file name Delibra writes (user decision 2026-11-16)
@@ -299,22 +348,130 @@ def is_executable(head: bytes) -> bool:
     return head.startswith(_EXECUTABLE)
 
 
-def detect_type(head: bytes) -> str:
+def detect_type(head: bytes, media: str = "") -> str:
+    """What the first bytes are. `media` is the site's Content-Type: with markup it makes a page,
+    but it never outweighs a file's own signature (DL1-14)."""
+
     for magic, name in _MAGIC:
         if head.startswith(magic):
             return name
-    start = head.lstrip()[:20].lower()
-    if start.startswith((b"<!doctype html", b"<html")):
-        return "html"
+    if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
+        return "webp"
+    start = head[:1024].removeprefix(b"\xef\xbb\xbf").lstrip().lower()
+    if start.startswith(b"<") and (b"<!doctype html" in start or b"<html" in start or _HTML_OPENING.match(start)):
+        return "html"  # before the PDF mark: a page may show one
+    if _PDF_HEADER.match(head[:1024]):
+        return "pdf"
     sample = head[:4096]
     try:
         sample.decode("utf-8")
-        return "text"
+        text = True
     except UnicodeDecodeError as exc:
         # A multi-byte character cut by the sample end is still text.
-        if exc.start >= len(sample) - 3 and b"\x00" not in sample:
-            return "text"
-    return "binary"
+        text = exc.start >= len(sample) - 3 and b"\x00" not in sample
+    if not text and not start.startswith(b"<") and _PDF_LINE.search(head[:1024]):
+        return "pdf"  # after a header Delibra does not know, but the rest is no text
+    if (media.partition(";")[0].strip().lower() in _PAGE_MEDIA and b"\x00" not in sample
+            and _HTML_TAG.search(sample.lower())):
+        return "html"
+    return "text" if text else "binary"
+
+
+def expected_type(filename: str | None, url: str = "", *hops: str) -> str | None:
+    """What the link promises: the agent's file name, else the address, else the first redirect
+    that names a judged type; None when unsure."""
+
+    extensions = [PurePosixPath(name or "").suffix.lower().lstrip(".") for name in (filename, *map(url_leaf, (url, *hops)))]
+    for extension in extensions[:2]:
+        if extension:
+            return _EXPECTED.get(extension)
+    return next((_EXPECTED[extension] for extension in extensions[2:] if extension in _EXPECTED), None)
+
+
+def _content_types(data: bytes) -> list[tuple[str, str, str]]:
+    """(element, part or extension, type) of an Office package's list. Raises ValueError."""
+
+    found: list[tuple[str, str, str]] = []
+
+    def start(name: str, given: dict[str, str]) -> None:
+        kind = name.rpartition(" ")[2]
+        if kind in ("Override", "Default"):
+            key = given.get("PartName" if kind == "Override" else "Extension", "")
+            found.append((kind, key.lower().lstrip("/"), given.get("ContentType", "").lower()))
+
+    def refuse(*_: object) -> None:
+        raise ValueError("a document type is not allowed here")
+
+    parser = expat.ParserCreate(namespace_separator=" ")
+    parser.StartElementHandler, parser.StartDoctypeDeclHandler = start, refuse
+    try:
+        parser.Parse(data, True)
+    except expat.ExpatError as exc:
+        raise ValueError("unreadable content types") from exc
+    return found
+
+
+def _is_office(handle: BinaryIO, expected: str) -> bool | None:
+    """Whether a zip is this kind of Office file: its own list names a main part of that kind and
+    the part is there. None when it is damaged, encrypted or too long to read."""
+
+    try:
+        with open_zip(handle, max_bytes=ZIP_LIST_MAX_BYTES, max_entries=ZIP_LIST_MAX_ENTRIES) as archive:
+            names = {name.replace("\\", "/").lstrip("/").lower(): name for name in archive.namelist()}
+            listed = names.get("[content_types].xml")
+            if listed is None:
+                return False
+            with archive.open(listed) as part:
+                data = part.read(CONTENT_TYPES_MAX_BYTES + 1)
+            if len(data) > CONTENT_TYPES_MAX_BYTES:
+                return None
+            types = _content_types(data)
+    except (ZipListTooLong, zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, OSError, ValueError):
+        return None
+    for kind, key, content_type in types:
+        if content_type.endswith("main+xml") and any(mark in content_type for mark in _OFFICE_MAIN[expected]):
+            # A writer may give the type to the extension instead of the part.
+            if key in names if kind == "Override" else any(name.endswith(f".{key}") for name in names):
+                return True
+    return False
+
+
+@dataclass(frozen=True)
+class TypeCheck:
+    """Whether a file is what the link promised. At most one is set: `warning` when it certainly is
+    not (DL1.2), `unsure` when that cannot be told. Both None: it is, or nothing was promised."""
+
+    warning: str | None = None
+    unsure: str | None = None
+
+
+def check_type(expected: str | None, detected: str, handle: BinaryIO) -> TypeCheck:
+    if expected is None or detected == expected:
+        return TypeCheck()
+    received = _TYPE_NAMES.get(detected, "a different kind of file")
+    if detected == "zip" and expected in _OFFICE_MAIN:
+        office = _is_office(handle, expected)
+        if office is None:
+            return TypeCheck(unsure=f"Could not check that this is {_TYPE_NAMES[expected]}")
+        if office:
+            return TypeCheck()
+        received = "a zip file"
+    return TypeCheck(warning=f"Expected {_TYPE_NAMES[expected]}, received {received}")
+
+
+def web_link(url: str) -> str | None:
+    """The address as a link safe to offer the user's own browser, else None (DL1-1)."""
+
+    if any(ord(char) <= 32 or ord(char) == 127 for char in url) or "\\" in url:
+        return None
+    try:
+        parts = urlsplit(url)
+        _ = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or "@" in parts.netloc or not _dns_host((parts.hostname or "").lower()):
+        return None
+    return url
 
 
 def downloads_prompt(
