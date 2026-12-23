@@ -14,7 +14,7 @@ import uuid
 from app.project_git import DOWNLOADS_UNREADABLE  # noqa: F401  (re-exported; defined there to avoid a cycle)
 from app.coding import download_excludes
 from app.convert_store import ACTIVE as ACTIVE_CONVERSIONS, ConversionStore, agent_conversion_reason
-from app.download_rules import DOWNLOADS_DIR, MASKED_URL, url_host
+from app.download_rules import DOWNLOADS_DIR, FLAG_TEXT, MASKED_URL, expected_type, url_host, web_link
 from app.storage import (
     ProjectStore, StorageError, atomic_write_bytes, read_owned_json, ensure_project_subdirectory,
     open_project_directory, utc_now, writable_root_parts,
@@ -60,6 +60,47 @@ class DownloadRecord:
     convert_state: str | None = None  # queued | converting | converted | failed | skipped | cancelled
     convert_reason: str | None = None
     convert_source_sha256: str | None = None
+    # What the direct request's redirects promised, for every later try (DL1-15); None: judge by name and address.
+    expected: str | None = None
+    type_warning: str | None = None  # "Expected a PDF, received a web page"
+    # Every try, oldest first: {"by": direct|browser|you, "result": …, "at": …}. The file
+    # fields above describe the one selected file, whichever try gave it (DL1-5).
+    attempts: list[dict[str, str]] = field(default_factory=list)
+
+    @property
+    def warning(self) -> str | None:
+        """Records from before the type check are judged only where the saved type is certain."""
+
+        if self.type_warning is None and self.path and self.detected_type == "html" and expected_type(self.path):
+            return "This file is a web page, not the file its name says"
+        return self.type_warning
+
+    @property
+    def promised(self) -> str | None:
+        # Last, for records from before the type was saved: what `warning` judges them by.
+        return self.expected or expected_type(self.filename, self.url) or (
+            expected_type(self.path) if self.path and self.warning else None)
+
+    @property
+    def flag_texts(self) -> list[str]:
+        return [FLAG_TEXT[flag] for flag in self.flags if flag in FLAG_TEXT]
+
+    @property
+    def can_allow(self) -> bool:
+        return self.state == "refused" and self.reason != "refused by you"
+
+    @property
+    def needs_file(self) -> bool:
+        """Failed, or gave a file that is not what was asked: the user may add it."""
+
+        return self.state == "failed" or (self.state == "downloaded" and self.warning is not None)
+
+    @property
+    def open_link(self) -> str | None:
+        return web_link(self.url) if self.needs_file and not self.masked else None
+
+    def tried(self, by: str, result: str) -> list[dict[str, str]]:
+        return [*self.attempts, {"by": by, "result": result, "at": utc_now()}]
 
     @property
     def shown_url(self) -> str:
@@ -164,7 +205,12 @@ class DownloadStore:
         raise StorageError(f"Unknown download {rid}")
 
     def update(self, rid: str, **changes: Any) -> DownloadRecord:
+        """Selecting a file also closes its reservation, in the same write: the file and its charge
+        are saved together, and what a later try holds is that try's alone (DL1-11)."""
+
         book = self.load()
+        if changes.get("path") is not None:
+            book.reservations.pop(rid, None)
         for index, record in enumerate(book.requests):
             if record.id == rid:
                 updated = replace(record, **changes, updated_at=utc_now())
@@ -225,8 +271,8 @@ class DownloadStore:
     def recover(self) -> int:
         book = self.load()
         changed = 0
-        # A held reservation means its fetch never finished: no file was
-        # saved, so the bytes go back to the run (plan review S2).
+        # A held reservation means its fetch never finished: it selected no
+        # file, so the bytes go back to the run (plan review S2).
         runs = {r.id: r.budget_key for r in book.requests}
         for rid, held in book.reservations.items():
             key = runs.get(rid)
@@ -236,7 +282,10 @@ class DownloadStore:
             book.reservations = {}
             changed += 1
         for index, record in enumerate(book.requests):
-            if record.state in ("queued", "downloading"):
+            if record.state == "downloading" and record.path is not None:
+                # Stopped after a file was saved: the file already selected stays the result.
+                book.requests[index] = replace(record, state="downloaded", reason=None)
+            elif record.state in ("queued", "downloading"):
                 book.requests[index] = replace(record, state="failed", reason="interrupted by restart")
             elif record.state == "checking":
                 book.requests[index] = replace(record, state="refused", reason="model check interrupted", masked=True)
@@ -312,6 +361,8 @@ def render_status(records: list[DownloadRecord], requests: dict[str, str] | None
         item.update(url=r.shown_url, state=r.state, reason=r.reason)
         if r.state == "downloaded":
             item.update(path=r.path, sha256=r.sha256, size=r.size, detected_type=r.detected_type)
+            if r.warning is not None:
+                item.update(warning=r.warning)
             if r.convert_state is not None:
                 item.update(converted=r.converted_path, convert_state=r.convert_state,
                             convert_reason=agent_conversion_reason(r.convert_reason))
@@ -333,7 +384,8 @@ def render_index(records: list[DownloadRecord]) -> bytes:
     for r in records:
         if r.state != "downloaded":
             continue
-        cells = [r.id, r.shown_url, r.path or "", r.updated_at, r.sha256 or "", str(r.size or 0), r.detected_type or "",
+        cells = [r.id, r.shown_url, r.path or "", r.updated_at, r.sha256 or "", str(r.size or 0),
+                 (r.detected_type or "") + (f" ({r.warning})" if r.warning else ""),
                  r.converted_path or ""]
         lines.append("| " + " | ".join(cell.replace("|", "\\|") for cell in cells) + " |")
     return ("\n".join(lines) + "\n").encode("utf-8")

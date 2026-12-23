@@ -5,6 +5,11 @@
   <p class="download-url"><code>{{ download.shown_url }}</code>{% if download.masked %} <a href="{{ url }}/url" target="_blank" rel="noopener">Show full URL</a>{% endif %}</p>
   {% if download.purpose %}<p class="download-purpose">Agent's reason: {{ download.purpose }}</p>{% endif %}
   {% if download.reason %}<p class="download-reason">{{ download.reason }}</p>{% endif %}
+  {% for text in download.flag_texts %}<p class="download-reason">{{ text }}</p>{% endfor %}
+  {% if download.state == "downloaded" and download.warning %}<p class="warning">{{ download.warning }}</p>{% endif %}
+  {% if download.attempts|length > 1 or (download.attempts and download.attempts[-1].by == "you") %}
+    <p class="hint">Tried: {% for attempt in download.attempts %}{{ {"direct": "direct download", "browser": "hidden browser", "you": "your file"}[attempt.by] }} ({{ attempt.result }}){% if not loop.last %}; {% endif %}{% endfor %}</p>
+  {% endif %}
   {% if download.state == "downloaded" %}
     <p><a href="{{ project_url(project.name, '/files/view') }}?path={{ download.path|urlencode }}">{{ download.path }}</a> · {{ download.size }} bytes · {{ download.detected_type }} · <code title="SHA-256">{{ (download.sha256 or "")[:12] }}</code></p>
   {% endif %}
@@ -12,10 +17,16 @@
     {% if download.state == "awaiting" %}
       <button type="button" hx-post="{{ url }}/approve" hx-target="#downloads-list" hx-swap="outerHTML">Approve</button>
       <button type="button" hx-post="{{ url }}/refuse" hx-target="#downloads-list" hx-swap="outerHTML">Refuse</button>
-    {% elif download.state == "refused" and download.reason != "refused by you" %}
+    {% elif download.can_allow %}
+      <span class="hint">Applies to this address only; redirects are still checked.</span>
       <button type="button" hx-post="{{ url }}/allow" hx-confirm="Download {{ download.shown_url }} anyway? It was refused: {{ download.reason }}" hx-target="#downloads-list" hx-swap="outerHTML">Allow anyway</button>
+      <button type="button" hx-post="{{ url }}/refuse" hx-target="#downloads-list" hx-swap="outerHTML">Keep refused</button>
     {% elif download.state == "failed" %}
       <button type="button" hx-post="{{ url }}/retry" hx-target="#downloads-list" hx-swap="outerHTML">Retry</button>
+    {% endif %}
+    {% if download.needs_file %}
+      {% if download.open_link %}<a href="{{ download.open_link }}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Open in browser</a>{% endif %}
+      <button type="button" data-add-file="{{ url }}/file">Add file</button>
     {% endif %}
   </div>
 </li>

@@ -1,1 +1,1 @@
-<summary id="downloads-summary"{% if oob_summary|default(false) %} hx-swap-oob="true"{% endif %}>Downloads{% if awaiting_count %} ({{ awaiting_count }} awaiting){% endif %}</summary>
+<summary id="downloads-summary"{% if oob_summary|default(false) %} hx-swap-oob="true"{% endif %}>Downloads{% if awaiting_count or flagged_count %} ({% if awaiting_count %}{{ awaiting_count }} awaiting{% endif %}{% if awaiting_count and flagged_count %}, {% endif %}{% if flagged_count %}{{ flagged_count }} flagged{% endif %}){% endif %}</summary>
