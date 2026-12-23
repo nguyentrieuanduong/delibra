@@ -14,7 +14,7 @@ import resource
 import sys
 import time
 
-from playwright.async_api import Error, async_playwright
+from playwright.async_api import Error, TimeoutError, async_playwright
 
 ARGS = [
     "--block-new-web-contents",  # the headless shell opens no second window or tab
@@ -31,9 +31,19 @@ STALL_CHECKS = 10
 MEASURE = """() => { const e = document.scrollingElement || document.documentElement;
   return [window.scrollY, window.innerHeight, e.scrollHeight]; }"""
 # A large box that scrolls by itself: what it loads while scrolling is not captured.
-BOXES = """() => [...document.querySelectorAll("body *")].some(e => e.clientHeight >= innerHeight / 2
+# The body scrolls the window itself unless <html> has its own overflow.
+BOXES = """() => [...document.querySelectorAll("body, body *")].some(e => e.clientHeight >= innerHeight / 2
   && e.clientWidth >= innerWidth / 2 && e.scrollHeight > e.clientHeight * 1.2
-  && ["auto", "scroll"].includes(getComputedStyle(e).overflowY))"""
+  && ["auto", "scroll"].includes(getComputedStyle(e).overflowY)
+  && (e !== document.body || (e !== document.scrollingElement
+    && getComputedStyle(document.documentElement).overflowY !== "visible")))"""
+# The page with the inside of its web components, or null when it has none: page.content() leaves them out.
+COMPONENTS = """() => { const roots = [];
+  const look = at => { for (const e of at.querySelectorAll("*")) if (e.shadowRoot) { roots.push(e.shadowRoot); look(e.shadowRoot); } };
+  look(document);
+  if (!roots.length) return null;
+  const html = document.documentElement, inside = html.getHTML({shadowRoots: roots});
+  return html.cloneNode(false).outerHTML.replace(/<[/]html>$/, "") + inside + "</html>"; }"""
 TOO_LARGE = "the finished page is over the 100 MB limit"
 
 
@@ -180,7 +190,6 @@ class Job:
             output.write(body)
         return {"url": answer.url, "media": answer.headers.get("content-type", "")}
 
-
     async def scroll(self, deadline):
         """To the bottom, one screen at a time, until the page stops growing. Returns why it is
         incomplete, or None."""
@@ -221,28 +230,39 @@ class Job:
                 os.unlink(path)
             raise
 
+    async def still_a_page(self):
+        """A page can move by script at any time: what the browser shows now must be a web page the
+        site sent, not an error page, a refused address or something the page made."""
+        if self.refused:
+            raise RuntimeError("the page led to a refused address")
+        status = self.responses[-1][0].status
+        if status != 200:
+            raise RuntimeError(f"HTTP {status} in the browser")
+        if await self.page.evaluate("location.protocol") not in ("http:", "https:"):
+            raise RuntimeError("the page moved to something that is not a web page")
+
     async def capture(self):
         """The finished page as HTML and as one MHTML file."""
         deadline = time.monotonic() + self.job["seconds"]
         incomplete = None
         try:
             await self.page.goto(self.job["url"], wait_until="load", timeout=self.job["seconds"] * 1000)
-        except Error:
-            if self.refused or not self.responses:
+        except TimeoutError:
+            if not self.responses:
                 raise
             incomplete = "the page was still loading at the time limit"
-        if self.responses[-1][0].status != 200:
-            raise RuntimeError(f"HTTP {self.responses[-1][0].status} in the browser")
+        await self.still_a_page()
         incomplete = incomplete or await self.scroll(deadline)
         boxed = await self.page.evaluate(BOXES)
         if await self.page.evaluate("document.documentElement.outerHTML.length") > FILE_MAX_BYTES:
             raise RuntimeError(TOO_LARGE)
-        self.write("result", await self.page.content())
+        self.write("result", await self.page.evaluate(COMPONENTS) or await self.page.content())
         copy_problem = None
         try:
             self.write("copy", (await self.cdp.send("Page.captureSnapshot", {"format": "mhtml"}))["data"])
         except Exception as exc:
             copy_problem = "it is over the 100 MB limit" if str(exc) == TOO_LARGE else reason(exc)
+        await self.still_a_page()
         return {"url": self.page.url, "incomplete": incomplete, "copy_problem": copy_problem, "boxed": boxed}
 
 

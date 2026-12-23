@@ -11,12 +11,14 @@ from html.parser import HTMLParser
 import os
 from pathlib import Path, PurePosixPath
 import re
+import time
 
 from app.download_fetch import FetchError, _PartFile, remove_saved
 from app.download_rules import DOWNLOAD_NAME_MAX_CHARS, safe_name
 from app.storage import StorageError, open_project_directory, writable_root_parts
 
-_DROPPED = frozenset({"script", "noscript", "template", "object", "applet"})  # with everything inside
+# With everything inside. `animate` and `set` can give a link another address.
+_DROPPED = frozenset({"script", "noscript", "noembed", "noframes", "template", "object", "applet", "animate", "set"})
 _FRAMES = frozenset({"iframe", "frame", "embed", "portal"})
 _VOID = frozenset("area base br col embed frame hr img input link meta param source track wbr".split())
 _ADDRESSES = frozenset({"href", "src", "action", "formaction", "poster", "data", "xlink:href", "background", "cite"})
@@ -26,10 +28,17 @@ _IMAGE_LISTS = frozenset({"srcset", "imagesrcset"})
 _SPACE = " \t\n\f\r"
 _ADDRESS = re.compile(r"[^ \t\n\f\r]+")
 _SIZES = re.compile(r"((?:[ \t\n\f\r]+\d+(?:\.\d+)?[wxh])*)[ \t\n\f\r]*(?=,|$)")
+_AS_TEXT = {"xmp": "pre", "plaintext": "pre"}  # they show raw text, which is written escaped
+_STYLE_TAG = re.compile(r"<(?=[a-zA-Z/!?]|\Z)")  # not the "<" of "width < 600px"
 _BETWEEN = re.compile(r"[ \t\n\f\r,]*")
 POLICY = ("default-src 'none'; img-src http: https: data:; style-src 'unsafe-inline' http: https:; "
           "form-action 'none'; base-uri 'none'")
+# Before anything of the page, which may have no <head> or a late one. A browser puts these into its head.
+HEAD = f'<!DOCTYPE html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="{POLICY}">'
 CHUNK_CHARS = 1024 * 1024
+PART_MAX_CHARS = 8 * 1024 * 1024  # one tag, such as an image inside the page
+ATTRIBUTES_MAX = 500_000  # of one tag: Python takes about 300 bytes for each, however short
+INERT_SECONDS = 60  # this step holds the one browser slot
 
 
 def _safe_address(value: str) -> bool:
@@ -59,7 +68,15 @@ def _safe_images(value: str) -> str | None:
 
 class _Inert(HTMLParser):
     """Rewrites a page without anything that runs, moves or loads another page. Text, links,
-    tables and image addresses stay: they are the research data."""
+    tables and image addresses stay: they are the research data.
+
+    Only tags checked here are written as tags. Text that could be read as one is escaped,
+    because browsers and Python do not agree on what is text (review DL2 S1)."""
+
+    # What a browser writes back as raw text, `noscript` too when scripts run. The text of a
+    # title or textarea is written escaped, so it is read like any other.
+    CDATA_CONTENT_ELEMENTS = ("script", "style", "xmp", "iframe", "noembed", "noframes", "noscript")
+    RCDATA_CONTENT_ELEMENTS = ()
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
@@ -71,11 +88,16 @@ class _Inert(HTMLParser):
             if tag == self.skipping[-1]:
                 self.skipping.append(tag)
             return
+        given = dict(attrs)
+        if tag == "template" and given.get("shadowrootmode") == "open":  # the inside of a web component
+            self.out.append('<template shadowrootmode="open">')
+            return
         if tag in _DROPPED:
             self.skipping.append(tag)
             return
-        given = dict(attrs)
         if tag in _FRAMES:
+            if tag == "iframe":
+                self.skipping.append(tag)  # its text is shown by no browser
             source = given.get("src") or ""
             if source and _safe_address(source):
                 self.out.append(f'<a href="{escape(source)}">[frame: {escape(source)}]</a>')
@@ -91,9 +113,7 @@ class _Inert(HTMLParser):
             if name in _IMAGE_LISTS and (value := _safe_images(value or "")) is None:
                 continue
             kept.append(f" {name}" if value is None else f' {name}="{escape(value)}"')
-        self.out.append(f"<{tag}{''.join(kept)}>")
-        if tag == "head":
-            self.out.append(f'<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="{POLICY}">')
+        self.out.append(f"<{_AS_TEXT.get(tag, tag)}{''.join(kept)}>")
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self.handle_starttag(tag, attrs)
@@ -105,11 +125,18 @@ class _Inert(HTMLParser):
             if tag == self.skipping[-1]:
                 self.skipping.pop()
         elif tag not in _FRAMES and tag not in _VOID:
-            self.out.append(f"</{tag}>")
+            self.out.append(f"</{_AS_TEXT.get(tag, tag)}>")
 
     def handle_data(self, data: str) -> None:
-        if not self.skipping:
-            self.out.append(data)
+        if self.skipping:
+            return
+        if self.cdata_elem == "style":
+            data = _STYLE_TAG.sub(r"\\3c ", data)  # the same character, written as CSS does
+        elif self.cdata_elem is not None:
+            data = escape(data, quote=False)
+        else:
+            data = data.replace("<", "&lt;")
+        self.out.append(data)
 
     def handle_entityref(self, name: str) -> None:
         self.handle_data(f"&{name};")
@@ -117,18 +144,26 @@ class _Inert(HTMLParser):
     def handle_charref(self, name: str) -> None:
         self.handle_data(f"&#{name};")
 
-    def handle_decl(self, decl: str) -> None:
-        if decl.lower().startswith("doctype"):
-            self.out.append("<!DOCTYPE html>")
+
+def _too_large(unread: str, *, in_tag: bool) -> bool:
+    """Whether the tag or script whose end has not come yet is too long, or the tag could hold too many attributes."""
+
+    return len(unread) > PART_MAX_CHARS or (
+        in_tag and sum(map(unread.count, " \t\n\f\r/\"'")) > 2 * ATTRIBUTES_MAX)
 
 
 def inert_html(path: Path) -> Iterator[bytes]:
     """The page at `path` made inert, in pieces, so a large page is not held twice."""
 
-    parser = _Inert()
+    parser, end = _Inert(), time.monotonic() + INERT_SECONDS
+    yield HEAD.encode()
     with open(path, encoding="utf-8", errors="replace") as handle:
         while piece := handle.read(CHUNK_CHARS):
             parser.feed(piece)
+            if _too_large(parser.rawdata, in_tag=parser.cdata_elem is None):
+                raise FetchError("one part of the page is too large")
+            if time.monotonic() > end:
+                raise FetchError("it took too long to save")
             yield "".join(parser.out).encode()
             parser.out.clear()
     parser.close()

@@ -29,6 +29,14 @@ _EPOCH = re.compile(r"[0-9a-f]{0,32}")
 _CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 
 
+def _is_capture(value: Any) -> bool:
+    if not isinstance(value, dict) or not {"source", "copy", "incomplete"} <= value.keys():
+        return False
+    files = (value["source"], value["copy"])
+    return isinstance(value["incomplete"], str | None) and all(
+        file is None or (isinstance(file, dict) and isinstance(file.get("path"), str)) for file in files)
+
+
 @dataclass
 class DownloadRecord:
     id: str
@@ -124,6 +132,8 @@ class DownloadRecord:
         record = cls(**{key: value for key, value in data.items() if key in names})
         if record.state not in STATES:
             raise StorageError(f"download {record.id} has an unknown state")
+        if record.capture is not None and not _is_capture(record.capture):
+            raise StorageError(f"download {record.id} has a malformed capture")
         return record
 
 

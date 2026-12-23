@@ -74,6 +74,7 @@ UNREADABLE_WARNING = "download records are unreadable; download requests were no
 NOT_CONVERTIBLE = "not a convertible project file"
 CANCELLED = "cancelled by the user"
 UNEXPECTED = "unexpected error"
+CAPTURE_STOPPED = "The full page was not captured: Delibra stopped before it was finished"
 REUSED = "reused"
 # A Cancel waits this long for the record to say so; the panel's stream shows a later end.
 CANCEL_WAIT_SECONDS = 10
@@ -1044,11 +1045,11 @@ class DownloadManager:
 
     async def _download(self, project_id: str, project_root: Path, store: DownloadStore, rid: str) -> None:
         record = store.get(rid)
-        async with self._project_slots[project_id], self._host_slots[(project_id, record.host)]:
-            record = store.update(rid, state="downloading")
-            self._refresh(project_id, project_root, store, record)
-            budget = _RunBudget(store, record.budget_key, rid, self._budget_locks[project_id])
-            try:
+        budget = _RunBudget(store, record.budget_key, rid, self._budget_locks[project_id])
+        try:
+            async with self._project_slots[project_id], self._host_slots[(project_id, record.host)]:
+                record = store.update(rid, state="downloading")
+                self._refresh(project_id, project_root, store, record)
                 record, retry = await self._try(store, rid, "direct", self.fetcher.fetch(
                     record.url, check_first=not record.overridden, project_root=project_root,
                     folder=record.folder, filename=record.filename, request_id=rid, budget=budget,
@@ -1058,12 +1059,15 @@ class DownloadManager:
                     store.update(rid, browser_retry_used=True)  # first: a restart never repeats it
                     record, _ = await self._try(
                         store, rid, "browser", self._browser_fetch(project_root, record, budget))
-                elif self._capture_wanted(store, record):
-                    # Only what the direct request returned: one job in the hidden browser at most.
-                    record = await self._capture(project_root, store, record, budget)
-                record = self._settled(store, record)
-            finally:
-                store.finish_reservation(rid)  # S2: nothing stays held once the fetch ended
+                    capture = False  # one job in the hidden browser at most
+                else:
+                    capture = self._capture_wanted(store, record)
+            if capture:
+                # Outside the download slots: pages wait for the one browser, other downloads do not.
+                record = await self._capture(project_root, store, record, budget)
+            record = self._settled(store, record)
+        finally:
+            store.finish_reservation(rid)  # S2: nothing stays held once the fetch ended
         self._refresh(project_id, project_root, store, record)
         if record.state == "downloaded" and record.convert:
             # Outside the download slots: a long conversion never holds up other downloads.
@@ -1107,6 +1111,7 @@ class DownloadManager:
         """Select the finished page (DL2). Until its record is saved, the server's file is the result."""
 
         source = page_capture.Saved(record.path, record.sha256, record.size)
+        store.update(record.id, capture_warning=CAPTURE_STOPPED)  # until the end is known: a stop leaves it
         loop = asyncio.get_running_loop()
 
         async def save(found: BrowserResult) -> DownloadRecord:
@@ -1128,8 +1133,8 @@ class DownloadManager:
             try:
                 page = await asyncio.shield(publishing)
                 unused = reserved - page.html.size - (page.copy.size if page.copy else 0)
-                reserved -= unused
                 await budget.release(unused)  # a copy that was paid for and then could not be saved
+                reserved -= unused
                 problem = page.copy_problem or found.copy_problem
                 notes = [f"The .mhtml copy could not be saved: {problem}"] if problem else []
                 if found.boxed:
@@ -1167,7 +1172,10 @@ class DownloadManager:
                 )
         except (FetchError, OSError, StorageError) as exc:
             reason = exc.reason if isinstance(exc, FetchError) else "it could not be saved"
-            return store.update(record.id, capture_warning=f"The full page could not be captured: {reason}")
+        except Exception:
+            LOGGER.exception("the page of %s could not be captured", record.id)
+            reason = UNEXPECTED
+        return store.update(record.id, capture_warning=f"The full page could not be captured: {reason}")
 
     async def _browser_fetch(self, project_root: Path, record: DownloadRecord, budget: "_RunBudget") -> FetchResult:
         expected = record.promised

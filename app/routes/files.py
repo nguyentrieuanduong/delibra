@@ -441,7 +441,10 @@ def attachment_response(project_root: Path, path: str) -> Response:
     """A project file's bytes as an attachment. The caller decides whether it may be served."""
 
     try:
-        leaf = project_path_parts(path)[-1]
+        parts = project_path_parts(path)
+        if not parts:
+            raise HTTPException(status_code=404, detail="file not found")
+        leaf = parts[-1]
         # Built before the file is opened: nothing after the open may fail.
         headers = {**DOWNLOAD_HEADERS, "Content-Disposition": attachment_disposition(safe_name(leaf), leaf)}
         descriptor = open_project_file(project_root, path)

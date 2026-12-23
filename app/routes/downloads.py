@@ -185,6 +185,8 @@ async def captured_page_file(
     record = _record(project, rid)
     capture = record.capture or {}
     path = record.path if part == "finished" else (capture.get("copy" if part == "copy" else "source") or {}).get("path")
-    if not capture or path is None:
+    # Whatever the record says, only a file below the download folder, of the kind Delibra saved.
+    kinds = {"finished": ".html", "copy": ".mhtml", "original": ""}[part]  # a server's file may have any name
+    if not capture or path is None or not path.startswith(f"{record.folder}/") or not path.lower().endswith(kinds):
         raise HTTPException(status_code=404, detail="file not found")
     return attachment_response(Path(project.path), path)
