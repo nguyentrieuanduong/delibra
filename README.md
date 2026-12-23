@@ -237,8 +237,8 @@ agents send requests to Delibra: Auto questions, and downloads and
 conversions in chat and Auto. **Files** means JSON files in the turn's
 workspace (see [Auto questions](#auto-questions) and
 [Delibra downloads](#delibra-downloads-every-turn-kind)); **Delibra tools
-(MCP)** means the agent calls Delibra's `ask_user`, `request_download` or
-`request_conversion` tool, which checks each request when it arrives, saves it
+(MCP)** means the agent calls Delibra's `ask_user`, `request_download`,
+`request_conversion` or `mark_notes_read` tool, which checks each request when it arrives, saves it
 under the same project lock, caps and store as a file, and answers with its id
 (or the exact error, so the agent can fix and retry; a retry with the same
 `request_id` and arguments is saved once, and a `request_id` already used by
@@ -285,8 +285,9 @@ Accepted risks of Delibra tools (MCP step 1, 2026-12-17):
   with its turn, but there is no other authentication: programs running as
   you can see it in `ps` (it is on the CLI's command line; on Linux, every
   local account can, unless `/proc` is mounted with `hidepid`) and could ask
-  questions, request downloads and request conversions as that turn until it
-  ends. Since MCP step 2 (2026-12-18), chat turns with downloads or conversion
+  questions, request downloads and conversions, and mark notes read as that
+  turn until it ends. A note marked this way counts as delivered to that agent
+  when the turn completes, so the agent may never see it. Since MCP step 2 (2026-12-18), chat turns with downloads or conversion
   on have such a URL too (Codex uses Delibra tools by default). Downloads wait
   for your approval unless you chose Automatic; conversions of project files
   run without approval, at most 20 per turn. The private listener's access-log
@@ -295,7 +296,7 @@ Accepted risks of Delibra tools (MCP step 1, 2026-12-17):
 - **Containers.** Where containers reach this machine's `127.0.0.1` (Lima
   2.2.x, local Docker; see [Docker for code execution](#docker-for-code-execution)),
   a container that learns a live turn URL can do the same: ask questions,
-  request downloads and request conversions as that turn.
+  request downloads and conversions, and mark notes read as that turn.
 - **Old prompt overrides.** A `questions_ask` prompt override saved before this
   change keeps the sentence "Prefer one question per file" on MCP turns
   (Settings → Prompts shows it); edit or reset it to drop it. Likewise a saved
@@ -1303,7 +1304,8 @@ While the selected agent is replying to a chat message, the **Note** box sends
 to that agent instead ("Notes reach <agent> while it replies."), even when an
 Auto run is paused. The agent reads `delibra-notes.json` in its workspace, is
 told to re-read it before each significant decision, and may mark notes read
-in `delibra-notes-read.json`. A completed reply delivers the notes it saw at
+in `delibra-notes-read.json`, or with Delibra tools (when the chat has them,
+that is with downloads or conversion on) by calling `mark_notes_read`. A completed reply delivers the notes it saw at
 its start or marked; a note it never saw waits for that agent's next chat
 message. Failed, cancelled and compaction turns deliver nothing. A note sent
 after the reply ended is refused ("<agent> is not replying; send a message
@@ -1332,7 +1334,11 @@ also asked to list the notes it read in `questions/notes-read.json`
 (`{"read": ["N1"]}`) beside it; a completed turn credits a note it saw at
 turn start or marked read, so a note read mid-turn counts at once. Marks
 are the agent's own claim; an invalid file or unknown ID adds a turn
-warning, and the list shows who marked each note.
+warning, and the list shows who marked each note. With Delibra tools the agent
+calls `mark_notes_read` instead, and "marked read" shows at once. That is not yet
+a delivery: a note marked by a turn that then fails stays pending and reaches that
+agent's next turn. A call can mark only pending notes its turn can see, and a turn
+makes at most 100 calls.
 
 Each note shows one time on its title line: when it was posted or last
 edited. While no agent runs anywhere in the project (no Auto run and no chat
@@ -1841,7 +1847,7 @@ Residual risks (the UI repeats them):
 
 | Risk | Lima 2.2.x | Lima ≥ 2.3 | Local Docker |
 |---|---|---|---|
-| Containers reach this machine's 127.0.0.1, including Delibra and its private MCP listener (no authentication; a container that learns a live turn URL can ask questions, request downloads and request conversions as that turn until the turn ends) | yes | no (probe-verified; Delibra must bind loopback only) | yes |
+| Containers reach this machine's 127.0.0.1, including Delibra and its private MCP listener (no authentication; a container that learns a live turn URL can ask questions, request downloads and conversions, and mark notes read as that turn until the turn ends) | yes | no (probe-verified; Delibra must bind loopback only) | yes |
 | Containers reach the LAN and services bound to `*` | yes | yes | yes |
 | Container internet egress (the command allowlist does not apply) | unrestricted | unrestricted | unrestricted |
 | Project secrets (e.g. `.env`) readable by containers, and sendable through their egress | yes | yes | yes |

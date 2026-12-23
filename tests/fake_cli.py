@@ -164,7 +164,7 @@ def main() -> int:
             time.sleep(0.3)
         emit({"kind": "result", "text": "done"})
         return 0
-    if mode in {"mcp-ask", "refuse-then-ask", "mcp-ask-claude"}:
+    if mode in {"mcp-ask", "refuse-then-ask", "mcp-ask-claude", "mcp-ask-fail"}:
         # A real MCP client over HTTP (stdlib only): discovery, then one tools/call per item.
         import urllib.error
         import urllib.request
@@ -194,6 +194,9 @@ def main() -> int:
         answers = [post({"jsonrpc": "2.0", "id": 3 + index, "method": "tools/call",
                          "params": {"name": arguments.pop("__tool", "ask_user"), "arguments": arguments}})
                    for index, arguments in enumerate(json.loads(args.mcp_calls or "[]"))]
+        if mode == "mcp-ask-fail":  # the calls were made, then the provider failed
+            emit({"kind": "error", "text": "provider failed"})
+            return 1
         emit({"kind": "result", "text": json.dumps([a.get("result", {}).get("structuredContent") for a in answers])})
         return 0
     if mode == "exit-leaving-child":

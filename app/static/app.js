@@ -1167,6 +1167,19 @@ function restoreNotesDisclosure(details, storage) {
   return true;
 }
 
+// The page channel's "notes" event: re-read the selected agent's chat notes.
+function refreshChatNotes(documentRoot, ajax) {
+  const list = documentRoot.getElementById("chat-notes-list");
+  const url = list && list.dataset ? list.dataset.notesUrl : "";
+  if (!url) {
+    return false;
+  }
+  // The event's own element asks: the answer replaces the list, and htmx keeps the last
+  // refresh wanted meanwhile only for an element that is still on the page.
+  ajax("GET", url, { source: documentRoot.getElementById("chat-notes-refresh"), swap: "none" });
+  return true;
+}
+
 function resetAutoNotesForm(source, detail) {
   const form =
     source && typeof source.closest === "function"
@@ -2043,6 +2056,7 @@ if (typeof module !== "undefined" && module.exports) {
     syncAutoStartAvailability,
     pickMajority,
     syncAgreement,
+    refreshChatNotes,
     ONGOING_CHATS_MESSAGE,
     confirmOngoingChats,
     promptReplaceMessage,
@@ -2699,6 +2713,10 @@ if (typeof document !== "undefined") {
       if (accessEventIsNew(event.detail, document)) {
         htmx.trigger(document.body, "access-requests-changed");
       }
+      return;
+    }
+    if (name === "notes") {
+      refreshChatNotes(document, htmx.ajax);
       return;
     }
     const refresh = LIVE_LISTS[name] ? document.getElementById(`${name}-refresh`) : null;

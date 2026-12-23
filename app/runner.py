@@ -42,7 +42,7 @@ from app.docker_backend import DockerUnavailable, TurnLease, setup_owner, shown_
 from app.global_instruction import read_global_instruction
 from app.config import Settings
 from app.pass_prompts import PassPromptTemplateError, render_pass_prompt
-from app.prompts import PromptError, Prompts, load_prompts
+from app.prompts import MARKING_WITHOUT_TOOL, PromptError, Prompts, load_prompts
 from app.coding import CodingPolicyError, DownloadPolicy, build_capable, docker_capable, read_guidance_files
 from app.access_requests import (
     CLEARED_CONTEXT,
@@ -79,7 +79,8 @@ from app.models import (
     TimeoutRecord,
     TurnUsage,
 )
-from app.notes import CHAT_MARKS_NAME, MARKS_NAME, chat_note_store, notes_prompt
+from app.note_tool import NoteTool
+from app.notes import CHAT_NOTES_RUN, CHAT_MARKS_NAME, MARKS_NAME, chat_note_store, notes_prompt
 from app.skill_folders import chat_skills_note, refresh_skill_folder, skill_folder, skill_index_path
 from app.project_git import git_reserved
 from app.code_execution import (
@@ -125,6 +126,7 @@ from app.codex_quota import read_codex_account_rate_limits
 from app.usage import UsageMonitor, quota_verdict
 
 if TYPE_CHECKING:
+    from app.events import EventHub
     from app.mcp_endpoint import McpService, McpTurn
 
 
@@ -196,6 +198,8 @@ class ActiveRun:
     compact: bool = False
     # A chat reply's turn-start notes view; None for Auto and compaction turns.
     chat_notes_seen: tuple[str, ...] | None = None
+    # A chat turn on Delibra tools: the notes its calls marked read (step 3).
+    note_tool: NoteTool | None = None
     resumed: bool = False
     # The effective writable roots (project-relative) this turn started with.
     # Roots may be saved mid-turn (design 2026-11-15), which resets the native
@@ -356,6 +360,7 @@ class RunManager:
         self.downloads: DownloadManager | None = None
         # Set by the app (MCP step 2): chat replies may request downloads through its tools.
         self.mcp: McpService | None = None
+        self.events: EventHub | None = None  # the page channel, set by the app
         # Set by the app (P4): code-execution chat replies lease the project's
         # Docker VM through it, and every turn holding a lease releases it here.
         self.docker: Any | None = None
@@ -986,14 +991,6 @@ class RunManager:
             chat_notes_seen = notes.turn_start(
                 session_id, {item.n: item.status for item in config.rounds}.get
             ).seen
-            notes_note = notes_prompt(
-                notes.view_path,
-                live=True,
-                marks_path=notes.marks_path,
-                sent="to you in this conversation",
-                overrides="the message",
-                prompts=prompts,
-            ).strip()
             spool_notes: tuple[str, ...] = ()
             turn_policy = turn_download_policy(store.coding_policy().downloads)
             if self.downloads is not None and (turn_policy.enabled or turn_policy.convert):
@@ -1003,6 +1000,15 @@ class RunManager:
                     store.workspace_dir(session_id), turn_policy, agent=config.agent, code_execution=code_paths is not None,
                     prompts=prompts, channel=channel.channel,
                 )
+            notes_note = notes_prompt(
+                notes.view_path,
+                live=True,
+                marks_path=notes.marks_path,
+                sent="to you in this conversation",
+                overrides="the message",
+                prompts=prompts,
+                tool=channel.channel == "mcp",
+            ).strip()
             system_note = "\n\n".join(
                 part.strip() for part in (skills_note, notes_note, *spool_notes) if part.strip()
             )
@@ -1047,6 +1053,7 @@ class RunManager:
             resume_id = config.cli_session_id
         chat_download_turn: DownloadTurn | None = None
         chat_mcp_turn: McpTurn | None = None
+        note_tool: NoteTool | None = None
         if download_policy is not None and self.downloads is not None:
             chat_download_turn = DownloadTurn(
                 project_id=project_id, project_root=store.project_path, store_root=store.root,
@@ -1059,10 +1066,15 @@ class RunManager:
                 # No await since the channel decision: the listener state and the setting it
                 # read are the ones registered here (R15).
                 assert self.mcp is not None
+                note_tool = NoteTool(chat_note_store(store, session_id).store, CHAT_NOTES_RUN, session_id)
                 chat_mcp_turn = self.mcp.register(
                     project_name=store.project.name, agent_name=config.name, project_id=project_id,
                     session_id=session_id, round_n=round_n,
-                    tools=DownloadTools(self.downloads, chat_download_turn).tools(),
+                    tools={
+                        **DownloadTools(self.downloads, chat_download_turn).tools(),
+                        "mark_notes_read": note_tool.tool(
+                            after=partial(self._publish_notes, project_id)),
+                    },
                     lock=partial(self.locks.project_sessions, project_id, [session_id]),
                     # Claude MCP turns run without --safe-mode: no write before a clean init.
                     verify_init=config.agent == "claude",
@@ -1233,8 +1245,12 @@ class RunManager:
             if change_scope is not None
             else None
         )
+        # Only what the CLI gets: the saved prompt stays the user's own.
+        marking = ""
+        if chat_turn and strategy == "native" and resume_id and config.cli_session_channel == "mcp" and note_tool is None:
+            marking = MARKING_WITHOUT_TOOL.format(marks=chat_note_store(store, session_id).marks_path.as_posix())
         context = RunContext(
-            user_prompt=execution_prompt,
+            user_prompt=execution_prompt + marking,
             resume_id=resume_id,
             resume_strategy=strategy,
             staged_history=staged_history,
@@ -1370,6 +1386,7 @@ class RunManager:
             auto_request=auto_request,
             compact=request.compact,
             chat_notes_seen=chat_notes_seen,
+            note_tool=note_tool,
             resumed=resume_id is not None,
             warnings=list(record.warnings),
             start_roots=start_roots,
@@ -1498,6 +1515,10 @@ class RunManager:
             active.errors.append("the turn could not be started")
         finally:
             await self._finalize_safely_locked(active, process.returncode if process is not None else None)
+
+    def _publish_notes(self, project_id: str) -> None:
+        if self.events is not None:
+            self.events.publish("notes", project_id)
 
     @staticmethod
     def _pass_source(
@@ -2796,6 +2817,8 @@ class RunManager:
             try:
                 notes = chat_note_store(active.store, active.key.session_id)
                 marked, note_warnings = notes.read_credit()
+                if active.note_tool is not None:
+                    marked = active.note_tool.with_file(marked)
                 # Written before the round is saved; credited once it is, or
                 # by the next turn start if the process stops in between.
                 notes.record_intent(record.n, active.chat_notes_seen, marked)

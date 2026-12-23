@@ -591,3 +591,17 @@ def test_only_this_machine_may_note_a_code_execution_agent_or_its_run(tmp_path: 
         assert response.status_code == 403
         assert response.json()["detail"] == CODE_EXECUTION_HERE
     assert other.status_code == 200 and accepted.status_code == 200
+
+
+def test_the_chat_notes_list_can_be_read_alone(tmp_path: Path) -> None:
+    from app.notes import chat_note_store
+
+    app, project, store, *rest = notes_app(tmp_path)
+    [session, *_] = store.list_sessions()
+    chat_note_store(store, session.id).add("Hello", name=session.name)
+    chat_note_store(store, session.id).store.mark_read(0, session.id, ["N1"])
+    with TestClient(app, base_url="http://localhost") as client:
+        page = client.get(f"{base(project)}/sessions/{session.id}/chat-notes")
+        missing = client.get(f"{base(project)}/sessions/{'9' * 32}/chat-notes")
+    assert page.status_code == 200 and "marked read" in page.text and "hx-swap-oob" in page.text
+    assert missing.status_code == 404

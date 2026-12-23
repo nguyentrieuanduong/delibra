@@ -149,6 +149,12 @@ def _render_chat_list(request: Request, project: Project, session_id: str) -> HT
     )
 
 
+@router.get("/projects/{project_id}/sessions/{session_id}/chat-notes", response_class=HTMLResponse)
+async def chat_notes_list(request: Request, project_id: str, session_id: str) -> HTMLResponse:
+    validate_id(session_id, "session id")
+    return _render_chat_list(request, request_project(request, project_id), session_id)
+
+
 async def _post_chat_note(
     request: Request, project: Project, session_id: str, text: str
 ) -> HTMLResponse:
