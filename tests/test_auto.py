@@ -7420,3 +7420,25 @@ async def test_a_note_marked_by_tool_is_delivered_only_when_the_turn_completes(
     else:
         assert terminal.discussion[0].notes_marked == ["N1"] and note.status == "delivered"
     assert "mark_notes_read" in factory.calls[0]["prompt"] and "notes-read.json" not in factory.calls[0]["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_a_turn_start_copy_limits_what_a_tools_turn_can_mark(tmp_path: Path, mcp_service, mcp_for_fake) -> None:
+    """N9: a note posted after the copy was made is unknown to the tool and to the marks file."""
+
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path,
+        [PlannedOutput("Alpha"), PlannedOutput("Beta", notes_read='{"read": ["N1", "N2"]}', mcp_calls=(
+            {"__tool": "mark_notes_read", "request_id": "m1", "notes": ["N1", "N2"]},))],
+        agents=("fake", "fake-mcp"), mcp=mcp_service, project_dir_name="pro,ject",
+    )
+    notes = NoteStore(store.root)
+    # Each note is posted once that turn's copy exists: N1 is in Beta's copy, N2 is not.
+    factory.on_call = lambda index: notes.add(f"note {index + 1}", auto_run=1)
+    created = await manager.create(
+        project_id, topic="Notes", participant_ids=session_ids, agreement_policy="all_agree",
+        max_cycles=1, preparation_enabled=False)
+    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
+    assert terminal.discussion[1].notes_marked == ["N1"]
+    assert [(note.id, note.marked_by, note.delivered_to) for note in notes.load().notes] == [
+        ("N1", [session_ids[1]], [session_ids[1]]), ("N2", [], [])]
