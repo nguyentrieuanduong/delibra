@@ -607,7 +607,7 @@ A project's settings are split into tabs, each its own page:
 | Prompts | `/settings/prompts` | This project's prompt overrides, the Pass prompt among them ([Editable prompts](#editable-prompts)) |
 | Code execution | `/settings/coding` | The project switch and its Python environment, Docker, writable roots, guidance and skills for code execution, Git ignore list, command network access |
 | Agents | `/settings/agents` | Create agent, agent cards (edit, delete, permanent name) |
-| Reset | `/settings/reset` | Refresh (new phase), Clear and reset |
+| Reset | `/settings/reset` | Refresh (new phase), Clear and reset, Restore |
 
 Every save returns to the tab of its form. A refused save stays on that tab,
 keeps what you typed and pops up the reason as a browser alert ("Nothing was
@@ -1124,11 +1124,30 @@ agents** also removes every agent; **Full reset** also returns this project's
 settings to their defaults, keeping its name, path, and the records of its
 Python environment and Docker VM. Before removing anything, each level writes
 one zip of exactly what it removes to `.delibra/archive/<time>-<level>-<id>.zip`
-and verifies it; to restore, stop Delibra and unzip it into `.delibra/`.
+and verifies it.
 Archives are never cleaned automatically. Auto run, question, note and round
 numbers keep counting, so an old browser tab can never act on a new item with
 the same number. Files in your repository and outside the project folder are
 never touched.
+
+**Restore**, in the same tab and on this machine only, puts an archive back without
+stopping Delibra. **Preview** opens the zip and shows what it holds beside what is
+there now, the agents it adds or removes, and every access setting it brings back.
+A restore replaces the data of its level; it never merges. The current data is
+saved first as a `<time>-before-restore-<level>-<id>.zip`, listed like any other,
+so restoring that one undoes it. Counters continue from the higher side, native CLI
+sessions are dropped, and the project's name, Python environment, Docker records,
+downloads and conversions stay. Workspace links that point outside their workspace
+are left out and named. While a restore runs, that project's pages answer "Restore in
+progress"; other projects keep working. A restore stopped half way is undone, or
+finished, at the next start; if that is not possible, nothing is deleted and only that
+project stays closed, with the reason, until you restart Delibra. If a file of the
+project changes during the restore, everything is put back and you are asked to preview
+again. If the current data holds a record that could not be restored again later, the
+restore is refused; Clear and reset first, which keeps a zip too. Pages left open show
+the restored questions and notes by themselves. A restore needs free disk for the
+unpacked data, twice the current data and 1 GB. Measured: 43 MB in about 1 s
+with 67 MiB of memory; 1 GB in about 2 s with 80 MiB.
 
 Every Reset button is refused, changing nothing, while Auto runs or any agent
 is busy, and the refusal pops up on the page; Full reset also waits while
