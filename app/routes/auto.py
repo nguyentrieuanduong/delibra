@@ -556,6 +556,15 @@ def projected_auto_setup_context(
     }
 
 
+def _threshold(policy: str | None, sent: str) -> int | None:
+    """N as the form sent it; other modes ignore the field, a bad number becomes 0 (refused)."""
+
+    if policy != "n_agree":
+        return None
+    sent = sent.strip()
+    return int(sent) if sent.isascii() and sent.isdigit() and len(sent) <= 4 else 0
+
+
 def auto_setup_context(request: Request, project_id: str) -> dict:
     project = request_project(request, project_id)
     store = ProjectStore(project)
@@ -626,6 +635,7 @@ async def start_auto(
     context_summarizer: str = Form("next"),
     kind: str = Form("discussion"),
     pause_on_blocking_questions: bool = Form(False),
+    agreement_threshold: str = Form(""),
 ) -> HTMLResponse:
     if kind == "build":
         # P1a: the Build choice is gone; agents get code execution instead.
@@ -649,6 +659,7 @@ async def start_auto(
         topic=topic,
         participant_ids=participant_id,
         agreement_policy=agreement_policy,
+        agreement_threshold=_threshold(agreement_policy, agreement_threshold),
         max_cycles=max_cycles,
         preparation_enabled=prepare_first,
         turn_timeout_seconds=turn_timeout_seconds,
@@ -836,6 +847,8 @@ async def resume_auto(
     additional_cycles: int = Form(...),
     turn_timeout_seconds: int = Form(...),
     pause_on_blocking_questions: bool = Form(False),
+    agreement_policy: str | None = Form(None),
+    agreement_threshold: str = Form(""),
 ) -> HTMLResponse:
     project = request_project(request, project_id)
     resolved_project_id = project.id
@@ -863,6 +876,8 @@ async def resume_auto(
         max_cycles=max_cycles,
         turn_timeout_seconds=turn_timeout_seconds,
         pause_on_blocking_questions=pause_on_blocking_questions,
+        agreement_policy=agreement_policy,
+        agreement_threshold=_threshold(agreement_policy, agreement_threshold),
         local=code_execution_allowed_here(request),
     )
     return _status_response(

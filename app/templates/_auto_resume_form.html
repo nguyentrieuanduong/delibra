@@ -67,6 +67,7 @@
       Pause on blocking questions
       <input type="checkbox" name="pause_on_blocking_questions" value="true"{% if resume_pause_on_blocking|default(true) %} checked{% endif %}>
     </label>
+    {% with policy = auto.agreement_policy, threshold = auto.agreement_threshold, participant_count = auto.participants|length %}{% include "_agreement_choice.html" %}{% endwith %}
     <p class="hint">
       Continues at discussion cycle {{ resume_cycle }}. One additional cycle runs
       through cycle {{ resume_cycle }}.

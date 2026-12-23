@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from playwright.sync_api import expect
 
@@ -108,3 +109,50 @@ def test_with_one_agent_start_stays_disabled_after_a_change(
         box.click()
 
     expect(start).to_be_disabled()
+
+
+@pytest.mark.browser
+def test_more_than_half_sets_n_for_the_ticked_agents(live_server: LiveServer, page: Any, tmp_path: Path) -> None:
+    app = live_server(["success"], tmp_path)
+    dialog = open_auto_setup(page, app["base_url"], 900)
+    number = dialog.locator("[name=agreement_threshold]")
+    number.evaluate("field => { field.value = '1'; }")
+    expect(number).to_be_disabled()
+    dialog.get_by_role("button", name="More than half").click()
+    expect(dialog.locator("[name=agreement_policy][value=n_agree]")).to_be_checked()
+    expect(number).to_be_enabled()
+    expect(number).to_have_value("2")
+    expect(dialog).to_be_visible()  # the button submits nothing
+
+
+@pytest.mark.browser
+def test_continue_auto_shows_each_agreement_radio_beside_its_text(
+    live_server: LiveServer, page: Any, tmp_path: Path
+) -> None:
+    app = live_server(["success"], tmp_path)
+    started = httpx.post(f"{app['base_url']}/projects/Verify/auto-runs", data={
+        "topic": "T", "participant_id": app["session_ids"], "agreement_policy": "n_agree",
+        "agreement_threshold": "2", "max_cycles": "1", "turn_timeout_seconds": "60"})
+    assert started.status_code == 202, started.text
+    page.set_viewport_size({"width": 1400, "height": 900})
+    page.goto(f"{app['base_url']}/projects/Verify/chat")
+    form = page.locator("#auto-status details.auto-resume")
+    expect(form).to_be_visible(timeout=20_000)
+    form.locator("summary").click()
+    rows = form.locator("[data-agreement] label")
+    expect(rows).to_have_count(3)
+    for row in rows.all():
+        radio, text = row.evaluate("""label => {
+            const words = document.createRange();
+            words.selectNodeContents(label.lastChild);
+            return [label.querySelector("input"), words].map((item) => {
+                const box = item.getBoundingClientRect();
+                return { middle: box.y + box.height / 2, left: box.x, right: box.right };
+            });
+        }""")
+        assert abs(radio["middle"] - text["middle"]) <= 4 and radio["right"] <= text["left"] + 1, (radio, text)
+    page.set_viewport_size({"width": 1000, "height": 900})  # a narrow panel: the N row wraps
+    panel = page.locator("#auto-status").bounding_box()
+    for part in (form.locator("[data-agreement]"), form.get_by_role("button", name="More than half")):
+        box = part.bounding_box()
+        assert box["x"] + box["width"] <= panel["x"] + panel["width"] + 1, (box, panel)

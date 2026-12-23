@@ -883,6 +883,34 @@ function syncAutoStartAvailability(form) {
   return blocked;
 }
 
+// N counts only for N agree, and never exceeds the agents ticked in Start Auto.
+function syncAgreement(form) {
+  const field = form && form.querySelector("input[name=agreement_threshold]");
+  if (!field) {
+    return false;
+  }
+  const picked = form.querySelector("input[name=agreement_policy]:checked");
+  field.disabled = !picked || picked.value !== "n_agree";
+  const boxes = Array.from(form.querySelectorAll("input[name=participant_id]"));
+  if (boxes.length) {
+    field.max = String(Math.max(1, boxes.filter((box) => box.checked).length));
+  }
+  return true;
+}
+
+// The smallest N that is more than half: of the ticked agents in Start Auto, of the run's in Continue.
+function pickMajority(form) {
+  const choice = form && form.querySelector("input[name=agreement_policy][value=n_agree]");
+  if (!choice) {
+    return false;
+  }
+  choice.checked = true;
+  syncAgreement(form);
+  const field = form.querySelector("input[name=agreement_threshold]");
+  field.value = String(Math.floor(Number(field.max) / 2) + 1);
+  return true;
+}
+
 function openAutoSetup(dialog) {
   // A modal sits in the top layer with a backdrop; `open` in the markup made
   // it a page-flow box that ran off the bottom of long pages.
@@ -2013,6 +2041,8 @@ if (typeof module !== "undefined" && module.exports) {
     retryWaitingImages,
     converterBytes,
     syncAutoStartAvailability,
+    pickMajority,
+    syncAgreement,
     ONGOING_CHATS_MESSAGE,
     confirmOngoingChats,
     promptReplaceMessage,
@@ -2312,6 +2342,18 @@ if (typeof document !== "undefined") {
     syncEffortOptions(form);
   });
 
+  document.addEventListener("change", function (event) {
+    const name = event.target && event.target.name;
+    if (name === "agreement_policy" || name === "participant_id") {
+      syncAgreement(event.target.form);
+    }
+  });
+  document.addEventListener("click", function (event) {
+    const button = event.target.closest ? event.target.closest("[data-agreement-majority]") : null;
+    if (button) {
+      pickMajority(button.form);
+    }
+  });
   document.addEventListener("change", function (event) {
     const agentSelect = event.target.closest("[data-agent-select]");
     if (!agentSelect) {
