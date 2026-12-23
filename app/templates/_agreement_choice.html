@@ -1,0 +1,12 @@
+{# Shared by Start Auto and Continue Auto: policy, threshold, participant_count. #}
+<fieldset data-agreement>
+  <legend>Agreement</legend>
+  <label class="auto-choice"><input type="radio" name="agreement_policy" value="all_agree"{% if policy == "all_agree" %} checked{% endif %}> All agree</label>
+  <label class="auto-choice"><input type="radio" name="agreement_policy" value="first_agree"{% if policy == "first_agree" %} checked{% endif %}> One agrees</label>
+  <span class="agreement-n">
+    <label class="auto-choice"><input type="radio" name="agreement_policy" value="n_agree"{% if policy == "n_agree" %} checked{% endif %}> N agree</label>
+    <input type="number" name="agreement_threshold" aria-label="Number of agents that must agree" min="1" max="{{ [participant_count, 1]|max }}" value="{{ threshold or 2 }}" required{% if policy != "n_agree" %} disabled{% endif %}>
+    <button type="button" data-agreement-majority>More than half</button>
+  </span>
+  <p class="hint">Counted within one cycle. In the first cycle every agent speaks before Delibra checks.</p>
+</fieldset>

@@ -30,6 +30,7 @@ from typing import Any, AsyncIterator, Callable, Iterable, Iterator, Literal
 import unicodedata
 from uuid import uuid4
 
+from app.auto_agreement import choice_problem
 from app.coding import (
     DOCKER_IDLE_MINUTES_DEFAULT,
     LIMA_INSTANCE,
@@ -92,7 +93,6 @@ AUTO_STATUSES = frozenset(
 )
 ACTIVE_AUTO_STATUSES = frozenset({"preparing", "discussing"})
 TERMINAL_AUTO_STATUSES = AUTO_STATUSES - ACTIVE_AUTO_STATUSES
-AUTO_POLICIES = frozenset({"all_agree", "first_agree"})
 # Creation-time cap, deliberately not a per-start one: a mistyped limit must not
 # schedule an enormous run up front.
 AUTO_MAX_INITIAL_CYCLES = 20
@@ -2796,8 +2796,9 @@ class ProjectStore:
             raise OwnershipError("Auto run project identity does not match")
         if record.status not in AUTO_STATUSES:
             raise OwnershipError("Auto run status is invalid")
-        if record.agreement_policy not in AUTO_POLICIES:
-            raise OwnershipError("Auto agreement policy is invalid")
+        problem = choice_problem(record.agreement_policy, record.agreement_threshold, len(record.participants))
+        if problem is not None:
+            raise OwnershipError(problem)
         if not 1 <= record.max_cycles <= AUTO_MAX_LIFETIME_CYCLES:
             raise OwnershipError("Auto cycle limit is invalid")
         if len(record.participants) < 2:
@@ -2819,6 +2820,13 @@ class ProjectStore:
                 raise OwnershipError("Auto turn questions digest is invalid")
         ProjectStore._validate_auto_context_policy(record, set(session_ids))
         for resumption in record.resumptions:
+            if resumption.agreement_policy is None:
+                if resumption.agreement_threshold is not None:
+                    raise OwnershipError("Auto resumption agreement is invalid")
+            elif choice_problem(
+                resumption.agreement_policy, resumption.agreement_threshold, len(record.participants)
+            ) is not None:
+                raise OwnershipError("Auto resumption agreement is invalid")
             if resumption.from_status not in TERMINAL_AUTO_STATUSES:
                 raise OwnershipError("Auto resumption source status is invalid")
             if not 1 <= resumption.max_cycles <= AUTO_MAX_LIFETIME_CYCLES:

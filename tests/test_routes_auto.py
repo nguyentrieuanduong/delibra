@@ -438,9 +438,9 @@ def test_auto_setup_uses_durable_prefill_stable_agents_and_no_topic_query(
     assert "checked" not in prepare_tag
     assert "checked" in first_tag
     assert "checked" not in all_tag
-    # One row per agent, plus prepare-first, pause-on-blocking-questions, two
+    # One row per agent, plus prepare-first, pause-on-blocking-questions, three
     # agreement radios, and the three context-management modes.
-    assert setup.text.count('class="auto-choice"') == len(sessions) + 7
+    assert setup.text.count('class="auto-choice"') == len(sessions) + 8
     assert "enabling preparation adds 2 calls" in setup.text
     assert re.search(
         r'<input[^>]*name="max_cycles"[^>]*min="1"[^>]*max="20"[^>]*value="3"',
@@ -740,11 +740,7 @@ def test_fresh_auto_setup_defers_topic_to_composer_and_get_starts_no_work(
 
     assert setup.status_code == 200
     assert 'data-topic-source="composer"' in setup.text
-    assert "First agree, after everyone speaks once" in setup.text
-    assert (
-        "Every selected agent completes one discussion turn before First agree"
-        " can stop."
-    ) in setup.text
+    assert "One agrees" in setup.text
     assert '<textarea name="topic" maxlength="100000" required></textarea>' in setup.text
     assert store.list_auto_runs() == []
     assert factory.created == 0
@@ -1344,7 +1340,7 @@ def test_terminal_legacy_auto_status_redirects_and_escapes_preparations_streams_
     assert all(json.loads(event["data"])["auto_id"] == terminal.id for event in reset)
     assert f"auto-status-stream-{terminal.id}" not in status.text
     assert "sse-connect" not in opening_tag(status.text, "auto-status")
-    assert "First agree, after everyone speaks once" in status.text
+    assert "One agrees" in status.text
     assert factory.created == 4
 
 
@@ -2405,3 +2401,46 @@ def test_auto_with_a_code_execution_participant_is_loopback_only(tmp_path: Path,
     for response in (resumed, extended):
         assert response.status_code == 403
         assert response.json()["detail"] == CODE_EXECUTION_HERE
+
+
+@pytest.mark.parametrize("sent", ["", "0", "3", "1.5", "two", "²"])
+def test_start_and_continue_refuse_a_bad_number_of_agreeing_agents(tmp_path: Path, sent: str) -> None:
+    app, _, project, store, sessions, _ = auto_route_app(tmp_path)
+    base = f"/projects/{quote(project.name, safe='')}"
+    choice = {"agreement_policy": "n_agree", "agreement_threshold": sent}
+    with TestClient(app, base_url="http://localhost") as client:
+        refused = client.post(f"{base}/auto-runs", data={
+            "topic": "T", "participant_id": [s.id for s in sessions[:2]], "max_cycles": "1",
+            "turn_timeout_seconds": "60", **choice})
+        assert store.list_auto_runs() == []
+        start_auto(client, project.id, [s.id for s in sessions[:2]], cycles=1)
+        record = wait_for_auto(store, terminal=True)
+        again = client.post(f"{base}/auto-runs/{record.number}/resume", data={
+            "additional_cycles": "1", "turn_timeout_seconds": "60", **choice})
+    assert refused.status_code == 422 and "from 1 through 2" in refused.text
+    assert again.status_code == 422 and "from 1 through 2" in again.text
+    assert store.load_auto_run(record.id).resumptions == []
+
+
+def test_continue_saves_and_shows_the_new_agreement_choice(tmp_path: Path) -> None:
+    app, _, project, store, sessions, _ = auto_route_app(tmp_path)
+    base = f"/projects/{quote(project.name, safe='')}"
+    with TestClient(app, base_url="http://localhost") as client:
+        start_auto(client, project.id, [s.id for s in sessions[:2]], cycles=1)
+        record = wait_for_auto(store, terminal=True)
+        client.post(f"{base}/auto-runs/{record.number}/resume", data={
+            "additional_cycles": "1", "turn_timeout_seconds": "60",
+            "agreement_policy": "n_agree", "agreement_threshold": "2"})
+        wait_for_auto(store, terminal=True)
+        status = client.get(f"{base}/auto-runs/{record.number}")
+        start_auto(client, project.id, [s.id for s in sessions[:2]], cycles=1)
+        wait_for_auto(store, terminal=True)
+        old = client.get(f"{base}/auto-runs/{record.number}/history").text
+        newest = client.get(f"{base}/auto-runs/{record.number + 1}/history").text
+    # Above the Continue form, which not every run has.
+    assert "2 of 2 agree" in old.split("<form")[0] and "One agrees" in newest.split("<form")[0]
+    saved = store.load_auto_run(record.id)
+    assert (saved.agreement_policy, saved.agreement_threshold) == ("n_agree", 2)
+    assert (saved.resumptions[0].agreement_policy, saved.resumptions[0].agreement_threshold) == ("n_agree", 2)
+    assert "2 of 2 agree" in status.text
+    assert re.search(r'value="n_agree" checked', status.text)

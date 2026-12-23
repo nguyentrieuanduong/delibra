@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -14,7 +15,10 @@ from app.config import Settings
 from app.main import create_app
 from app.models import SessionConfig
 from app.storage import ProjectStore, RegistryStore
-from tests.test_auto import seed_durable_auto
+from tests.test_auto import (
+    PlannedOutput, RecordingAutoFactory, _access, _write, auto_manager_fixture, enable_code, seed_durable_auto,
+    wait_for_auto_terminal,
+)
 from tests.test_routes_chat import ChatAdapter
 
 LOCAL = ("127.0.0.1", 5000)
@@ -468,3 +472,35 @@ def test_a_save_during_a_page_render_never_leaves_a_stale_page_with_the_current_
     assert page.status_code == 200 and "10.0.0.5" not in page.text  # rendered from the earlier history
     shown = re.search(r'data-revision="([^"]+)"', page.text).group(1)
     assert shown != access_state(store)  # so the next state the stream sends refreshes it
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("then", "status", "turns"), [("agree", "converged", 6), ("continue", "limit_reached", 7)])
+async def test_continue_after_a_restart_keeps_a_saved_n_agree(tmp_path, monkeypatch, then, status, turns) -> None:
+    outputs = [PlannedOutput(f"one {i}", "continue") for i in range(3)]
+    outputs += [PlannedOutput("two", "agree"), PlannedOutput("Need a folder", access=_access(_write("corpus")))]
+    manager, _factory, project_id, ids, store = auto_manager_fixture(tmp_path, outputs, participants=3)
+    enable_code(store, monkeypatch, ids[1])
+    created = await manager.create(project_id, topic="T", participant_ids=ids, agreement_policy="n_agree",
+                                   agreement_threshold=2, max_cycles=2, preparation_enabled=False)
+    paused = await wait_for_auto_terminal(manager, project_id, created.id)
+    assert paused.terminal_reason == "paused: Agent 2 needs access (R1)"
+
+    # A new server over the same home: only what is on disk is left.
+    app = create_app(settings_override=Settings(home=tmp_path / "home", run_timeout=10),
+                     provider_commands={"claude": "/missing/claude", "codex": "/missing/codex"},
+                     adapter_factory_override=RecordingAutoFactory(
+                         [PlannedOutput("more", then), PlannedOutput("last", "continue")]))
+    prefix = f"/projects/{project_id}"
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app, client=LOCAL)
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+            assert (await client.post(f"{prefix}/requests/R1/items/1", data={"decision": "denied"})).status_code == 204
+            assert (await client.post(f"{prefix}/requests/R1/continue")).status_code == 202
+        record = await wait_for_auto_terminal(app.state.auto_manager, project_id, created.id)
+    assert (record.status, len(record.discussion)) == (status, turns), record.terminal_reason
+    assert (record.agreement_policy, record.agreement_threshold) == ("n_agree", 2)
+    last = ProjectStore(store.project).load_auto_run(created.id).resumptions[-1]
+    assert (last.agreement_policy, last.agreement_threshold) == ("n_agree", 2)
+    if then == "agree":
+        assert record.terminal_reason == "2 of 3 participants agreed"

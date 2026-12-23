@@ -277,6 +277,9 @@ textarea { min-height: 7rem; }
 .auto-resume form > label { align-items: center; display: grid; grid-template-columns: subgrid; }
 .auto-resume form > label input[type="number"] { width: 6rem; }
 .auto-resume form > label input[type="checkbox"] { margin: 0; }
+[data-agreement] .auto-choice { align-items: center; display: flex; gap: .35rem; }
+.agreement-n { align-items: center; display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.agreement-n input[type="number"] { width: 5rem; }
 .auto-preparation { border-style: dashed; }
 .auto-history-list { display: grid; gap: .35rem; list-style: none; padding: 0; }
 .auto-history-list button { display: grid; text-align: left; width: 100%; }

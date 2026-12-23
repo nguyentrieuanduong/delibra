@@ -944,9 +944,12 @@ never added to the setup URL. With an empty composer, setup prefers the
 conversation's earliest direct user prompt, falling back to the earliest recorded
 Auto topic. Agents are listed in case-insensitive name order and are all
 selected by default; **↑**/**↓** reorder them, and checked agents speak from top
-to bottom in every cycle. Select at least two unique agents, choose **All agree** or
-**First agree**, and set **Maximum discussion cycles** from 1 through 20 (default
-3). The agreement-policy default is **First agree**.
+to bottom in every cycle. Select at least two unique agents, choose **All agree**,
+**One agrees** or **N agree** (a number from 1 to the ticked agents, starting at 2;
+**More than half** picks N agree and fills in the smallest majority), and set **Maximum discussion cycles** from 1 through 20 (default 3). The default is
+**One agrees**. **Continue Auto** shows the saved choice and can change it; the new
+choice applies from the next completed turn and counts the votes already in that
+cycle. Each continuation records the choice it used.
 
 Completed Auto-owned messages link their canonical **Auto N** run from the message
 title. Every recorded prompt remains collapsed by default and appears in a bordered
@@ -970,11 +973,13 @@ agent's sidebar preview or provider conversation history.
 Auto calls agents sequentially. Discussion passes the topic, the optional complete
 preparation set, bounded creation-time history, and bounded prior discussion
 through the selected agents.
-**First agree** does not converge until every selected agent has completed
-one discussion turn. At the end of that initial cycle, any agreeing response
-converges the run. If nobody agrees, later cycles stop on the first agreeing
-response. **All agree** requires every agent to agree within the same
-complete cycle. Preparation calls do not count as discussion turns.
+In the first cycle Delibra checks agreement only after every selected agent has
+completed one discussion turn. **One agrees** then converges on any agreeing
+response, and **N agree** on at least N. In later cycles both check after each turn:
+the run converges when that turn agrees and the cycle has enough agreeing agents.
+There, a turn that disagrees never converges the run, even when the count is already met.
+**All agree** requires every agent to agree within the same complete cycle. Votes
+start again with each cycle. Preparation calls do not count as discussion turns.
 A discussion response agrees when an unnegated standalone `converged` or its
 Vietnamese equivalent `hội tụ`, matched without case sensitivity, appears in its
 final three non-empty lines. Responses are Unicode NFC-normalized first, so
@@ -1137,8 +1142,8 @@ it was parked on, so the cycle counter continues rather than restarting.
 Resume rejects an inconsistent record rather than repairing it, and refuses a run
 whose reconstructed cycle would pass the lifetime cap of 100 cycles.
 
-The per-turn time limit and the number of **additional discussion cycles** are
-editable on resume. The reconstructed discussion cycle counts as the first
+The per-turn time limit, the agreement choice and the number of
+**additional discussion cycles** are editable on resume. The reconstructed discussion cycle counts as the first
 additional cycle, so entering 1 runs through that cycle. The route converts
 the delta to the cumulative `max_cycles` stored on the run and its resumption
 audit record. Participant name and provider are immutable and a drift

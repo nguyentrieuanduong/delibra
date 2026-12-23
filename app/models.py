@@ -10,6 +10,8 @@ from pathlib import PurePosixPath
 import re
 from typing import Any
 
+from app.auto_agreement import choice_label
+
 
 AUTO_FORMAT = "delibra-auto/1"
 
@@ -224,6 +226,9 @@ class AutoResumption:
     skills_recorded: bool = False
     skills: AutoArtifact | None = None
     skills_digest: str | None = None
+    # The agreement choice this Continue ran under; absent before 2026-12 (AC-D7).
+    agreement_policy: str | None = None
+    agreement_threshold: int | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AutoResumption":
@@ -244,6 +249,8 @@ class AutoResumption:
                 else None
             ),
             skills_digest=_optional_digest(data, "skills_digest"),
+            agreement_policy=_strict_str(data, "agreement_policy") if "agreement_policy" in data else None,
+            agreement_threshold=_strict_int(data, "agreement_threshold") if "agreement_threshold" in data else None,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -258,6 +265,10 @@ class AutoResumption:
         if self.skills_recorded:
             result["skills"] = self.skills.to_dict() if self.skills is not None else None
             result["skills_digest"] = self.skills_digest
+        if self.agreement_policy is not None:
+            result["agreement_policy"] = self.agreement_policy
+        if self.agreement_threshold is not None:
+            result["agreement_threshold"] = self.agreement_threshold
         return result
 
 
@@ -1528,6 +1539,12 @@ class AutoRunRecord:
     resume_same_speaker: bool = False
     continuation_of: int | None = None
     continuations: dict[str, int] = field(default_factory=dict)
+    # Present only for n_agree (AC-D1).
+    agreement_threshold: int | None = None
+
+    @property
+    def agreement_label(self) -> str:
+        return choice_label(self.agreement_policy, self.agreement_threshold, len(self.participants))
 
     @property
     def effective_context_policy(self) -> AutoContextPolicy:
@@ -1552,6 +1569,7 @@ class AutoRunRecord:
             number=number,
             status=_strict_str(data, "status"),
             agreement_policy=_strict_str(data, "agreement_policy"),
+            agreement_threshold=_strict_int(data, "agreement_threshold") if "agreement_threshold" in data else None,
             preparation_enabled=(
                 _strict_bool(data, "preparation_enabled")
                 if "preparation_enabled" in data
@@ -1685,6 +1703,7 @@ class AutoRunRecord:
             **({"number": self.number} if self.number is not None else {}),
             "status": self.status,
             "agreement_policy": self.agreement_policy,
+            **({"agreement_threshold": self.agreement_threshold} if self.agreement_threshold is not None else {}),
             "preparation_enabled": self.preparation_enabled,
             "max_cycles": self.max_cycles,
             "current_cycle": self.current_cycle,
