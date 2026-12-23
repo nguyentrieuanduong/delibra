@@ -1317,19 +1317,75 @@ def test_many_long_links_are_checked_quickly_or_refused(store: ProjectStore, mon
     store, start = fresh(store), time.perf_counter()
     restore.preview(store, archive.name)
     assert time.perf_counter() - start < 5  # 40 s when each step read the whole path again
+    chain = [link(f"{base}/c{n}", f"{'a/../' * 700}c{n + 1}") for n in range(39)]
+    rewrite(archive, lambda entries: entries.extend([*chain, *(link(f"{base}/to{n}", "c0") for n in range(5000))]))
+    start = time.perf_counter()
+    with pytest.raises(StorageError, match="links"):  # what a chain adds to follow counts too
+        restore.preview(store, archive.name)
+    assert time.perf_counter() - start < 5
     monkeypatch.setattr(restore, "LINK_STEPS", 1000)
     with pytest.raises(StorageError, match="links"):
         restore.preview(store, archive.name)
 
 
-def test_all_records_together_have_a_limit(store: ProjectStore, monkeypatch) -> None:
+@pytest.mark.parametrize("shape", [
+    b"{}", b'{"a":0}', b"[]", b"[[[]]]", b"[0]", b'"abcde"', b"12345", b'{"a":{"b":{}}}', b'"' + b"x" * 200 + b'"',
+    '"{}\U0001f600"'.format("x" * 200).encode(), b'"' + b"x" * 200 + b'\\ud83d\\ude00"'])
+def test_the_memory_estimate_is_never_too_low(shape: bytes) -> None:
+    data = b"[" + b",".join([shape] * (400_000 // len(shape))) + b"]"
+    tracemalloc.start()
+    try:
+        held = json.loads(data)
+        real = tracemalloc.get_traced_memory()[0]
+    finally:
+        tracemalloc.stop()
+    assert held and real <= restore._parsed_size(data)
+
+
+@pytest.mark.parametrize("name", ["config.json", "config.json.bak", "CONTEXT.JSON"])
+def test_records_that_would_fill_the_memory_are_refused(store: ProjectStore, name: str) -> None:
+    """All agents are held at once, and 24 MB of these took 600 MB of memory from a 25 KB zip."""
+
     archive = clear_project(store, "history", view_limit=1000)
-    with zipfile.ZipFile(archive) as opened:
-        sizes = [item.file_size for item in opened.infolist()
-                 if item.filename.endswith(".json") and "/workspace/" not in item.filename]
-    assert len(sizes) > 1
-    monkeypatch.setattr(restore, "RECORDS_MAX_BYTES", sum(sizes) - 1)
-    with pytest.raises(StorageError, match="records"):
+    bomb = b'{"x":[' + b",".join([b"{}"] * 1_200_000) + b"]}"
+    rewrite(archive, lambda entries: entries.extend(
+        (zipfile.ZipInfo(f"sessions/Agent{n}/{'rounds/' if name.isupper() else ''}{name}"), bomb) for n in range(3)))
+    tracemalloc.start()
+    try:
+        with pytest.raises(StorageError, match="memory"):
+            restore.preview(fresh(store), archive.name)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 32 * 1024 * 1024
+
+
+@pytest.mark.parametrize("name", [
+    "sessions/Alpha/NOTES-HISTORY.JSON", "sessions/Alpha/Config.json.bak", "sessions/Alpha/ROUNDS/round-09.md",
+    "sessions/ALPHA/rounds/round-09.md", "auto-runs/1/CONFIG.JSON"])
+def test_another_spelling_of_a_record_is_refused(store: ProjectStore, name: str) -> None:
+    """On a drive that ignores case the stores would read it, and the preview would not show it."""
+
+    archive = clear_project(store, "history", view_limit=1000)
+    rewrite(archive, lambda entries: [*((i, d) for i, d in entries if i.filename != "sessions/Alpha/notes-history.json"),
+                                      (zipfile.ZipInfo(name), b"{}")])
+    with pytest.raises(StorageError, match="spelling"):
+        restore.preview(fresh(store), archive.name)
+
+
+@pytest.mark.parametrize("change", [
+    {"writable_roots": [1]}, {"writable_roots": 5}, {"writable_roots": ["../out"]}, {"create_missing_writable_roots": "no"},
+    {"chat_skills": [1]}, {"chat_skills": "/x"}, {"chat_skills": ["x"]}, {"prompt_overrides": 5},
+    {"prompt_overrides": {"pass": 3}}, {"pass_prompt_template": 3}, {"coding": {"guidance_files": [1]}}])
+def test_settings_the_project_could_not_read_are_refused(store: ProjectStore, change: dict) -> None:
+    archive = clear_project(store, "full", view_limit=1000)
+
+    def edit(entries):
+        return [(item, json.dumps(json.loads(data) | change).encode() if item.filename.startswith("manifest.json") else data)
+                for item, data in entries]
+
+    rewrite(archive, edit)
+    with pytest.raises(StorageError, match="unreadable project settings"):
         restore.preview(fresh(store), archive.name)
 
 
@@ -1369,3 +1425,14 @@ def test_counters_of_another_kind_never_hang(store: ProjectStore, tmp_path: Path
     thread.join(5)
     assert not thread.is_alive() and len(failed) == 1 and "agent-counters.json" in str(failed[0])
     assert [session.id for session in store.list_sessions()] == [ALPHA]
+
+
+@pytest.mark.parametrize("place", ["target", "name"])
+def test_a_link_with_characters_some_drives_ignore_is_left_out(store: ProjectStore, place: str) -> None:
+    """HFS+ takes `d` and `d` with a zero-width joiner for one name, so the check could not follow it."""
+
+    archive = clear_project(store, "history", view_limit=1000)
+    base = "sessions/Alpha/workspace"
+    odd = link(f"{base}/e", "a/b/c/d\u200d/../../../../secret") if place == "target" else link(f"{base}/e\u200d", "result.txt")
+    rewrite(archive, lambda entries: entries.extend([link(f"{base}/a/b/c/d", "../../.."), odd]))
+    assert restore.preview(fresh(store), archive.name).contents.skipped_links == (odd[0].filename,)

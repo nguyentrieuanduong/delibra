@@ -1147,7 +1147,8 @@ again. If the current data holds a record that could not be restored again later
 restore is refused; Clear and reset first, which keeps a zip too. Pages left open show
 the restored questions and notes by themselves. A restore needs free disk for the
 unpacked data, twice the current data and 1 GB, and a drive with hard links (exFAT has
-none). Records over 32 MB each, or 512 MB together, are refused. An archive that Delibra
+none). A record over 32 MB, or records that would take over 640 MB of memory together
+(about 150 MB or more of text), are refused. An archive that Delibra
 refuses is still a normal zip: stop Delibra and unzip it into `.delibra/`. Measured on an
 M1 Pro: 43 MB and 1 GB each in about 1 s, with less than 150 MiB of memory.
 
