@@ -15,7 +15,7 @@ from tests.platform_marks import MAC
 
 class FakeFetcher:
     def __init__(self, fail=None): self.calls, self.fail = [], fail
-    async def fetch(self, url, *, check_first, project_root, folder, filename, request_id, budget):
+    async def fetch(self, url, *, check_first, project_root, folder, filename, request_id, budget, on_type=None, expected=None):
         self.calls.append((url, check_first))
         if self.fail: raise FetchError(self.fail)
         granted = await budget.reserve(3); await budget.release(granted - 3)
@@ -333,7 +333,7 @@ async def test_two_chat_turns_in_one_project_keep_their_own_status(tmp_path) -> 
 
 
 class PdfFetcher:
-    async def fetch(self, url, *, check_first, project_root, folder, filename, request_id, budget):
+    async def fetch(self, url, *, check_first, project_root, folder, filename, request_id, budget, on_type=None, expected=None):
         target = project_root / folder / "paper.pdf"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(b"%PDF-1.7 x")

@@ -1,7 +1,13 @@
 import hashlib
+import io
 import json
 from pathlib import Path
+import re
+import time
+import tracemalloc
+import zipfile
 import pytest
+from app import download_rules as rules
 from app.download_rules import (
     MASKED_URL, RequestError, converted_output, detect_type, downloads_prompt, executable_extension, is_executable,
     convert_prompt, is_public_address, parse_convert_request, parse_request, safe_host, safe_name,
@@ -413,3 +419,200 @@ def test_a_files_wait_loop_quotes_an_unusual_status_path(tmp_path, kind) -> None
     loop = re.search(r"until grep .*? done", note).group(0)
     subprocess.run(["/bin/sh", "-c", loop], check=True, timeout=10, cwd=tmp_path)  # never the 110 s bound
     assert not (tmp_path / "pwned").exists()
+
+
+@pytest.mark.parametrize(("filename", "url", "expected"), [
+    ("paper.pdf", "https://a.org/x", "pdf"), (None, "https://a.org/x.PDF?y=1", "pdf"), (None, "https://a.org/pdf/2101", None),
+    ("notes.txt", "https://a.org/x.pdf", None), ("old.doc", "https://a.org/x", None), ("d.tar.gz", "https://a.org/x", "gzip"),
+])
+def test_the_expected_type_comes_from_the_name_then_the_address(filename, url, expected) -> None:
+    assert rules.expected_type(filename, url) == expected
+
+
+@pytest.mark.parametrize(("url", "hops", "expected"), [
+    ("https://a.org/view", ["https://a.org/paper.pdf"], "pdf"),
+    ("https://a.org/view", ["https://a.org/paper.pdf", "https://a.org/login.php"], "pdf"),
+    ("https://a.org/view", ["https://a.org/get.php", "https://a.org/paper.pdf"], "pdf"),
+    ("https://a.org/index.html", ["https://a.org/paper.pdf"], None), ("https://a.org/view", ["https://a.org/in"], None),
+])
+def test_a_redirect_can_name_the_type_when_the_link_does_not(url, hops, expected) -> None:
+    assert rules.expected_type(None, url, *hops) == expected
+
+
+WORD = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+EXCEL = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
+SLIDES = "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
+
+
+def office(part: str, types: str | None) -> io.BytesIO:
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        if types is not None:
+            archive.writestr("[Content_Types].xml", types)
+        archive.writestr(part, "x")
+    return data
+
+
+def listed(row: str) -> str:
+    return f'<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">{row}</Types>'
+
+
+def part_type(part: str, content_type: str) -> str:
+    return listed(f'<Default Extension="xml" ContentType="application/xml"/><Override PartName="/{part}" ContentType="{content_type}"/>')
+
+
+@pytest.mark.parametrize(("expected", "part", "types"), [
+    ("docx", "word/document.xml", part_type("word/document.xml", WORD)),
+    ("docx", "word/document2.xml", part_type("word/document2.xml", WORD)),  # SharePoint
+    ("docx", "word/document.xml", listed(f'<Default Extension="xml" ContentType="{WORD}"/>')),  # .NET
+    ("docx", "word/document.xml", part_type("word/document.xml", "application/vnd.ms-word.document.macroEnabled.main+xml")),
+    ("xlsx", "xl/workbook.xml", part_type("xl/workbook.xml", EXCEL)),
+    ("pptx", "ppt/presentation.xml", part_type("ppt/presentation.xml", SLIDES)),
+])
+def test_a_real_office_file_never_warns(expected: str, part: str, types: str) -> None:
+    assert rules.check_type(expected, "zip", office(part, types)) == rules.TypeCheck()
+
+
+@pytest.mark.parametrize(("part", "types"), [
+    ("word/notes.txt", None), ("word/document.xml", None), ("word/notes.txt", part_type("word/document.xml", WORD)),
+    ("word/notes.txt", listed("")), ("xl/workbook.xml", part_type("xl/workbook.xml", EXCEL)),
+])
+def test_another_zip_with_the_same_folder_names_warns(part: str, types: str | None) -> None:
+    assert rules.check_type("docx", "zip", office(part, types)).warning == "Expected a Word file, received a zip file"
+
+
+def test_an_office_list_is_read_within_a_limit_and_expands_nothing(monkeypatch) -> None:
+    bomb = '<!DOCTYPE x [<!ENTITY a "aaaaaaaaaa">]>' + listed("&a;")
+    assert rules.check_type("docx", "zip", office("word/document.xml", bomb)).warning is None
+    monkeypatch.setattr(rules, "CONTENT_TYPES_MAX_BYTES", 10)
+    assert rules.check_type("docx", "zip", office("other.txt", listed(""))).warning is None  # unknown never warns
+
+
+def test_only_a_certain_mismatch_warns() -> None:
+    empty = io.BytesIO()
+    assert rules.check_type("pdf", "html", empty).warning == "Expected a PDF, received a web page"
+    assert rules.check_type("pdf", "binary", empty).warning == "Expected a PDF, received a different kind of file"
+    assert rules.check_type("pdf", "pdf", empty) == rules.check_type(None, "html", empty) == rules.TypeCheck()
+    unknown = rules.check_type("docx", "zip", io.BytesIO(b"PK\x03\x04 damaged"))
+    assert unknown == rules.TypeCheck(unsure="Could not check that this is a Word file")  # never a warning
+
+
+def test_an_empty_zip_is_a_zip_but_no_word_file() -> None:
+    whole = io.BytesIO()
+    with zipfile.ZipFile(whole, "w"):
+        pass
+    cut = io.BytesIO(whole.getvalue()[:9])
+    for handle, as_word in ((whole, "Expected a Word file, received a zip file"), (cut, None)):
+        kind = rules.detect_type(handle.getvalue())
+        assert kind == "zip" and rules.check_type("zip", kind, handle).warning is None
+        assert rules.check_type("docx", kind, handle).warning == as_word
+
+
+def test_types_are_read_past_harmless_leading_bytes() -> None:
+    assert rules.detect_type(b"\n\n%PDF-1.4") == "pdf"
+    assert rules.detect_type(b"\x1b%-12345X@PJL JOB\r\n%PDF-1.7\n") == "pdf"  # a printer's file
+    assert rules.detect_type(b"\xef\xbb\xbf<!-- x --><!DOCTYPE html><html>") == "html"
+    assert rules.detect_type(b"a page about <html> tags") == "text"
+    assert rules.detect_type(b"<!doctype html><html><p>Expected %PDF-1.7 header</p>") == "html"
+    assert rules.detect_type(b"<!doctype html><html><pre>\n%PDF-1.7\n</pre>") == "html"
+    assert rules.detect_type(b"Every file starts with %PDF-1.7 or so") == "text"
+    for opening in (b"<title>File error</title>", b"\n<HEAD><meta name=x>", b"<body class=x>", b"<script>go()</script>"):
+        assert rules.detect_type(opening + b"<pre>\n%PDF-1.7\n</pre>") == "html"
+    for text in (b"<h1>No file</h1>\n%PDF-1.7\n", b"How a file starts:\n%PDF-1.7\n", b"<headline>\n%PDF-1.7", b"<p>\n%PDF-1.7\n\xe9"):
+        assert rules.detect_type(text) != "pdf"
+    assert rules.detect_type(b"\xef\xbb\xbf \0\t%PDF-1.4") == "pdf"
+    # Not a known opening, but bytes no text has: a certain mismatch must not be claimed.
+    assert rules.detect_type(b"Content-Type: application/pdf\r\n\r\n%PDF-1.4\n%\xe2\xe3\xcf\xd3\n") == "pdf"
+    assert (rules.detect_type(b"GIF89a.."), rules.detect_type(b"RIFF\0\0\0\0WEBPVP8 ")) == ("gif", "webp")
+
+
+@pytest.mark.parametrize(("head", "media", "kind"), [
+    (b"<div>Sign in</div><script>go()</script>", "text/html; charset=utf-8", "html"),
+    (b"Please <a href='/in'>sign in</a>", "Text/HTML", "html"),
+    (b"<div>Connexion \xe0 votre compte</div>", "application/xhtml+xml", "html"),  # not UTF-8
+    (b"<div>Sign in</div><script>go()</script>", "", "text"),
+    (b"<div align=center>\n\n# Notes", "text/plain", "text"),
+    (b"a plain answer, 1 < 2", "text/html", "text"),
+    (b"<strong>Sign in</strong>", "text/html", "html"), (b"Wait <my-spinner/>", "text/html", "html"),
+    (b"<!-- 403 -->\nNo access", "text/html", "html"), (b"<strong>Sign in</strong>", "text/plain", "text"),
+    (b"#include <stdio.h>\n<<EOF", "text/html", "text"),
+    (b"Printed by X\r\n%PDF-1.4\n%\xe2\xe3\n<</S /URI>> <b>", "text/html", "pdf"),
+    (b"\xe2\xe3 <</S /URI /P 1 0 R>>", "text/html", "binary"),
+    (b"%PDF-1.7\n<div>", "text/html", "pdf"), (b"\n\n%PDF-1.7\n<p>", "text/html", "pdf"),
+    (b"PK\x03\x04<div>", "text/html", "zip"), (b"\x89PNG\r\n\x1a\n<div>", "text/html", "png"),
+    (b"\xff\x00<div>", "text/html", "binary"),
+])
+def test_a_declared_page_needs_markup_and_never_beats_a_signature(head: bytes, media: str, kind: str) -> None:
+    assert rules.detect_type(head, media) == kind
+
+
+@pytest.mark.parametrize("url", [
+    "javascript:alert(1)", "data:text/html,x", "ftp://a.org/x", "https://u:p@a.org/x", "http://localhost/x",
+    "http://127.0.0.1/x", "https:a.org", "//a.org/x", "https://a.org/\nx", "https://a.org\\@b.org/", "https://a.org:x/",
+])
+def test_only_plain_web_addresses_become_links(url: str) -> None:
+    assert rules.web_link(url) is None
+
+
+def test_a_normal_address_is_a_link_and_every_flag_is_explained() -> None:
+    assert rules.web_link("https://a.org/x.pdf?y=1") == "https://a.org/x.pdf?y=1"
+    source = Path(rules.__file__).read_text()
+    assert set(re.findall(r'flags\.append\("([a-z-]+)"\)', source)) == set(rules.FLAG_TEXT)
+
+
+@pytest.mark.parametrize("head", [b"II+\x00\x08\x00\x00\x00", b"MM\x00+\x00\x08\x00\x00"])
+def test_a_large_tiff_is_a_tiff(head: bytes) -> None:
+    assert rules.check_type("tiff", rules.detect_type(head), io.BytesIO(head)) == rules.TypeCheck()
+
+
+def test_an_encrypted_office_file_cannot_be_checked() -> None:
+    encrypted = bytes.fromhex("d0cf11e0a1b11ae1") + b"\0" * 100  # Office puts a password-protected .docx in this container
+    handle = io.BytesIO(encrypted)
+    handle.seek(0, io.SEEK_END)  # where a file just written stands
+    kind = rules.detect_type(encrypted)
+    assert rules.check_type("docx", kind, handle) == rules.TypeCheck(unsure="Could not check that this is a Word file")
+    assert rules.check_type("pdf", kind, handle).warning == "Expected a PDF, received a different kind of file"
+
+
+@pytest.mark.parametrize("method", [zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA])
+def test_an_office_list_packed_without_a_limit_cannot_be_checked(method: int) -> None:
+    whole = io.BytesIO()
+    with zipfile.ZipFile(whole, "w", method) as archive:
+        archive.writestr("[Content_Types].xml", b"<Types/>")
+    assert rules.check_type("docx", "zip", whole) == rules.TypeCheck(unsure="Could not check that this is a Word file")
+
+
+def test_a_long_office_list_is_judged_quickly() -> None:
+    """Its cost must not be the listed types times the files: that took minutes."""
+
+    main = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+    listed = "".join(f'<Default Extension="e{n}" ContentType="{main}"/>' for n in range(8_000))
+    whole = io.BytesIO()
+    with zipfile.ZipFile(whole, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml",
+                         f'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">{listed}</Types>')
+        for n in range(8_000):
+            archive.writestr(f"f{n}.x", b"")
+    started = time.process_time()
+    assert rules.check_type("docx", "zip", whole).warning == "Expected a Word file, received a zip file"
+    assert time.process_time() - started < 2
+
+
+def test_a_long_namespace_does_not_multiply_the_list() -> None:
+    """expat can put the namespace before every name it keeps: 2.5 KB of zip took 618 MB."""
+
+    elements = "".join(f"<e{n}/>" for n in range(200))
+    tracemalloc.start()
+    try:
+        found = rules._content_types(f'<Types xmlns="{"u" * 1_000_000}">{elements}</Types>'.encode())
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert found == [] and peak < 20_000_000
+
+
+def test_the_list_is_read_with_and_without_a_prefix() -> None:
+    for prefix in ("", "ct:"):
+        xmlns = f"xmlns{prefix and ':ct'}"
+        listed = f'<{prefix}Types {xmlns}="u"><{prefix}Override PartName="/A.xml" ContentType="T"/></{prefix}Types>'
+        assert rules._content_types(listed.encode()) == [("Override", "a.xml", "t")]

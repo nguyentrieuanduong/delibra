@@ -83,6 +83,7 @@
     {# A refused save shows what was sent (typed); otherwise the saved policy. #}
     {% set dl_enabled = typed.get('downloads_enabled') if 'downloads_enabled' in typed else coding.downloads.enabled %}
     {% set dl_model_check = typed.get('downloads_model_check') if 'downloads_model_check' in typed else coding.downloads.model_check %}
+    {% set dl_browser_retry = typed.get('downloads_browser_retry') if 'downloads_browser_retry' in typed else coding.downloads.browser_retry %}
     {% set dl_approval = typed.get('downloads_approval', coding.downloads.approval) %}
     {% set dl_provider = typed.get('downloads_check_provider', coding.downloads.check_provider) %}
       <label class="auto-choice"><input type="checkbox" name="downloads_enabled" value="true"{% if dl_enabled %} checked{% endif %}> Let Delibra download files agents request</label>
@@ -103,6 +104,8 @@
         </select>
       </label>
       <label>Model check model <input name="downloads_check_model" value="{{ typed.get('downloads_check_model', coding.downloads.check_model) }}" maxlength="200" required></label>
+      <label class="auto-choice"><input type="checkbox" name="downloads_browser_retry" value="true"{% if dl_browser_retry %} checked{% endif %}> Retry refused downloads in a hidden browser</label>
+      <p class="hint">Once per request, when a site refuses (HTTP 403 or 503) or sends a web page instead of the file. The browser runs only for that page. It needs the browser pack ({% if coding_local %}<a href="/settings/access#downloads-heading">Settings → Access</a>{% else %}Settings → Access{% endif %}){% if not browser_ready %}, which {{ "must be updated first" if browser_outdated else "is not installed" }}{% endif %}. If it fails too, use Open in browser and Add file in the Downloads panel.</p>
       <p class="hint">Delibra fetches from public addresses only. URLs with credentials, secrets, email addresses or encoded data are refused; you can allow them from the Downloads panel.</p>
     <button type="submit"{% if not coding_local %} disabled{% endif %}>Save downloads</button>
   </form>

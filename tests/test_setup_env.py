@@ -462,7 +462,7 @@ def test_conda_with_the_dev_pack_also_installs_the_dev_lock(tmp_path) -> None:
 
 def test_an_unknown_pack_is_refused(tmp_path) -> None:
     result = run("--pack", "gpu", str(tmp_path / "env"))
-    assert result.returncode != 0 and "unknown pack 'gpu' (use core, converter, dev or all)" in result.stderr
+    assert result.returncode != 0 and "unknown pack 'gpu' (use core, converter, browser, dev or all)" in result.stderr
 
 
 def test_converter_failure_preserves_the_new_core_link(tmp_path):

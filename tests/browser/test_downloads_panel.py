@@ -14,7 +14,7 @@ from tests.browser.conftest import LiveServer
 
 
 class StubFetcher:
-    async def fetch(self, url, *, check_first, project_root, folder, filename, request_id, budget):
+    async def fetch(self, url, *, check_first, project_root, folder, filename, request_id, budget, on_type=None, expected=None):
         return FetchResult(url, f"{folder}/arxiv.org/1.pdf", "ab" * 32, 3, "pdf")
 
 

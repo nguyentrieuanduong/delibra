@@ -1871,6 +1871,7 @@ network stays closed. This works in Auto discussion turns and chat replies alike
 | Model check | on / off | off |
 | Model check provider | Claude / Codex | Claude |
 | Model check model | 1–200 characters, no spaces, not starting with `-` | `haiku` |
+| Retry refused downloads in a hidden browser | on / off | off |
 | Convert documents to Markdown (General → Document conversion, its own form) | on / off | on |
 
 Projects saved before 2026-11-18 with the old default (Claude + `sonnet`)
@@ -1923,7 +1924,32 @@ kept.
   reveals it with the model check's note. **Allow anyway** downloads such a
   request after a confirmation; it skips only the URL checks of the approved
   URL: redirects are still checked, and every address check and limit
-  applies. A request you refused cannot be allowed.
+  applies. A request you refused cannot be allowed. Each reason has one plain
+  sentence in the panel, flagged requests are counted in its title and listed
+  after the awaiting ones, and **Keep refused** settles one.
+- **File type.** When the agent's file name, else the URL, promises a PDF, a
+  Word, Excel or PowerPoint file, a zip, gzip or an image (PNG, JPEG, TIFF, GIF,
+  WebP) and the content is certainly something else, the panel, `status.json` and
+  `index.md` say so ("Expected a PDF, received a web page"). A web page is then
+  saved as `.html`. Other types are not judged.
+- **When a site refuses.** A failed or mismatched download offers **Open in
+  browser** (your own browser, without a referrer; only for a plain `http(s)`
+  address that is not hidden) and **Add file**, which uploads the copy you saved.
+  An added file passes the same limits, executable and type checks, counts toward
+  the same budget, completes the same request and is converted when conversion is
+  on. Both the panel's actions and Add file work on this machine only.
+- **Hidden browser (optional, macOS).** With the setting on and the browser pack
+  installed (Settings → Access → Downloads, or `scripts/setup_env.sh --pack browser`; about
+  350 MB), a download that got HTTP 403 or 503, or a web page instead of the file,
+  is tried once in headless Chromium. It starts only for that page, one page at a
+  time, and is gone when the page is done. It uses a fresh profile, Chromium's own
+  sandbox, no login and no disguise; all its traffic goes through a proxy inside
+  Delibra that connects only to public addresses on ports 80 and 443, and every
+  move of the page gets the URL checks above. Limits: 60 s, 100 MB, 1.5 GiB of
+  memory, 300 MB of temporary disk space. Measured: about 1.5 s and 360 MiB for a small page. A browser that opens
+  unknown pages is a larger attack surface than the plain downloader; leave it off
+  if you do not need it. When a Delibra update brings a newer browser, update the
+  pack too: an older one is not used, so refused downloads wait for you as usual.
 - **Model check (optional).** One tool-less CLI call per batch (up to 20
   URLs arriving within 2 s; batches of one window run concurrently) in an
   empty temp dir: Claude with `--tools ""`, no settings, MCP or slash
@@ -1965,7 +1991,8 @@ kept.
 - **Local Git ignore list.** The managed `.git/info/exclude` block includes
   the download and conversion folders when their corresponding features are on.
 - **Restart.** Queued or running downloads become retryable `failed`
-  (**Retry**), and their unused budget is returned; requests still under
+  (**Retry**), and their unused budget is returned; one stopped during its second
+  try keeps the file it already has; requests still under
   model check are refused.
 - **Limits of the guarantee.** Agents' transcripts may quote the URLs they
   requested; WebFetch and hosted search are not checked by this feature. A

@@ -11,6 +11,7 @@ import pytest
 
 MAC = pytest.mark.skipif(not Path("/usr/bin/sandbox-exec").exists(), reason="macOS sandbox-exec")
 LINUX = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux only")
+BROWSER_PACK = pytest.mark.skipif(sys.platform != "darwin", reason="the browser pack is macOS only (DL1, B3)")
 
 
 def converter_not_qualified(monkeypatch: pytest.MonkeyPatch) -> None:

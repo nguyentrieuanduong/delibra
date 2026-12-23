@@ -1,0 +1,2 @@
+# Pack browser (downloads design 2026-12-22, DL1). Locked by scripts/lock_universal.py.
+playwright==1.62.0

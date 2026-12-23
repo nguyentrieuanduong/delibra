@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import re
+from urllib.parse import unquote
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 
 from app.download_store import DownloadBook, DownloadStore
 from app.models import Project
 from app.project_routing import request_project
-from app.security import is_loopback_client
+from app.security import RequestBodyTooLarge, is_loopback_client
 from app.storage import NotFoundError, ProjectStore, StorageError
 
 router = APIRouter()
@@ -19,7 +20,7 @@ _DOWNLOAD_ID = re.compile(r"D[1-9][0-9]{0,8}")
 
 def downloads_panel_context(request: Request, project: Project) -> dict:
     store = ProjectStore(project)
-    # Awaiting first (they need the user), then newest first; sorted() is stable.
+    # Awaiting, then flagged (both need the user), then newest first; sorted() is stable.
     try:
         book = DownloadStore(store.root).load()
     except StorageError:
@@ -27,7 +28,7 @@ def downloads_panel_context(request: Request, project: Project) -> dict:
         book, unreadable = DownloadBook(), True
     else:
         unreadable = False
-    records = sorted(reversed(book.requests), key=lambda record: record.state != "awaiting")
+    records = sorted(reversed(book.requests), key=lambda r: 0 if r.state == "awaiting" else 1 if r.can_allow else 2)
     return {
         "project": project,
         "unreadable": unreadable,
@@ -35,6 +36,7 @@ def downloads_panel_context(request: Request, project: Project) -> dict:
         "epoch": book.epoch,
         "downloads": records,
         "awaiting_count": sum(1 for r in records if r.state == "awaiting"),
+        "flagged_count": sum(1 for r in records if r.can_allow),
         "downloads_enabled": store.coding_policy().downloads.enabled,
     }
 
@@ -135,3 +137,33 @@ async def allow_download(request: Request, project_id: str, rid: str) -> HTMLRes
 @router.post("/projects/{project_id}/downloads/{rid}/retry", response_class=HTMLResponse)
 async def retry_download(request: Request, project_id: str, rid: str) -> HTMLResponse:
     return await _act(request, project_id, rid, "retry")
+
+
+@router.post("/projects/{project_id}/downloads/{rid}/file")
+async def add_download_file(request: Request, project_id: str, rid: str) -> Response:
+    """The user's own copy of a file Delibra could not get. The body is the file itself, so
+    it streams into the project without a second copy; its name comes in a header."""
+
+    _require_local(request)
+    project = request_project(request, project_id)
+    store = ProjectStore(project)
+    manager = request.app.state.download_manager
+    _record(project, rid)
+    try:
+        name = unquote(request.headers.get("x-file-name", ""), errors="strict").strip()[:1024]
+    except UnicodeDecodeError:
+        return JSONResponse({"detail": "The file name cannot be read"}, status_code=422)
+    try:
+        record = manager.claim_file(store.project_path, store.root, rid, name)
+    except StorageError as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+    try:
+        await manager.add_file(project.id, store.project_path, store.root, record, name,
+                               request.headers.get("content-length", ""), request.stream())
+    except RequestBodyTooLarge:
+        return JSONResponse({"detail": "file is over the 100 MB limit"}, status_code=413)
+    except StorageError as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+    finally:
+        manager.drop_claim(store.root, rid)
+    return Response(status_code=204)  # the page refreshes its list

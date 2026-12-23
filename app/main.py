@@ -372,6 +372,7 @@ def create_app(
                 except StorageError:
                     LOGGER.exception("Startup reconciliation failed for project %s", project.id)
             await asyncio.to_thread(shutil.rmtree, app_settings.home / "build-tmp", ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, app_settings.home / "browser-tmp", ignore_errors=True)
             # A crash can leave VMs running; no build run is active yet, and
             # stop_all skips any VM a fresh run acquires meanwhile.
             docker_recovery = asyncio.create_task(
@@ -395,6 +396,11 @@ def create_app(
                 for task in docker_tasks:
                     task.cancel()
                 await asyncio.gather(*docker_tasks, return_exceptions=True)
+                browser_task = app.state.browser_pack_task
+                if browser_task is not None:
+                    browser_task.cancel()
+                    await asyncio.gather(browser_task, return_exceptions=True)
+                    app.state.browser_pack_task = None
                 pack_task = app.state.converter_pack_task
                 if pack_task is not None:
                     await app.state.converter_pack_job.cancel(shutdown=True)
@@ -461,6 +467,7 @@ def create_app(
     app.state.templates = templates
     app.state.health = []
     app.state.coding_env_tasks = {}
+    app.state.browser_pack_task = app.state.browser_pack_error = None
     app.state.coding_docker_tasks = {}
     app.state.docker_controller = None
     app.state.image_service = ImageService(

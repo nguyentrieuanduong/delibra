@@ -6,6 +6,7 @@ KINDS = {"pdf": ("pdf",), "word": ("docx",), "excel": ("xls", "xlsx"), "pptx": (
 LABELS = {"pdf": "PDF", "word": "Word (.docx)", "excel": "Excel (.xls, .xlsx)",
           "pptx": "PowerPoint (.pptx)"}
 IMPORTS = {"pdf": "pypdf,Crypto.Cipher.AES", "word": "docx", "excel": "defusedxml,openpyxl,xlrd", "pptx": "pptx"}
+OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"  # old binary Office files and password-protected new ones
 GROUPS = ((("pdf",), 3342779), (("word",), 252987), (("excel",), 391128),
           (("pptx",), 7172680), (("word", "pptx"), 4985267))
 

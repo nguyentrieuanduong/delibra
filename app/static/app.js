@@ -151,6 +151,30 @@ function inLivePanel(source) {
   );
 }
 
+// Add file (DL1.3): the file is the request body, so it streams to the server once.
+async function addDownloadFile(button, file, send, alertFn, refresh) {
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = "Adding…";
+  try {
+    const response = await send(button.dataset.addFile, {
+      method: "POST",
+      headers: { "X-File-Name": encodeURIComponent(file.name) },
+      body: file,
+    });
+    if (!response.ok) {
+      const text = await response.text();
+      alertFn(response.status === 413 ? "The file is over the 100 MB limit." : chatErrorMessage(response.status, text));
+    }
+  } catch (error) {
+    alertFn("The file could not be sent.");
+  } finally {
+    button.disabled = false;
+    button.textContent = label;
+  }
+  refresh();
+}
+
 // A chat round's access line: decisions are made in the Questions panel, so
 // the line opens that panel at its request.
 function revealAccessRequest(doc, id) {
@@ -2057,6 +2081,7 @@ if (typeof module !== "undefined" && module.exports) {
     pickMajority,
     syncAgreement,
     refreshChatNotes,
+    addDownloadFile,
     ONGOING_CHATS_MESSAGE,
     confirmOngoingChats,
     promptReplaceMessage,
@@ -2781,6 +2806,23 @@ if (typeof document !== "undefined") {
   // note goes; the main swap's handler may not run for hx-swap="none".
   document.addEventListener("htmx:oobAfterSwap", function () {
     syncAutoNotesAvailability(document);
+  });
+
+  document.addEventListener("click", function (event) {
+    const button = event.target.closest && event.target.closest("[data-add-file]");
+    if (!button) {
+      return;
+    }
+    const input = document.createElement("input");
+    input.type = "file";
+    input.addEventListener("change", function () {
+      if (input.files.length) {
+        addDownloadFile(button, input.files[0], window.fetch.bind(window), window.alert.bind(window), function () {
+          htmx.trigger("#downloads-refresh", "downloads-changed");
+        });
+      }
+    });
+    input.click();
   });
 
   document.addEventListener("htmx:historyRestore", function (event) {

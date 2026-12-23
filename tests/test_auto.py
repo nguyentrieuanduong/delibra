@@ -5814,7 +5814,7 @@ async def test_adding_cycles_is_bounded_and_needs_a_running_run(
 
 
 class StubFetcher:
-    async def fetch(self, url, *, check_first, project_root, folder, filename, request_id, budget):
+    async def fetch(self, url, *, check_first, project_root, folder, filename, request_id, budget, on_type=None, expected=None):
         return FetchResult(url, f"{folder}/a.org/x.pdf", "ab" * 32, 3, "pdf")
 
 
@@ -7127,7 +7127,7 @@ class BudgetStubFetcher:
         self.reserved: list[int] = []
         self.keys: set[str] = set()
 
-    async def fetch(self, url, *, check_first, project_root, folder, filename, request_id, budget):
+    async def fetch(self, url, *, check_first, project_root, folder, filename, request_id, budget, on_type=None, expected=None):
         self.reserved.append(await budget.reserve(3))
         self.keys.add(budget.budget_key)
         return FetchResult(url, f"{folder}/a.org/{request_id}.pdf", "ab" * 32, 3, "pdf")
