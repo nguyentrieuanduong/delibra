@@ -419,16 +419,35 @@ async def download_file(
 ) -> Response:
     """A document's original bytes, whole, as an attachment (2026-12-09)."""
 
-    if _from_another_site(request):
-        raise HTTPException(status_code=403, detail=CROSS_SITE_REFUSAL)
+    refuse_other_sites(request)
     project = request_project(request, project_id)
     try:
+        allowed = bool(project_path_parts(path)) and downloadable(path)
+    except ProjectFileSecurityError as exc:
+        raise HTTPException(status_code=422, detail="invalid project file path") from exc
+    if not allowed:
+        raise HTTPException(status_code=404, detail="This file type cannot be downloaded.")
+    return attachment_response(Path(project.path), path)
+
+
+def refuse_other_sites(request: Request) -> None:
+    """Another website's page may not start a download of a project file."""
+
+    if _from_another_site(request):
+        raise HTTPException(status_code=403, detail=CROSS_SITE_REFUSAL)
+
+
+def attachment_response(project_root: Path, path: str) -> Response:
+    """A project file's bytes as an attachment. The caller decides whether it may be served."""
+
+    try:
         parts = project_path_parts(path)
-        if not parts or not downloadable(path):
-            raise HTTPException(status_code=404, detail="This file type cannot be downloaded.")
+        if not parts:
+            raise HTTPException(status_code=404, detail="file not found")
+        leaf = parts[-1]
         # Built before the file is opened: nothing after the open may fail.
-        headers = {**DOWNLOAD_HEADERS, "Content-Disposition": attachment_disposition(safe_name(parts[-1]), parts[-1])}
-        descriptor = open_project_file(Path(project.path), path)
+        headers = {**DOWNLOAD_HEADERS, "Content-Disposition": attachment_disposition(safe_name(leaf), leaf)}
+        descriptor = open_project_file(project_root, path)
     except ProjectFileSecurityError as exc:
         raise HTTPException(status_code=422, detail="invalid project file path") from exc
     except ProjectFileDisplayError as exc:

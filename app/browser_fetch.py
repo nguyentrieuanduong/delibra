@@ -44,6 +44,10 @@ class Browser:
 class BrowserResult:
     url: str
     path: Path  # inside the job's folder, which ends with the `use` callback
+    copy: Path | None = None  # a capture's single-file copy (.mhtml)
+    incomplete: str | None = None
+    copy_problem: str | None = None
+    boxed: bool = False  # part of the page scrolls inside a box
     media: str = ""  # the Content-Type of a page answer
 
 
@@ -120,16 +124,14 @@ def _disk_use(directory: Path) -> int:
     return total
 
 
-async def _watch(tree: _Tree, proxy: JobProxy, directory: Path) -> str:
-    peak = 0
+async def _watch(tree: _Tree, proxy: JobProxy, directory: Path, capture: bool) -> str:
     while True:
         used = await asyncio.to_thread(tree.rss)
-        peak = max(peak, used)
         if used > MEMORY_LIMIT_BYTES:
             return "the page used too much memory"
         if await asyncio.to_thread(_disk_use, directory) > DISK_LIMIT_BYTES:
             return "the page used too much disk space"
-        if proxy.exhausted:
+        if proxy.exhausted and not capture:  # a capture keeps what arrived
             return "the page is over the 100 MB limit or the run download budget"
         await asyncio.sleep(POLL_SECONDS)
 
@@ -155,31 +157,37 @@ async def _talk(process: asyncio.subprocess.Process, job: dict, rules: Navigatio
 async def browse(
     browser: Browser, url: str, *, vetted: Callable[[str, int], Awaitable[tuple[str, int]]], check_first: bool,
     filename: str | None, expect_file: bool, budget: Budget, scratch: Path,
-    use: Callable[[BrowserResult], Awaitable[object]], seconds: int = PAGE_SECONDS,
+    use: Callable[[BrowserResult], Awaitable[object]], seconds: int = PAGE_SECONDS, capture: bool = False,
 ) -> object:
     """Open `url`, hand the file it gave to `use`, and leave no process or file behind."""
 
-    granted = await budget.reserve(FILE_MAX_BYTES)
-    proxy = None
+    scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix="browser-", dir=scratch))
     try:
-        if granted <= 0:
-            raise FetchError("run download budget exhausted")
-        scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
-        directory = Path(tempfile.mkdtemp(prefix="browser-", dir=scratch))
+        granted, proxy = await budget.reserve(FILE_MAX_BYTES), None
         try:
+            if granted <= 0:
+                raise FetchError("run download budget exhausted")
             async with JobProxy(vetted, granted) as proxy:
                 rules = NavigationRules(check_first=check_first, filename=filename)
                 job = {"url": url, "expect_file": expect_file, "directory": str(directory), "seconds": seconds,
-                       "settle": SETTLE_SECONDS, "file_limit": FILE_MAX_BYTES + 1024 ** 2,
+                       "settle": SETTLE_SECONDS, "file_limit": FILE_MAX_BYTES + 1024 ** 2, "capture": capture,
                        "port": proxy.port, "username": proxy.username, "password": proxy.password}
                 result = await _run(browser, job, rules, proxy, directory, seconds + GRACE_SECONDS)
-                if not rules.gave(str(result["url"])):
+                if not capture and not rules.gave(str(result["url"])):
                     raise FetchError("the browser received a file from an address Delibra did not check")
-            return await use(BrowserResult(str(result["url"]), directory / "result", media=str(result.get("media") or "")))
         finally:
-            await asyncio.to_thread(shutil.rmtree, directory, ignore_errors=True)
+            await budget.release(granted - min(granted, proxy.used if proxy else 0))
+        incomplete = result.get("incomplete")
+        if capture and proxy.exhausted:
+            incomplete = "the page is over the 100 MB limit or the run download budget"
+        return await use(BrowserResult(
+            str(result["url"]), directory / "result", (directory / "copy") if (directory / "copy").is_file() else None,
+            incomplete, result.get("copy_problem"), result.get("boxed") is True,
+            media=str(result.get("media") or ""),
+        ))
     finally:
-        await budget.release(granted - min(granted, proxy.used if proxy else 0))
+        await asyncio.to_thread(shutil.rmtree, directory, ignore_errors=True)
 
 
 async def _run(browser: Browser, job: dict, rules: NavigationRules, proxy: JobProxy, directory: Path,
@@ -195,7 +203,7 @@ async def _run(browser: Browser, job: dict, rules: NavigationRules, proxy: JobPr
     )
     tree = _Tree(process.pid)
     talking = asyncio.create_task(_talk(process, job, rules))
-    watching = asyncio.create_task(_watch(tree, proxy, directory))
+    watching = asyncio.create_task(_watch(tree, proxy, directory, job["capture"]))
     try:
         done, _ = await asyncio.wait((talking, watching), timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
         if talking in done:

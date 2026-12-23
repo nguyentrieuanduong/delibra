@@ -18,6 +18,8 @@ def _send(page: Any, text: str, round_id: str) -> None:
     page.click("#chat-composer button[type=submit]")
     expect(page.locator(f"article.round#{round_id}")).to_be_visible(timeout=15_000)
     expect(page.locator(PROMPT)).to_be_enabled(timeout=15_000)
+    # htmx activates a new message's buttons shortly after it shows it: a click before then does nothing.
+    page.wait_for_function("() => !document.querySelector('.htmx-settling, .htmx-added')")
 
 
 def _card(session_id: str) -> str:

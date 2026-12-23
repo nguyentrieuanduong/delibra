@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import re
+from typing import Literal
 from urllib.parse import unquote
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 
-from app.download_store import DownloadBook, DownloadStore
+from app.download_store import DownloadBook, DownloadRecord, DownloadStore
 from app.models import Project
 from app.project_routing import request_project
+from app.routes.files import attachment_response, refuse_other_sites
 from app.security import RequestBodyTooLarge, is_loopback_client
-from app.storage import NotFoundError, ProjectStore, StorageError
+from app.storage import NotFoundError, ProjectStore, StorageError, project_path_parts, writable_root_parts
 
 router = APIRouter()
 _DOWNLOAD_ID = re.compile(r"D[1-9][0-9]{0,8}")
@@ -167,3 +170,40 @@ async def add_download_file(request: Request, project_id: str, rid: str) -> Resp
     finally:
         manager.drop_claim(store.root, rid)
     return Response(status_code=204)  # the page refreshes its list
+
+
+@router.get("/projects/{project_id}/downloads/{rid}/page/{part}")
+async def captured_page_file(
+    request: Request, project_id: str, rid: str, part: Literal["finished", "copy", "original"]
+) -> Response:
+    """One file of a captured page, as an attachment, on this machine only: the file panel
+    serves no web page to anyone, and that stays so (DL2, step 4)."""
+
+    _require_local(request)
+    refuse_other_sites(request)
+    project = request_project(request, project_id)
+    record = _record(project, rid)
+    path = _page_path(record, part)
+    if path is None:
+        raise HTTPException(status_code=404, detail="file not found")
+    return attachment_response(Path(project.path), path)
+
+
+def _page_path(record: DownloadRecord, part: str) -> str | None:
+    """The file `record` names for `part`. A record can be edited, so only a visible file below a
+    folder downloads may use counts, of the kind Delibra saved (a server's file may have any name)."""
+
+    if record.capture is None:
+        return None
+    file = {"path": record.path} if part == "finished" else record.capture["copy" if part == "copy" else "source"]
+    path = file and file["path"]
+    if not isinstance(path, str) or not path.lower().endswith({"finished": ".html", "copy": ".mhtml", "original": ""}[part]):
+        return None
+    try:
+        folder, parts = writable_root_parts(record.folder), project_path_parts(path)
+    except StorageError:
+        return None
+    inside = parts[len(folder):]
+    if parts[: len(folder)] != folder or not inside or any(name.startswith(".") for name in inside):
+        return None
+    return path
