@@ -134,7 +134,8 @@ def test_the_project_switch_is_off_until_saved(tmp_path: Path) -> None:
     form = {"downloads_folder": "raw", "downloads_enabled": "true", "downloads_browser_retry": "true"}
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
         client.post(f"{base(project)}/download-settings", data=form)
-    assert ProjectStore(project).coding_policy().downloads.browser_retry is True
+    saved = ProjectStore(project).coding_policy().downloads
+    assert (saved.browser_retry, saved.page_capture) == (True, False)
     with pytest.raises(CodingPolicyError):
         DownloadPolicy.from_dict({"browser_retry": "yes"})
 

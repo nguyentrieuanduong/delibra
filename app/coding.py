@@ -780,6 +780,7 @@ class DownloadPolicy:
     check_model: str = "haiku"
     convert: bool = True  # Markdown copies of documents (design 2026-11-15, Part B)
     browser_retry: bool = False  # one try in a hidden browser when a site refuses (DL1.3)
+    page_capture: bool = False  # open web pages in a hidden browser and save them complete (DL2)
 
     @classmethod
     def from_dict(cls, data: object) -> "DownloadPolicy":
@@ -790,9 +791,10 @@ class DownloadPolicy:
         model_check = data.get("model_check", default.model_check)
         convert = data.get("convert", default.convert)
         browser_retry = data.get("browser_retry", default.browser_retry)
+        page_capture = data.get("page_capture", default.page_capture)
         approval = data.get("approval", default.approval)
         provider = data.get("check_provider", default.check_provider)
-        if any(type(value) is not bool for value in (enabled, model_check, convert, browser_retry)):
+        if any(type(value) is not bool for value in (enabled, model_check, convert, browser_retry, page_capture)):
             raise CodingPolicyError("download settings are invalid")
         if approval not in DOWNLOAD_APPROVALS or provider not in CHECK_PROVIDERS:
             raise CodingPolicyError("download settings are invalid")
@@ -812,6 +814,7 @@ class DownloadPolicy:
             check_model=check_model,
             convert=convert,
             browser_retry=browser_retry,
+            page_capture=page_capture,
         )
 
     def to_dict(self) -> dict[str, Any]:

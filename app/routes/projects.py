@@ -1094,6 +1094,7 @@ async def save_download_settings(
     downloads_enabled: bool = Form(False),
     downloads_model_check: bool = Form(False),
     downloads_browser_retry: bool = Form(False),
+    downloads_page_capture: bool = Form(False),
 ):
     require_loopback_client(request)
     sent = await request.form()
@@ -1112,6 +1113,7 @@ async def save_download_settings(
             "folder": downloads_folder,
             "model_check": downloads_model_check,
             "browser_retry": downloads_browser_retry,
+            "page_capture": downloads_page_capture,
             "convert": saved["convert"],  # the Document conversion form's own setting
             "check_model": str(values["check_model"]).strip(),
             # What the form sends is a choice, never the old default (Task 2c).
@@ -1126,6 +1128,7 @@ async def save_download_settings(
             "downloads_enabled": "true" if downloads_enabled else "",
             "downloads_model_check": "true" if downloads_model_check else "",
             "downloads_browser_retry": "true" if downloads_browser_retry else "",
+            "downloads_page_capture": "true" if downloads_page_capture else "",
         },
         refresh_excludes=True,
         tab="general",

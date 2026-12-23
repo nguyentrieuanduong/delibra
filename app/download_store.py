@@ -67,6 +67,9 @@ class DownloadRecord:
     # fields above describe the one selected file, whichever try gave it (DL1-5).
     attempts: list[dict[str, str]] = field(default_factory=list)
     browser_retry_used: bool = False
+    # A captured page: {"source": file or None, "copy": file or None, "incomplete": reason or None}.
+    capture: dict[str, Any] | None = None
+    capture_warning: str | None = None
 
     @property
     def warning(self) -> str | None:
@@ -367,6 +370,11 @@ def render_status(records: list[DownloadRecord], requests: dict[str, str] | None
             item.update(path=r.path, sha256=r.sha256, size=r.size, detected_type=r.detected_type)
             if r.warning is not None:
                 item.update(warning=r.warning)
+            if r.capture is not None:
+                item.update(source=(r.capture["source"] or {}).get("path"), mhtml=(r.capture["copy"] or {}).get("path"),
+                            incomplete=r.capture["incomplete"])
+            if r.capture_warning is not None:
+                item.update(capture_warning=r.capture_warning)
             if r.convert_state is not None:
                 item.update(converted=r.converted_path, convert_state=r.convert_state,
                             convert_reason=agent_conversion_reason(r.convert_reason))
@@ -389,7 +397,8 @@ def render_index(records: list[DownloadRecord]) -> bytes:
         if r.state != "downloaded":
             continue
         cells = [r.id, r.shown_url, r.path or "", r.updated_at, r.sha256 or "", str(r.size or 0),
-                 (r.detected_type or "") + (f" ({r.warning})" if r.warning else ""),
+                 (r.detected_type or "") + (f" ({r.warning})" if r.warning else "")
+                 + (" (incomplete capture)" if r.capture and r.capture["incomplete"] else ""),
                  r.converted_path or ""]
         lines.append("| " + " | ".join(cell.replace("|", "\\|") for cell in cells) + " |")
     return ("\n".join(lines) + "\n").encode("utf-8")

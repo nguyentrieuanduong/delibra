@@ -35,7 +35,7 @@ from app.converter_models import ready_models_dir
 from app.doc_convert import ConvertResult, convert_file, stage_source
 from app import browser_env
 from app.browser_fetch import BrowserResult, browse
-from app.download_fetch import CHUNK, FetchError, Fetcher, FetchResult, remove_saved, save_chunks
+from app.download_fetch import CHUNK, FILE_MAX_BYTES, FetchError, Fetcher, FetchResult, remove_saved, save_chunks
 from app.download_model_check import (
     BATCH_MAX, BATCH_WINDOW_SECONDS, CheckError, run_model_check,
 )
@@ -47,6 +47,7 @@ from app.download_rules import (
     safe_host, sanitize_filename, url_flags, url_host,
 )
 from app.events import EventHub
+from app import page_capture
 from app.health import probe_build_version
 from app.platform_support import admission_needed, research_admission
 from app.download_store import (
@@ -1053,10 +1054,13 @@ class DownloadManager:
                     folder=record.folder, filename=record.filename, request_id=rid, budget=budget,
                     on_type=lambda kind: store.update(rid, expected=kind), expected=record.expected,
                 ))
-                if retry and not record.browser_retry_used and self._browser_retry_on(store):
+                if retry and not record.browser_retry_used and self._browser_on(store, "browser_retry"):
                     store.update(rid, browser_retry_used=True)  # first: a restart never repeats it
                     record, _ = await self._try(
                         store, rid, "browser", self._browser_fetch(project_root, record, budget))
+                elif self._capture_wanted(store, record):
+                    # Only what the direct request returned: one job in the hidden browser at most.
+                    record = await self._capture(project_root, store, record, budget)
                 record = self._settled(store, record)
             finally:
                 store.finish_reservation(rid)  # S2: nothing stays held once the fetch ended
@@ -1091,10 +1095,79 @@ class DownloadManager:
             return store.update(record.id, state="failed")
         return store.update(record.id, state="downloaded", reason=None)
 
-    def _browser_retry_on(self, store: DownloadStore) -> bool:
-        if browser_env.installed(self.settings.home) is None:
-            return False
-        return _downloads_policy(store.root).browser_retry
+    def _browser_on(self, store: DownloadStore, setting: str) -> bool:
+        return browser_env.installed(self.settings.home) is not None and getattr(_downloads_policy(store.root), setting)
+
+    def _capture_wanted(self, store: DownloadStore, record: DownloadRecord) -> bool:
+        return (record.path is not None and record.detected_type == "html" and record.warning is None
+                and record.capture is None and self._browser_on(store, "page_capture"))
+
+    async def _capture(self, project_root: Path, store: DownloadStore, record: DownloadRecord,
+                       budget: "_RunBudget") -> DownloadRecord:
+        """Select the finished page (DL2). Until its record is saved, the server's file is the result."""
+
+        source = page_capture.Saved(record.path, record.sha256, record.size)
+        loop = asyncio.get_running_loop()
+
+        async def save(found: BrowserResult) -> DownloadRecord:
+            reserved = 0
+
+            async def charge(amount: int) -> None:
+                nonlocal reserved
+                reserved = await budget.reserve(amount)
+                if reserved < amount:
+                    raise FetchError("run download budget exhausted")
+
+            def affordable(amount: int) -> None:
+                asyncio.run_coroutine_threadsafe(charge(amount), loop).result()
+
+            publishing = asyncio.create_task(asyncio.to_thread(
+                page_capture.publish, project_root, source.path, found.path, found.copy, record.id,
+                limit=FILE_MAX_BYTES, affordable=affordable,
+            ))
+            try:
+                page = await asyncio.shield(publishing)
+                unused = reserved - page.html.size - (page.copy.size if page.copy else 0)
+                reserved -= unused
+                await budget.release(unused)  # a copy that was paid for and then could not be saved
+                problem = page.copy_problem or found.copy_problem
+                notes = [f"The .mhtml copy could not be saved: {problem}"] if problem else []
+                if found.boxed:
+                    notes.append("Part of this page scrolls inside a box; what it loads while scrolling may be missing")
+                same = await asyncio.to_thread(page_capture.unchanged, project_root, source)
+                if not same:
+                    notes.append("The server's file was changed or moved during the capture, so it is not linked here")
+                return store.update(
+                    record.id, path=page.html.path, sha256=page.html.sha256, size=page.html.size, detected_type="html",
+                    final_url=found.url, capture={
+                        "source": source.to_dict() if same else None, "copy": page.copy.to_dict() if page.copy else None,
+                        "incomplete": found.incomplete,
+                    },
+                    capture_warning="; ".join(notes) or None,
+                )
+            except BaseException:
+                [made] = await asyncio.gather(publishing, return_exceptions=True)
+                if isinstance(made, page_capture.CapturedPage):
+                    # The write may have reached the disk. If that cannot be told, this raises and the files stay.
+                    if (kept := self._recorded(store, record.id, made.html)) is not None:
+                        return kept
+                    await asyncio.to_thread(page_capture.discard, project_root, made.html, made.copy)
+                await budget.release(reserved)
+                raise
+
+        try:
+            async with self._browser_slot:
+                browser = browser_env.installed(self.settings.home)  # in here: the pack may have changed meanwhile
+                if browser is None:
+                    raise FetchError("the browser pack is not installed")
+                return await self.browse(
+                    browser, record.url, vetted=self.fetcher.vetted, check_first=not record.overridden,
+                    filename=record.filename, expect_file=False, budget=budget,
+                    scratch=self.settings.home / "browser-tmp", use=save, capture=True,
+                )
+        except (FetchError, OSError, StorageError) as exc:
+            reason = exc.reason if isinstance(exc, FetchError) else "it could not be saved"
+            return store.update(record.id, capture_warning=f"The full page could not be captured: {reason}")
 
     async def _browser_fetch(self, project_root: Path, record: DownloadRecord, budget: "_RunBudget") -> FetchResult:
         expected = record.promised
@@ -1456,6 +1529,7 @@ def _selected(result: FetchResult) -> dict[str, Any]:
         "path": result.path, "sha256": result.sha256, "size": result.size, "detected_type": result.detected_type,
         "final_url": result.final_url, "expected": result.expected, "type_warning": result.type_warning, "converted_path": None,
         "convert_state": None, "convert_reason": None, "convert_source_sha256": None,
+        "capture": None, "capture_warning": None,
     }
 
 

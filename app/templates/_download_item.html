@@ -7,6 +7,12 @@
   {% if download.reason %}<p class="download-reason">{{ download.reason }}</p>{% endif %}
   {% for text in download.flag_texts %}<p class="download-reason">{{ text }}</p>{% endfor %}
   {% if download.state == "downloaded" and download.warning %}<p class="warning">{{ download.warning }}</p>{% endif %}
+  {% if download.state == "downloaded" and download.capture %}
+    {% if download.capture.incomplete %}<p class="warning">Incomplete capture: {{ download.capture.incomplete }}.</p>{% endif %}
+    {% set page_url = project_url(project.name, '/downloads/' ~ download.id ~ '/page/') %}
+    <p class="hint">Full page, download: <a href="{{ page_url }}finished">finished page</a>{% if download.capture.copy %} · <a href="{{ page_url }}copy">single-file copy (.mhtml)</a>{% endif %}{% if download.capture.source %} · <a href="{{ page_url }}original">server's original</a>{% endif %}</p>
+  {% endif %}
+  {% if download.capture_warning %}<p class="warning">{{ download.capture_warning }}</p>{% endif %}
   {% if download.attempts|length > 1 or (download.attempts and download.attempts[-1].by == "you") %}
     <p class="hint">Tried: {% for attempt in download.attempts %}{{ {"direct": "direct download", "browser": "hidden browser", "you": "your file"}[attempt.by] }} ({{ attempt.result }}){% if not loop.last %}; {% endif %}{% endfor %}</p>
   {% endif %}
