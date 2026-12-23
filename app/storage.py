@@ -3749,6 +3749,9 @@ class ProjectStore:
             raise OwnershipError("session identity mismatch")
         if config.status == "running":
             raise ConflictError("cannot delete a running session")
+        from app.agent_counters import remember
+
+        remember(self, [session_id])  # first: when this fails, the agent stays whole (AR-16)
         shutil.rmtree(destination)
         self._invalidate_session_directory_cache()
 

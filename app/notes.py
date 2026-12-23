@@ -139,6 +139,8 @@ class Note:
 class NoteBook:
     next_id: int = 1
     notes: list[Note] = field(default_factory=list)
+    # Raised by a restore, so an open page takes the restored list as newer.
+    revision_base: int = 0
 
     def find(self, note_id: str) -> Note:
         for note in self.notes:
@@ -152,7 +154,7 @@ class NoteBook:
         renderings of the list can be ordered: ids issued, deliveries, marks,
         edits and closures each add one."""
 
-        return self.next_id + sum(
+        return self.revision_base + self.next_id + sum(
             len(note.delivered_to)
             + len(note.marked_by)
             + note.edits
@@ -174,7 +176,8 @@ class NoteBook:
         notes = data.get("notes")
         if not isinstance(notes, list):
             raise ValueError("notes must be a list")
-        book = cls(next_id=_int(data, "next_id"), notes=[Note.from_dict(item) for item in notes])
+        book = cls(next_id=_int(data, "next_id"), notes=[Note.from_dict(item) for item in notes],
+                   revision_base=_int(data, "revision_base") if "revision_base" in data else 0)
         ids = [note.id for note in book.notes]
         if len(ids) != len(set(ids)) or any(note.number >= book.next_id for note in book.notes):
             raise ValueError("note ids are inconsistent")
@@ -185,6 +188,7 @@ class NoteBook:
             "format": HISTORY_FORMAT,
             "next_id": self.next_id,
             "notes": [note.to_dict() for note in self.notes],
+            **({"revision_base": self.revision_base} if self.revision_base else {}),
         }
 
 
