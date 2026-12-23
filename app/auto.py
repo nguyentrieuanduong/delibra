@@ -52,6 +52,7 @@ from app.continuation import modified_files_since
 from app.live_questions import LIVE_UNAVAILABLE, LiveQuestions, watch_spool
 from app import request_channels
 from app.mcp_endpoint import McpService, McpTurn
+from app.note_tool import NoteTool
 from app.question_tool import QuestionTool
 from app.agents.errors import is_retryable
 from app.models import (
@@ -2129,6 +2130,7 @@ class AutoManager:
             listener_up=self.mcp is not None and self.mcp.available,
         )
         question_tool: QuestionTool | None = None
+        note_tool: NoteTool | None = None
         mcp_turn: McpTurn | None = None
         download_turn: DownloadTurn | None = None
         download_ended = False
@@ -2207,6 +2209,13 @@ class AutoManager:
                             )
                             tools = {"ask_user": question_tool.tool(
                                 after=partial(self.publish_questions, record.project_id, record.id))}
+                            note_tool = NoteTool(
+                                NoteStore(store.root), record.number, participant.session_id,
+                                visible=None if notes_live else frozenset(notes_view.seen),
+                            )
+                            # The questions event refreshes the Auto panel, notes list included.
+                            tools["mark_notes_read"] = note_tool.tool(
+                                after=partial(self.publish_questions, record.project_id, record.id))
                             if download_turn is not None:
                                 assert self.downloads is not None
                                 tools.update(DownloadTools(self.downloads, download_turn).tools())
@@ -2253,7 +2262,8 @@ class AutoManager:
                             ) + questions_prompt(
                                 view_path, spool_dir, pause_enabled=current.pause_on_blocking_questions,
                                 prompts=prompts, tool=mcp_turn is not None,
-                            ) + notes_prompt(notes_path, live=notes_live, marks_path=marks_path, prompts=prompts),
+                            ) + notes_prompt(notes_path, live=notes_live, marks_path=marks_path, prompts=prompts,
+                                             tool=mcp_turn is not None),
                             docker_lease=lease,
                             code_execution=coding_turn,
                             code_scope=code_paths,
@@ -2361,6 +2371,8 @@ class AutoManager:
                 digest = sha256(output).hexdigest()
                 asked = live.asked if live is not None else []
                 marked, marks_warning = self._harvest_note_marks(outbox_root)
+                if note_tool is not None:
+                    marked = note_tool.with_file(marked)
                 assert notes_view is not None
                 credit, note_warning = self._deliver_notes_locked(
                     store, current, participant.session_id, notes_view.seen, marked

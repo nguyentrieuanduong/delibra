@@ -6983,7 +6983,7 @@ async def test_mixed_channels_ask_into_one_store_with_one_id_sequence(tmp_path, 
     assert terminal.discussion[0].asked == ["Q1"] and terminal.discussion[1].asked == ["Q2"]
     assert "ask_user" in factory.calls[0]["prompt"] and "/questions/outbox" not in factory.calls[0]["prompt"]
     assert "/questions/outbox" in factory.calls[1]["prompt"]
-    assert factory.calls[0]["mcp"].tools == ("ask_user",) and "mcp" not in factory.calls[1]
+    assert factory.calls[0]["mcp"].tools == ("ask_user", "mark_notes_read") and "mcp" not in factory.calls[1]
     assert not terminal.discussion[0].warning  # healthy: initialized, listed, one call
 
 
@@ -7158,7 +7158,8 @@ async def test_mixed_channels_request_downloads_into_one_store(tmp_path, mcp_ser
     assert records[0].budget_key == records[1].budget_key == key  # one run budget
     assert fetcher.reserved == [3, 3] and fetcher.keys == {key}
     assert DownloadStore(store.root).load().run_bytes[key] == 6
-    assert factory.calls[0]["mcp"].tools == ("ask_user", "request_download", "request_conversion")
+    assert factory.calls[0]["mcp"].tools == (
+        "ask_user", "mark_notes_read", "request_download", "request_conversion")
     assert "downloads/requests" not in factory.calls[0]["prompt"] and "downloads/requests" in factory.calls[1]["prompt"]
     assert not terminal.discussion[0].warning
     workspace = store.workspace_dir(session_ids[0])
@@ -7258,7 +7259,7 @@ async def test_a_question_only_tools_turn_clears_and_scans_both_spools(tmp_path,
     stale.mkdir(parents=True)
     (stale / "d9.json").write_text("{}")
     _, terminal = await _one_cycle(manager, project_id, session_ids, max_cycles=1)
-    assert factory.calls[0]["mcp"].tools == ("ask_user",)
+    assert factory.calls[0]["mcp"].tools == ("ask_user", "mark_notes_read")
     assert not stale.exists()
     assert terminal.discussion[0].warning == (
         "convert request files were ignored: this turn used Delibra's tools (c1.json)")
@@ -7393,3 +7394,29 @@ def test_a_boolean_threshold_is_refused_when_read() -> None:
     data["resumptions"][0] |= choice
     with pytest.raises((TypeError, ValueError)):
         AutoRunRecord.from_dict(data)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_note_marked_by_tool_is_delivered_only_when_the_turn_completes(
+    tmp_path: Path, mcp_service, mcp_for_fake, fails: bool
+) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path,
+        [PlannedOutput("Alpha", failure_mode="mcp-ask-fail" if fails else None, mcp_calls=(
+            {"__tool": "mark_notes_read", "request_id": "m1", "notes": ["N1"]},)), PlannedOutput("Beta")],
+        agents=("fake-mcp", "fake"), mcp=mcp_service,
+    )
+    notes = NoteStore(store.root)
+    created = await manager.create(
+        project_id, topic="Notes", participant_ids=session_ids, agreement_policy="all_agree",
+        max_cycles=1, preparation_enabled=False)
+    notes.add("Prefer SQLite", auto_run=created.number)
+    terminal = await wait_for_auto_terminal(manager, project_id, created.id)
+    [note] = notes.load().notes
+    assert note.marked_by == [session_ids[0]]
+    if fails:
+        assert (note.status, note.delivered_to) == ("pending", [])
+    else:
+        assert terminal.discussion[0].notes_marked == ["N1"] and note.status == "delivered"
+    assert "mark_notes_read" in factory.calls[0]["prompt"] and "notes-read.json" not in factory.calls[0]["prompt"]
