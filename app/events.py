@@ -4,7 +4,7 @@
 tab would crowd the browser's six HTTP/1.1 connections per host). Run output
 stays on its own round and Auto streams; this channel carries state that is
 not tied to one run: a project's transfers (downloads, conversions, access
-requests) and the account-wide quota.
+requests), a chat agent's note read marks, and the account-wide quota.
 
 A wake carries only *kinds*, never data, so a page re-reads what changed and
 nothing else: quota is read from memory, never from `usage.json`.
@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 # Account-wide kinds reach every page, with or without a project.
 ACCOUNT_KINDS = frozenset({"usage"})
 # Project kinds reach only pages of their project.
-PROJECT_KINDS = frozenset({"transfers"})
+PROJECT_KINDS = frozenset({"transfers", "notes"})
 # How long a wake carrying quota waits for the rest of its burst: parallel turns
 # (several projects, several agents) record within moments of each other, and
 # each badge fetch is a request. At most about two per second per page.

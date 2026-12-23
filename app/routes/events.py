@@ -55,6 +55,8 @@ async def page_events(request: Request, project: Project | None) -> AsyncIterato
         if "transfers" in kinds and project is not None:
             for event in await _transfer_events(request, project):
                 yield event
+        if "notes" in kinds:
+            yield {"event": "notes", "data": ""}  # the page re-reads the list it shows
         if "usage" in kinds:
             # No data and no file read: the page fetches /usage/badge, which
             # renders the monitor's memory.

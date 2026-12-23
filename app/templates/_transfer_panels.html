@@ -6,6 +6,8 @@
   {% include "_conversions_panel.html" %}
   {# Access requests ride the same stream (P2); the sse extension only hands over named events. #}
   <span hidden sse-swap="access"></span>
+  {# An agent marked a chat note read: app.js re-reads the selected agent's list. #}
+  <span hidden id="chat-notes-refresh" sse-swap="notes"></span>
   {# Quota is account-wide: any run, in any project, redraws this page's badge
      from memory. The hub folds a burst from parallel turns into one event. #}
   <span

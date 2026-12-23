@@ -1,5 +1,5 @@
 {% from "_time_macros.html" import stamp %}
-<div id="chat-notes-list" class="auto-notes-list" data-notes-mode="chat" data-session-id="{{ chat_notes_session_id }}" data-notes-revision="{{ chat_notes_revision }}"{% if not chat_notes_shown %} hidden{% endif %}{% if notes_oob|default(false) %} hx-swap-oob="outerHTML"{% endif %}>
+<div id="chat-notes-list" class="auto-notes-list" data-notes-mode="chat" data-session-id="{{ chat_notes_session_id }}"{% if chat_notes_session_id %} data-notes-url="{{ project_url(project.name, '/sessions/' ~ chat_notes_session_id ~ '/chat-notes') }}"{% endif %} data-notes-revision="{{ chat_notes_revision }}"{% if not chat_notes_shown %} hidden{% endif %}{% if notes_oob|default(false) %} hx-swap-oob="outerHTML"{% endif %}>
   {% if chat_notes %}
     <ul>
       {% for note in chat_notes %}
