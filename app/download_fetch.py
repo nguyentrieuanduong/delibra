@@ -20,8 +20,8 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from app.download_rules import (
-    DOWNLOAD_NAME_MAX_CHARS, TypeCheck, check_type, detect_type, expected_type, is_executable, is_public_address, refused_extension, safe_host,
-    safe_name, sanitize_filename, url_flags,
+    DOWNLOAD_NAME_MAX_CHARS, TypeCheck, check_type, detect_type, expected_type, is_executable, is_page_media,
+    is_public_address, refused_extension, safe_host, safe_name, sanitize_filename, url_flags,
 )
 from app.security import ADD_FILE_MAX_BYTES
 from app.storage import StorageError, ensure_project_subdirectory, open_project_directory, writable_root_parts
@@ -257,7 +257,9 @@ class Fetcher:
                     folder: str, name: str, request_id: str, budget: Budget,
                     expected: str | None = None) -> FetchResult:
         # Some sites label a .gz file itself as gzip-encoded: unpacking it would save another file.
-        as_sent = expected == "gzip" and response.headers.get("content-encoding", "").strip().lower() in ("gzip", "x-gzip")
+        # A packed web page is still unpacked, so that it is named and reported as one.
+        as_sent = (expected == "gzip" and not is_page_media(response.headers.get("content-type", ""))
+                   and response.headers.get("content-encoding", "").strip().lower() in ("gzip", "x-gzip"))
 
         async def chunks() -> AsyncIterable[bytes]:
             try:

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import time
+import tracemalloc
 import zipfile
 import pytest
 from app import download_rules as rules
@@ -595,3 +596,23 @@ def test_a_long_office_list_is_judged_quickly() -> None:
     started = time.process_time()
     assert rules.check_type("docx", "zip", whole).warning == "Expected a Word file, received a zip file"
     assert time.process_time() - started < 2
+
+
+def test_a_long_namespace_does_not_multiply_the_list() -> None:
+    """expat can put the namespace before every name it keeps: 2.5 KB of zip took 618 MB."""
+
+    elements = "".join(f"<e{n}/>" for n in range(200))
+    tracemalloc.start()
+    try:
+        found = rules._content_types(f'<Types xmlns="{"u" * 1_000_000}">{elements}</Types>'.encode())
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert found == [] and peak < 20_000_000
+
+
+def test_the_list_is_read_with_and_without_a_prefix() -> None:
+    for prefix in ("", "ct:"):
+        xmlns = f"xmlns{prefix and ':ct'}"
+        listed = f'<{prefix}Types {xmlns}="u"><{prefix}Override PartName="/A.xml" ContentType="T"/></{prefix}Types>'
+        assert rules._content_types(listed.encode()) == [("Override", "a.xml", "t")]

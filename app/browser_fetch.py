@@ -186,7 +186,8 @@ async def _run(browser: Browser, job: dict, rules: NavigationRules, proxy: JobPr
                seconds: float) -> dict:
     # Nothing of the user's: no home, no variables, and every temporary file in the job's folder.
     env = {"HOME": str(directory), "TMPDIR": str(directory), "PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8",
-           "PLAYWRIGHT_BROWSERS_PATH": str(browser.browsers)}
+           "PLAYWRIGHT_BROWSERS_PATH": str(browser.browsers),
+           "MAC_CHROMIUM_TMPDIR": str(directory)}  # Chromium on macOS ignores TMPDIR
     process = await asyncio.create_subprocess_exec(
         str(browser.python), "-I", str(WORKER), cwd=directory, env=env, start_new_session=True,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,

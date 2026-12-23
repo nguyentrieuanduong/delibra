@@ -348,6 +348,10 @@ def is_executable(head: bytes) -> bool:
     return head.startswith(_EXECUTABLE)
 
 
+def is_page_media(media: str) -> bool:
+    return media.partition(";")[0].strip().lower() in _PAGE_MEDIA
+
+
 def detect_type(head: bytes, media: str = "") -> str:
     """What the first bytes are. `media` is the site's Content-Type: with markup it makes a page,
     but it never outweighs a file's own signature (DL1-14)."""
@@ -371,7 +375,7 @@ def detect_type(head: bytes, media: str = "") -> str:
         text = exc.start >= len(sample) - 3 and b"\x00" not in sample
     if not text and not start.startswith(b"<") and _PDF_LINE.search(head[:1024]):
         return "pdf"  # after a header Delibra does not know, but the rest is no text
-    if (media.partition(";")[0].strip().lower() in _PAGE_MEDIA and b"\x00" not in sample
+    if (is_page_media(media) and b"\x00" not in sample
             and _HTML_TAG.search(sample.lower())):
         return "html"
     return "text" if text else "binary"
@@ -394,7 +398,7 @@ def _content_types(data: bytes) -> list[tuple[str, str, str]]:
     found: list[tuple[str, str, str]] = []
 
     def start(name: str, given: dict[str, str]) -> None:
-        kind = name.rpartition(" ")[2]
+        kind = name.rpartition(":")[2]
         if kind in ("Override", "Default"):
             key = given.get("PartName" if kind == "Override" else "Extension", "")
             found.append((kind, key.lower().lstrip("/"), given.get("ContentType", "").lower()))
@@ -402,7 +406,8 @@ def _content_types(data: bytes) -> list[tuple[str, str, str]]:
     def refuse(*_: object) -> None:
         raise ValueError("a document type is not allowed here")
 
-    parser = expat.ParserCreate(namespace_separator=" ")
+    # No namespace_separator: expat would keep the whole namespace, as long as the file likes, with every name.
+    parser = expat.ParserCreate()
     parser.StartElementHandler, parser.StartDoctypeDeclHandler = start, refuse
     try:
         parser.Parse(data, True)

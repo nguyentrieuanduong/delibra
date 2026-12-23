@@ -1946,7 +1946,7 @@ kept.
   sandbox, no login and no disguise; all its traffic goes through a proxy inside
   Delibra that connects only to public addresses on ports 80 and 443, and every
   move of the page gets the URL checks above. Limits: 60 s, 100 MB, 1.5 GiB of
-  memory. Measured: about 1.5 s and 360 MiB for a small page. A browser that opens
+  memory, 300 MB of temporary disk space. Measured: about 1.5 s and 360 MiB for a small page. A browser that opens
   unknown pages is a larger attack surface than the plain downloader; leave it off
   if you do not need it. When a Delibra update brings a newer browser, update the
   pack too: an older one is not used, so refused downloads wait for you as usual.

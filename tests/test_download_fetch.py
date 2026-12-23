@@ -22,9 +22,11 @@ def _stop_servers():
 class Server:
     def __init__(self, routes):
         hits = self.hits = []
+        encodings = self.encodings = []
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 hits.append(self.path)
+                encodings.append((self.path, self.headers.get("Accept-Encoding", "")))
                 status, headers, body = routes[self.path]
                 self.send_response(status)
                 for key, value in headers.items():
@@ -253,3 +255,25 @@ async def test_a_gzip_file_sent_with_a_gzip_encoding_header_stays_a_gzip_file(pr
     fetcher = Fetcher(resolve=server.resolve({"files.test": "127.0.0.1"}), address_allowed=lambda a: True)
     result = await fetch(fetcher, project, f"http://files.test/{name}")
     assert (result.type_warning, result.detected_type, (project / result.path).read_bytes()) == (None, "gzip", body)
+
+
+@pytest.mark.asyncio
+async def test_a_packed_web_page_for_a_gzip_link_is_still_a_web_page(project):
+    page = gzip.compress(b"<!doctype html><html>log in</html>")
+    server = Server({"/x.gz": (200, {"Content-Type": "text/html; charset=utf-8", "Content-Encoding": "gzip"}, page)})
+    fetcher = Fetcher(resolve=server.resolve({"files.test": "127.0.0.1"}), address_allowed=lambda a: True)
+    result = await fetch(fetcher, project, "http://files.test/x.gz")
+    assert (result.type_warning, result.path) == ("Expected a gzip file, received a web page", "raw/files.test/x.html")
+
+
+@pytest.mark.asyncio
+async def test_a_gzip_file_is_asked_for_as_it_is(project):
+    """Else a site that packs on request sends it packed twice, and that is what would be saved."""
+
+    server = Server({"/x.gz": (200, {}, gzip.compress(b"x")), "/go": (302, {"Location": "/x.gz"}, b""), "/p.pdf": (200, {}, b"%PDF-1.7")})
+    fetcher = Fetcher(resolve=server.resolve({"files.test": "127.0.0.1"}), address_allowed=lambda a: True)
+    for path in ("/x.gz", "/go", "/p.pdf"):
+        await fetch(fetcher, project, f"http://files.test{path}")
+    asked = dict(server.encodings)
+    assert asked["/x.gz"] == "identity" and "gzip" in asked["/p.pdf"]
+    assert [path for path, value in server.encodings if value == "identity"] == ["/x.gz", "/x.gz"]

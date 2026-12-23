@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import time
@@ -30,7 +32,7 @@ pytestmark = [pytest.mark.browser, pytest.mark.asyncio]
 class Site:
     """One local server playing the public site; its other routes stand for private services."""
 
-    def __init__(self, pages: dict[str, tuple[int, dict[str, str], bytes]]) -> None:
+    def __init__(self, pages: dict[str, tuple[int, dict[str, str], bytes]], *, pause: float = 0) -> None:
         hits = self.hits = []
         self.asked: list[tuple[str, int]] = []
 
@@ -43,7 +45,10 @@ class Site:
                     self.send_header(key, value)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                half = len(body) // 2 if pause else 0
+                self.wfile.write(body[:half])
+                time.sleep(pause)
+                self.wfile.write(body[half:])
 
             do_POST = do_GET
 
@@ -240,6 +245,32 @@ async def test_a_page_cannot_fill_the_disk(tmp_path: Path, monkeypatch) -> None:
     with pytest.raises(FetchError, match="too much disk space"):
         await visit(site, tmp_path, expect_file=True, seconds=20)
     assert leftovers(tmp_path) == [] and not list((tmp_path / "scratch").iterdir())
+
+
+@BROWSER_PACK
+async def test_a_download_is_written_in_the_jobs_folder_only(tmp_path: Path) -> None:
+    """Chromium on macOS ignores TMPDIR: files it began elsewhere were not counted, and stayed after a kill."""
+
+    outside = Path(subprocess.check_output(["getconf", "DARWIN_USER_TEMP_DIR"], text=True).strip())
+    ours, seen, done = b"%PDF-1.7 written once", set(), threading.Event()
+
+    def look() -> None:  # in a thread: the transfer keeps the event loop busy
+        while not done.wait(0.001):
+            for path in outside.glob(".org.chromium.*"):  # another test's browser may have files there
+                with contextlib.suppress(OSError), open(path, "rb") as file:
+                    if file.read(len(ours)) == ours:
+                        seen.add(path.name)
+
+    site = Site({"/start": (200, HTML, b"<a id=a href='/get' download>x</a><script>a.click()</script>"),
+                 "/get": (200, {"Content-Type": "application/pdf"}, ours + b"x" * 2_000_000)}, pause=0.5)
+    looking = threading.Thread(target=look)
+    looking.start()
+    try:
+        assert len(await visit(site, tmp_path, expect_file=True, seconds=20)) == 2_000_000 + len(ours)
+    finally:
+        done.set()
+        looking.join()
+    assert seen == set()
 
 
 @BROWSER_PACK
