@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Build or update Delibra's Python environment from the selected pack locks.
 #
-# Usage: scripts/setup_env.sh [--tool conda|pip|uv] [--python 3.12|3.13|3.14] [--pack core|converter|dev|all] [--formats pdf,word,excel,pptx] [ENV_PATH]
-#   --pack    core (default), dev (core + test tools), converter (core + converter in a separate environment), all.
+# Usage: scripts/setup_env.sh [--tool conda|pip|uv] [--python 3.12|3.13|3.14] [--pack core|converter|browser|dev|all] [--formats pdf,word,excel,pptx] [ENV_PATH]
+#   --pack    core (default), dev (core + test tools), converter (core + converter in a separate environment),
+#             browser (core + the hidden browser in $DELIBRA_HOME/envs/browser; macOS), all (core + converter + dev).
 #   --tool    conda, pip or uv. Default: the found environment's kind (conda; for a
 #             venv, uv when installed, else pip); for a new environment, pip.
 #   --python  3.12, 3.13 or 3.14. Default: the found environment's version; else 3.12.
@@ -30,7 +31,7 @@ case "$script" in
     *) script_dir="." ;;
 esac
 repo="$(cd "$script_dir/.." && pwd)"
-usage='Usage: scripts/setup_env.sh [--tool conda|pip|uv] [--python 3.12|3.13|3.14] [--pack core|converter|dev|all] [--formats pdf,word,excel,pptx] [ENV_PATH]'
+usage='Usage: scripts/setup_env.sh [--tool conda|pip|uv] [--python 3.12|3.13|3.14] [--pack core|converter|browser|dev|all] [--formats pdf,word,excel,pptx] [ENV_PATH]'
 
 fail() {
     printf 'setup_env: %s\n' "$1" >&2
@@ -61,7 +62,7 @@ while [ "$#" -gt 0 ]; do
             fi
             ;;
         --pack)
-            [ "$#" -ge 2 ] || fail "--pack needs a value (core, converter, dev or all)"
+            [ "$#" -ge 2 ] || fail "--pack needs a value (core, converter, browser, dev or all)"
             pack="$2"
             shift 2
             ;;
@@ -100,8 +101,8 @@ if [ "$formats_seen" = 1 ]; then
     done
 fi
 case "$pack" in
-    core|converter|dev|all) ;;
-    *) fail "unknown pack '$pack' (use core, converter, dev or all)" ;;
+    core|converter|browser|dev|all) ;;
+    *) fail "unknown pack '$pack' (use core, converter, browser, dev or all)" ;;
 esac
 
 case "$tool" in
@@ -305,6 +306,12 @@ case "$pack" in
             cmd+=(--formats "$formats")
         fi
         (cd "$repo" && "${cmd[@]}") || fail "the converter pack was not installed but the core environment is ready"
+        ;;
+    browser)
+        env_abs="$(cd "$env_path" && pwd)"
+        printf 'setup_env: installing the browser pack (about 350 MB on disk)\n'
+        (cd "$repo" && "$env_abs/bin/python" -m app.browser_env install) \
+            || fail "the browser pack was not installed but the core environment is ready"
         ;;
 esac
 

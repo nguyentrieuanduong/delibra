@@ -41,7 +41,7 @@ HEADER = (
     "# macOS pins come from PyPI; on Linux torch/torchvision are CPU wheels by direct URL.\n"
 )
 
-PACKS = ("core", "converter", "dev")
+PACKS = ("core", "converter", "dev", "browser")
 LIGHT = {
     "converter-pdf": {"pypdf", "pycryptodome"},
     "converter-word": {"python-docx", "lxml", "typing-extensions"},
@@ -285,7 +285,8 @@ def compile_raw(inputs: list[Path], constraints: Path | None) -> str:
 def _current_pins() -> str:
     """Constrain each pack to the shared pins from the previous resolution."""
 
-    return "".join((REPO / f"requirements-{pack}.lock").read_text(encoding="utf-8") for pack in PACKS)
+    locks = [REPO / f"requirements-{pack}.lock" for pack in PACKS]
+    return "".join(lock.read_text(encoding="utf-8") for lock in locks if lock.exists())  # a new pack has none yet
 
 
 def main() -> int:
