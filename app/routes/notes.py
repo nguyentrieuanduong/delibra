@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import APIRouter, Form, Request
+from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from app.models import Project
@@ -28,6 +28,7 @@ from app.views import accepts_notes, auto_notes_context, chat_notes_context
 
 router = APIRouter()
 
+OTHER_RUN = "This page showed an earlier Auto run and is now up to date. Check your note, then send it again"
 IDLE_ONLY = "Notes can be edited only while no agent is running"
 
 
@@ -53,6 +54,7 @@ async def post_note(
     text: str = Form(...),
     target: str = Form("auto"),
     session_id: str | None = Form(None),
+    auto_id: str | None = Form(None),
 ) -> HTMLResponse:
     text = validate_field(text, "Note", maximum=NOTE_MAX_CHARS)
     project = request_project(request, project_id)
@@ -60,6 +62,10 @@ async def post_note(
         return await _post_chat_note(request, project, session_id or "", text)
     async with request.app.state.locks.project_lock(project.id):
         record = project_auto_record(request, project.id).record
+        if auto_id is not None and (record is None or record.id != auto_id):
+            # Another run than the page showed, as after a restore: app.js re-reads the page on the
+            # trigger and keeps the text (AR-15).
+            raise HTTPException(status_code=409, detail=OTHER_RUN, headers={"HX-Trigger": "page-outdated"})
         if record is not None:
             # A note overrides the topic: the rule that guards starting or
             # continuing the run applies (build runs and code execution).

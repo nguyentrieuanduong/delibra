@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from app.agent_counters import remember
 from app.archive import write_archive
 from app.notes import NoteStore, chat_note_store
 from app.questions import QuestionStore
@@ -31,6 +32,22 @@ def _with_backup(path: Path) -> list[Path]:
     return [path, path.with_name(f"{path.name}.bak")]
 
 
+def reset_sources(store: ProjectStore, scope: str) -> list[Path]:
+    """What a reset at this level removes, and a restore at it replaces."""
+
+    questions = QuestionStore(store.root, 0)
+    notes = NoteStore(store.root)
+    return [
+        store.auto_runs_root,
+        *_with_backup(questions.history_path),
+        questions.view_path,
+        *_with_backup(notes.history_path),
+        notes.view_path,
+        *(store.session_dir(session.id) for session in store.list_sessions()),
+        *(_with_backup(store.manifest_path) if scope == "full" else ()),
+    ]
+
+
 def clear_project(store: ProjectStore, scope: str, *, view_limit: int) -> Path:
     """Archive, then remove, this level's data. Returns the archive path."""
 
@@ -42,17 +59,9 @@ def clear_project(store: ProjectStore, scope: str, *, view_limit: int) -> Path:
     questions = QuestionStore(store.root, view_limit)
     notes = NoteStore(store.root)
     sessions = store.list_sessions()
-    sources = [
-        store.auto_runs_root,
-        *_with_backup(questions.history_path),
-        questions.view_path,
-        *_with_backup(notes.history_path),
-        notes.view_path,
-        *(store.session_dir(session.id) for session in sessions),
-    ]
-    if scope == "full":
-        sources += _with_backup(store.manifest_path)
-    archive = write_archive(store.root, scope, sources)
+    if scope != "history":
+        remember(store, [session.id for session in sessions])  # before anything goes
+    archive = write_archive(store.root, scope, reset_sources(store, scope), project_id=store.project.id, level=scope)
     try:
         store.clear_auto_runs()
         questions.clear()

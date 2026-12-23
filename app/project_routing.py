@@ -9,6 +9,7 @@ from fastapi.responses import RedirectResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.models import Project
+from app.restore_gate import closed_response, marked, until_first_part
 from app.storage import StorageError
 from app.urls import project_url
 
@@ -31,10 +32,7 @@ class CanonicalProjectMiddleware:
         receive: Receive,
         send: Send,
     ) -> None:
-        if (
-            scope.get("type") != "http"
-            or str(scope.get("method", "GET")).upper() not in {"GET", "HEAD"}
-        ):
+        if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
         path = str(scope.get("path", ""))
@@ -49,6 +47,27 @@ class CanonicalProjectMiddleware:
         try:
             project = registry.resolve(parts[2])
         except StorageError:
+            await self.app(scope, receive, send)
+            return
+        gate = scope["app"].state.restore_gate
+        if gate.reason(project.id) is None:
+            await gate.settle(project)
+        if (reason := gate.reason(project.id)) is not None:
+            await closed_response(scope, reason)(scope, receive, send)
+            return
+        send = marked(send, gate.mark(project.id))
+        if parts[3:] == ["reset", "restore"]:  # it closes the gate itself
+            await self._route(project, parts, scope, receive, send)
+            return
+        release = gate.hold(project.id)
+        try:
+            stream = parts[-1] == "stream"
+            await self._route(project, parts, scope, receive, until_first_part(send, release) if stream else send)
+        finally:
+            release()
+
+    async def _route(self, project: Project, parts: list[str], scope: Scope, receive: Receive, send: Send) -> None:
+        if str(scope.get("method", "GET")).upper() not in {"GET", "HEAD"}:
             await self.app(scope, receive, send)
             return
         scope[RESOLVED_PROJECT_SCOPE_KEY] = project

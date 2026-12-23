@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import shutil
@@ -26,6 +27,7 @@ from app.storage import (
 )
 
 ARCHIVE_DIRNAME = "archive"
+COMMENT_FORMAT = "delibra-archive/1"
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _CLOEXEC
 # O_NONBLOCK: a file swapped for a FIFO must not hang the open.
@@ -148,7 +150,9 @@ def _reserve(archive_root: Path, label: str, candidate: Path) -> Path:
     raise StorageError("archive could not be named: every candidate name is taken")
 
 
-def write_archive(root: Path, label: str, sources: Sequence[Path]) -> Path:
+def write_archive(
+    root: Path, label: str, sources: Sequence[Path], *, project_id: str | None = None, level: str | None = None
+) -> Path:
     """Zip `sources` (paths under `root`, kept relative) into root/archive/.
 
     Written under a temporary name, fsynced, checked with testzip and
@@ -172,6 +176,9 @@ def write_archive(root: Path, label: str, sources: Sequence[Path]) -> Path:
                     handle, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True
                 ) as archive:
                     writer = _Writer(archive)
+                    if project_id is not None:  # a comment adds no file to a manual unzip
+                        archive.comment = json.dumps(
+                            {"format": COMMENT_FORMAT, "project": project_id, "level": level}).encode()
                     for source in parts:
                         writer.add_source(root_descriptor, source)
                 handle.flush()

@@ -1,4 +1,5 @@
 {% from "_form_macros.html" import takes_effect %}
+{% from "_time_macros.html" import stamp %}
 <section aria-labelledby="reset-heading">
   <h2 id="reset-heading">Reset</h2>
   {{ takes_effect("locked") }}
@@ -23,8 +24,8 @@
   <h3>Clear and reset</h3>
   <p class="hint">
     Each level includes the one before. What it removes is first saved as one
-    zip in <code>.delibra/archive/</code>; to restore, stop Delibra and unzip it
-    into <code>.delibra/</code>. Numbers keep counting. Your repository files
+    zip in <code>.delibra/archive/</code>, listed under <strong>Restore</strong>.
+    Numbers keep counting. Your repository files
     and the Python environment are never touched; only the full reset deletes
     the project's Docker VM. Needs no Auto run active and every agent idle.
   </p>
@@ -38,4 +39,24 @@
       <button type="submit" {% if auto_active %}disabled{% endif %}>{{ label }}</button>
     </form>
   {% endfor %}
+  <h3>Restore</h3>
+  <p class="hint">
+    Put an archive back, replacing the data its level covers. The current data is
+    first saved as a before-restore archive, so a restore can be undone.
+    Downloads and conversions are not changed. Only on this machine; needs no
+    Auto run active and every agent idle.
+  </p>
+  {% if restored %}<p role="status">Restored. The replaced data is saved as <code>{{ restored }}</code>.</p>{% endif %}
+  {% set level_names = {"history": "History", "agents": "Agents", "full": "Full"} %}
+  <ul class="archive-list" data-refusal-popup>
+    {% for archive in archives %}
+      <li>
+        {{ stamp(archive.created_at) }} · {{ level_names[archive.level] }}{% if archive.before_restore %} · before a restore{% endif %} · {{ archive.size|human_size }}
+        <button type="button" {% if auto_active or not archives_here %}disabled{% endif %} hx-get="{{ project_url(project.name, '/reset/archives/' ~ archive.name) }}" hx-target="next .archive-slot" hx-swap="innerHTML">Preview</button>
+        <div class="archive-slot"></div>
+      </li>
+    {% else %}
+      <li>No archives yet.</li>
+    {% endfor %}
+  </ul>
 </section>
