@@ -30,6 +30,7 @@ _ADDRESS = re.compile(r"[^ \t\n\f\r]+")
 _SIZES = re.compile(r"((?:[ \t\n\f\r]+\d+(?:\.\d+)?[wxh])*)[ \t\n\f\r]*(?=,|$)")
 _AS_TEXT = {"xmp": "pre", "plaintext": "pre"}  # they show raw text, which is written escaped
 _STYLE_TAG = re.compile(r"<(?=[a-zA-Z/!?]|\Z)")  # not the "<" of "width < 600px"
+_FETCHED_AHEAD = frozenset({"prefetch", "prerender", "preload", "modulepreload", "preconnect", "dns-prefetch"})
 _BETWEEN = re.compile(r"[ \t\n\f\r,]*")
 POLICY = ("default-src 'none'; img-src http: https: data:; style-src 'unsafe-inline' http: https:; "
           "form-action 'none'; base-uri 'none'")
@@ -37,6 +38,7 @@ POLICY = ("default-src 'none'; img-src http: https: data:; style-src 'unsafe-inl
 HEAD = f'<!DOCTYPE html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="{POLICY}">'
 CHUNK_CHARS = 1024 * 1024
 PART_MAX_CHARS = 8 * 1024 * 1024  # one tag, such as an image inside the page
+FRAME_ADDRESS_MAX_CHARS = 64 * 1024  # written twice
 ATTRIBUTES_MAX = 500_000  # of one tag: Python takes about 300 bytes for each, however short
 INERT_SECONDS = 60  # this step holds the one browser slot
 
@@ -83,6 +85,12 @@ class _Inert(HTMLParser):
         self.out: list[str] = []
         self.skipping: list[str] = []
 
+    def feed(self, data: str) -> None:
+        """Read `data` now. Newer versions of the parser may keep it aside, where `_too_large` cannot see it."""
+
+        self.rawdata += data
+        self.goahead(0)
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if self.skipping:
             if tag == self.skipping[-1]:
@@ -99,11 +107,13 @@ class _Inert(HTMLParser):
             if tag == "iframe":
                 self.skipping.append(tag)  # its text is shown by no browser
             source = given.get("src") or ""
-            if source and _safe_address(source):
+            if len(source) <= FRAME_ADDRESS_MAX_CHARS and source and _safe_address(source):
                 self.out.append(f'<a href="{escape(source)}">[frame: {escape(source)}]</a>')
             return
         if tag == "base" or (tag == "meta" and "http-equiv" in given):
             return
+        if tag == "link" and not _FETCHED_AHEAD.isdisjoint((given.get("rel") or "").lower().split()):
+            return  # the content policy does not stop these
         kept = []
         for name, value in attrs:
             if name.startswith("on") or name in ("srcdoc", "ping", "autofocus") or not re.fullmatch(r"[a-z_:][-a-z0-9_:.]*", name):

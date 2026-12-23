@@ -211,6 +211,7 @@ def test_text_never_becomes_a_tag(tmp_path: Path) -> None:
          '<svg><a href="#">t</a></svg>'),
         ('<x-a><template shadowrootmode="open" id="i"><p onclick="bad()">SHADOW</p></template></x-a>',
          '<x-a><template shadowrootmode="open"><p>SHADOW</p></template></x-a>'),
+        ('<link rel="dns-prefetch Prefetch" href="http://a.org/"><link rel="stylesheet" href="/a.css">', '<link rel="stylesheet" href="/a.css">'),
     ):
         assert inert(tmp_path, text) == kept
 
@@ -223,6 +224,10 @@ def test_one_huge_tag_and_a_long_conversion_are_refused(tmp_path: Path, monkeypa
     for attribute in ("b ", "b\n", "b/", 'b=""', "b=''"):  # small, but each takes 300 bytes of memory
         with pytest.raises(FetchError, match="too large"):
             inert(tmp_path, "<a " + attribute * 2_000_000 + ">")
+    # Newer parsers keep new input aside until it is as long as what they have: the end came unchecked.
+    with pytest.raises(FetchError, match="too large"):
+        inert(tmp_path, '<a b="' + "x" * (page_capture.PART_MAX_CHARS - 6) + '" ' + "b " * 4_000_000 + ">")
+    assert inert(tmp_path, f'<iframe src="/{"x" * 100_000}"></iframe><p>x</p>') == "<p>x</p>"
     assert inert(tmp_path, "<script>" + '"a", ' * 1_000_000 + "</script><p>x</p>") == "<p>x</p>"  # page data: no attributes
     assert "x" * 100 in inert(tmp_path, f'<img src="data:image/png;base64,{"x" * 3_000_000}">')
     monkeypatch.setattr(page_capture, "INERT_SECONDS", -1)
@@ -290,13 +295,38 @@ async def test_a_hostile_page_runs_and_opens_nothing_once_saved(tmp_path: Path) 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("target", "reason"), [
     ("http://inside.private/x", "HTTP 403"), ("http://u:secretpass@www.site.test/x", "refused"),
-    ("/denied", "HTTP 403"), ("BLOB", "moved"),
+    ("/denied", "HTTP 403"), ("BLOB", "moved"), ("LYING BLOB", "moved"),
 ])
 async def test_a_page_that_moves_to_something_else_is_not_the_result(tmp_path: Path, target: str, reason: str) -> None:
-    to = "URL.createObjectURL(new Blob(['<p>made here</p>'], {type: 'text/html'}))" if target == "BLOB" else repr(target)
+    to = "URL.createObjectURL(new Blob(['<p>made here</p>'], {type: 'text/html'}))" if "BLOB" in target else repr(target)
+    if target == "LYING BLOB":  # it answers for the browser when it is asked
+        lie = "window.eval = (e => c => String(c).includes(`location.protocol`) ? `https:` : e(c))(window.eval)"
+        to = to.replace("made here", f"made here</p><scr' + 'ipt>{lie}</scr' + 'ipt><p>")
     body = f"<p>GOOD</p><script>setTimeout(() => {{ location = {to} }}, 300)</script>".encode()
     with pytest.raises(FetchError, match=reason):
         await capture(Site({"/start": (200, HTML, body), "/denied": (403, HTML, b"denied")}), tmp_path)
+
+
+@BROWSER_PACK
+@pytest.mark.browser
+@pytest.mark.asyncio
+async def test_a_page_may_move_to_another_page_at_any_moment(tmp_path: Path) -> None:
+    """Also while the worker asks the page something. An answer without a page (204) moves nothing."""
+
+    delays = (400, 450, 500, 550, 600)
+    pages = {f"/{ms}": (200, HTML, f"<p>first</p><script>setTimeout(() => {{ location = '/next' }}, {ms})</script>".encode())
+             for ms in delays}
+    pages |= {"/stays": (200, HTML, b"<p>STAYS</p><script>setTimeout(() => { location = '/none' }, 300)</script>"),
+              "/none": (204, {}, b""), "/next": (200, HTML, b"<p>NEXT</p>")}
+    site, three = Site(pages), asyncio.Semaphore(3)
+
+    async def captured(path: str) -> tuple:
+        async with three:
+            text, _copy, incomplete = await capture(site, tmp_path, path)
+            return "NEXT" in text, "STAYS" in text, incomplete
+
+    moved = await asyncio.gather(*(captured(f"/{ms}") for ms in delays), captured("/stays"))
+    assert moved == [(True, False, None)] * len(delays) + [(False, True, None)]
 
 
 @BROWSER_PACK
@@ -324,12 +354,17 @@ async def test_a_redirect_by_script_and_web_components_are_captured(tmp_path: Pa
 @BROWSER_PACK
 @pytest.mark.browser
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("style", "boxed"), [
-    ("html{height:100%;overflow:hidden} body{height:100%;overflow-y:auto}", True),
-    ("html,body{height:100%;overflow:auto}", True), ("html,body{height:100%} body{overflow:auto}", False),
+@pytest.mark.parametrize(("style", "inside", "boxed"), [
+    ("html{height:100%;overflow:hidden} body{height:100%;overflow-y:auto}", "", True),
+    ("html,body{height:100%;overflow:auto}", "", True), ("html,body{height:100%} body{overflow:auto}", "", False),
+    ("", "<div style='height:100vh;overflow-y:auto'>", True), ("", "<div>", False),
 ])
-async def test_a_body_that_scrolls_by_itself_is_reported(tmp_path: Path, style: str, boxed: bool) -> None:
-    page = f"<!doctype html><style>{style}</style><body><p style='height:9000px'>x</p>".encode()
+async def test_a_part_that_scrolls_by_itself_is_reported(tmp_path: Path, style: str, inside: str, boxed: bool) -> None:
+    tall = "<p style='height:9000px'>x</p>"
+    if inside:  # a web component; a form field may have the same name as its root
+        tall = ("<form><input name=shadowRoot></form><x-a></x-a><script>document.querySelector('x-a').attachShadow({mode: 'open'})"
+                f".innerHTML = `{inside}{tall}</div>`</script>")
+    page = f"<!doctype html><style>{style}</style><body>{tall}".encode()
 
     async def use(result: BrowserResult) -> bool:
         return result.boxed
@@ -716,6 +751,21 @@ def test_all_three_files_can_be_fetched_as_attachments_from_this_machine(tmp_pat
         assert "sandbox" in answer.headers["content-security-policy"]
     with TestClient(app, base_url="http://localhost", client=("192.168.1.9", 5000)) as client:
         assert {client.get(link).status_code for link in links} == {403}
+
+
+@pytest.mark.parametrize(("folder", "path"), [(".git", ".git/config"), (".delibra", ".delibra/downloads/requests.json"),
+                                              ("src", "src/.env"), (".", "./src/.env"), ("", "/src/.env"), ("raw", 5)])
+def test_a_record_cannot_name_its_own_folder_to_reach_a_file(tmp_path: Path, folder: str, path: object) -> None:
+    app, project, records = downloads_app(tmp_path)
+    add(records, "https://a.org/p.html", state="downloaded")
+    for name in (".git/config", "src/.env"):
+        (Path(project.path) / name).parent.mkdir(parents=True, exist_ok=True)
+        (Path(project.path) / name).write_text("private")
+    records.update("D1", folder=folder, capture={"source": {"path": path if folder != "raw" else "raw/x"}, "copy": None, "incomplete": None})
+    records.update("D1", path=path)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        for part in ("finished", "original"):
+            assert client.get(f"{base(project)}/downloads/D1/page/{part}").status_code in (404, 422)
 
 
 @pytest.mark.parametrize("path", [".env", ".git/config", ".delibra/downloads/requests.json", "", ".", "raw/a.org/p.pdf",

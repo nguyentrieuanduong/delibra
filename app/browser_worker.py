@@ -31,15 +31,17 @@ STALL_CHECKS = 10
 MEASURE = """() => { const e = document.scrollingElement || document.documentElement;
   return [window.scrollY, window.innerHeight, e.scrollHeight]; }"""
 # A large box that scrolls by itself: what it loads while scrolling is not captured.
-# The body scrolls the window itself unless <html> has its own overflow.
-BOXES = """() => [...document.querySelectorAll("body, body *")].some(e => e.clientHeight >= innerHeight / 2
-  && e.clientWidth >= innerWidth / 2 && e.scrollHeight > e.clientHeight * 1.2
-  && ["auto", "scroll"].includes(getComputedStyle(e).overflowY)
-  && (e !== document.body || (e !== document.scrollingElement
-    && getComputedStyle(document.documentElement).overflowY !== "visible")))"""
+# The body scrolls the window itself unless <html> has its own overflow. Web components are looked into.
+BOXES = """() => { const html = document.documentElement;
+  const box = e => e.clientHeight >= innerHeight / 2 && e.clientWidth >= innerWidth / 2
+    && e.scrollHeight > e.clientHeight * 1.2 && ["auto", "scroll"].includes(getComputedStyle(e).overflowY)
+    && e !== html && e !== document.scrollingElement
+    && (e !== document.body || getComputedStyle(html).overflowY !== "visible");
+  const look = at => [...at.querySelectorAll("*")].some(e => box(e) || (e.shadowRoot instanceof ShadowRoot && look(e.shadowRoot)));
+  return look(document); }"""
 # The page with the inside of its web components, or null when it has none: page.content() leaves them out.
 COMPONENTS = """() => { const roots = [];
-  const look = at => { for (const e of at.querySelectorAll("*")) if (e.shadowRoot) { roots.push(e.shadowRoot); look(e.shadowRoot); } };
+  const look = at => { for (const e of at.querySelectorAll("*")) if (e.shadowRoot instanceof ShadowRoot) { roots.push(e.shadowRoot); look(e.shadowRoot); } };
   look(document);
   if (!roots.length) return null;
   const html = document.documentElement, inside = html.getHTML({shadowRoots: roots});
@@ -190,15 +192,15 @@ class Job:
             output.write(body)
         return {"url": answer.url, "media": answer.headers.get("content-type", "")}
 
-    async def scroll(self, deadline):
+    async def scroll(self):
         """To the bottom, one screen at a time, until the page stops growing. Returns why it is
         incomplete, or None."""
         steady = stalled = 0
         last = None
         for _ in range(MAX_SCREENS + STALL_CHECKS * 100):
-            if time.monotonic() > deadline:
+            if time.monotonic() > self.deadline:
                 return "the page was still loading at the time limit"
-            place = await self.page.evaluate(MEASURE)
+            place = await self.ask(self.page.evaluate, MEASURE)
             top, screen, height = place
             if top + screen >= height - 2:  # at the bottom
                 steady = steady + 1 if place == last and not self.loading else 0
@@ -211,7 +213,7 @@ class Job:
                 stalled = stalled + 1 if last and top <= last[0] else 0
                 if stalled >= STALL_CHECKS:
                     return "the page could not be scrolled to its end"
-                await self.page.evaluate("y => window.scrollTo(0, y)", top + screen)
+                await self.ask(self.page.evaluate, "y => window.scrollTo(0, y)", top + screen)
                 await asyncio.sleep(0.15)
             last = place
         return "the page kept growing"
@@ -230,20 +232,31 @@ class Job:
                 os.unlink(path)
             raise
 
-    async def still_a_page(self):
+    async def ask(self, call, *args):
+        """`call(*args)`, once more when the page moved to another one meanwhile."""
+        while True:
+            try:
+                return await call(*args)
+            except Error as exc:
+                if not re.search("context|navigating", str(exc)) or time.monotonic() > self.deadline:
+                    raise
+                await asyncio.sleep(0.1)
+
+    def still_a_page(self):
         """A page can move by script at any time: what the browser shows now must be a web page the
         site sent, not an error page, a refused address or something the page made."""
         if self.refused:
             raise RuntimeError("the page led to a refused address")
-        status = self.responses[-1][0].status
-        if status != 200:
-            raise RuntimeError(f"HTTP {status} in the browser")
-        if await self.page.evaluate("location.protocol") not in ("http:", "https:"):
+        # After 204 or 205 the browser stays on the page it has.
+        status = [answer.status for answer, _ in self.responses if answer.status not in (204, 205)][-1:]
+        if status != [200]:
+            raise RuntimeError(f"HTTP {status[0]} in the browser" if status else "the site sent no page")
+        if not self.page.url.startswith(("http://", "https://")):  # the browser's answer, not the page's
             raise RuntimeError("the page moved to something that is not a web page")
 
     async def capture(self):
         """The finished page as HTML and as one MHTML file."""
-        deadline = time.monotonic() + self.job["seconds"]
+        self.deadline = time.monotonic() + self.job["seconds"]
         incomplete = None
         try:
             await self.page.goto(self.job["url"], wait_until="load", timeout=self.job["seconds"] * 1000)
@@ -251,18 +264,18 @@ class Job:
             if not self.responses:
                 raise
             incomplete = "the page was still loading at the time limit"
-        await self.still_a_page()
-        incomplete = incomplete or await self.scroll(deadline)
-        boxed = await self.page.evaluate(BOXES)
-        if await self.page.evaluate("document.documentElement.outerHTML.length") > FILE_MAX_BYTES:
+        self.still_a_page()
+        incomplete = incomplete or await self.scroll()
+        boxed = await self.ask(self.page.evaluate, BOXES)
+        if await self.ask(self.page.evaluate, "document.documentElement.outerHTML.length") > FILE_MAX_BYTES:
             raise RuntimeError(TOO_LARGE)
-        self.write("result", await self.page.evaluate(COMPONENTS) or await self.page.content())
+        self.write("result", await self.ask(self.page.evaluate, COMPONENTS) or await self.ask(self.page.content))
         copy_problem = None
         try:
             self.write("copy", (await self.cdp.send("Page.captureSnapshot", {"format": "mhtml"}))["data"])
         except Exception as exc:
             copy_problem = "it is over the 100 MB limit" if str(exc) == TOO_LARGE else reason(exc)
-        await self.still_a_page()
+        self.still_a_page()
         return {"url": self.page.url, "incomplete": incomplete, "copy_problem": copy_problem, "boxed": boxed}
 
 

@@ -10,12 +10,12 @@ from urllib.parse import unquote
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 
-from app.download_store import DownloadBook, DownloadStore
+from app.download_store import DownloadBook, DownloadRecord, DownloadStore
 from app.models import Project
 from app.project_routing import request_project
 from app.routes.files import attachment_response, refuse_other_sites
 from app.security import RequestBodyTooLarge, is_loopback_client
-from app.storage import NotFoundError, ProjectStore, StorageError
+from app.storage import NotFoundError, ProjectStore, StorageError, project_path_parts, writable_root_parts
 
 router = APIRouter()
 _DOWNLOAD_ID = re.compile(r"D[1-9][0-9]{0,8}")
@@ -183,10 +183,27 @@ async def captured_page_file(
     refuse_other_sites(request)
     project = request_project(request, project_id)
     record = _record(project, rid)
-    capture = record.capture or {}
-    path = record.path if part == "finished" else (capture.get("copy" if part == "copy" else "source") or {}).get("path")
-    # Whatever the record says, only a file below the download folder, of the kind Delibra saved.
-    kinds = {"finished": ".html", "copy": ".mhtml", "original": ""}[part]  # a server's file may have any name
-    if not capture or path is None or not path.startswith(f"{record.folder}/") or not path.lower().endswith(kinds):
+    path = _page_path(record, part)
+    if path is None:
         raise HTTPException(status_code=404, detail="file not found")
     return attachment_response(Path(project.path), path)
+
+
+def _page_path(record: DownloadRecord, part: str) -> str | None:
+    """The file `record` names for `part`. A record can be edited, so only a visible file below a
+    folder downloads may use counts, of the kind Delibra saved (a server's file may have any name)."""
+
+    if record.capture is None:
+        return None
+    file = {"path": record.path} if part == "finished" else record.capture["copy" if part == "copy" else "source"]
+    path = file and file["path"]
+    if not isinstance(path, str) or not path.lower().endswith({"finished": ".html", "copy": ".mhtml", "original": ""}[part]):
+        return None
+    try:
+        folder, parts = writable_root_parts(record.folder), project_path_parts(path)
+    except StorageError:
+        return None
+    inside = parts[len(folder):]
+    if parts[: len(folder)] != folder or not inside or any(name.startswith(".") for name in inside):
+        return None
+    return path

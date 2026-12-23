@@ -108,7 +108,7 @@ def leftovers(tmp_path: Path) -> list[str]:
         try:
             if str(tmp_path) in " ".join(process.cmdline()):
                 found.append(process.name())
-        except psutil.Error:
+        except (psutil.Error, SystemError):  # psutil 7.2 raises the second for a process that is ending
             continue
     return found
 
