@@ -9,7 +9,10 @@ from __future__ import annotations
 from collections.abc import Iterable
 import json
 import logging
+import os
+from pathlib import Path
 import re
+import stat
 from typing import TYPE_CHECKING, Any
 
 from app.storage import OwnershipError, StorageError, atomic_write_json_recovery_pair
@@ -20,6 +23,7 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 COUNTERS_NAME = "agent-counters.json"
 FORMAT = "delibra-agent-counters/1"
+MAX_BYTES = 16 * 1024 * 1024  # about 200,000 removed agents
 
 
 def _number(row: Any, key: str, least: int) -> int:
@@ -27,16 +31,26 @@ def _number(row: Any, key: str, least: int) -> int:
     return value if type(value) is int and value > least else least
 
 
+def _read(path: Path) -> bytes:
+    """A small file of ours: never through a link, and never waiting for a pipe."""
+
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
+            raise StorageError(f"{path.name} is not a file Delibra wrote; move it away first")
+        return handle.read(MAX_BYTES)
+
+
 def _load(store: ProjectStore) -> dict[str, Any]:
     path = store.root / COUNTERS_NAME
     for copy in (path, path.with_name(f"{COUNTERS_NAME}.bak")):
         try:
-            data = json.loads(copy.read_text("utf-8"))
+            data = json.loads(_read(copy))
         except FileNotFoundError:
             continue
         except OSError as exc:  # it may still hold numbers, which the next write would drop
             raise StorageError(f"{copy.name} cannot be read: {exc.strerror}") from exc
-        except ValueError:
+        except (ValueError, RecursionError):
             LOGGER.warning("%s is damaged", copy)
             continue
         if isinstance(data, dict) and data.get("format") == FORMAT and isinstance(data.get("agents"), dict):

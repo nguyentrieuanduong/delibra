@@ -469,7 +469,12 @@ def create_app(
     app.state.manager = None
     app.state.auto_manager = None
     app.state.restore_tasks = set()
-    app.state.restore_gate = RestoreGate()
+
+    def restore_ended(project_id: str) -> None:
+        for kind in ("transfers", "notes"):  # what the project's open pages skipped meanwhile
+            app.state.events.publish(kind, project_id)
+
+    app.state.restore_gate = RestoreGate(restore_ended)
     app.state.download_manager = None
     app.state.converter_pack_job = app.state.converter_pack_task = None
     app.state.converter_models_task = None

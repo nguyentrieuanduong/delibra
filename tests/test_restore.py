@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import stat
+import threading
+import time
 import tracemalloc
 import zipfile
 
@@ -1174,3 +1176,196 @@ def test_chat_notes_are_counted_by_themselves(store: ProjectStore) -> None:
     shown = restore.preview(store, archive.name)
     assert (shown.archived.notes, shown.now.notes) == (0, 0)
     assert (shown.archived.chat_notes, shown.now.chat_notes) == (1, 2)
+
+
+# Fields of the project's settings that give an agent nothing to reach or run.
+NOT_ACCESS = {"format", "id", "name", "created_at", "turn_timeout_seconds", "use_global_instruction", "pass_prompt_template",
+              "active_auto_run_id", "build_runs_removed", "build_removal_issues"}
+# Kept from today, or a list of what to leave out of Git.
+NOT_ACCESS_CODING = {"env", "docker", "network_warnings", "git_exclude"}
+
+
+def test_every_project_setting_that_gives_access_is_shown(store: ProjectStore, tmp_path: Path) -> None:
+    for name in ("src", "gen", "made"):
+        (store.project_path / name).mkdir()
+    skill, guide = tmp_path / "skill.md", tmp_path / "guide.md"
+    skill.write_text("s"), guide.write_text("g")
+    store.set_writable_roots(["src"], create_missing=True)
+    store.set_chat_skills([str(skill)])
+    store.set_prompt_override("pass", "{{ topic }} my own words")
+    policy = store.coding_policy()
+    policy.enabled, policy.network_allowlist = True, ["example.org"]
+    policy.guidance_files, policy.guidance_skills = [str(guide)], [str(skill)]
+    policy.code_roots, policy.code_grants = ["gen"], ["made"]
+    store.replace_coding_policy(policy)
+    session = store.load_session(ALPHA)
+    session.writable_roots, session.create_missing_writable_roots = ["src"], True
+    store.save_session(session)
+    manifest = json.loads(store.manifest_path.read_text())
+    archive = clear_project(store, "full", view_limit=1000)
+    store = fresh(store)
+    shown = restore.preview(store, archive.name).permissions
+    expected = {
+        "writable_roots": "Project: every agent may write to src", "create_missing_writable_roots": "Project: missing write folders are created",
+        "chat_skills": f"Project: chat skills {skill}", "prompt_overrides": "Project: own prompts pass",
+        "guidance_files": f"Project: guidance files {guide}", "guidance_skills": f"Project: skills for code execution {skill}",
+        "code_roots": "Project: write folders for code execution gen", "code_grants": "Project: approved paths made",
+        "network_allowlist": "Project: allowed hosts example.org", "enabled": "Project: coding on",
+        "downloads": "Project: downloads off, saved in",
+    }
+    # A setting added later must be shown, or be named above as giving no access.
+    assert (set(manifest) - NOT_ACCESS - {"coding"}) | (set(manifest["coding"]) - NOT_ACCESS_CODING) == set(expected)
+    for line in (*expected.values(), "Alpha: may write to src", "Alpha: missing write folders are created"):
+        assert any(found.startswith(line) for found in shown), line
+    run(store, archive.name)
+    assert fresh(store).effective_writable_roots() == ["src"]
+
+
+def test_write_folders_that_follow_the_global_list_are_shown(store: ProjectStore) -> None:
+    archive = clear_project(store, "full", view_limit=1000)
+    assert "Project: write folders for code execution follow the global list" in (
+        restore.preview(fresh(store), archive.name).permissions)
+
+
+def test_a_read_only_folder_in_the_replaced_data_is_cleaned_up(store: ProjectStore, tmp_path: Path) -> None:
+    archive = clear_project(store, "history", view_limit=1000)
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o500)
+    module = store.workspace_dir(ALPHA) / "module" / "deep"  # as Go's module cache makes them
+    module.mkdir(parents=True)
+    (module / "file").write_text("x")
+    (module / "link").symlink_to(outside)
+    module.chmod(0o555), module.parent.chmod(0o555)
+    run(fresh(store), archive.name)
+    assert not (store.root / ".restore").exists()
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o500
+
+
+def test_leftovers_that_cannot_be_deleted_do_not_close_the_project(store: ProjectStore, monkeypatch) -> None:
+    archive = clear_project(store, "history", view_limit=1000)
+    store = fresh(store)
+    shown = restore.preview(store, archive.name)
+    prepared = restore.prepare(store, archive.name, shown.level, shown.token)
+    restore.swap(prepared)
+    really = restore.shutil.rmtree
+
+    def stuck(path, *args, **kwargs):
+        if Path(path).name == ".restore":
+            raise PermissionError(13, "Permission denied")
+        return really(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(restore.shutil, "rmtree", stuck)
+        restore.finish(prepared)
+        restore.recover(store.root)  # the next start
+        assert snapshot(store)["notes"] == ["Old note"]
+        shown = restore.preview(store, archive.name)
+        with pytest.raises(StorageError, match=r"\.delibra/\.restore could not be deleted"):
+            restore.prepare(store, archive.name, shown.level, shown.token)
+        assert snapshot(store)["notes"] == ["Old note"]
+    run(store, archive.name)
+    assert not (store.root / ".restore").exists()
+
+
+def test_a_drive_without_hard_links_is_refused_before_anything_moves(store: ProjectStore, monkeypatch) -> None:
+    archive = clear_project(store, "history", view_limit=1000)
+    store = fresh(store)
+    ask(store, "Current?")
+    before, archives = tree(store.root), restore.list_archives(store.root)
+    shown = restore.preview(store, archive.name)
+
+    def link(*_args, **_kwargs):
+        raise OSError(45, "Operation not supported")
+
+    monkeypatch.setattr(os, "link", link)
+    with pytest.raises(StorageError, match="drive"):
+        restore.prepare(store, archive.name, shown.level, shown.token)
+    assert tree(store.root) == before and restore.list_archives(store.root) == archives
+
+
+NESTED = b"[" * 60_000
+
+
+@pytest.mark.parametrize("place", ["record", "comment", "journal", "counters"])
+def test_deeply_nested_json_is_only_unreadable(store: ProjectStore, place: str) -> None:
+    archive = clear_project(store, "history", view_limit=1000)
+    store = fresh(store)
+    if place == "journal":
+        (store.root / ".restore").mkdir()
+        (store.root / ".restore/journal.json").write_bytes(NESTED)
+        with pytest.raises(restore.RecoveryRequired, match="cannot be read"):
+            restore.recover(store.root)
+    elif place == "counters":
+        (store.root / "agent-counters.json").write_bytes(NESTED)
+        store.delete_session(ALPHA)
+        assert store.list_sessions() == []
+    elif place == "record":
+        rewrite(archive, lambda entries: [(item, NESTED if "notes-history" in item.filename else data) for item, data in entries])
+        with pytest.raises(StorageError, match="unreadable record"):
+            restore.preview(store, archive.name)
+    else:
+        with zipfile.ZipFile(archive, "a") as opened:
+            opened.comment = NESTED
+        assert not restore.preview(store, archive.name).contents.project_known
+
+
+def test_many_long_links_are_checked_quickly_or_refused(store: ProjectStore, monkeypatch) -> None:
+    archive = clear_project(store, "history", view_limit=1000)
+    base = "sessions/Alpha/workspace"
+    long = "/".join(["a"] * 2000)
+    rewrite(archive, lambda entries: entries.extend(link(f"{base}/l{n}", long) for n in range(100)))
+    store, start = fresh(store), time.perf_counter()
+    restore.preview(store, archive.name)
+    assert time.perf_counter() - start < 5  # 40 s when each step read the whole path again
+    monkeypatch.setattr(restore, "LINK_STEPS", 1000)
+    with pytest.raises(StorageError, match="links"):
+        restore.preview(store, archive.name)
+
+
+def test_all_records_together_have_a_limit(store: ProjectStore, monkeypatch) -> None:
+    archive = clear_project(store, "history", view_limit=1000)
+    with zipfile.ZipFile(archive) as opened:
+        sizes = [item.file_size for item in opened.infolist()
+                 if item.filename.endswith(".json") and "/workspace/" not in item.filename]
+    assert len(sizes) > 1
+    monkeypatch.setattr(restore, "RECORDS_MAX_BYTES", sum(sizes) - 1)
+    with pytest.raises(StorageError, match="records"):
+        restore.preview(fresh(store), archive.name)
+
+
+def test_a_backslash_in_a_workspace_name_returns(store: ProjectStore) -> None:
+    odd = store.workspace_dir(ALPHA) / "a\\b.txt"
+    odd.write_text("kept")
+    archive = clear_project(store, "history", view_limit=1000)
+    run(fresh(store), archive.name)
+    assert odd.read_text() == "kept"
+
+
+def test_names_equal_only_after_a_second_normalization_are_one() -> None:
+    assert restore._folded(["\u0390"]) == restore._folded(["\u0399\u0308\u0301"])
+
+
+@pytest.mark.parametrize("kind", ["fifo", "link", "large"])
+def test_counters_of_another_kind_never_hang(store: ProjectStore, tmp_path: Path, monkeypatch, kind: str) -> None:
+    path = store.root / "agent-counters.json"
+    if kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "link":
+        (tmp_path / "elsewhere").write_text("{}")
+        path.symlink_to(tmp_path / "elsewhere")
+    else:
+        monkeypatch.setattr("app.agent_counters.MAX_BYTES", 10)
+        path.write_text(" " * 11)
+    failed: list[BaseException] = []
+
+    def delete() -> None:
+        try:
+            store.delete_session(ALPHA)
+        except StorageError as exc:
+            failed.append(exc)
+
+    thread = threading.Thread(target=delete, daemon=True)
+    thread.start()
+    thread.join(5)
+    assert not thread.is_alive() and len(failed) == 1 and "agent-counters.json" in str(failed[0])
+    assert [session.id for session in store.list_sessions()] == [ALPHA]

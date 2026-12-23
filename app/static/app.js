@@ -1196,7 +1196,6 @@ function restoreNotesDisclosure(details, storage) {
   return true;
 }
 
-// The page channel's "notes" event: re-read the selected agent's chat notes.
 // Answers carry a mark: the server's run and how many restores of an archive it
 // has done in this project. One made before the restore can still arrive after
 // the restored lists; it is dropped. Marks of another run are not comparable
@@ -1248,6 +1247,7 @@ function refreshChatPage(documentRoot, ajax) {
   return true;
 }
 
+// The page channel's "notes" event: re-read the selected agent's chat notes.
 function refreshChatNotes(documentRoot, ajax) {
   const list = documentRoot.getElementById("chat-notes-list");
   const url = list && list.dataset ? list.dataset.notesUrl : "";

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any, BinaryIO
 import zipfile
 
@@ -27,9 +28,13 @@ class _Bounded:
     def read(self, size: int = -1) -> bytes:
         if not self.opening:
             return self._handle.read(size)
+        if size < 0:  # some Pythons ask for all the rest: a read reserves the size it is given
+            here = self._handle.tell()
+            size = self._handle.seek(0, os.SEEK_END) - here
+            self._handle.seek(here)
         if size > self._bytes:
             raise ZipListTooLong
-        data = self._handle.read(self._bytes + 1 if size < 0 else size)
+        data = self._handle.read(size)
         # Each entry starts with this mark, so there are at most this many.
         if len(data) > self._bytes or data.count(b"PK\x01\x02") > self._entries:
             raise ZipListTooLong

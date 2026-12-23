@@ -53,8 +53,6 @@ async def _restore(app, project: Project, name: str, level: str, token: str, acc
         raise
     gate.count_restore(project.id)
     gate.open(project.id)
-    for kind in ("transfers", "notes"):  # what the project's open pages skipped meanwhile
-        app.state.events.publish(kind, project.id)
     return backup
 
 

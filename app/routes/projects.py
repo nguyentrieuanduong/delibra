@@ -57,7 +57,7 @@ from app.models import DockerBackendState, Project, holds_native_chat
 from app.platform_support import capabilities, code_execution_refusal, converter_refusal, docker_refusal
 from app.notes import NoteStore, chat_note_store
 from app.project_reset import CLEAR_SCOPES, PartialClearError, clear_project
-from app.restore import list_archives
+from app.restore import list_archives, recover as recover_restore
 from app.remove_build_runs import remove_build_runs_locked
 from app.project_routing import request_project
 from app.prompts import CATALOGUE, PromptError, checked_template, display_prompts, pass_template, prompt_cards
@@ -342,6 +342,19 @@ def _log_other_vm(project_id: str, stored: str | None, canonical: str) -> None:
         )
 
 
+async def _settle_restore_locked(request: Request, path: Path) -> None:
+    """Undo or finish an interrupted restore in a folder that is about to be opened, before anything
+    of it is read and before its access is reset. The caller holds the registry lock."""
+
+    path = path.resolve()
+    if any(Path(item.path) == path for item in request.app.state.registry.list_projects()):
+        return  # refused right after this, and it may be in the middle of a restore
+    try:
+        await asyncio.to_thread(recover_restore, path / ".delibra")
+    except OSError as exc:
+        raise StorageError(f"An interrupted restore in this folder could not be undone: {exc}") from exc
+
+
 def _registration_check(app, loopback: bool):
     """Before an adopted project is listed (R3-S3-1: a failure registers nothing)."""
 
@@ -367,6 +380,7 @@ async def register_project(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     candidate = _project_path(path)
     async with request.app.state.locks.registry_lock:
+        await _settle_restore_locked(request, candidate)
         project = request.app.state.registry.register(
             name, candidate, before_save=_registration_check(request.app, is_loopback_client(request)),
         )
@@ -383,6 +397,8 @@ async def rebind_project(
     project = request_project(request, project_id)
     resolved_project_id = project.id
     registry = request.app.state.registry
+    async with request.app.state.locks.registry_lock:
+        await _settle_restore_locked(request, candidate_path)
     candidate = registry.preview_rebind(resolved_project_id, candidate_path)
     candidate_store = ProjectStore(candidate)
     session_ids = [session.id for session in candidate_store.list_sessions()]

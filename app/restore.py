@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from hashlib import file_digest, sha256
 import errno
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -22,6 +23,7 @@ import shutil
 import stat
 from typing import Any, BinaryIO
 import unicodedata
+from uuid import uuid4
 import zipfile
 
 from app.agent_counters import issued, remember
@@ -39,6 +41,7 @@ from app.storage import (
     atomic_write_json, atomic_write_json_recovery_pair,
 )
 
+LOGGER = logging.getLogger(__name__)
 RESTORE_DIR = ".restore"
 JOURNAL = "journal.json"
 JOURNAL_VERSION = 1
@@ -48,9 +51,13 @@ JOURNAL_MAX_BYTES = 64 * 1024
 ARCHIVE_NAME = re.compile(r"(\d{8}T\d{6}Z)-(before-restore-)?(history|agents|full)-[0-9a-f]{8}\.zip")
 DIRECTORY_MAX_BYTES = 64 * 1024 * 1024
 MAX_ENTRIES = 200_000
-RECORD_MAX_BYTES = 128 * 1024 * 1024
+# Parsed JSON can take 25 times its size in memory (measured), and Delibra stays under 1 GB.
+RECORD_MAX_BYTES = 32 * 1024 * 1024
+RECORDS_MAX_BYTES = 512 * 1024 * 1024
 DISK_HEADROOM = 1024 ** 3
 MAX_LINK_BYTES = 4096
+LINKS_MAX_BYTES = 4 * 1024 * 1024
+LINK_STEPS = 3_000_000  # path parts followed for all links of an archive, about 2 s
 # An option added later still shows, by its own name.
 DOWNLOAD_OPTIONS = {"model_check": "model check", "browser_retry": "retry in the hidden browser", "page_capture": "complete web pages"}
 _COPY = 1024 * 1024
@@ -148,19 +155,22 @@ def _identity(handle: BinaryIO) -> tuple[int, int, int]:
 def _folded(parts: Iterable[str]) -> tuple[str, ...]:
     """The name as a volume that ignores case and Unicode form compares it."""
 
-    return tuple(unicodedata.normalize("NFC", part).casefold() for part in parts)
+    # Case folding can leave a decomposed name composed, or the reverse, so normalize again after it.
+    return tuple(unicodedata.normalize("NFD", unicodedata.normalize("NFD", part).casefold()) for part in parts)
 
 
 def _checked_entries(archive: zipfile.ZipFile, level: str) -> list[zipfile.ZipInfo]:
     entries = archive.infolist()
     allowed = _TOP | (_MANIFEST if level == "full" else frozenset())
     seen: dict[tuple[str, ...], bool] = {}  # path: is it a folder?
+    records = links = 0  # bytes
     for entry in entries:
         name = entry.filename
         parts = name.removesuffix("/").split("/")
         if (
-            name.startswith("/") or "\\" in name or "\x00" in name or any(part in ("", ".", "..") for part in parts)
+            name.startswith("/") or "\x00" in name or any(part in ("", ".", "..") for part in parts)
             or parts[0] not in allowed
+            or ("\\" in name and _workspace(tuple(parts)) is None)  # an agent may use it in a file name
         ):
             raise ArchiveRefused("The archive holds a path that does not belong in it")
         folder = len(parts) > 1 or name.endswith("/")
@@ -179,9 +189,15 @@ def _checked_entries(archive: zipfile.ZipFile, level: str) -> list[zipfile.ZipIn
         if _is_link(entry):
             if entry.file_size > MAX_LINK_BYTES:
                 raise ArchiveRefused("The archive holds an oversized link")
+            links += entry.file_size
         elif not name.endswith("/") and "workspace" not in parts[2:3] and name.endswith((".json", ".bak")):
             if entry.file_size > RECORD_MAX_BYTES:
                 raise ArchiveRefused(f"A record in the archive is over {RECORD_MAX_BYTES // 1024 ** 2} MB")
+            records += 0 if name.endswith(".bak") else entry.file_size
+    if records > RECORDS_MAX_BYTES:
+        raise ArchiveRefused(f"The records in the archive are over {RECORDS_MAX_BYTES // 1024 ** 2} MB together")
+    if links > LINKS_MAX_BYTES:
+        raise ArchiveRefused(TOO_MANY_LINKS)
     ordered = sorted(seen)  # what lies below a path comes right after it
     for above, below in zip(ordered, ordered[1:]):
         if not seen[above] and below[: len(above)] == above:
@@ -197,44 +213,71 @@ def _workspace(parts: tuple[str, ...]) -> tuple[str, ...] | None:
     return parts[:3] if len(parts) > 3 and parts[0] == "sessions" and parts[2] == "workspace" else None
 
 
+TOO_MANY_LINKS = "The archive holds too many links to check"
+# A folder of a workspace as the links see it: {folded name: folder}, and under None the target of
+# a link at this place: (starts again at the workspace?, its folded parts), or None when it leaves.
+type _Tree = dict[str | None, Any]
+_NOTHING: _Tree = {}
+
+
 def _split_links(links: dict[str, str], live_root: Path) -> tuple[dict[str, str], list[str]]:
     """Links whose target, through every chain, stays in their own workspace, and the rest."""
 
-    targets = {_folded(name.split("/")): target for name, target in links.items()}
+    workspaces: dict[tuple[str, ...], _Tree] = {}
+    for name, target in links.items():
+        base = _workspace(tuple(name.split("/")))
+        if base is None:
+            continue
+        absolute = target.startswith("/")
+        if absolute:
+            try:
+                target = PurePosixPath(target).relative_to(live_root.joinpath(*base)).as_posix()
+            except ValueError:
+                target = None
+        place = workspaces.setdefault(_folded(base), {})
+        for part in _folded(name.split("/")[3:]):
+            place = place.setdefault(part, {})
+        place[None] = None if target is None else (absolute, _folded(target.split("/")))
+    steps = 0
 
-    def stays(name: tuple[str, ...]) -> bool:
-        base = _workspace(name)
+    def stays(name: str) -> bool:
+        nonlocal steps
+        parts = tuple(name.split("/"))
+        base = _workspace(parts)
         if base is None:
             return False
-        home = live_root.joinpath(*base)
-        todo, here, hops = [name[-1]], list(name[3:-1]), 0
+        # One tree node per folder on the way, so a step costs the same at any depth.
+        here, hops = [workspaces[_folded(base)]], 0
+        *folders, last = _folded(parts[3:])
+        for part in folders:
+            here.append(here[-1][part])
+        todo = [last]
         while todo:
-            part = todo.pop(0)
+            steps += 1
+            if steps > LINK_STEPS:
+                raise ArchiveRefused(TOO_MANY_LINKS)
+            part = todo.pop()
             if part in ("", "."):
                 continue
             if part == "..":
-                if not here:
+                if len(here) == 1:
                     return False
                 here.pop()
                 continue
-            here.append(part)
-            target = targets.get(_folded((*base, *here)))
-            if target is None:
+            place = here[-1].get(part, _NOTHING)
+            if None not in place:
+                here.append(place)
                 continue
             hops += 1
-            if hops > 40:
+            if hops > 40 or place[None] is None:
                 return False
-            here.pop()
-            if target.startswith("/"):
-                try:
-                    target = PurePosixPath(target).relative_to(home).as_posix()
-                except ValueError:
-                    return False
-                here = []
-            todo = target.split("/") + todo
+            absolute, target = place[None]
+            if absolute:
+                del here[1:]
+            todo.extend(reversed(target))
         return True
 
-    kept = {name: target for name, target in links.items() if stays(tuple(name.split("/")))}
+    kept = {name: target for name, target in links.items() if stays(name)}
     return kept, sorted(set(links) - set(kept))
 
 
@@ -247,7 +290,7 @@ def _whole(archive: zipfile.ZipFile, name: str) -> bytes:
 def _json(archive: zipfile.ZipFile, name: str) -> Any:
     try:
         return json.loads(_whole(archive, name))
-    except (KeyError, ValueError, zipfile.BadZipFile, EOFError) as exc:
+    except (KeyError, ValueError, RecursionError, zipfile.BadZipFile, EOFError) as exc:
         raise ArchiveRefused("The archive holds an unreadable record") from exc
 
 
@@ -285,7 +328,7 @@ def _contents(archive: zipfile.ZipFile, entries: list[zipfile.ZipInfo], store: P
     if archive.comment:
         try:
             comment = json.loads(archive.comment)
-        except ValueError:
+        except (ValueError, RecursionError):
             comment = {}
         if isinstance(comment, dict) and comment.get("format") == COMMENT_FORMAT:
             known.add(str(comment.get("project")))
@@ -434,6 +477,8 @@ def _agent_permissions(session: SessionConfig) -> list[str]:
                           ("approved hosts", session.code_hosts)):
         if values:
             found.append(f"{session.name}: {label} {', '.join(values)}")
+    if session.create_missing_writable_roots:
+        found.append(f"{session.name}: missing write folders are created")
     return found
 
 
@@ -452,10 +497,21 @@ def permissions(contents: Contents, level: str, current: tuple[SessionConfig, ..
                     if on is True and key not in ("enabled", "convert")]
         found.append(f"Project: downloads {'on' if rules.enabled else 'off'}, {', '.join(options)}")
         found.append(f"Project: document conversion {'on' if rules.convert else 'off'}")
-        for label, values in (("allowed hosts", policy.network_allowlist), ("approved paths", policy.code_grants),
-                              ("write folders", policy.code_roots)):
+        prompts = {**dict(contents.manifest.get("prompt_overrides") or {}),
+                   **({"pass": ""} if contents.manifest.get("pass_prompt_template") else {})}
+        for label, values in (
+            ("every agent may write to", contents.manifest.get("writable_roots")),
+            ("allowed hosts", policy.network_allowlist), ("approved paths", policy.code_grants),
+            ("write folders for code execution", policy.code_roots), ("guidance files", policy.guidance_files),
+            ("skills for code execution", policy.guidance_skills), ("chat skills", contents.manifest.get("chat_skills")),
+            ("own prompts", sorted(prompts)),
+        ):
             if values:
                 found.append(f"Project: {label} {', '.join(values)}")
+        if policy.code_roots is None:
+            found.append("Project: write folders for code execution follow the global list")
+        if contents.manifest.get("create_missing_writable_roots"):
+            found.append("Project: missing write folders are created")
     return found
 
 
@@ -746,7 +802,7 @@ def _save_current(store: ProjectStore, level: str, trial: Path) -> Path:
     return backup
 
 
-_UNREADABLE = (KeyError, TypeError, ValueError, zipfile.BadZipFile, EOFError, OSError)
+_UNREADABLE = (KeyError, TypeError, ValueError, RecursionError, zipfile.BadZipFile, EOFError, OSError)
 
 
 def prepare(store: ProjectStore, name: str, level: str, token: str, *, accept_unknown: bool = False) -> Prepared:
@@ -757,9 +813,12 @@ def prepare(store: ProjectStore, name: str, level: str, token: str, *, accept_un
         store.require_settings_resettable()
     base = store.root / RESTORE_DIR
     recover(store.root)
+    if os.path.lexists(base):
+        raise StorageError(f"What an earlier restore left in .delibra/{RESTORE_DIR} could not be deleted; delete it first")
     info, handle = _open(store.root, name)
     try:
         with handle:
+            _require_links(base)
             identity, digest = _identity(handle), _digest(handle)
             _settle_index(store)
             # Taken first, so that what is confirmed here is what the swap may replace, and nothing later.
@@ -774,8 +833,9 @@ def prepare(store: ProjectStore, name: str, level: str, token: str, *, accept_un
             if found:
                 raise ConflictError("; ".join(found))
             listed = {path.name for path in (store.session_dir(s.id) for s in store.list_sessions())}
-            if any(child.name not in listed for child in store.sessions_root.iterdir()):
-                raise ConflictError("The sessions folder holds something that is not an agent; move it away first")
+            strays = sorted(child.name for child in store.sessions_root.iterdir() if child.name not in listed)
+            if strays:
+                raise ConflictError(f".delibra/sessions/{strays[0]} is not an agent; move it away first")
             # The cleanup accepts only these kinds, so anything else must not go in.
             odd = [name for name in _paths(level) if os.path.lexists(store.root / name) and not _expected(store.root / name)]
             if odd:
@@ -810,6 +870,42 @@ def prepare(store: ProjectStore, name: str, level: str, token: str, *, accept_un
             raise StorageError(f"The restore could not be prepared: {exc}") from exc
         raise
     return Prepared(store.root, level, moves, backup, list(contents.skipped_links), state)
+
+
+def _require_links(base: Path) -> None:
+    """The swap and its undo place each file with a hard link, which never replaces another file. A
+    drive that has none, such as exFAT, must be found out before anything moves."""
+
+    # Names that a cleanup knows, should this be stopped half way.
+    one, other = (base / f".{JOURNAL}.{uuid4().hex}.tmp" for _ in range(2))
+    base.mkdir(mode=0o700)
+    one.touch(mode=0o600)
+    try:
+        os.link(one, other, follow_symlinks=False)
+    except OSError as exc:
+        raise ArchiveRefused(
+            f"This project's drive cannot make hard links, which a restore needs ({exc.strerror}). Move the project "
+            "to another drive, or stop Delibra and unzip the archive into .delibra/ yourself") from exc
+    one.unlink()
+    other.unlink()
+
+
+def _remove(folder: Path) -> None:
+    """Delete a folder with everything in it, also what is in read-only folders. Follows no link."""
+
+    for parent, names, _files in os.walk(folder):
+        for name in names:
+            try:
+                descriptor = os.open(Path(parent) / name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except OSError:  # a link, or a folder nobody can read: rmtree says so
+                continue
+            try:
+                info = os.fstat(descriptor)
+                if info.st_mode & 0o700 != 0o700 and info.st_uid == os.getuid():
+                    os.fchmod(descriptor, stat.S_IMODE(info.st_mode) | 0o700)
+            finally:
+                os.close(descriptor)
+    shutil.rmtree(folder)
 
 
 def _discard(base: Path, backup: Path) -> None:
@@ -1037,7 +1133,7 @@ def recover(root: Path) -> None:
     journal = base / JOURNAL
     try:
         data = _load_journal(journal)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise RecoveryRequired("The journal of an interrupted restore cannot be read") from exc
     _check_only_ours(base)
     if data is None:
@@ -1057,7 +1153,7 @@ def recover(root: Path) -> None:
             except (OSError, StorageError) as exc:
                 raise RecoveryRequired(f"A finished restore could not be cleaned up ({exc})") from exc
         if os.path.lexists(base / "new"):
-            shutil.rmtree(base / "new")
+            _remove(base / "new")
         journal.unlink()  # before DONE goes, or the check would run again without it
         _fsync_directory(base)
     else:
@@ -1073,4 +1169,8 @@ def recover(root: Path) -> None:
         _fsync_directory(root)
         journal.unlink()  # old/ is empty again: what is left is only scratch
         _fsync_directory(base)
-    shutil.rmtree(base)
+    try:
+        _remove(base)
+    except OSError:
+        # Everything is in place and the journal is gone, so this is only disk space.
+        LOGGER.warning("What a restore left in %s could not be deleted", base, exc_info=True)

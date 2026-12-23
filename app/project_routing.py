@@ -50,6 +50,8 @@ class CanonicalProjectMiddleware:
             await self.app(scope, receive, send)
             return
         gate = scope["app"].state.restore_gate
+        if gate.reason(project.id) is None:
+            await gate.settle(project)
         if (reason := gate.reason(project.id)) is not None:
             await closed_response(scope, reason)(scope, receive, send)
             return

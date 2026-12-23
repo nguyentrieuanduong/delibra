@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import re
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
@@ -525,3 +527,135 @@ def test_a_finished_restore_that_does_not_fit_closes_the_project(tmp_path: Path,
         refused = client.get(f"{prefix}/chat")
     assert (done.status_code, refused.status_code) == (503, 503)
     assert (store.root / ".restore/old").is_dir()
+
+
+def interrupted(tmp_path: Path, monkeypatch):
+    """A project whose restore was killed while its agents were out of place."""
+
+    app, project, store, _questions, prefix, name = cleared(tmp_path)
+    shown = restore.preview(store, name)
+    prepared = restore.prepare(store, name, shown.level, shown.token, accept_unknown=True)
+    really = restore._place
+
+    class Killed(BaseException):
+        pass
+
+    def place(source: Path, target: Path) -> None:
+        if target.name == "sessions":
+            raise Killed
+        really(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(restore, "_place", place)
+        with pytest.raises(Killed):
+            restore.swap(prepared)
+    assert not (store.root / "sessions").exists()
+    return app, project, prefix
+
+
+@pytest.mark.parametrize("way", ["rebind", "register", "the drive comes back"])
+def test_an_interrupted_restore_is_settled_wherever_its_folder_is_opened(tmp_path: Path, monkeypatch, way: str) -> None:
+    app, project, prefix = interrupted(tmp_path, monkeypatch)
+    folder, away = Path(project.path), tmp_path / "moved"
+    folder.rename(away)
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        if way == "the drive comes back":
+            away.rename(folder)
+            answer = client.get(f"{prefix}/chat")
+        elif way == "rebind":
+            answer = client.post(f"{prefix}/rebind", data={"path": str(away)})
+        else:
+            client.post(f"{prefix}/unregister")
+            answer = client.post("/projects", data={"name": "Again", "path": str(away)})
+        assert answer.status_code == 200
+        (now,) = app.state.registry.list_projects()
+    assert len(ProjectStore(now).list_sessions()) == 2 and not (Path(now.path) / ".delibra/.restore").exists()
+
+
+@pytest.mark.parametrize("way", ["rebind", "register"])
+def test_a_folder_whose_restore_cannot_be_settled_is_not_opened(tmp_path: Path, monkeypatch, way: str) -> None:
+    app, project, prefix = interrupted(tmp_path, monkeypatch)
+    folder, away = Path(project.path), tmp_path / "moved"
+    folder.rename(away)
+    (away / ".delibra/.restore/journal.json").write_text("{")
+    with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
+        if way == "rebind":
+            answer = client.post(f"{prefix}/rebind", data={"path": str(away)})
+        else:
+            client.post(f"{prefix}/unregister")
+            answer = client.post("/projects", data={"name": "Again", "path": str(away)})
+        listed = [item.path for item in app.state.registry.list_projects()]
+    assert answer.status_code == 422 and "interrupted restore cannot be read" in answer.json()["detail"]
+    assert listed == ([str(folder)] if way == "rebind" else [])
+    assert not (away / ".delibra/sessions").exists()
+
+
+def test_a_planted_restore_brings_no_access_back_after_registration(tmp_path: Path) -> None:
+    """Another machine registers the folder, so its access is turned off, also what waits in .restore/."""
+
+    app, settings = project_app(tmp_path)
+    folder = tmp_path / "adopted"
+    folder.mkdir()
+    store = ProjectStore(RegistryStore(tmp_path / "elsewhere").register("Adopted", folder))
+    policy = store.coding_policy()
+    policy.enabled = True
+    store.replace_coding_policy(policy)
+    base, here = store.root / ".restore", ("manifest.json", "manifest.json.bak")
+    (base / "old").mkdir(parents=True)
+    (base / "new/.delibra").mkdir(parents=True)
+    text = store.manifest_path.read_text()
+    for name in here:
+        (base / "old" / name).write_text(text)
+    (base / "journal.json").write_text(json.dumps({"version": 1, "level": "full", "committed": False, "moves": [
+        {"path": path, "had": path in here, "new": path in here} for path in restore._paths("full")]}))
+    with TestClient(app, base_url="http://localhost", client=LAN) as client:
+        assert client.post("/projects", data={"name": "Adopted", "path": str(folder)}, follow_redirects=False).status_code == 303
+    again, _settings = project_app(tmp_path)
+    with TestClient(again, base_url="http://localhost", client=LAN):
+        (project,) = again.state.registry.list_projects()
+        assert not ProjectStore(project).coding_policy().enabled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["refused", "never drained"])
+async def test_a_page_hears_what_it_missed_when_a_restore_is_refused(tmp_path: Path, monkeypatch, end: str) -> None:
+    app, project, _store, _questions, prefix, name = cleared(tmp_path)
+    got: list[str] = []
+    async with app.router.lifespan_context(app):
+        gate = app.state.restore_gate
+
+        async def page() -> None:
+            async for event in events.page_events(SimpleNamespace(app=app), project):
+                got.append(event["event"])
+
+        reader = asyncio.create_task(page())
+        await asyncio.sleep(0.3)
+        got.clear()
+
+        def meanwhile() -> None:
+            for kind in ("transfers", "notes"):
+                app.state.events.publish(kind, project.id)
+
+        release = None
+        if end == "refused":
+            loop, really = asyncio.get_running_loop(), restore.prepare
+
+            def slow(*args, **kwargs):
+                loop.call_soon_threadsafe(meanwhile)
+                time.sleep(0.3)
+                return really(*args, **kwargs)
+
+            monkeypatch.setattr(restore, "prepare", slow)
+        else:
+            monkeypatch.setattr(restore_gate, "DRAIN_SECONDS", 0.3)
+            release = gate.hold(project.id)
+            asyncio.get_running_loop().call_later(0.1, meanwhile)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=LOCAL), base_url="http://localhost") as client:
+            answer = await client.post(f"{prefix}/reset/restore", data={"name": name, "level": "history", "token": "old"})
+        await asyncio.sleep(0.3)
+        if release is not None:
+            release()
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+    assert answer.status_code == 409
+    assert {"downloads", "conversions", "notes"} <= set(got)

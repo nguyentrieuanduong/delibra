@@ -7,6 +7,9 @@ from collections import Counter
 from collections.abc import Callable, Coroutine, Iterable, Iterator
 from contextlib import contextmanager
 import html
+import logging
+import os
+from pathlib import Path
 import secrets
 from typing import Any
 
@@ -14,8 +17,10 @@ from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.types import Message, Scope, Send
 
 from app.models import Project
-from app.storage import ConflictError
+from app.restore import JOURNAL, RESTORE_DIR, recover
+from app.storage import ConflictError, StorageError
 
+LOGGER = logging.getLogger(__name__)
 IN_PROGRESS = "Restore in progress. This project opens again when it is done."
 DRAIN_SECONDS = 10.0
 MARK_HEADER = b"x-delibra-restore"
@@ -27,7 +32,10 @@ type ProjectWork[T] = Callable[[list[Project]], T]
 class RestoreGate:
     """One per app. Only the event loop touches it."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_open: Callable[[str], None] = lambda _project_id: None) -> None:
+        """`on_open`: called when a restore ends, however it ended, as pages missed events meanwhile."""
+
+        self._on_open, self._settling = on_open, dict[str, asyncio.Lock]()
         self._closed: dict[str, str] = {}
         self._requests: Counter[str] = Counter()
         self._drained: dict[str, asyncio.Event] = {}
@@ -121,6 +129,24 @@ class RestoreGate:
 
     def open(self, project_id: str) -> None:
         self._closed.pop(project_id, None)
+        self._on_open(project_id)
+
+    async def settle(self, project: Project) -> None:
+        """Undo or finish an interrupted restore that start-up could not see, as its drive was not there.
+        For an open project only: while it is closed, the journal belongs to a running restore."""
+
+        root = Path(project.path) / ".delibra"
+        journal = root / RESTORE_DIR / JOURNAL
+        if not os.path.lexists(journal):
+            return
+        async with self._settling.setdefault(project.id, asyncio.Lock()):
+            if project.id in self._closed or not os.path.lexists(journal):
+                return
+            try:
+                await self.read(project.id, asyncio.to_thread(recover, root))
+            except (OSError, StorageError) as exc:
+                LOGGER.exception("Interrupted restore could not be settled for project %s", project.id)
+                self.block(project.id, str(exc))
 
     def block(self, project_id: str, reason: str) -> None:
         """Stays closed until Delibra restarts and settles the interrupted restore."""

@@ -1146,8 +1146,10 @@ project changes during the restore, everything is put back and you are asked to 
 again. If the current data holds a record that could not be restored again later, the
 restore is refused; Clear and reset first, which keeps a zip too. Pages left open show
 the restored questions and notes by themselves. A restore needs free disk for the
-unpacked data, twice the current data and 1 GB. Measured: 43 MB in about 1 s
-with 67 MiB of memory; 1 GB in about 2 s with 80 MiB.
+unpacked data, twice the current data and 1 GB, and a drive with hard links (exFAT has
+none). Records over 32 MB each, or 512 MB together, are refused. An archive that Delibra
+refuses is still a normal zip: stop Delibra and unzip it into `.delibra/`. Measured on an
+M1 Pro: 43 MB and 1 GB each in about 1 s, with less than 150 MiB of memory.
 
 Every Reset button is refused, changing nothing, while Auto runs or any agent
 is busy, and the refusal pops up on the page; Full reset also waits while
