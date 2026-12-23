@@ -152,6 +152,11 @@ MARKING = (
     " After you read a note, record it in {marks} as JSON "
     '{{"read": ["N1"]}}, listing every note id you read this turn.'
 )
+MARKING_TOOL = (
+    " After you read a note, call the mark_notes_read tool from Delibra's MCP server with notes, the ids "
+    'you read (for example ["N1"]), and a request_id you choose (letters, digits, - and _; a new one for '
+    "each call). If a call gets no answer, call again with the same request_id and arguments."
+)
 # The Code execution note's {requests} part for turns with the request spools (P2). Python
 # format: {request_spool}, {requests_view}, {commit_spool}, {commit_results}.
 CODE_REQUESTS = (
@@ -516,7 +521,9 @@ _SPECS = (
                variants=(("Live file", "the Notes: live file prompt"),
                          ("Turn-start copy", "the Notes: turn-start copy prompt"))),
             _p("marking", "how to record read notes, or nothing", locked=True,
-               sample=MARKING.format(marks="/path/to/notes-read.json")),
+               sample=MARKING.format(marks="/path/to/notes-read.json"),
+               variants=(("Files", MARKING.format(marks="/path/to/notes-read.json")),
+                         ("Delibra tools (MCP)", MARKING_TOOL))),
             _p("overrides", "what notes override", sample="the topic"),
         ),
         effect="new_session",  # in the chat system part (design 2026-11-19)

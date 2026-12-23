@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from app.coding import open_without_symlinks
 from app.questions import OutboxError
-from app.prompts import BUILT_IN, MARKING, Prompts
+from app.prompts import BUILT_IN, MARKING, MARKING_TOOL, Prompts
 from app.storage import (
     ConflictError,
     NotFoundError,
@@ -374,6 +374,21 @@ class NoteStore:
             tuple(item for item in marked if item not in run_ids),
         )
 
+    def mark_read(self, auto_run: int, session_id: str, ids: Collection[str]) -> tuple[list[str], bool]:
+        """Record that an agent read these pending notes; returns the ids that are pending, and
+        whether any mark is new (an earlier turn that failed may have made them already).
+
+        Not a delivery: the note stays in the view until the turn completes (step 3, N3)."""
+
+        book = self.load()
+        found = [note for note in book.pending(auto_run) if note.id in ids]
+        new = [note for note in found if session_id not in note.marked_by]
+        for note in new:
+            note.marked_by.append(session_id)
+        if new:  # the view holds no marks, so only the history changes
+            atomic_write_json(self.history_path, book.to_dict())
+        return [note.id for note in found], bool(new)
+
     def abandon_before(self, auto_run: int) -> None:
         """A new run starts: earlier runs' pending notes never reach it."""
 
@@ -393,12 +408,16 @@ def notes_prompt(
     sent: str = "during this run",
     overrides: str = "the topic",
     prompts: Prompts = BUILT_IN,
+    tool: bool = False,
 ) -> str:
     """Name the notes view; promise mid-turn notes only when the file is live,
     and ask for read marks only when the turn has somewhere to write them."""
 
     reading = " " + prompts.render("notes_reading_live" if live else "notes_reading_copy")
-    marking = MARKING.format(marks=marks_path.as_posix()) if marks_path is not None else ""
+    marking = (
+        MARKING_TOOL if tool
+        else MARKING.format(marks=marks_path.as_posix()) if marks_path is not None else ""
+    )
     return " " + prompts.render(
         "notes", sent=sent, view_path=view_path.as_posix(), reading=reading, marking=marking,
         overrides=overrides,
@@ -457,6 +476,10 @@ class ChatNoteStore:
 
     def delete(self, note_id: str) -> Note:
         return self._store.delete(note_id)
+
+    @property
+    def store(self) -> NoteStore:
+        return self._store
 
     def clear(self) -> int:
         self.intent_path.unlink(missing_ok=True)
