@@ -237,8 +237,8 @@ agents send requests to Delibra: Auto questions, and downloads and
 conversions in chat and Auto. **Files** means JSON files in the turn's
 workspace (see [Auto questions](#auto-questions) and
 [Delibra downloads](#delibra-downloads-every-turn-kind)); **Delibra tools
-(MCP)** means the agent calls Delibra's `ask_user`, `request_download` or
-`request_conversion` tool, which checks each request when it arrives, saves it
+(MCP)** means the agent calls Delibra's `ask_user`, `request_download`,
+`request_conversion` or `mark_notes_read` tool, which checks each request when it arrives, saves it
 under the same project lock, caps and store as a file, and answers with its id
 (or the exact error, so the agent can fix and retry; a retry with the same
 `request_id` and arguments is saved once, and a `request_id` already used by
@@ -1303,7 +1303,8 @@ While the selected agent is replying to a chat message, the **Note** box sends
 to that agent instead ("Notes reach <agent> while it replies."), even when an
 Auto run is paused. The agent reads `delibra-notes.json` in its workspace, is
 told to re-read it before each significant decision, and may mark notes read
-in `delibra-notes-read.json`. A completed reply delivers the notes it saw at
+in `delibra-notes-read.json`, or with Delibra tools (when the chat has them,
+that is with downloads or conversion on) by calling `mark_notes_read`. A completed reply delivers the notes it saw at
 its start or marked; a note it never saw waits for that agent's next chat
 message. Failed, cancelled and compaction turns deliver nothing. A note sent
 after the reply ended is refused ("<agent> is not replying; send a message
@@ -1332,7 +1333,11 @@ also asked to list the notes it read in `questions/notes-read.json`
 (`{"read": ["N1"]}`) beside it; a completed turn credits a note it saw at
 turn start or marked read, so a note read mid-turn counts at once. Marks
 are the agent's own claim; an invalid file or unknown ID adds a turn
-warning, and the list shows who marked each note.
+warning, and the list shows who marked each note. With Delibra tools the agent
+calls `mark_notes_read` instead, and "marked read" shows at once. That is not yet
+a delivery: a note marked by a turn that then fails stays pending and reaches that
+agent's next turn. A call can mark only pending notes its turn can see, and a turn
+makes at most 100 calls.
 
 Each note shows one time on its title line: when it was posted or last
 edited. While no agent runs anywhere in the project (no Auto run and no chat
