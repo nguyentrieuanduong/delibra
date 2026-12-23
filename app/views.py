@@ -29,8 +29,12 @@ from app.change_report import ChangeReport, dir_highlight, highlight
 from app.urls import project_url
 
 
-def project_card(project: Project) -> dict[str, Any]:
+def project_card(project: Project, closed: str | None = None) -> dict[str, Any]:
+    """`closed`: why the project's files may not be opened now (a restore)."""
+
     try:
+        if closed is not None:
+            raise StorageError(closed)
         store = ProjectStore(project)
         has_legacy_sessions = store.has_legacy_session_directories()
         auto_active = store.active_auto_run_id() is not None
@@ -39,6 +43,7 @@ def project_card(project: Project) -> dict[str, Any]:
             "project": project,
             "available": False,
             "error": str(exc),
+            "closed": closed,
             "auto_active": False,
             "has_legacy_sessions": False,
         }
@@ -46,6 +51,7 @@ def project_card(project: Project) -> dict[str, Any]:
         "project": project,
         "available": True,
         "error": None,
+        "closed": None,
         "auto_active": auto_active,
         "has_legacy_sessions": has_legacy_sessions,
     }
@@ -434,6 +440,7 @@ def auto_notes_context(store: ProjectStore, record: AutoRunRecord | None) -> dic
         "note_participants": len(available),
         "notes_revision": book.revision,
         "notes_open": accepts_notes(record),
+        "notes_auto_id": record.id if record is not None else "",
         # Pending notes of an ended run reach agents only on Continue Auto.
         "notes_waiting": record is not None and record.status in TERMINAL_AUTO_STATUSES,
         "note_max": NOTE_MAX_CHARS,

@@ -57,6 +57,7 @@ from app.models import DockerBackendState, Project, holds_native_chat
 from app.platform_support import capabilities, code_execution_refusal, converter_refusal, docker_refusal
 from app.notes import NoteStore, chat_note_store
 from app.project_reset import CLEAR_SCOPES, PartialClearError, clear_project
+from app.restore import list_archives
 from app.remove_build_runs import remove_build_runs_locked
 from app.project_routing import request_project
 from app.prompts import CATALOGUE, PromptError, checked_template, display_prompts, pass_template, prompt_cards
@@ -441,7 +442,7 @@ async def render_index(
 
     disks = await asyncio.to_thread(lambda: [vm_disk(item.project.id) for item in listing.projects])
     cards = [
-        {**project_card(item.project), "registered": item.registered, "activity": item.activity,
+        {**project_card(item.project, request.app.state.restore_gate.reason(item.project.id)), "registered": item.registered, "activity": item.activity,
          "vm_disk": disk}
         for item, disk in zip(listing.projects, disks, strict=True)
     ]
@@ -1601,6 +1602,8 @@ async def render_project_settings(
         request.app.state.settings.run_timeout,
         maximum=request.app.state.settings.max_run_timeout,
     )
+    archives = list_archives(store.root) if tab == "reset" else []
+    restored = request.query_params.get("restored")
     prompt_cards_view: list[dict[str, object]] = []
     if tab == "prompts":
         prompts, problem = display_prompts(request.app.state.settings.home, store)
@@ -1637,6 +1640,9 @@ async def render_project_settings(
             "auto_migration_issues": auto_migration_issues,
             "retired_runs_to_stop": store.retired_runs_to_stop(),
             "pass_prompt_template": pass_template(request.app.state.settings.home, store),
+            "archives": archives,
+            "archives_here": is_loopback_client(request),
+            "restored": restored if any(a.name == restored and a.before_restore for a in archives) else None,
             "writable_roots_text": (
                 writable_roots_text
                 if writable_roots_text is not None

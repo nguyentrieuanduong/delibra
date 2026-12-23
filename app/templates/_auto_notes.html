@@ -9,6 +9,8 @@
   >
     {# Where the note goes, as the page shows it; app.js keeps it in step. #}
     <input type="hidden" name="target" value="{{ 'chat' if chat_notes_replying else 'auto' }}" data-notes-target>
+    {# The run on the page: the server refuses a note for any other. #}
+    <input type="hidden" name="auto_id" value="{{ notes_auto_id }}" data-notes-auto>
     <label for="auto-note-text">Note</label>
     {# One row tall, but a textarea, so a pasted multi-line note keeps its lines. #}
     <textarea id="auto-note-text" name="text" rows="1" maxlength="{{ note_max }}" required aria-describedby="{{ 'chat-note-hint' if chat_notes_shown else 'auto-note-hint' }}" data-auto-notes-input{% if not notes_open and not chat_notes_replying %} disabled{% endif %}></textarea>

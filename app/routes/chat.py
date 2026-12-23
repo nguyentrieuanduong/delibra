@@ -258,9 +258,12 @@ async def chat_select(
     request: Request,
     project_id: str,
     agent: str | None = Query(None),
+    refresh: bool = Query(False),
 ) -> HTMLResponse:
     project = request_project(request, project_id)
     sessions = ProjectStore(project).list_sessions()
+    if refresh and agent not in {session.id for session in sessions}:
+        agent = None  # a restore may have removed the agent the page shows
     selected = selected_session(sessions, agent)
     headers = (
         {

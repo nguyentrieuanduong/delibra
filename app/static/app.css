@@ -540,3 +540,8 @@ textarea { min-height: 7rem; }
 .change-highlight { color: #b47b20; font-weight: 600; }
 .change-why { border: 1px solid #b47b20; border-radius: .25rem; color: #b47b20; font-size: .8em; padding: 0 .25rem; }
 .change-why::before { content: "● "; }
+.archive-list { list-style: none; padding: 0; }
+.archive-list li { margin-bottom: .5rem; overflow-wrap: anywhere; }
+.archive-preview { border-left: 2px solid currentColor; margin: .5rem 0; padding-left: .75rem; }
+.archive-preview table { width: auto; }
+.archive-preview :is(th, td) { padding: .1rem 1rem .1rem 0; text-align: left; }

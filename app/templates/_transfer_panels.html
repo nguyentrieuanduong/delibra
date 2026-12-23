@@ -1,5 +1,5 @@
 {# The page channel (GET /events, app/events.py): the one stream a chat page keeps open, since a second one per tab would crowd the browser's six connections per host. Downloads and Conversions are independent panels on it: each event names its list ("downloads" or "conversions") and carries that list's revision; app.js re-fetches a list only when it is newer than the one shown (plan review S1). Account-wide quota rides it too. #}
-<div id="transfer-panels" class="transfer-panels" hx-ext="sse" sse-connect="/events?project={{ project.id|urlencode }}">
+<div id="transfer-panels" class="transfer-panels" hx-ext="sse" sse-connect="/events?project={{ project.id|urlencode }}" data-restore="{{ request.app.state.restore_gate.mark(project.id) }}" data-questions-url="{{ project_url(project.name, '/questions') }}">
   {% with downloads=downloads_panel.downloads, awaiting_count=downloads_panel.awaiting_count, flagged_count=downloads_panel.flagged_count, downloads_enabled=downloads_panel.downloads_enabled, revision=downloads_panel.revision, epoch=downloads_panel.epoch, unreadable=downloads_panel.unreadable %}
     {% include "_downloads_panel.html" %}
   {% endwith %}
@@ -8,6 +8,18 @@
   <span hidden sse-swap="access"></span>
   {# An agent marked a chat note read: app.js re-reads the selected agent's list. #}
   <span hidden id="chat-notes-refresh" sse-swap="notes"></span>
+  {# An archive was restored, or a note named another run: app.js re-reads what the page shows.
+     The lists above get their own events. #}
+  <span hidden sse-swap="restored"></span>
+  <span
+    hidden
+    id="page-refresh"
+    data-chat-url="{{ project_url(project.name, '/chat') }}"
+    hx-target="#auto-panel"
+    hx-select="#auto-panel"
+    hx-select-oob="#auto-notes-list"
+    hx-swap="outerHTML"
+  ></span>
   {# Quota is account-wide: any run, in any project, redraws this page's badge
      from memory. The hub folds a burst from parallel turns into one event. #}
   <span

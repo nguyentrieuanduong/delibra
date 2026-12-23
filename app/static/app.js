@@ -1124,6 +1124,11 @@ function syncAutoNotesAvailability(documentRoot) {
   if (field) {
     field.value = mode;
   }
+  const shownRun = documentRoot.querySelector("[data-notes-auto]");
+  if (shownRun) {
+    const status = documentRoot.querySelector("#auto-status");
+    shownRun.value = (status && status.dataset.autoId) || "";
+  }
   documentRoot.querySelectorAll("[data-notes-mode]").forEach(function (element) {
     element.hidden = element.dataset.notesMode !== mode;
   });
@@ -1192,6 +1197,57 @@ function restoreNotesDisclosure(details, storage) {
 }
 
 // The page channel's "notes" event: re-read the selected agent's chat notes.
+// Answers carry a mark: the server's run and how many restores of an archive it
+// has done in this project. One made before the restore can still arrive after
+// the restored lists; it is dropped. Marks of another run are not comparable
+// (the server restarted), so those are taken.
+function isFromBeforeRestore(mark, newest) {
+  const parts = (value) => /^([0-9a-f]+)\.(\d+)$/.exec(value || "");
+  const incoming = parts(mark);
+  const known = parts(newest);
+  return Boolean(incoming && known && incoming[1] === known[1] && Number(incoming[2]) < Number(known[2]));
+}
+
+// The newest mark a page has seen, from its answers and its event stream: either
+// can arrive late, so both are judged alike.
+function restoreMarks(shown) {
+  let newest = shown || "";
+  return {
+    accept(mark) {
+      if (isFromBeforeRestore(mark, newest)) {
+        return false;
+      }
+      newest = mark || newest;
+      return true;
+    },
+  };
+}
+
+function refreshAfterRestore(panels, mark, ajax) {
+  if (panels.dataset.restore === mark) {
+    return false;
+  }
+  panels.dataset.restore = mark;
+  ajax("GET", panels.dataset.questionsUrl, { target: "#questions-panel", swap: "outerHTML" });
+  return refreshChatPage(panels.ownerDocument, ajax);
+}
+
+// The run with its history and notes, the conversation, and the agents with the
+// composer. A typed message or note stays: neither box is replaced empty.
+function refreshChatPage(documentRoot, ajax) {
+  const source = documentRoot.getElementById("page-refresh");
+  if (!source) {
+    return false;
+  }
+  const composer = documentRoot.getElementById("chat-composer");
+  const url = source.dataset.chatUrl;
+  const agent = encodeURIComponent((composer && composer.dataset.sessionId) || "");
+  ajax("GET", url, { source });
+  ajax("GET", `${url}/timeline`, { target: "#chat-timeline", swap: "outerHTML" });
+  ajax("GET", `${url}/select?refresh=1&agent=${agent}`, { target: "#agent-sidebar", swap: "outerHTML" });
+  return true;
+}
+
 function refreshChatNotes(documentRoot, ajax) {
   const list = documentRoot.getElementById("chat-notes-list");
   const url = list && list.dataset ? list.dataset.notesUrl : "";
@@ -2081,6 +2137,10 @@ if (typeof module !== "undefined" && module.exports) {
     pickMajority,
     syncAgreement,
     refreshChatNotes,
+    isFromBeforeRestore,
+    restoreMarks,
+    refreshAfterRestore,
+    refreshChatPage,
     addDownloadFile,
     ONGOING_CHATS_MESSAGE,
     confirmOngoingChats,
@@ -2465,6 +2525,20 @@ if (typeof document !== "undefined") {
     }
   });
 
+  const shownPanels = document.getElementById("transfer-panels");
+  const marks = restoreMarks(shownPanels && shownPanels.dataset.restore);
+
+  // Before anything of an answer is used: beforeSwap would be too late, as the
+  // document does not hear it once the target was replaced by a restored list.
+  document.addEventListener("htmx:beforeOnLoad", function (event) {
+    const xhr = event.detail && event.detail.xhr;
+    const mark = xhr && xhr.getResponseHeader("X-Delibra-Restore");
+    if (!marks.accept(mark)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  });
+
   // Dispatched on the requesting element, which for the Auto refreshes stays
   // on the page while their target is replaced.
   document.addEventListener("htmx:beforeOnLoad", function (event) {
@@ -2744,6 +2818,12 @@ if (typeof document !== "undefined") {
       refreshChatNotes(document, htmx.ajax);
       return;
     }
+    if (name === "restored") {
+      if (marks.accept(event.detail.data)) {
+        refreshAfterRestore(panels, event.detail.data, htmx.ajax);
+      }
+      return;
+    }
     const refresh = LIVE_LISTS[name] ? document.getElementById(`${name}-refresh`) : null;
     if (refresh && liveListEventIsNewer(event.detail)) {
       htmx.trigger(refresh, `${name}-changed`);
@@ -2796,6 +2876,10 @@ if (typeof document !== "undefined") {
     focusDialog.addEventListener("cancel", handleFocusDialogCancel);
     focusDialog.addEventListener("close", handleFocusDialogClosed);
   }
+
+  document.addEventListener("page-outdated", function () {
+    refreshChatPage(document, htmx.ajax);
+  });
 
   document.addEventListener("htmx:oobBeforeSwap", function (event) {
     skipStaleNotesSwap(event.detail);

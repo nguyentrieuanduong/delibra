@@ -1,0 +1,45 @@
+{% from "_time_macros.html" import stamp %}
+{% set names = {"history": "History", "agents": "Agents", "full": "Full"} %}
+<div class="archive-preview">
+  <table>
+    <thead><tr><th scope="col"></th><th scope="col">In the archive</th><th scope="col">Now</th></tr></thead>
+    <tbody>
+      {% for label, key in [("Auto runs", "runs"), ("Questions", "questions"), ("Auto notes", "notes"), ("Chat notes", "chat_notes"), ("Agents", "agents"), ("Rounds", "rounds")] %}
+        <tr><th scope="row">{{ label }}</th><td>{{ preview.archived[key] }}</td><td>{{ preview.now[key] }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if preview.added %}<p>Adds: {{ preview.added|join(", ") }}</p>{% endif %}
+  {% if preview.removed %}
+    <p>{% if preview.level == "history" %}Keeps, with an empty history:{% else %}Removes:{% endif %} {{ preview.removed|join(", ") }}</p>
+  {% endif %}
+  {% if preview.changed %}<p>Changes: {{ preview.changed|join(", ") }}</p>{% endif %}
+  {% if preview.permissions %}
+    <p>Access it brings back:</p>
+    <ul>{% for line in preview.permissions %}<li>{{ line }}</li>{% endfor %}</ul>
+  {% endif %}
+  {% if preview.backup_level != preview.level %}<p class="hint">The current data is saved at the {{ names[preview.backup_level] }} level, so undoing this restore also removes the agents it adds.</p>{% endif %}
+  {% if preview.contents.build_runs %}<p class="hint">{{ preview.contents.build_runs }} retired Build run{{ "" if preview.contents.build_runs == 1 else "s" }} will not be restored and stay{{ "s" if preview.contents.build_runs == 1 }} in the zip.</p>{% endif %}
+  {% if preview.contents.skipped_links %}
+    <details>
+      <summary>{{ preview.contents.skipped_links|length }} link{{ "" if preview.contents.skipped_links|length == 1 else "s" }} pointing outside the agent's workspace will be left out</summary>
+      <ul>{% for path in preview.contents.skipped_links %}<li><code>{{ path }}</code></li>{% endfor %}</ul>
+    </details>
+  {% endif %}
+  {% if preview.conflicts %}
+    <p>This level cannot be restored:</p>
+    <ul>{% for line in preview.conflicts %}<li>{{ line }}</li>{% endfor %}</ul>
+    <button type="button" hx-get="{{ project_url(project.name, '/reset/archives/' ~ preview.info.name) }}?level=agents" hx-target="closest .archive-preview" hx-swap="outerHTML">Preview at the Agents level</button>
+  {% else %}
+    {% set question = "Restore this archive at the " ~ names[preview.level] ~ " level? It replaces the current data, which is first saved as a before-restore archive (" ~ names[preview.backup_level] ~ " level)." %}
+    <form method="post" action="{{ project_url(project.name, '/reset/restore') }}" onsubmit="return confirm({{ question|tojson|forceescape }})">
+      <input type="hidden" name="name" value="{{ preview.info.name }}">
+      <input type="hidden" name="level" value="{{ preview.level }}">
+      <input type="hidden" name="token" value="{{ preview.token }}">
+      {% if not preview.contents.project_known %}
+        <label class="auto-choice"><input type="checkbox" name="accept_unknown" value="true" required> This archive does not say which project it came from. Restore it here anyway.</label>
+      {% endif %}
+      <button type="submit">Restore</button>
+    </form>
+  {% endif %}
+</div>

@@ -15,6 +15,7 @@ from fastapi import APIRouter, Request
 from sse_starlette.sse import EventSourceResponse
 
 from app.download_store import DownloadStore
+from app.events import ACCOUNT_KINDS
 from app.models import Project
 from app.project_routing import request_project
 from app.routes.conversions import conversions_revision
@@ -50,10 +51,20 @@ async def _transfer_events(request: Request, project: Project) -> list[dict[str,
 async def page_events(request: Request, project: Project | None) -> AsyncIterator[dict[str, str]]:
     """Translate the hub's wake-ups into SSE events, reading only what changed."""
 
-    hub = request.app.state.events
+    hub, gate = request.app.state.events, request.app.state.restore_gate
+    sent = None
     async for kinds in hub.subscribe(project.id if project is not None else None):
+        if project is not None and gate.reason(project.id) is not None:
+            kinds = kinds & ACCOUNT_KINDS  # its files are being swapped; a restore wakes the page again
+        elif project is not None and gate.mark(project.id) != sent:
+            # Also on every connect: a restore may have been finished by a restart, and only the page
+            # knows from which data it was made. It re-reads what it shows when the mark is another.
+            sent = gate.mark(project.id)
+            yield {"event": "restored", "data": sent}
+            if gate.reason(project.id) is not None:
+                kinds = kinds & ACCOUNT_KINDS
         if "transfers" in kinds and project is not None:
-            for event in await _transfer_events(request, project):
+            for event in await gate.read(project.id, _transfer_events(request, project)):
                 yield event
         if "notes" in kinds:
             yield {"event": "notes", "data": ""}  # the page re-reads the list it shows

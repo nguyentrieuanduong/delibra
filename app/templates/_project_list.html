@@ -14,7 +14,9 @@
           </h2>
           <p><small>{{ project.path }}</small></p>
           <p><small>Registered <time datetime="{{ card.registered.isoformat() }}">{{ card.registered.strftime('%Y-%m-%d %H:%M') }} UTC</time>{% if card.activity %} · Last activity <time datetime="{{ card.activity.isoformat() }}">{{ card.activity.strftime('%Y-%m-%d %H:%M') }} UTC</time>{% endif %}</small></p>
-          {% if not card.available %}
+          {% if card.closed %}
+            <p>{{ card.closed }}</p>
+          {% elif not card.available %}
             <p class="error">Registered path unavailable</p>
           {% endif %}
           {% if card.has_legacy_sessions %}
@@ -22,6 +24,7 @@
               Agent directory migration needs permanent names in Manage.
             </p>
           {% endif %}
+          {% if not card.closed %}{# a closed project refuses both #}
           <form method="post" action="{{ project_url(project.name, '/rebind') }}">
             <label>New absolute location
               <input id="rebind-path-{{ loop.index0 }}" name="path" maxlength="4096" required>
@@ -32,6 +35,7 @@
           <form method="post" action="{{ project_url(project.name, '/unregister') }}"{% if card.vm_disk %} onsubmit="return confirm({{ ('Unregister ' ~ project.name ~ '? Delibra forgets the project; its folder stays, and its Docker VM (' ~ card.vm_disk ~ ') is deleted with it.')|tojson|forceescape }})"{% endif %}>
             <button type="submit"{% if card.auto_active %} disabled{% endif %}>Unregister</button>
           </form>
+          {% endif %}
         </article>
       {% endfor %}
     </div>

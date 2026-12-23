@@ -30,12 +30,14 @@ from app.config import Settings, read_config_file, write_config_file
 from app.docker_backend import DockerController
 from app.platform_support import capabilities, codex_creation_warning, converter_sentence, ocr_problem, sandbox_problem
 from app.health import checking_health, probe_all
-from app.image_view import ImageService
+from app.image_view import ImageService, human_size
 from app.log_setup import LOG_DIRNAME, LOG_FILENAME, install_logging
 from app.markdown import render_markdown
 from app.mcp_endpoint import McpService
 from app.project_list import DEFAULT_SORT
 from app.remove_build_runs import remove_build_runs_locked
+from app.restore import recover as recover_restore
+from app.restore_gate import RestoreGate
 from app.project_routing import CanonicalProjectMiddleware, request_project
 from app.routes.auto import router as auto_router
 from app.routes.chat import router as chat_router
@@ -51,6 +53,7 @@ from app.routes.events import router as events_router
 from app.routes.questions import router as questions_router
 from app.routes.requests import agent_grants_view, project_grants_view
 from app.routes.requests import router as requests_router
+from app.routes.restore import router as restore_router
 from app.routes.runs import router as runs_router
 from app.routes.sessions import router as sessions_router
 from app.routes.usage import router as usage_router
@@ -216,6 +219,7 @@ def create_app(
     templates = Jinja2Templates(directory=APP_ROOT / "templates")
     templates.env.filters["md"] = render_markdown
     templates.env.filters["utc_stamp"] = utc_stamp
+    templates.env.filters["human_size"] = human_size
     templates.env.filters["utc_stamp_range"] = utc_stamp_range
     templates.env.filters["clock"] = clock_duration
     templates.env.globals["project_url"] = project_url
@@ -331,6 +335,13 @@ def create_app(
                 LOGGER.exception("Orphaned Docker VM recovery failed")
             for project in registry.list_projects():
                 try:
+                    # Before anything opens the store, which would recreate its folders.
+                    await asyncio.to_thread(recover_restore, Path(project.path) / ".delibra")
+                except (OSError, StorageError) as exc:
+                    LOGGER.exception("Interrupted restore could not be settled for project %s", project.id)
+                    app.state.restore_gate.block(project.id, str(exc))
+                    continue
+                try:
                     ProjectStore(project).sync_manifest_name(project.name)
                 except StorageError:
                     LOGGER.exception(
@@ -388,6 +399,7 @@ def create_app(
                     pass
                 except TimeoutError:
                     LOGGER.error("CLI health probe did not stop within the shutdown bound")
+                await asyncio.gather(*app.state.restore_tasks, return_exceptions=True)
                 env_tasks = list(app.state.coding_env_tasks.values())
                 for task in env_tasks:
                     task.cancel()
@@ -456,6 +468,8 @@ def create_app(
     app.state.locks = None
     app.state.manager = None
     app.state.auto_manager = None
+    app.state.restore_tasks = set()
+    app.state.restore_gate = RestoreGate()
     app.state.download_manager = None
     app.state.converter_pack_job = app.state.converter_pack_task = None
     app.state.converter_models_task = None
@@ -478,6 +492,7 @@ def create_app(
         home=app_settings.home,
     )
     app.include_router(projects_router)
+    app.include_router(restore_router)
     app.include_router(auto_router)
     app.include_router(chat_router)
     app.include_router(files_router)

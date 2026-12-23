@@ -66,7 +66,7 @@ from app.global_instruction import (
     read_global_instruction,
     save_global_instruction,
 )
-from app.models import holds_native_chat
+from app.models import Project, holds_native_chat
 from app.platform_support import converter_refusal, ocr_warning
 from app.path_picker import display_path, kilobytes
 from app.prompts import (
@@ -79,6 +79,7 @@ from app.security import (
     normalize_allowed_host,
 )
 from app.docker_backend import DockerUnavailable
+from app.restore_gate import ProjectWork
 from app.storage import ConflictError, NotFoundError, ProjectStore, RegistryStore, StorageError
 from app.urls import project_url
 
@@ -396,19 +397,25 @@ async def _global_tab(request: Request, tab: str):
         else []
     )
     view = await _prompts_view(request) if tab == "prompts" else None
-    ongoing = await asyncio.to_thread(_global_instruction_in_ongoing_chats, request) if tab == "instruction" else True
+    ongoing = await _read_projects(request, _global_instruction_in_ongoing_chats) if tab == "instruction" else True
     return _settings_page(
         request, tab, rows, settings.allowed_clients, settings.allowed_hosts, prompts_view=view, ongoing_chats=ongoing
     )
 
 
-def _global_instruction_in_ongoing_chats(request: Request) -> bool:
+async def _read_projects[T](request: Request, work: ProjectWork[T]) -> T:
+    """`work` on every project that no restore has closed."""
+
+    return await request.app.state.restore_gate.read_open(request.app.state.registry.list_projects(), work)
+
+
+def _global_instruction_in_ongoing_chats(projects: list[Project]) -> bool:
     """Whether a project that uses the global instruction has an agent resuming a native chat.
 
     That chat keeps the instruction it started with (design 2026-11-19).
     """
 
-    for project in request.app.state.registry.list_projects():
+    for project in projects:
         try:
             store = ProjectStore(project)
             if store.use_global_instruction() and holds_native_chat(store.list_sessions()):
@@ -428,7 +435,7 @@ async def _prompts_view(
     prompts, problem = await asyncio.to_thread(display_prompts, request.app.state.settings.home)
     return {
         "cards": prompt_cards(prompts, typed=typed),
-        "overridden_in": await asyncio.to_thread(_overrides_by_prompt, request),
+        "overridden_in": await _read_projects(request, _overrides_by_prompt),
         "replace_ticked": frozenset(ticked or ()),
         "problem": problem,
     }
@@ -526,7 +533,7 @@ async def save_presets(request: Request):
                 settings.allowed_hosts,
                 error=f"Nothing was saved: {message}",
                 status_code=422,
-                ongoing_chats=await asyncio.to_thread(_global_instruction_in_ongoing_chats, request),
+                ongoing_chats=await _read_projects(request, _global_instruction_in_ongoing_chats),
             )
 
         try:
@@ -978,7 +985,7 @@ async def save_global_instruction_text(request: Request, global_instruction: str
                 error=f"Nothing was saved: {_sentence(str(exc))}",
                 status_code=422,
                 global_instruction=global_instruction,
-                ongoing_chats=await asyncio.to_thread(_global_instruction_in_ongoing_chats, request),
+                ongoing_chats=await _read_projects(request, _global_instruction_in_ongoing_chats),
                 instruction_refused=True,
             )
     return RedirectResponse("/settings/instruction", status_code=303)
@@ -1022,11 +1029,11 @@ async def edit_preset_files(request: Request):
     )
 
 
-def _overrides_by_prompt(request: Request) -> dict[str, list[tuple[str, str, str]]]:
+def _overrides_by_prompt(projects: list[Project]) -> dict[str, list[tuple[str, str, str]]]:
     """Prompt id -> (project id, name, its Prompts tab URL) for every project overriding it."""
 
     found: dict[str, list[tuple[str, str, str]]] = {}
-    for project in request.app.state.registry.list_projects():
+    for project in projects:
         try:
             overrides = ProjectStore(project).prompt_overrides()
         except StorageError:
@@ -1082,12 +1089,18 @@ async def _replace_overrides(request: Request, prompt_id: str, project_ids: list
     """
 
     failures: list[str] = []
-    registry = request.app.state.registry
+    registry, gate = request.app.state.registry, request.app.state.restore_gate
+
+    async def drop(project_id: str) -> None:
+        async with request.app.state.locks.registry_project_sessions(project_id):
+            project = registry.get(project_id)
+            await asyncio.to_thread(ProjectStore(project).set_prompt_override, prompt_id, None)
+
     for project_id in dict.fromkeys(project_ids):
         try:
-            async with request.app.state.locks.registry_project_sessions(project_id):
-                project = registry.get(project_id)
-                await asyncio.to_thread(ProjectStore(project).set_prompt_override, prompt_id, None)
+            if (closed := gate.reason(project_id)) is not None:
+                raise ConflictError(closed)
+            await gate.read(project_id, drop(project_id))
         except (StorageError, OSError) as exc:  # NotFoundError is a StorageError
             failures.append(f"{_project_label(registry, project_id)}: {exc}")
     return failures
@@ -1108,6 +1121,8 @@ async def compare_global_prompt(
 
     _require_local(request)
     spec = CATALOGUE.get(prompt_id)
+    if (closed := request.app.state.restore_gate.reason(project)) is not None:
+        raise HTTPException(status_code=503, detail=closed)
     try:
         record = request.app.state.registry.get(project)
         override = ProjectStore(record).prompt_overrides().get(prompt_id)
