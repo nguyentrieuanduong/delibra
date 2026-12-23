@@ -23,7 +23,7 @@ import unicodedata
 from watchfiles import awatch
 
 from app import converter_env
-from app.coding import DownloadPolicy
+from app.coding import CodingPolicy, DownloadPolicy
 from app.config import (
     Settings,
     longest_conversion_seconds,
@@ -33,7 +33,9 @@ from app.config import (
 from app.conversion_queue import ConversionCancelled, ConversionQueue, JobKey, JobView, QueueJob
 from app.converter_models import ready_models_dir
 from app.doc_convert import ConvertResult, convert_file, stage_source
-from app.download_fetch import FetchError, Fetcher, FetchResult, remove_saved, save_chunks
+from app import browser_env
+from app.browser_fetch import BrowserResult, browse
+from app.download_fetch import CHUNK, FetchError, Fetcher, FetchResult, remove_saved, save_chunks
 from app.download_model_check import (
     BATCH_MAX, BATCH_WINDOW_SECONDS, CheckError, run_model_check,
 )
@@ -42,7 +44,7 @@ from app.download_rules import (
     CONVERT_DIR, CONVERT_REQUEST_MAX_BYTES, CONVERT_SPOOL, DOWNLOAD_SPOOL, DOWNLOADS_DIR, REQUEST_FILE_MAX_BYTES,
     STATUS_NAME, TURN_MAX_CONVERSIONS, TURN_MAX_REQUESTS, RequestError, convert_prompt, converted_output,
     ProposedDownload, TypeCheck, downloads_prompt, parse_convert_request, parse_request, refused_extension,
-    safe_host, sanitize_filename, url_flags,
+    safe_host, sanitize_filename, url_flags, url_host,
 )
 from app.events import EventHub
 from app.health import probe_build_version
@@ -74,6 +76,7 @@ UNEXPECTED = "unexpected error"
 REUSED = "reused"
 # A Cancel waits this long for the record to say so; the panel's stream shows a later end.
 CANCEL_WAIT_SECONDS = 10
+BROWSER_STATUSES = frozenset({403, 503})  # not 401 (a login), 404 or 429 (asked for fewer requests)
 # MCP step 2 (S2-2): request files an agent writes on a tools turn are named, never read.
 STRAY_NAMES = 3
 STRAY_NAME_CHARS = 64
@@ -305,8 +308,10 @@ class DownloadManager:
                  fetcher: Fetcher | None = None,
                  model_check: Callable[..., Awaitable[dict[str, tuple[str, str]]]] | None = None,
                  converter: Callable[..., Awaitable[ConvertResult]] | None = None,
-                 events: EventHub | None = None) -> None:
+                 events: EventHub | None = None, browse: Callable[..., Awaitable[object]] = browse) -> None:
         self.settings = settings
+        self.browse = browse
+        self._browser_slot = asyncio.Semaphore(1)  # one page at a time across Delibra (B2)
         self._adding: set[JobKey] = set()  # records a user's file is being added to
         # The page channel (`GET /events`) this manager wakes on every change.
         self.events = events or EventHub()
@@ -1043,11 +1048,15 @@ class DownloadManager:
             self._refresh(project_id, project_root, store, record)
             budget = _RunBudget(store, record.budget_key, rid, self._budget_locks[project_id])
             try:
-                record = await self._try(store, rid, "direct", self.fetcher.fetch(
+                record, retry = await self._try(store, rid, "direct", self.fetcher.fetch(
                     record.url, check_first=not record.overridden, project_root=project_root,
                     folder=record.folder, filename=record.filename, request_id=rid, budget=budget,
                     on_type=lambda kind: store.update(rid, expected=kind),
                 ))
+                if retry and not record.browser_retry_used and self._browser_retry_on(store):
+                    store.update(rid, browser_retry_used=True)  # first: a restart never repeats it
+                    record, _ = await self._try(
+                        store, rid, "browser", self._browser_fetch(project_root, record, budget))
                 record = self._settled(store, record)
             finally:
                 store.finish_reservation(rid)  # S2: nothing stays held once the fetch ended
@@ -1058,27 +1067,68 @@ class DownloadManager:
             await self._converted_download(project_id, project_root, store, record, job)
 
     async def _try(self, store: DownloadStore, rid: str, by: str,
-                   fetching: Awaitable[FetchResult]) -> DownloadRecord:
+                   fetching: Awaitable[FetchResult]) -> tuple[DownloadRecord, bool]:
         """One attempt, recorded. The record stays "downloading"; its file fields change only
-        when this attempt gave a file."""
+        when this attempt gave a file. Returns whether the hidden browser may help."""
 
         try:
             result = await fetching
         except FetchError as exc:
             record = store.get(rid)
-            return store.update(rid, reason=exc.reason, attempts=record.tried(by, exc.reason))
+            return (store.update(rid, reason=exc.reason, attempts=record.tried(by, exc.reason)),
+                    exc.status in BROWSER_STATUSES)
         except Exception:
             LOGGER.exception("download %s failed unexpectedly", rid)
             record = store.get(rid)
-            return store.update(rid, reason=UNEXPECTED, attempts=record.tried(by, UNEXPECTED))
+            return store.update(rid, reason=UNEXPECTED, attempts=record.tried(by, UNEXPECTED)), False
         record = store.get(rid)
-        return store.update(rid, attempts=record.tried(by, result.type_warning or "saved"), **_selected(result))
+        return (store.update(rid, attempts=record.tried(by, result.type_warning or "saved"), **_selected(result)),
+                result.type_warning is not None and result.detected_type == "html")
 
     @staticmethod
     def _settled(store: DownloadStore, record: DownloadRecord) -> DownloadRecord:
         if record.path is None:
             return store.update(record.id, state="failed")
         return store.update(record.id, state="downloaded", reason=None)
+
+    def _browser_retry_on(self, store: DownloadStore) -> bool:
+        if browser_env.installed(self.settings.home) is None:
+            return False
+        return _downloads_policy(store.root).browser_retry
+
+    async def _browser_fetch(self, project_root: Path, record: DownloadRecord, budget: "_RunBudget") -> FetchResult:
+        browser = browser_env.installed(self.settings.home)
+        if browser is None:
+            raise FetchError("the browser pack is not installed")
+        expected = record.promised
+
+        async def save(found: BrowserResult) -> FetchResult:
+            extension = refused_extension(record.filename, found.url)
+            if extension is not None:  # as before every hop of a direct download (DL1-16)
+                raise FetchError(f"executable file type refused (.{extension})")
+            host = safe_host(url_host(found.url))
+            name = sanitize_filename(record.filename, found.url)
+
+            def accept(check: TypeCheck) -> None:
+                if check.warning is not None:
+                    raise FetchError(f"{check.warning} in the browser")  # the earlier file stays selected
+                if check.unsure is not None and record.path is not None:
+                    raise FetchError(f"{check.unsure}; the earlier file is kept")
+
+            return await save_chunks(
+                _file_chunks(found.path), found.url, project_root, f"{record.folder}/{host}", name, record.id,
+                _Uncharged(), expected=expected, media=found.media, accept=accept,
+            )
+
+        async with self._browser_slot:
+            return await self.browse(
+                browser, record.url, vetted=self.fetcher.vetted, check_first=not record.overridden,
+                filename=record.filename, expect_file=expected is not None, budget=budget,
+                scratch=self.settings.home / "browser-tmp", use=save,
+            )
+
+    def browsing(self) -> bool:
+        return self._browser_slot.locked()
 
     # ----- a file the user adds (DL1.3)
     def claim_file(self, project_root: Path, store_root: Path, rid: str, name: str) -> DownloadRecord:
@@ -1402,6 +1452,32 @@ def _selected(result: FetchResult) -> dict[str, Any]:
         "final_url": result.final_url, "expected": result.expected, "type_warning": result.type_warning, "converted_path": None,
         "convert_state": None, "convert_reason": None, "convert_source_sha256": None,
     }
+
+
+def _downloads_policy(store_root: Path) -> DownloadPolicy:
+    """The project's saved download settings now, which may differ from the turn's."""
+
+    try:
+        return CodingPolicy.from_manifest(json.loads((store_root / "manifest.json").read_text("utf-8"))).downloads
+    except (OSError, ValueError):
+        return DownloadPolicy()  # unreadable: nothing optional runs
+
+
+class _Uncharged:
+    """The proxy already charged these bytes to the run."""
+
+    async def reserve(self, amount: int) -> int:
+        return amount
+
+    async def release(self, amount: int) -> None:
+        pass
+
+
+async def _file_chunks(path: Path) -> AsyncIterable[bytes]:
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as handle:
+        while chunk := await asyncio.to_thread(handle.read, CHUNK):
+            yield chunk
 
 
 def _job_key(store_root: Path, rid: str) -> JobKey:

@@ -66,6 +66,7 @@ class DownloadRecord:
     # Every try, oldest first: {"by": direct|browser|you, "result": …, "at": …}. The file
     # fields above describe the one selected file, whichever try gave it (DL1-5).
     attempts: list[dict[str, str]] = field(default_factory=list)
+    browser_retry_used: bool = False
 
     @property
     def warning(self) -> str | None:
@@ -283,7 +284,7 @@ class DownloadStore:
             changed += 1
         for index, record in enumerate(book.requests):
             if record.state == "downloading" and record.path is not None:
-                # Stopped after a file was saved: the file already selected stays the result.
+                # Stopped during a second try: the file already selected stays the result.
                 book.requests[index] = replace(record, state="downloaded", reason=None)
             elif record.state in ("queued", "downloading"):
                 book.requests[index] = replace(record, state="failed", reason="interrupted by restart")
