@@ -156,3 +156,17 @@ def test_continue_auto_shows_each_agreement_radio_beside_its_text(
     for part in (form.locator("[data-agreement]"), form.get_by_role("button", name="More than half")):
         box = part.bounding_box()
         assert box["x"] + box["width"] <= panel["x"] + panel["width"] + 1, (box, panel)
+
+
+@pytest.mark.browser
+def test_n_follows_the_chosen_radio_and_the_ticked_agents(live_server: LiveServer, page: Any, tmp_path: Path) -> None:
+    app = live_server(["success"], tmp_path)
+    dialog = open_auto_setup(page, app["base_url"], 900)
+    number = dialog.locator("[name=agreement_threshold]")
+    dialog.locator("[name=agreement_policy][value=n_agree]").check()
+    expect(number).to_be_enabled()
+    expect(number).to_have_attribute("max", "2")
+    dialog.locator("input[name=participant_id]").last.uncheck()
+    expect(number).to_have_attribute("max", "1")
+    dialog.locator("[name=agreement_policy][value=all_agree]").check()
+    expect(number).to_be_disabled()

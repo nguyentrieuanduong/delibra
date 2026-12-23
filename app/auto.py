@@ -270,8 +270,8 @@ def reconstruct_resume_cursor(record: AutoRunRecord) -> ResumeCursor:
             "Auto run cursor does not match its latest discussion turn"
         )
     if record.status == "limit_reached":
-        # Reached only on the last participant: the ``not last_participant``
-        # guard returns first.
+        # Reached only on the last participant: before it,
+        # ``_advance_discussion_locked`` moves on to the next one instead.
         if record.next_participant != participants - 1:
             raise StorageError(
                 "Auto limit_reached cursor is not on the last participant"

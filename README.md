@@ -1142,8 +1142,8 @@ it was parked on, so the cycle counter continues rather than restarting.
 Resume rejects an inconsistent record rather than repairing it, and refuses a run
 whose reconstructed cycle would pass the lifetime cap of 100 cycles.
 
-The per-turn time limit and the number of **additional discussion cycles** are
-editable on resume. The reconstructed discussion cycle counts as the first
+The per-turn time limit, the agreement choice and the number of
+**additional discussion cycles** are editable on resume. The reconstructed discussion cycle counts as the first
 additional cycle, so entering 1 runs through that cycle. The route converts
 the delta to the cumulative `max_cycles` stored on the run and its resumption
 audit record. Participant name and provider are immutable and a drift
