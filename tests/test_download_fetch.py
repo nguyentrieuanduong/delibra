@@ -277,3 +277,16 @@ async def test_a_gzip_file_is_asked_for_as_it_is(project):
     asked = dict(server.encodings)
     assert asked["/x.gz"] == "identity" and "gzip" in asked["/p.pdf"]
     assert [path for path, value in server.encodings if value == "identity"] == ["/x.gz", "/x.gz"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding", ["gzip, gzip", "gzip,identity, x-gzip"])
+async def test_an_answer_packed_more_than_once_is_refused(project, encoding):
+    """Its layers unpack in memory before any limit: 825 bytes became 740 MB."""
+
+    body = gzip.compress(gzip.compress(b"x" * 1000))
+    server = Server({"/a.txt": (200, {"Content-Encoding": encoding}, body)})
+    fetcher = Fetcher(resolve=server.resolve({"files.test": "127.0.0.1"}), address_allowed=lambda a: True)
+    with pytest.raises(FetchError, match="compressed more than once"):
+        await fetch(fetcher, project, "http://files.test/a.txt")
+    assert not list(project.rglob("a.txt*"))

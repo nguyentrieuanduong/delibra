@@ -256,6 +256,10 @@ class Fetcher:
     async def _save(self, response: httpx.Response, final_url: str, project_root: Path,
                     folder: str, name: str, request_id: str, budget: Budget,
                     expected: str | None = None) -> FetchResult:
+        # httpx unpacks every layer in memory before any limit here sees it; one layer it unpacks piece by piece.
+        layers = response.headers.get_list("content-encoding", split_commas=True)
+        if len([layer for layer in layers if layer.strip().lower() not in ("", "identity")]) > 1:
+            raise FetchError("the answer is compressed more than once")
         # Some sites label a .gz file itself as gzip-encoded: unpacking it would save another file.
         # A packed web page is still unpacked, so that it is named and reported as one.
         as_sent = (expected == "gzip" and not is_page_media(response.headers.get("content-type", ""))
