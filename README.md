@@ -1894,6 +1894,7 @@ network stays closed. This works in Auto discussion turns and chat replies alike
 | Model check provider | Claude / Codex | Claude |
 | Model check model | 1–200 characters, no spaces, not starting with `-` | `haiku` |
 | Retry refused downloads in a hidden browser | on / off | off |
+| Capture full web pages | on / off | off |
 | Convert documents to Markdown (General → Document conversion, its own form) | on / off | on |
 
 Projects saved before 2026-11-18 with the old default (Claude + `sonnet`)
@@ -1972,6 +1973,20 @@ kept.
   unknown pages is a larger attack surface than the plain downloader; leave it off
   if you do not need it. When a Delibra update brings a newer browser, update the
   pack too: an older one is not used, so refused downloads wait for you as usual.
+- **Full pages (optional).** With **Capture full web pages** on and the browser pack
+  installed, a downloaded web page is opened in the hidden browser, scrolled to its
+  end until it stops growing, and saved beside the server's file as `<name>.page.html`
+  (the finished page without scripts, frames or anything that runs; links, tables and
+  image addresses stay) and `<name>.mhtml` (one file with images and styles, for
+  Chromium browsers). The server's own `<name>.html` is never changed; if you edit or
+  move it during the capture, it is no longer linked and a warning says so. The panel
+  downloads all three, on this machine only. It stops at 60 s, 100 screens or
+  100 MB and is then marked "Incomplete capture" with the reason, in the panel and
+  in `status.json`. If the capture fails, the server's HTML is the result, with a
+  warning. It clicks nothing, so content behind buttons or logins is missing; a
+  large box that scrolls by itself gets a warning.
+  Measured on an M1 Pro: 20 screens took 6 to 11 s and about 400 MiB; a 4 MB page
+  took about 25 s and 1.3 GiB, close to the 1.5 GiB limit.
 - **Model check (optional).** One tool-less CLI call per batch (up to 20
   URLs arriving within 2 s; batches of one window run concurrently) in an
   empty temp dir: Claude with `--tools ""`, no settings, MCP or slash
