@@ -33,7 +33,7 @@ from app.coding import (
     private_resolution_warnings,
     version_at_least,
 )
-from app import converter_env, converter_formats as cf
+from app import browser_env, converter_env, converter_formats as cf
 from app.converter_models import models_state
 from app.image_view import human_size
 from app.project_git import default_git_exclude, ensure_local_excludes
@@ -1076,6 +1076,7 @@ async def save_download_settings(
     downloads_folder: str = Form(...),
     downloads_enabled: bool = Form(False),
     downloads_model_check: bool = Form(False),
+    downloads_browser_retry: bool = Form(False),
 ):
     require_loopback_client(request)
     sent = await request.form()
@@ -1093,6 +1094,7 @@ async def save_download_settings(
             "enabled": downloads_enabled,
             "folder": downloads_folder,
             "model_check": downloads_model_check,
+            "browser_retry": downloads_browser_retry,
             "convert": saved["convert"],  # the Document conversion form's own setting
             "check_model": str(values["check_model"]).strip(),
             # What the form sends is a choice, never the old default (Task 2c).
@@ -1106,6 +1108,7 @@ async def save_download_settings(
             "downloads_folder": downloads_folder,
             "downloads_enabled": "true" if downloads_enabled else "",
             "downloads_model_check": "true" if downloads_model_check else "",
+            "downloads_browser_retry": "true" if downloads_browser_retry else "",
         },
         refresh_excludes=True,
         tab="general",
@@ -1627,6 +1630,8 @@ async def render_project_settings(
             "health": request.app.state.health,
             "effort_levels": EFFORT_LEVELS,
             "auto_active": store.active_auto_run_id() is not None,
+            "browser_ready": browser_env.installed(request.app.state.settings.home) is not None,
+            "browser_outdated": browser_env.pack_info(request.app.state.settings.home) is not None,
             "legacy_session_ids": frozenset(migration.legacy_session_ids),
             "migration_issues": migration_issues,
             "auto_migration_issues": auto_migration_issues,

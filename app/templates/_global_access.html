@@ -29,3 +29,21 @@
   </section>
   <button type="submit">Save</button>
 </form>
+<section aria-labelledby="downloads-heading" class="global-settings">
+  <h2 id="downloads-heading">Downloads</h2>
+  {{ takes_effect("now") }}
+  <p class="hint">The hidden browser is an optional pack (about 350 MB) with Chromium. Delibra starts it only for a download a site refused, in
+    projects where General → Downloads turns that on, and closes it when the page is done. It uses up to about 700 MB of
+    memory while a page is open and none otherwise.</p>
+  {% if not browser_supported %}
+    <p class="warning">The browser pack is available on macOS only.</p>
+  {% else %}
+    <p>Browser pack · {% if browser_running %}Installing… Reload this page to check progress.{% elif browser_pack %}Chromium {{ browser_pack.chromium }}{% if not browser_pack.current %} · <span class="warning">not used until it is updated</span>{% endif %}{% else %}Not installed{% endif %}</p>
+    {% if browser_error %}<p class="warning">The last install did not finish: {{ browser_error }}</p>{% endif %}
+    {% if not browser_running %}
+      <form method="post" action="/settings/browser-pack/install"><button type="submit">{{ "Update or reinstall" if browser_pack else "Install" }}</button></form>
+      {% if browser_pack %}<form method="post" action="/settings/browser-pack/remove" onsubmit="return confirm('Remove the browser pack?')"><button type="submit">Remove</button></form>{% endif %}
+    {% endif %}
+    <p class="hint">Or run <code>scripts/setup_env.sh --pack browser</code>. Update it with Delibra to get browser security fixes.</p>
+  {% endif %}
+</section>

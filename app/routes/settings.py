@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from dataclasses import replace
 import logging
 import os
 from pathlib import Path
+import signal
+import sys
+from typing import Literal
 
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from app import converter_formats as cf
-from app import converter_env, converter_install, converter_models, platform_support, request_channels
+from app import browser_env, converter_env, converter_install, converter_models, platform_support, request_channels
 from app.code_execution import (
     CONFIG_KEY as CODE_ROOTS_KEY,
     global_code_roots_view,
@@ -327,6 +331,7 @@ def _settings_page(
                                   request.app.state.converter_models_lock.locked()) if tab == "converter" else {}),
             **(prompts_view or {}),
             **(_code_roots_context(request.app.state.settings.home, code_roots_typed) if tab == "agents" else {}),
+            **(_browser_context(request) if tab == "access" else {}),
             "docker_orphans": _docker_orphans(request) if tab == "agents" else [],
             "request_channel_rows": (
                 _request_channel_rows(request.app.state.settings.home, request_channel_typed)
@@ -1138,6 +1143,65 @@ def prompt_preview_response(request: Request, prompt_id: str, template: str) -> 
         request=request, name="_prompt_preview.html",
         context={"spec": spec, "preview": shown, "failed": failed},
     )
+
+
+def _browser_running(app) -> bool:
+    task = app.state.browser_pack_task
+    return task is not None and not task.done()
+
+
+def _browser_context(request: Request) -> dict[str, object]:
+    return {
+        "browser_supported": browser_env.supported(), "browser_running": _browser_running(request.app),
+        "browser_pack": browser_env.pack_info(request.app.state.settings.home),
+        "browser_error": request.app.state.browser_pack_error,
+    }
+
+
+async def _install_browser(app) -> None:
+    """The script's own installer as a child, so an upgrade of Delibra's packages never runs here."""
+
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "app.browser_env", "install", "--home", str(app.state.settings.home.resolve()),
+        cwd=browser_env.REPO, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT, start_new_session=True,
+    )
+    try:
+        output = await process.stdout.read()
+        code = await process.wait()
+    except asyncio.CancelledError:  # shutdown; the next install removes what is half built
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        await process.wait()
+        raise
+    lines = output.decode("utf-8", "replace").strip().splitlines()
+    app.state.browser_pack_error = None if code == 0 else (lines[-1] if lines else f"exit {code}")[:300]
+
+
+@router.post("/settings/browser-pack/{action}")
+async def change_browser_pack(request: Request, action: Literal["install", "remove"]):
+    _require_local(request)
+    app = request.app
+    problem = None
+    if not browser_env.supported():
+        problem = browser_env.NOT_HERE
+    elif _browser_running(app):
+        problem = browser_env.BUSY
+    elif app.state.download_manager.browsing():
+        problem = "The hidden browser is in use; try again when its download ends"
+    elif action == "remove":
+        try:
+            await asyncio.to_thread(browser_env.remove, app.state.settings.home)
+        except (browser_env.InstallError, OSError) as exc:
+            problem = str(exc)
+    else:
+        app.state.browser_pack_error = None
+        app.state.browser_pack_task = asyncio.create_task(_install_browser(app), name="delibra-browser-pack")
+    if problem is not None:
+        settings = app.state.settings
+        return _settings_page(request, "access", None, settings.allowed_clients, settings.allowed_hosts,
+                              error=_sentence(problem), status_code=409)
+    return RedirectResponse("/settings/access#downloads-heading", status_code=303)
 
 
 # Declared last: /settings/preset-files is POST-only, so a GET for it is an unknown tab.
