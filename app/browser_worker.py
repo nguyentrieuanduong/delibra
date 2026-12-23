@@ -23,6 +23,8 @@ ARGS = [
     "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
 ]
 CHALLENGE = (403, 503)
+# Answers after which the browser stays on the page it has: redirects lead on, the others have no page.
+NO_PAGE = (204, 205, *range(300, 400))
 FILE_MAX_BYTES = 100 * 1024 * 1024
 MAX_SCREENS = 100
 STEADY_CHECKS = 3  # the height must hold this many checks, CHECK_SECONDS apart, with nothing loading
@@ -46,6 +48,7 @@ COMPONENTS = """() => { const roots = [];
   if (!roots.length) return null;
   const html = document.documentElement, inside = html.getHTML({shadowRoots: roots});
   return html.cloneNode(false).outerHTML.replace(/<[/]html>$/, "") + inside + "</html>"; }"""
+MOVED = re.compile("context was destroyed|Cannot find context|navigating")  # Playwright's words
 TOO_LARGE = "the finished page is over the 100 MB limit"
 
 
@@ -139,6 +142,8 @@ class Job:
         if response.request.is_navigation_request() and response.frame == self.page.main_frame:
             # Read at once: the browser forgets a page's text when it moves on.
             self.responses.append((response, asyncio.ensure_future(self.body(response))))
+            if response.status not in NO_PAGE:  # the page before it is left, and nobody says its requests ended
+                self.loading &= {response.request}
 
     @staticmethod
     async def body(response):
@@ -238,7 +243,7 @@ class Job:
             try:
                 return await call(*args)
             except Error as exc:
-                if not re.search("context|navigating", str(exc)) or time.monotonic() > self.deadline:
+                if not MOVED.search(str(exc)) or time.monotonic() > self.deadline:
                     raise
                 await asyncio.sleep(0.1)
 
@@ -247,8 +252,7 @@ class Job:
         site sent, not an error page, a refused address or something the page made."""
         if self.refused:
             raise RuntimeError("the page led to a refused address")
-        # After 204 or 205 the browser stays on the page it has.
-        status = [answer.status for answer, _ in self.responses if answer.status not in (204, 205)][-1:]
+        status = [answer.status for answer, _ in self.responses if answer.status not in NO_PAGE][-1:]
         if status != [200]:
             raise RuntimeError(f"HTTP {status[0]} in the browser" if status else "the site sent no page")
         if not self.page.url.startswith(("http://", "https://")):  # the browser's answer, not the page's
@@ -267,16 +271,21 @@ class Job:
         self.still_a_page()
         incomplete = incomplete or await self.scroll()
         boxed = await self.ask(self.page.evaluate, BOXES)
-        if await self.ask(self.page.evaluate, "document.documentElement.outerHTML.length") > FILE_MAX_BYTES:
-            raise RuntimeError(TOO_LARGE)
-        self.write("result", await self.ask(self.page.evaluate, COMPONENTS) or await self.ask(self.page.content))
+        answers = None
+        while answers != len(self.responses):  # again when the page moved meanwhile: its text and address belong together
+            answers = len(self.responses)
+            if await self.ask(self.page.evaluate, "document.documentElement.outerHTML.length") > FILE_MAX_BYTES:
+                raise RuntimeError(TOO_LARGE)
+            text = await self.ask(self.page.evaluate, COMPONENTS) or await self.ask(self.page.content)
+            url = self.page.url
+        self.write("result", text)
         copy_problem = None
         try:
             self.write("copy", (await self.cdp.send("Page.captureSnapshot", {"format": "mhtml"}))["data"])
         except Exception as exc:
             copy_problem = "it is over the 100 MB limit" if str(exc) == TOO_LARGE else reason(exc)
         self.still_a_page()
-        return {"url": self.page.url, "incomplete": incomplete, "copy_problem": copy_problem, "boxed": boxed}
+        return {"url": url, "incomplete": incomplete, "copy_problem": copy_problem, "boxed": boxed}
 
 
 async def main():

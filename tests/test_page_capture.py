@@ -211,6 +211,7 @@ def test_text_never_becomes_a_tag(tmp_path: Path) -> None:
          '<svg><a href="#">t</a></svg>'),
         ('<x-a><template shadowrootmode="open" id="i"><p onclick="bad()">SHADOW</p></template></x-a>',
          '<x-a><template shadowrootmode="open"><p>SHADOW</p></template></x-a>'),
+        ('<link rel="prefetch" rel="x" href="http://a.org/">', ""),  # a browser takes the first
         ('<link rel="dns-prefetch Prefetch" href="http://a.org/"><link rel="stylesheet" href="/a.css">', '<link rel="stylesheet" href="/a.css">'),
     ):
         assert inert(tmp_path, text) == kept
@@ -317,7 +318,8 @@ async def test_a_page_may_move_to_another_page_at_any_moment(tmp_path: Path) -> 
     pages = {f"/{ms}": (200, HTML, f"<p>first</p><script>setTimeout(() => {{ location = '/next' }}, {ms})</script>".encode())
              for ms in delays}
     pages |= {"/stays": (200, HTML, b"<p>STAYS</p><script>setTimeout(() => { location = '/none' }, 300)</script>"),
-              "/none": (204, {}, b""), "/next": (200, HTML, b"<p>NEXT</p>")}
+              "/hops": (200, HTML, b"<p>STAYS</p><script>setTimeout(() => { location = '/hop' }, 300)</script>"),
+              "/hop": (302, {"Location": "/none"}, b""), "/none": (204, {}, b""), "/next": (200, HTML, b"<p>NEXT</p>")}
     site, three = Site(pages), asyncio.Semaphore(3)
 
     async def captured(path: str) -> tuple:
@@ -325,8 +327,72 @@ async def test_a_page_may_move_to_another_page_at_any_moment(tmp_path: Path) -> 
             text, _copy, incomplete = await capture(site, tmp_path, path)
             return "NEXT" in text, "STAYS" in text, incomplete
 
-    moved = await asyncio.gather(*(captured(f"/{ms}") for ms in delays), captured("/stays"))
-    assert moved == [(True, False, None)] * len(delays) + [(False, True, None)]
+    moved = await asyncio.gather(*(captured(f"/{ms}") for ms in delays), captured("/stays"), captured("/hops"))
+    assert moved == [(True, False, None)] * len(delays) + [(False, True, None)] * 2
+
+
+@BROWSER_PACK
+@pytest.mark.browser
+@pytest.mark.asyncio
+async def test_a_page_that_is_left_is_not_waited_for(tmp_path: Path) -> None:
+    """Its open request never ends for the browser: the next page took the whole time limit (A3-1)."""
+
+    first = b"<script>fetch('http://slow.site.test/x'); setTimeout(() => { location = '/next' }, 300)</script>"
+    site = Site({"/start": (200, HTML, first), "/next": (200, HTML, b"<p>NEXT</p>")})
+    vetted = site.vetted
+
+    async def slow(host: str, port: int) -> tuple[str, int]:
+        await asyncio.sleep(30 if host == "slow.site.test" else 0)
+        return await vetted(host, port)
+
+    site.vetted = slow
+    text, _copy, incomplete = await capture(site, tmp_path, seconds=20)
+    assert "NEXT" in text and incomplete is None
+
+
+@BROWSER_PACK
+@pytest.mark.browser
+@pytest.mark.asyncio
+async def test_a_page_is_recorded_under_its_own_address(tmp_path: Path, monkeypatch) -> None:
+    """Also when it moves just after it was read (S3-3)."""
+
+    late = tmp_path / "worker.py"
+    source = browser_fetch.WORKER.read_text()
+    assert source.count("        copy_problem = None\n") == 1
+    late.write_text(source.replace("        copy_problem = None\n", "        copy_problem = None; await asyncio.sleep(1)\n"))
+    monkeypatch.setattr(browser_fetch, "WORKER", late)
+    first = (b"<x-a></x-a><script>document.querySelector('x-a').attachShadow({mode: 'open'}); Element.prototype.getHTML = () => {"
+             b"setTimeout(() => { location = '/next' }, 200); return 'FIRST' }</script>")
+
+    async def use(result: BrowserResult) -> tuple[str, str]:
+        return result.url, result.path.read_text()
+
+    url, text = await browse(
+        pack(), "http://www.site.test/start", vetted=Site({"/start": (200, HTML, first), "/next": (200, HTML, b"NEXT")}).vetted,
+        check_first=True, filename=None, expect_file=False, budget=Budget(10**9), scratch=tmp_path / "scratch", use=use, capture=True)
+    assert (url.rpartition("/")[2], "NEXT" in text, "FIRST" in text) == ("start", False, True)
+
+
+@BROWSER_PACK
+@pytest.mark.asyncio
+async def test_only_a_move_is_asked_again(monkeypatch) -> None:
+    from playwright.async_api import Error
+
+    from app.browser_worker import Job
+
+    job, calls = Job({}), []
+    job.deadline = time.monotonic() + 3
+
+    async def call(text: str) -> str:
+        calls.append(text)
+        if len(calls) == 1:
+            raise Error(text)
+        return "answer"
+
+    assert await job.ask(call, "Page.evaluate: Execution context was destroyed, most likely because of a navigation") == "answer"
+    calls.clear()
+    with pytest.raises(Error, match="closed"):  # the browser is gone
+        await job.ask(call, "Page.evaluate: Target page, context or browser has been closed")
 
 
 @BROWSER_PACK

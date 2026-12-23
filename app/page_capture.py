@@ -96,7 +96,7 @@ class _Inert(HTMLParser):
             if tag == self.skipping[-1]:
                 self.skipping.append(tag)
             return
-        given = dict(attrs)
+        given = dict(reversed(attrs))  # of a repeated one, browsers take the first
         if tag == "template" and given.get("shadowrootmode") == "open":  # the inside of a web component
             self.out.append('<template shadowrootmode="open">')
             return
@@ -123,7 +123,7 @@ class _Inert(HTMLParser):
             if name in _IMAGE_LISTS and (value := _safe_images(value or "")) is None:
                 continue
             kept.append(f" {name}" if value is None else f' {name}="{escape(value)}"')
-        self.out.append(f"<{_AS_TEXT.get(tag, tag)}{''.join(kept)}>")
+        self.out += (f"<{_AS_TEXT.get(tag, tag)}", *kept, ">")  # not joined: they can take many MB
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self.handle_starttag(tag, attrs)
