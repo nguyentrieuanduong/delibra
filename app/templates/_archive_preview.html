@@ -22,7 +22,7 @@
   {% if preview.contents.build_runs %}<p class="hint">{{ preview.contents.build_runs }} retired Build run{{ "" if preview.contents.build_runs == 1 else "s" }} will not be restored and stay{{ "s" if preview.contents.build_runs == 1 }} in the zip.</p>{% endif %}
   {% if preview.contents.skipped_links %}
     <details>
-      <summary>{{ preview.contents.skipped_links|length }} link{{ "" if preview.contents.skipped_links|length == 1 else "s" }} pointing outside the agent's workspace will be left out</summary>
+      <summary>{{ preview.contents.skipped_links|length }} link{{ "" if preview.contents.skipped_links|length == 1 else "s" }} will be left out: pointing outside the agent's workspace, or named with characters some drives ignore</summary>
       <ul>{% for path in preview.contents.skipped_links %}<li><code>{{ path }}</code></li>{% endfor %}</ul>
     </details>
   {% endif %}

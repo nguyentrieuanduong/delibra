@@ -52,9 +52,10 @@ ARCHIVE_NAME = re.compile(r"(\d{8}T\d{6}Z)-(before-restore-)?(history|agents|ful
 DIRECTORY_MAX_BYTES = 64 * 1024 * 1024
 MAX_ENTRIES = 200_000
 RECORD_MAX_BYTES = 32 * 1024 * 1024
-# The stores hold all agents and runs at once, and Delibra stays under 1 GB. Counted as parsed,
-# because text takes about its own size and small objects 35 times theirs (_parsed_size).
-RECORDS_MAX_MEMORY = 640 * 1024 * 1024
+# Counted as parsed, because text takes about its own size and small objects 35 times theirs
+# (_parsed_size). A restore holds several copies: up to 8 times this was measured for one over data
+# as large as itself, and Delibra stays under 1 GB. The user's largest archive counts 3 MB.
+RECORDS_MAX_MEMORY = 100 * 1024 * 1024
 DISK_HEADROOM = 1024 ** 3
 MAX_LINK_BYTES = 4096
 LINKS_MAX_BYTES = 4 * 1024 * 1024
@@ -69,6 +70,7 @@ _MANIFEST = frozenset({"manifest.json", "manifest.json.bak"})
 _KNOWN = frozenset({"config.json", "config.json.bak", "notes-history.json", "notes-history.json.bak", "rounds", "workspace"})
 # HFS+ leaves these out when it compares names.
 _IGNORED = re.compile("[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]")
+_WIDE = re.compile(rb"[\xf0-\xf4]|\\u")  # UTF-8 of such a character, or any JSON escape
 _TOP_FOLDERS = frozenset({"auto-runs", "sessions"})  # everything else at the top is a file
 
 
@@ -164,6 +166,12 @@ def _folded(parts: Iterable[str]) -> tuple[str, ...]:
     return tuple(unicodedata.normalize("NFD", unicodedata.normalize("NFD", part).casefold()) for part in parts)
 
 
+def _plain(part: str) -> str:
+    """A folded name without the characters some drives ignore."""
+
+    return _IGNORED.sub("", part)
+
+
 def _checked_entries(archive: zipfile.ZipFile, level: str) -> list[zipfile.ZipInfo]:
     entries = archive.infolist()
     allowed = _TOP | (_MANIFEST if level == "full" else frozenset())
@@ -183,9 +191,9 @@ def _checked_entries(archive: zipfile.ZipFile, level: str) -> list[zipfile.ZipIn
         if folder != (parts[0] in _TOP_FOLDERS) and not (len(parts) == 1 and _is_link(entry)):
             raise ArchiveRefused("The archive holds a path that does not belong in it")
         key = _folded(parts)
-        if (len(parts) > 1 and spelled.setdefault(key[:2], parts[1]) != parts[1]) or (
-                len(parts) > 2 and key[2] in _KNOWN and parts[2] not in _KNOWN):
-            # A drive that ignores case would give the stores what the preview did not find.
+        if (len(parts) > 1 and spelled.setdefault((key[0], _plain(key[1])), parts[1]) != parts[1]) or (
+                len(parts) > 2 and _plain(key[2]) in _KNOWN and parts[2] not in _KNOWN):
+            # A drive that ignores case, or some characters, would give the stores what the preview did not find.
             raise ArchiveRefused("The archive holds another spelling of a name Delibra uses")
         if key in seen:
             raise ArchiveRefused("The archive holds the same path twice")
@@ -215,15 +223,15 @@ def _checked_entries(archive: zipfile.ZipFile, level: str) -> list[zipfile.ZipIn
 def _is_record(entry: zipfile.ZipInfo) -> bool:
     """Whether a store may parse it; in a workspace nothing is."""
 
-    parts = entry.filename.casefold().split("/")
+    parts = _plain(entry.filename.casefold()).split("/")
     return "workspace" not in parts[2:3] and parts[-1].endswith((".json", ".bak"))
 
 
 def _parsed_size(data: bytes) -> int:
-    """At least the memory `json.loads(data)` holds afterwards, whatever the data is; for records of
-    small objects two to four times that. Text with a character beyond U+FFFF takes 4 bytes each."""
+    """About the memory `json.loads(data)` holds afterwards, or more; for records of small objects two
+    to four times that. Text with one character beyond U+FFFF takes 4 bytes for each."""
 
-    text = 4 if b"\xf0" in data or b"\\u" in data else 2
+    text = 4 if _WIDE.search(data) else 2
     return text * len(data) + 190 * data.count(b"{") + 110 * (data.count(b",") + data.count(b"["))
 
 
@@ -382,7 +390,8 @@ def _check_settings(manifest: dict[str, Any]) -> None:
         raise ArchiveRefused("The archive holds unreadable project settings")
 
 
-def _contents(archive: zipfile.ZipFile, entries: list[zipfile.ZipInfo], store: ProjectStore, info: ArchiveInfo) -> Contents:
+def _contents(archive: zipfile.ZipFile, entries: list[zipfile.ZipInfo], store: ProjectStore, info: ArchiveInfo,
+              level: str) -> Contents:
     # Only what a restore unpacks: a record that is a link is left out there, so it does not count here.
     names = {entry.filename for entry in entries if not _is_link(entry)}
     known: set[str] = set()
@@ -420,13 +429,15 @@ def _contents(archive: zipfile.ZipFile, entries: list[zipfile.ZipInfo], store: P
         if not isinstance(manifest, dict):
             raise ArchiveRefused("The archive holds an unreadable record")
         known.add(str(manifest.get("id")))
-        _check_settings(manifest)
+        if level == "full":  # the other levels keep the settings from now
+            _check_settings(manifest)
     if known - {store.project.id}:
         raise ArchiveRefused("The archive belongs to another project")
     agents = folders("sessions")
     try:
         sessions = tuple(SessionConfig.from_dict(_record(archive, names, f"sessions/{folder}/config.json"))
                          for folder in agents)
+        "".join([session.name + "".join(_agent_permissions(session)) for session in sessions]).encode()  # can be shown
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise ArchiveRefused("The archive holds an unreadable agent") from exc
 
@@ -663,7 +674,7 @@ def _read(store: ProjectStore, handle: BinaryIO, info: ArchiveInfo, level: str):
         archive = open_zip(handle, max_bytes=DIRECTORY_MAX_BYTES, max_entries=MAX_ENTRIES)
         entries = _checked_entries(archive, info.level)
         _check_memory(archive, entries)
-        return archive, entries, _contents(archive, entries, store, info)
+        return archive, entries, _contents(archive, entries, store, info, level)
     except ZipListTooLong as exc:
         raise ArchiveRefused(
             f"The archive's file list is over {DIRECTORY_MAX_BYTES // 1024 ** 2} MB or {MAX_ENTRIES:,} entries") from exc
@@ -704,6 +715,7 @@ def preview(store: ProjectStore, name: str, level: str | None = None) -> Preview
         current = tuple(store.list_sessions())
         try:
             access = tuple(permissions(contents, level, current))
+            "".join(access).encode()  # half a character pair in the JSON cannot be shown
             refused = tuple(conflicts(store, contents, level))
         except ValueError as exc:
             raise ArchiveRefused("The archive holds unreadable project settings") from exc

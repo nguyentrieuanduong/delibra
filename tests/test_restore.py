@@ -1436,3 +1436,75 @@ def test_a_link_with_characters_some_drives_ignore_is_left_out(store: ProjectSto
     odd = link(f"{base}/e", "a/b/c/d\u200d/../../../../secret") if place == "target" else link(f"{base}/e\u200d", "result.txt")
     rewrite(archive, lambda entries: entries.extend([link(f"{base}/a/b/c/d", "../../.."), odd]))
     assert restore.preview(fresh(store), archive.name).contents.skipped_links == (odd[0].filename,)
+
+
+@pytest.mark.parametrize("shape", ["text", "wide text", "records"])
+def test_a_repeated_restore_stays_near_its_memory_limit(store: ProjectStore, monkeypatch, shape: str) -> None:
+    """An accepted archive over data as large as itself: all copies a restore holds count (S5)."""
+
+    session = store.load_session(ALPHA)
+    text = {"text": "x" * 1000, "wide text": "x" * 1000 + "\U00100000", "records": "p"}[shape]
+    session.rounds = [RoundRecord.from_dict({
+        "n": n, "status": "complete", "agent": "fake", "model": "success", "effort": "low", "started_at": "2026-07-19T00:00:00Z",
+        "finished_at": "2026-07-19T00:01:00Z", "prompt": text}) for n in range(1, 4001)]
+    store.save_session(session)
+    estimate = restore._parsed_size((store.session_dir(ALPHA) / "config.json").read_bytes())
+    archive = clear_project(store, "history", view_limit=1000)
+    run(fresh(store), archive.name)
+    tracemalloc.start()
+    try:
+        run(fresh(store), archive.name)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 10 * estimate and 10 * restore.RECORDS_MAX_MEMORY <= 1000 * 1024 ** 2  # the budget is 1 GB
+
+
+def test_text_beyond_any_plane_is_counted_whole() -> None:
+    for sign in "\U00040000\U00080000\U000c0000\U00100000":
+        text = "x" * 100_000 + sign
+        assert restore._parsed_size(json.dumps(text, ensure_ascii=False).encode()) >= 4 * len(text)
+
+
+@pytest.mark.parametrize("name", ["sessions/Alpha/notes-hist\u200dory.json", "sessions/Alpha/notes-history.json\u200d",
+                                  "sessions/Al\u200dpha/rounds/round-09.md"])
+def test_a_record_name_with_characters_some_drives_ignore_is_refused(store: ProjectStore, name: str) -> None:
+    archive = clear_project(store, "history", view_limit=1000)
+    rewrite(archive, lambda entries: entries.append((zipfile.ZipInfo(name), b"{}")))
+    with pytest.raises(StorageError, match="spelling"):
+        restore.preview(fresh(store), archive.name)
+
+
+def test_a_family_emoji_in_an_agents_name_or_files_is_no_problem(store: ProjectStore) -> None:
+    family = "\U0001f468\u200d\U0001f469\u200d\U0001f467"
+    agent(store, BETA, f"Beta {family}")
+    (store.workspace_dir(BETA) / f"{family}.json").write_text("kept")
+    archive = clear_project(store, "history", view_limit=1000)
+    run(fresh(store), archive.name)
+    assert (store.workspace_dir(BETA) / f"{family}.json").read_text() == "kept"
+
+
+def test_unreadable_project_settings_do_not_stop_a_level_without_them(store: ProjectStore) -> None:
+    archive = clear_project(store, "full", view_limit=1000)
+    rewrite(archive, lambda entries: [
+        (item, json.dumps(json.loads(data) | {"chat_skills": ["x"]}).encode() if item.filename.startswith("manifest.json") else data)
+        for item, data in entries])
+    with pytest.raises(StorageError, match="unreadable project settings"):
+        restore.preview(fresh(store), archive.name, "full")
+    for level in ("history", "agents"):
+        shown = restore.preview(fresh(store), archive.name, level)
+        prepared = restore.prepare(fresh(store), archive.name, level, shown.token)
+        restore.swap(prepared)
+        restore.finish(prepared)
+        assert snapshot(store)["notes"] == ["Old note"]
+
+
+@pytest.mark.parametrize("place", ["prompt", "agent"])
+def test_text_that_cannot_be_shown_is_refused(store: ProjectStore, place: str) -> None:
+    archive = clear_project(store, "full", view_limit=1000)
+    file, change = (("manifest.json", {"prompt_overrides": {"\ud800": "x"}}) if place == "prompt" else
+                    ("sessions/Alpha/config.json", {"writable_roots": ["a\ud800"]}))
+    rewrite(archive, lambda entries: [
+        (item, json.dumps(json.loads(data) | change).encode() if item.filename.startswith(file) else data) for item, data in entries])
+    with pytest.raises(StorageError, match="unreadable"):
+        restore.preview(fresh(store), archive.name)

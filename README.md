@@ -1137,8 +1137,8 @@ A restore replaces the data of its level; it never merges. The current data is
 saved first as a `<time>-before-restore-<level>-<id>.zip`, listed like any other,
 so restoring that one undoes it. Counters continue from the higher side, native CLI
 sessions are dropped, and the project's name, Python environment, Docker records,
-downloads and conversions stay. Workspace links that point outside their workspace
-are left out and named. While a restore runs, that project's pages answer "Restore in
+downloads and conversions stay. Workspace links that point outside their workspace,
+or whose names hold characters some drives ignore (as in combined emoji), are left out and named. While a restore runs, that project's pages answer "Restore in
 progress"; other projects keep working. A restore stopped half way is undone, or
 finished, at the next start; if that is not possible, nothing is deleted and only that
 project stays closed, with the reason, until you restart Delibra. If a file of the
@@ -1147,8 +1147,8 @@ again. If the current data holds a record that could not be restored again later
 restore is refused; Clear and reset first, which keeps a zip too. Pages left open show
 the restored questions and notes by themselves. A restore needs free disk for the
 unpacked data, twice the current data and 1 GB, and a drive with hard links (exFAT has
-none). A record over 32 MB, or records that would take over 640 MB of memory together
-(about 150 MB or more of text), are refused. An archive that Delibra
+none). A record over 32 MB, or records that would take over 100 MB of memory together
+(about 25 MB or more of text), are refused. An archive that Delibra
 refuses is still a normal zip: stop Delibra and unzip it into `.delibra/`. Measured on an
 M1 Pro: 43 MB and 1 GB each in about 1 s, with less than 150 MiB of memory.
 
