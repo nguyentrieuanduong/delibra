@@ -288,6 +288,7 @@ def create_app(
             download_manager = DownloadManager(app_settings, commands, events=events)
             manager.downloads = download_manager  # chat replies request downloads too
             manager.mcp = mcp  # MCP step 2: chat replies request them through Delibra's tools too
+            manager.events = events
             manager.docker = docker_controller  # P4: chat replies lease Docker too
             auto_manager = AutoManager(
                 registry=registry,

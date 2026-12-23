@@ -157,6 +157,12 @@ MARKING_TOOL = (
     'you read (for example ["N1"]), and a request_id you choose (letters, digits, - and _; a new one for '
     "each call). If a call gets no answer, call again with the same request_id and arguments."
 )
+# In the message of a resumed chat whose first turn had the tool and whose present one has not:
+# both CLIs keep the system text of the first turn (step 3, MCP3-5).
+MARKING_WITHOUT_TOOL = (
+    "\n\n(From Delibra: the mark_notes_read tool is not available for this reply. After you read a note, record it "
+    'in {marks} as JSON {{"read": ["N1"]}} instead, listing every note id you read this turn.)'
+)
 # The Code execution note's {requests} part for turns with the request spools (P2). Python
 # format: {request_spool}, {requests_view}, {commit_spool}, {commit_results}.
 CODE_REQUESTS = (

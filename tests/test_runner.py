@@ -17,6 +17,7 @@ import time
 from contextlib import asynccontextmanager
 from typing import Awaitable, Callable
 from unittest.mock import AsyncMock, Mock
+from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
@@ -4084,7 +4085,8 @@ async def test_a_chat_turn_on_tools_requests_a_download_through_mcp(tmp_path, mo
         {"__tool": "request_download", "request_id": "r1", "url": "https://arxiv.org/pdf/1", "purpose": "p"}])
     record = await manager.wait(await manager.start(project_id, session_id, "Find it"))
     workspace = store.workspace_dir(session_id)
-    assert contexts[0].mcp is not None and contexts[0].mcp.tools == ("request_download", "request_conversion")
+    assert contexts[0].mcp is not None and contexts[0].mcp.tools == (
+        "request_download", "request_conversion", "mark_notes_read")
     assert "request_download tool" in contexts[0].system_note and "downloads/requests" not in contexts[0].system_note
     assert not (workspace / "downloads" / "requests").exists()
     assert DownloadStore(store.root).get("D1").state == "awaiting"
@@ -4617,3 +4619,72 @@ async def test_a_cancelled_chat_turn_expires_its_url(tmp_path, monkeypatch, mcp_
     record = await manager.wait(key)
     assert record.status == "cancelled" and mcp_service._turns == {}
     assert (await mcp_post(contexts[0].mcp.url, "ping")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_a_chat_turn_on_tools_marks_notes_and_still_reads_the_file(tmp_path, monkeypatch, mcp_service):
+    from app.download_manager import DownloadManager
+    from app.notes import CHAT_MARKS_NAME, chat_note_store
+    from tests.test_auto import StubFetcher
+
+    qualify_chat_for_mcp(monkeypatch, "fake")
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, mode="mcp-ask", contexts=contexts)
+    enable_chat_downloads(store)
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+    manager.mcp = mcp_service
+    published = []
+    manager.events = SimpleNamespace(publish=lambda kind, project: published.append((kind, project)))
+    monkeypatch.setattr(sys.modules[__name__], "MCP_CALLS", [
+        {"__tool": "mark_notes_read", "request_id": "m1", "notes": ["N1"]}])
+    notes = chat_note_store(store, session_id)
+    real = type(notes).turn_start
+
+    def posted_after_the_start(self, *args):
+        view = real(self, *args)
+        self.add("by tool", name="Alpha"), self.add("by file", name="Alpha"), self.add("unread", name="Alpha")
+        self.marks_path.write_text('{"read": ["N2"]}')  # a resumed chat whose old text names the file (N7)
+        return view
+
+    monkeypatch.setattr(type(notes), "turn_start", posted_after_the_start)
+    record = await manager.wait(await manager.start(project_id, session_id, "Go"))
+    assert record.status == "complete" and not record.warnings
+    assert [(n.status, n.marked_by) for n in notes.load().notes] == [
+        ("delivered", [session_id]), ("delivered", [session_id]), ("pending", [])]
+    assert "mark_notes_read" in contexts[0].system_note and CHAT_MARKS_NAME not in contexts[0].system_note
+    assert published == [("notes", project_id)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["mcp", "files"])
+async def test_a_resumed_chat_without_tools_is_told_where_to_mark_notes(tmp_path, monkeypatch, mcp_service, first) -> None:
+    """Both CLIs keep the first turn's system text, which named only the tool (MCP3-5)."""
+
+    from app.notes import CHAT_MARKS_NAME, chat_note_store
+
+    if first == "mcp":
+        qualify_chat_for_mcp(monkeypatch, "fake")
+    contexts: list[RunContext] = []
+    manager, project_id, session_id, store = setup_manager(tmp_path, contexts=contexts)
+    manager.downloads = RecordingDownloads(); manager.mcp = mcp_service
+    await manager.wait(await manager.start(project_id, session_id, "One"))
+    policy = store.coding_policy(); policy.downloads = DownloadPolicy(convert=False); store.replace_coding_policy(policy)
+    notes = chat_note_store(store, session_id)
+    real = type(notes).turn_start
+
+    def marks_the_file(self, *args):
+        view = real(self, *args)
+        self.add("read me", name="Alpha")
+        self.marks_path.write_text('{"read": ["N1"]}')
+        return view
+
+    monkeypatch.setattr(type(notes), "turn_start", marks_the_file)
+    second = await manager.wait(await manager.start(project_id, session_id, "Two"))
+    assert contexts[1].mcp is None and contexts[1].resume_strategy == "native"
+    marks = (store.workspace_dir(session_id) / CHAT_MARKS_NAME).as_posix()
+    assert (marks in contexts[1].user_prompt) == (first == "mcp") and contexts[1].user_prompt.startswith("Two")
+    assert (store.rounds_dir(session_id) / f"round-{second.n:02d}.prompt.md").read_text() == "Two"
+    assert [(note.status, note.marked_by) for note in notes.load().notes] == [("delivered", [session_id])]
+    policy.downloads = DownloadPolicy(convert=True); store.replace_coding_policy(policy)
+    await manager.wait(await manager.start(project_id, session_id, "Three"))  # the tool is back, or was never there
+    assert contexts[2].user_prompt == "Three" and (contexts[2].mcp is not None) == (first == "mcp")
