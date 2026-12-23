@@ -60,6 +60,7 @@ from app.models import (
     AutoParticipant,
     AutoQuotaOverride,
     AutoRoundDescriptor,
+    AutoResumption,
     AutoRunRecord,
     AutoSummary,
     AutoTurn,
@@ -7261,3 +7262,134 @@ async def test_a_question_only_tools_turn_clears_and_scans_both_spools(tmp_path,
     assert not stale.exists()
     assert terminal.discussion[0].warning == (
         "convert request files were ignored: this turn used Delibra's tools (c1.json)")
+
+
+async def _parked(tmp_path: Path, verdicts: list[str], policy: str, threshold: int | None, more: list[str]):
+    """Three agents, one plain first cycle, then `verdicts` in cycle 2, stopped there; `more` comes after."""
+
+    outputs = [PlannedOutput(f"one {i}", "continue") for i in range(3)]
+    outputs += [PlannedOutput(f"two {i}", verdict) for i, verdict in enumerate(verdicts)]
+    outputs += [PlannedOutput("failed", provider_error=True)] if len(verdicts) < 3 else []
+    outputs += [PlannedOutput(f"more {i}", verdict) for i, verdict in enumerate(more)]
+    manager, _factory, project_id, ids, store = auto_manager_fixture(tmp_path, outputs, participants=3)
+    created = await manager.create(
+        project_id, topic="T", participant_ids=ids, agreement_policy=policy, agreement_threshold=threshold,
+        max_cycles=2, preparation_enabled=False)
+    record = await wait_for_auto_terminal(manager, project_id, created.id)
+    assert record.status == "error" and record.next_participant == len(verdicts)
+    return manager, project_id, created.id, store
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("before", "after", "next_verdict", "stops"), [
+    (("all_agree", None), ("first_agree", None), "agree", True),
+    (("all_agree", None), ("first_agree", None), "continue", False),  # already met, but the newest objects
+    (("all_agree", None), ("n_agree", 2), "agree", True),
+    (("n_agree", 3), ("n_agree", 1), "agree", True),
+    (("n_agree", 3), ("n_agree", 1), "continue", False),
+    (("n_agree", 3), ("first_agree", None), "agree", True),
+    (("n_agree", 3), ("all_agree", None), "agree", True),
+    (("all_agree", None), ("n_agree", 3), "continue", False),
+])
+async def test_a_new_choice_counts_the_votes_already_in_the_cycle(
+    tmp_path: Path, before, after, next_verdict: str, stops: bool
+) -> None:
+    manager, project_id, auto_id, store = await _parked(tmp_path, ["agree", "agree"], *before, [next_verdict])
+    await manager.resume(project_id, auto_id, max_cycles=2, turn_timeout_seconds=60,
+                         agreement_policy=after[0], agreement_threshold=after[1])
+    record = await wait_for_auto_terminal(manager, project_id, auto_id)
+    assert record.status == ("converged" if stops else "limit_reached")
+    assert (record.agreement_policy, record.agreement_threshold) == after
+    assert store.load_auto_run(auto_id).resumptions[-1].agreement_policy == after[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("after", "more", "status"), [
+    (("all_agree", None), ["agree", "agree"], "limit_reached"),  # the first speaker of the cycle did not
+    (("n_agree", 2), ["agree", "agree"], "converged"),
+    (("n_agree", 2), ["agree", "continue"], "limit_reached"),
+])
+async def test_one_agrees_can_become_stricter_mid_cycle(tmp_path: Path, after, more: list[str], status: str) -> None:
+    manager, project_id, auto_id, _store = await _parked(tmp_path, ["continue"], "first_agree", None, more)
+    await manager.resume(project_id, auto_id, max_cycles=2, turn_timeout_seconds=60,
+                         agreement_policy=after[0], agreement_threshold=after[1])
+    record = await wait_for_auto_terminal(manager, project_id, auto_id)
+    assert record.status == status and len(record.discussion) == 6
+
+
+@pytest.mark.asyncio
+async def test_the_choice_survives_a_quota_pause(tmp_path: Path) -> None:
+    manager, _factory, project_id, ids, store = auto_manager_fixture(tmp_path, [
+        PlannedOutput("quota", failure_mode="quota-stderr"),
+        PlannedOutput("one", "agree"), PlannedOutput("two", "agree")])
+    created = await manager.create(project_id, topic="T", participant_ids=ids, agreement_policy="n_agree",
+                                   agreement_threshold=2, max_cycles=1, preparation_enabled=False)
+    paused = await wait_for_auto_terminal(manager, project_id, created.id)
+    assert paused.status == "stopped" and store.load_auto_run(created.id).agreement_threshold == 2
+    # No choice sent, as the access panel's Continue does.
+    await manager.resume(project_id, created.id, max_cycles=1, turn_timeout_seconds=60)
+    record = await wait_for_auto_terminal(manager, project_id, created.id)
+    assert record.status == "converged" and record.terminal_reason == "2 of 2 participants agreed"
+
+
+@pytest.mark.asyncio
+async def test_a_resume_without_a_choice_keeps_the_saved_one(tmp_path: Path) -> None:
+    manager, project_id, auto_id, _store = await _parked(tmp_path, ["agree"], "n_agree", 2, ["agree"])
+    await manager.resume(project_id, auto_id, max_cycles=2, turn_timeout_seconds=60)
+    record = await wait_for_auto_terminal(manager, project_id, auto_id)
+    assert (record.agreement_policy, record.agreement_threshold) == ("n_agree", 2)
+    assert record.terminal_reason == "2 of 3 participants agreed"
+
+
+@pytest.mark.parametrize(("policy", "digest"), [
+    ("first_agree", "e3d3c41e41d417f298a4f5b30bc104a7becb2d773ddeffec7bb078228d0da610"),
+    ("all_agree", "16644f78bf3beb1a78d5e6224e1feaaf3e86978926238d6aa8111f657bbec905"),
+])
+def test_records_without_a_threshold_are_saved_byte_for_byte_as_before(policy: str, digest: str) -> None:
+    """The digests are of the same record written at deb7ab40, before N agree existed."""
+
+    record = _resume_record(status="stopped", current_cycle=1, next_participant=0)
+    record.agreement_policy = policy
+    record.resumptions = [
+        AutoResumption("2026-09-06T01:00:00Z", "stopped", 4, 60),
+        AutoResumption("2026-09-06T02:00:00Z", "error", 5, 60, skills_recorded=True),
+    ]
+    saved = json.dumps(record.to_dict())
+    assert sha256(saved.encode()).hexdigest() == digest
+    assert json.dumps(AutoRunRecord.from_dict(json.loads(saved)).to_dict()) == saved
+
+
+@pytest.mark.parametrize("change", [
+    {"agreement_policy": "n_agree"}, {"agreement_policy": "n_agree", "agreement_threshold": 9},
+    {"agreement_threshold": 1},
+])
+def test_an_inconsistent_agreement_choice_is_refused_at_load(change) -> None:
+    data = _resume_record(status="stopped", current_cycle=1, next_participant=0).to_dict() | change
+    with pytest.raises(OwnershipError):
+        ProjectStore._validate_auto_record(AutoRunRecord.from_dict(data), "p" * 32)
+
+
+@pytest.mark.parametrize("choice", [
+    {"agreement_policy": "n_agree"}, {"agreement_policy": "n_agree", "agreement_threshold": 9},
+    {"agreement_policy": "all_agree", "agreement_threshold": 1}, {"agreement_threshold": 1},
+])
+def test_an_inconsistent_choice_in_a_resumption_is_refused_at_load(choice) -> None:
+    record = _resume_record(status="stopped", current_cycle=1, next_participant=0)
+    record.resumptions = [AutoResumption("2026-09-06T01:00:00Z", "stopped", 3, 60)]
+    data = record.to_dict()
+    data["resumptions"][0] |= choice
+    with pytest.raises(OwnershipError):
+        ProjectStore._validate_auto_record(AutoRunRecord.from_dict(data), "p" * 32)
+
+
+def test_a_boolean_threshold_is_refused_when_read() -> None:
+    data = _resume_record(status="stopped", current_cycle=1, next_participant=0).to_dict()
+    choice = {"agreement_policy": "n_agree", "agreement_threshold": True}
+    with pytest.raises((TypeError, ValueError)):
+        AutoRunRecord.from_dict(data | choice)
+    record = _resume_record(status="stopped", current_cycle=1, next_participant=0)
+    record.resumptions = [AutoResumption("2026-09-06T01:00:00Z", "stopped", 3, 60)]
+    data = record.to_dict()
+    data["resumptions"][0] |= choice
+    with pytest.raises((TypeError, ValueError)):
+        AutoRunRecord.from_dict(data)

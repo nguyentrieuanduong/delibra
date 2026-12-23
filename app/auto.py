@@ -16,6 +16,7 @@ from typing import AsyncIterator, Literal, Sequence, TYPE_CHECKING
 import unicodedata
 from uuid import uuid4
 
+from app.auto_agreement import choice_problem, end_reason
 from app.coding import (
     CodingPolicyError,
     DockerPolicy,
@@ -562,6 +563,7 @@ class AutoManager:
         kind: str = "discussion",
         pause_on_blocking_questions: bool = True,
         local: bool = True,
+        agreement_threshold: int | None = None,
     ) -> AutoRunRecord:
         if self._quiescing:
             raise ConflictError("Auto manager is shutting down")
@@ -569,8 +571,6 @@ class AutoManager:
             raise StorageError("Auto topic must not be empty")
         if len(topic) > 100_000 or "\x00" in topic:
             raise StorageError("Auto topic is invalid")
-        if agreement_policy not in {"all_agree", "first_agree"}:
-            raise StorageError("Auto agreement policy is invalid")
         if type(preparation_enabled) is not bool:
             raise StorageError("Auto preparation choice is invalid")
         if type(pause_on_blocking_questions) is not bool:
@@ -590,6 +590,9 @@ class AutoManager:
         requested_ids = list(participant_ids)
         if len(requested_ids) < 2 or len(requested_ids) != len(set(requested_ids)):
             raise StorageError("Auto requires at least two unique participants")
+        problem = choice_problem(agreement_policy, agreement_threshold, len(requested_ids))
+        if problem is not None:
+            raise StorageError(problem)
         for session_id in requested_ids:
             validate_id(session_id, "Auto participant id")
 
@@ -693,6 +696,7 @@ class AutoManager:
                 number=number,
                 status="preparing",
                 agreement_policy=agreement_policy,
+                agreement_threshold=agreement_threshold,
                 preparation_enabled=preparation_enabled,
                 max_cycles=max_cycles,
                 current_cycle=0,
@@ -816,6 +820,8 @@ class AutoManager:
         turn_timeout_seconds: int,
         pause_on_blocking_questions: bool | None = None,
         local: bool = True,
+        agreement_policy: str | None = None,
+        agreement_threshold: int | None = None,
     ) -> AutoRunRecord:
         """Return a terminal Auto run to its parked cursor and drive it again."""
 
@@ -916,6 +922,11 @@ class AutoManager:
                     f"Auto cycle limit must be from {floor} through "
                     f"{AUTO_MAX_LIFETIME_CYCLES} to continue this run"
                 )
+            if agreement_policy is None:  # the access panel's Continue keeps the saved choice
+                agreement_policy, agreement_threshold = record.agreement_policy, record.agreement_threshold
+            problem = choice_problem(agreement_policy, agreement_threshold, len(record.participants))
+            if problem is not None:
+                raise StorageError(problem)
             turn_timeout = validate_turn_timeout_seconds(
                 turn_timeout_seconds,
                 maximum=self.settings.max_run_timeout,
@@ -1018,8 +1029,12 @@ class AutoManager:
                     skills_digest=(
                         skill_snapshot.digest if skill_snapshot is not None else None
                     ),
+                    agreement_policy=agreement_policy,
+                    agreement_threshold=agreement_threshold,
                 ),
             ]
+            record.agreement_policy = agreement_policy
+            record.agreement_threshold = agreement_threshold
             record.status = cursor.status
             record.current_cycle = cursor.current_cycle
             record.next_participant = cursor.next_participant
@@ -2760,55 +2775,12 @@ class AutoManager:
         store: ProjectStore,
         record: AutoRunRecord,
     ) -> None:
-        latest = record.discussion[-1]
-        last_participant = record.next_participant == len(record.participants) - 1
-        if (
-            record.agreement_policy == "first_agree"
-            and record.current_cycle > 1
-            and latest.verdict == "agree"
-        ):
-            self._transition_terminal_locked(
-                store,
-                record,
-                "converged",
-                "first participant agreement",
-            )
-            return
-        if not last_participant:
+        reason = end_reason(record)
+        if reason is not None:
+            self._transition_terminal_locked(store, record, "converged", reason)
+        elif record.next_participant < len(record.participants) - 1:
             record.next_participant += 1
             store.save_auto_run(record)
-            return
-        # A continued turn's verdict gives way to its continuation's (P2).
-        continued = {
-            (turn.session_id, turn.continues) for turn in record.discussion if turn.continues is not None
-        }
-        cycle_turns = [
-            turn for turn in record.discussion
-            if turn.cycle == record.current_cycle and (turn.session_id, turn.round_n) not in continued
-        ]
-        unanimous = len(cycle_turns) == len(record.participants) and all(
-            turn.verdict == "agree" for turn in cycle_turns
-        )
-        initial_first_agreement = (
-            record.agreement_policy == "first_agree"
-            and record.current_cycle == 1
-            and len(cycle_turns) == len(record.participants)
-            and any(turn.verdict == "agree" for turn in cycle_turns)
-        )
-        if initial_first_agreement:
-            self._transition_terminal_locked(
-                store,
-                record,
-                "converged",
-                "first participant agreement after initial cycle",
-            )
-        elif record.agreement_policy == "all_agree" and unanimous:
-            self._transition_terminal_locked(
-                store,
-                record,
-                "converged",
-                "all participants agreed",
-            )
         elif record.current_cycle >= record.max_cycles:
             self._transition_terminal_locked(
                 store,
