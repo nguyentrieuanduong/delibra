@@ -1051,7 +1051,7 @@ class DownloadManager:
                 record, retry = await self._try(store, rid, "direct", self.fetcher.fetch(
                     record.url, check_first=not record.overridden, project_root=project_root,
                     folder=record.folder, filename=record.filename, request_id=rid, budget=budget,
-                    on_type=lambda kind: store.update(rid, expected=kind),
+                    on_type=lambda kind: store.update(rid, expected=kind), expected=record.expected,
                 ))
                 if retry and not record.browser_retry_used and self._browser_retry_on(store):
                     store.update(rid, browser_retry_used=True)  # first: a restart never repeats it
@@ -1097,9 +1097,6 @@ class DownloadManager:
         return _downloads_policy(store.root).browser_retry
 
     async def _browser_fetch(self, project_root: Path, record: DownloadRecord, budget: "_RunBudget") -> FetchResult:
-        browser = browser_env.installed(self.settings.home)
-        if browser is None:
-            raise FetchError("the browser pack is not installed")
         expected = record.promised
 
         async def save(found: BrowserResult) -> FetchResult:
@@ -1121,6 +1118,9 @@ class DownloadManager:
             )
 
         async with self._browser_slot:
+            browser = browser_env.installed(self.settings.home)  # in here: the pack may have changed meanwhile
+            if browser is None:
+                raise FetchError("the browser pack is not installed")
             return await self.browse(
                 browser, record.url, vetted=self.fetcher.vetted, check_first=not record.overridden,
                 filename=record.filename, expect_file=expected is not None, budget=budget,
@@ -1129,6 +1129,11 @@ class DownloadManager:
 
     def browsing(self) -> bool:
         return self._browser_slot.locked()
+
+    def changing_browser(self) -> AbstractAsyncContextManager[None]:
+        """Held while the pack is installed or removed: no page opens then."""
+
+        return self._browser_slot
 
     # ----- a file the user adds (DL1.3)
     def claim_file(self, project_root: Path, store_root: Path, rid: str, name: str) -> DownloadRecord:

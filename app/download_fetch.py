@@ -122,9 +122,16 @@ class _PartFile:
         while view:
             view = view[os.write(self.descriptor, view):]
 
-    def check_type(self, expected: str | None, detected: str) -> TypeCheck:
-        with os.fdopen(os.dup(self.descriptor), "rb") as handle:
-            return check_type(expected, detected, handle)
+    async def check_type(self, expected: str | None, detected: str) -> TypeCheck:
+        """In a thread: an Office file's own list can be long. The thread closes its own handle."""
+
+        handle = os.fdopen(os.dup(self.descriptor), "rb")
+
+        def check() -> TypeCheck:
+            with handle:
+                return check_type(expected, detected, handle)
+
+        return await asyncio.to_thread(check)
 
     def commit(self) -> str:
         os.close(self.descriptor)
@@ -183,21 +190,22 @@ class Fetcher:
 
     async def fetch(self, url: str, *, check_first: bool, project_root: Path, folder: str,
                     filename: str | None, request_id: str, budget: Budget,
-                    on_type: Callable[[str], None] = lambda kind: None) -> FetchResult:
-        """`on_type` hears the type a redirect names as soon as it is known, so that it is kept
+                    on_type: Callable[[str], None] = lambda kind: None, expected: str | None = None) -> FetchResult:
+        """`expected` is the type an earlier try's redirect named. `on_type` hears the type a redirect names as soon as it is known, so that it is kept
         however this download ends (DL1-15)."""
 
         # httpx's timeout bounds each read; this bounds the whole download, so
         # a slow-drip server cannot hold a download slot for ever.
         try:
             async with asyncio.timeout(DOWNLOAD_TIMEOUT):
-                return await self._fetch(url, check_first, project_root, folder, filename, request_id, budget, on_type)
+                return await self._fetch(url, check_first, project_root, folder, filename, request_id, budget, on_type, expected)
         except TimeoutError as exc:
             raise FetchError("download timed out") from exc
 
     async def _fetch(self, url: str, check_first: bool, project_root: Path, folder: str,
-                     filename: str | None, request_id: str, budget: Budget, on_type: Callable[[str], None]) -> FetchResult:
-        current, expected = url, expected_type(filename, url)
+                     filename: str | None, request_id: str, budget: Budget, on_type: Callable[[str], None],
+                     expected: str | None) -> FetchResult:
+        current, expected = url, expected_type(filename, url) or expected
         hops: list[str] = []
         timeout = httpx.Timeout(DOWNLOAD_TIMEOUT, connect=CONNECT_TIMEOUT)
         async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=timeout,
@@ -217,7 +225,7 @@ class Fetcher:
                 shown = f"[{address}]" if ":" in address else address
                 target = f"{parts.scheme}://{shown}:{port}{parts.path or '/'}" + (f"?{parts.query}" if parts.query else "")
                 request = client.build_request(
-                    "GET", target, headers={"Host": host},
+                    "GET", target, headers={"Host": host} | ({"Accept-Encoding": "identity"} if expected == "gzip" else {}),
                     extensions={"sni_hostname": host} if https else {},
                 )
                 client.cookies.clear()  # no cookie follows a redirect to another host
@@ -248,9 +256,12 @@ class Fetcher:
     async def _save(self, response: httpx.Response, final_url: str, project_root: Path,
                     folder: str, name: str, request_id: str, budget: Budget,
                     expected: str | None = None) -> FetchResult:
+        # Some sites label a .gz file itself as gzip-encoded: unpacking it would save another file.
+        as_sent = expected == "gzip" and response.headers.get("content-encoding", "").strip().lower() in ("gzip", "x-gzip")
+
         async def chunks() -> AsyncIterable[bytes]:
             try:
-                async for chunk in response.aiter_bytes(CHUNK):
+                async for chunk in response.aiter_raw(CHUNK) if as_sent else response.aiter_bytes(CHUNK):
                     yield chunk
             except httpx.HTTPError as exc:
                 raise FetchError(f"download failed: {type(exc).__name__}") from exc
@@ -291,7 +302,7 @@ async def save_chunks(chunks: AsyncIterable[bytes], final_url: str, project_root
             if is_executable(head):
                 raise FetchError("executable content refused")
             detected = detect_type(head, media)
-            check = part.check_type(expected, detected)
+            check = await part.check_type(expected, detected)
             if check.warning is not None and detected == "html":
                 # Named by what it is, within the length limit.
                 part.name = safe_name(f"{PurePosixPath(name).stem}.html", max_chars=DOWNLOAD_NAME_MAX_CHARS)

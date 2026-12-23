@@ -33,3 +33,11 @@ test("a refusal and a lost connection pop up, and the button works again", async
   assert.deepEqual(alerts, ["D1 does not need a file", "The file could not be sent."]);
   assert.equal(control.disabled, false);
 });
+
+
+test("a file over the limit is refused with the limit", async function () {
+  const alerts = [];
+  const refused = { ok: false, status: 413, text: async () => "Request body too large" };
+  await addDownloadFile(button(), { name: "a" }, async () => refused, (text) => alerts.push(text), () => {});
+  assert.deepEqual(alerts, ["The file is over the 100 MB limit."]);
+});

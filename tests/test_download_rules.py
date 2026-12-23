@@ -3,6 +3,7 @@ import io
 import json
 from pathlib import Path
 import re
+import time
 import zipfile
 import pytest
 from app import download_rules as rules
@@ -556,3 +557,41 @@ def test_a_normal_address_is_a_link_and_every_flag_is_explained() -> None:
     assert rules.web_link("https://a.org/x.pdf?y=1") == "https://a.org/x.pdf?y=1"
     source = Path(rules.__file__).read_text()
     assert set(re.findall(r'flags\.append\("([a-z-]+)"\)', source)) == set(rules.FLAG_TEXT)
+
+
+@pytest.mark.parametrize("head", [b"II+\x00\x08\x00\x00\x00", b"MM\x00+\x00\x08\x00\x00"])
+def test_a_large_tiff_is_a_tiff(head: bytes) -> None:
+    assert rules.check_type("tiff", rules.detect_type(head), io.BytesIO(head)) == rules.TypeCheck()
+
+
+def test_an_encrypted_office_file_cannot_be_checked() -> None:
+    encrypted = bytes.fromhex("d0cf11e0a1b11ae1") + b"\0" * 100  # Office puts a password-protected .docx in this container
+    handle = io.BytesIO(encrypted)
+    handle.seek(0, io.SEEK_END)  # where a file just written stands
+    kind = rules.detect_type(encrypted)
+    assert rules.check_type("docx", kind, handle) == rules.TypeCheck(unsure="Could not check that this is a Word file")
+    assert rules.check_type("pdf", kind, handle).warning == "Expected a PDF, received a different kind of file"
+
+
+@pytest.mark.parametrize("method", [zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA])
+def test_an_office_list_packed_without_a_limit_cannot_be_checked(method: int) -> None:
+    whole = io.BytesIO()
+    with zipfile.ZipFile(whole, "w", method) as archive:
+        archive.writestr("[Content_Types].xml", b"<Types/>")
+    assert rules.check_type("docx", "zip", whole) == rules.TypeCheck(unsure="Could not check that this is a Word file")
+
+
+def test_a_long_office_list_is_judged_quickly() -> None:
+    """Its cost must not be the listed types times the files: that took minutes."""
+
+    main = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+    listed = "".join(f'<Default Extension="e{n}" ContentType="{main}"/>' for n in range(8_000))
+    whole = io.BytesIO()
+    with zipfile.ZipFile(whole, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml",
+                         f'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">{listed}</Types>')
+        for n in range(8_000):
+            archive.writestr(f"f{n}.x", b"")
+    started = time.process_time()
+    assert rules.check_type("docx", "zip", whole).warning == "Expected a Word file, received a zip file"
+    assert time.process_time() - started < 2

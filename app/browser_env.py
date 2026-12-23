@@ -7,6 +7,8 @@ starts with its own sandbox, and only then takes its place.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
 import fcntl
 from hashlib import sha256
 import json
@@ -90,10 +92,10 @@ def _run(argv: list[str], **env: str) -> str:
     return done.stdout
 
 
-def install(home: Path, *, run=_run) -> None:
-    if not supported():
-        raise InstallError(NOT_HERE)
-    root = location(home)
+@contextmanager
+def _locked(root: Path) -> Iterator[None]:
+    """One change at a time, also between Settings and the script."""
+
     if root.is_symlink() or root.parent.is_symlink():
         raise InstallError("the browser pack folder is a link")
     root.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -102,6 +104,14 @@ def install(home: Path, *, run=_run) -> None:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise InstallError(BUSY) from exc
+        yield
+
+
+def install(home: Path, *, run=_run) -> None:
+    if not supported():
+        raise InstallError(NOT_HERE)
+    root = location(home)
+    with _locked(root):
         new, old = root.with_name("browser.new"), root.with_name("browser.old")
         if old.exists() and not root.exists():
             old.rename(root)  # stopped between the two renames below
@@ -128,13 +138,12 @@ def install(home: Path, *, run=_run) -> None:
 
 def remove(home: Path) -> None:
     root = location(home)
-    if root.is_symlink() or root.parent.is_symlink():
-        raise InstallError("the browser pack folder is a link")
-    if root.exists():
-        old = root.with_name("browser.old")
-        shutil.rmtree(old, ignore_errors=True)
-        root.rename(old)
-        shutil.rmtree(old)
+    with _locked(root):
+        if root.exists():
+            old = root.with_name("browser.old")
+            shutil.rmtree(old, ignore_errors=True)
+            root.rename(old)
+            shutil.rmtree(old)
 
 
 def main(argv: list[str] | None = None) -> int:

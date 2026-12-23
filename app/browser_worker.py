@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import re
+import resource
 import sys
 
 from playwright.async_api import Error, async_playwright
@@ -143,14 +144,14 @@ class Job:
             if self.download.done() or self.refused or self.finished():
                 break
             await asyncio.sleep(0.1)
-        if self.refused and self.job["expect_file"]:  # the page before it is not the file; Delibra knows why
+        if self.refused and self.job["expect_file"] and not self.download.done():  # the page before it is not the file; Delibra knows why
             raise RuntimeError("the page led to a refused address")
         target = os.path.join(self.job["directory"], "result")
         if self.download.done():
             item = self.download.result()
             if await item.failure():
                 raise RuntimeError("the browser could not finish the download")
-            await item.save_as(target)
+            os.replace(await item.path(), target)  # not a second copy
             return {"url": item.url}
         answer, body = self.responses[-1][0], await self.responses[-1][1]
         if answer.status != 200:
@@ -164,6 +165,7 @@ class Job:
 
 async def main():
     job = Job(json.loads(sys.stdin.readline()))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (job.job["file_limit"],) * 2)  # the browser inherits it
     try:
         async with async_playwright() as pw:
             await job.open(pw)

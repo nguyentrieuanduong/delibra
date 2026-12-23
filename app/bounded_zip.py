@@ -10,6 +10,10 @@ class ZipListTooLong(ValueError):
     """The zip's file list is over the caller's limit; nothing of it was kept."""
 
 
+class EntryRefused(ValueError):
+    """The entry is over the caller's limit, or packed in a way that has no limit."""
+
+
 class _Bounded:
     """What `zipfile` reads while it opens the file. It takes the list's size from fields the
     file itself supplies (three places, ZIP64 included), so the limit is on the read."""
@@ -39,3 +43,17 @@ def open_zip(handle: BinaryIO, *, max_bytes: int, max_entries: int) -> zipfile.Z
     archive = zipfile.ZipFile(bounded)
     bounded.opening = False
     return archive
+
+
+def read_entry(archive: zipfile.ZipFile, name: str, *, max_bytes: int) -> bytes:
+    """A whole entry of an untrusted zip. For bzip2 and LZMA `zipfile` unpacks everything it read at
+    once, whatever size is asked for, so a few hundred bytes could fill the memory."""
+
+    info = archive.getinfo(name)
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise EntryRefused
+    with archive.open(info) as entry:
+        data = entry.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise EntryRefused
+    return data

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -225,6 +226,28 @@ async def test_a_refusal_counts_also_before_the_browser_reports_its_download() -
     job.refused = True
     with pytest.raises(RuntimeError, match="refused address"):
         await job.fetch()
+
+
+@BROWSER_PACK
+async def test_a_page_cannot_fill_the_disk(tmp_path: Path, monkeypatch) -> None:
+    """The allowance counts network bytes; what the page unpacks or makes itself is limited here."""
+
+    monkeypatch.setattr(browser_fetch, "DISK_LIMIT_BYTES", 20_000_000)
+    monkeypatch.setattr(browser_fetch, "POLL_SECONDS", 0.02)
+    packed = gzip.compress(b"\0" * 90_000_000)
+    site = Site({"/start": (200, HTML, b"<a id=a href='/packed' download>x</a><script>a.click()</script>"), "/packed": (
+        200, {"Content-Type": "application/octet-stream", "Content-Encoding": "gzip"}, packed)})
+    with pytest.raises(FetchError, match="too much disk space"):
+        await visit(site, tmp_path, expect_file=True, seconds=20)
+    assert leftovers(tmp_path) == [] and not list((tmp_path / "scratch").iterdir())
+
+
+@BROWSER_PACK
+async def test_a_file_already_given_survives_a_later_refusal(tmp_path: Path) -> None:
+    site = Site({"/start": (200, HTML, b"<a id=a href='/get' download>x</a><script>a.click();"
+                                       b"setTimeout(() => { location = 'http://www.site.test:8080/thanks' }, 50)</script>"),
+                 "/get": (200, {"Content-Type": "application/pdf"}, b"%PDF-1.7 body")})
+    assert await visit(site, tmp_path, expect_file=True, seconds=20) == b"%PDF-1.7 body"
 
 
 @BROWSER_PACK

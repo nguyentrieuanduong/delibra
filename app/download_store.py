@@ -285,7 +285,10 @@ class DownloadStore:
         for index, record in enumerate(book.requests):
             if record.state == "downloading" and record.path is not None:
                 # Stopped during a second try: the file already selected stays the result.
-                book.requests[index] = replace(record, state="downloaded", reason=None)
+                kept = replace(record, state="downloaded", reason=None)
+                if kept.convert and kept.convert_state is None:  # it never began: offer it again
+                    kept = replace(kept, convert_state="failed", convert_reason="interrupted by restart")
+                book.requests[index] = kept
             elif record.state in ("queued", "downloading"):
                 book.requests[index] = replace(record, state="failed", reason="interrupted by restart")
             elif record.state == "checking":

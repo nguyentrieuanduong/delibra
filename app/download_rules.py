@@ -17,7 +17,7 @@ import zipfile
 import zlib
 
 from app import converter_formats as cf
-from app.bounded_zip import ZipListTooLong, open_zip
+from app.bounded_zip import EntryRefused, ZipListTooLong, open_zip, read_entry
 from app.prompts import (
     FULL_CONVERT_LIST,
     BUILT_IN, CONVERT_TOOL, CONVERT_TOOL_WAIT_LOOP, CONVERT_WAIT_LOOP, DOWNLOAD_TOOL,
@@ -66,7 +66,7 @@ _EXECUTABLE = (
 _MAGIC = (
     (b"%PDF-", "pdf"), (b"PK\x03\x04", "zip"), (b"PK\x05\x06", "zip"), (b"\x1f\x8b", "gzip"),  # PK 5 6: empty
     (b"\x89PNG\r\n\x1a\n", "png"), (b"\xff\xd8\xff", "jpeg"),
-    (b"II*\x00", "tiff"), (b"MM\x00*", "tiff"), (b"GIF87a", "gif"), (b"GIF89a", "gif"),
+    (b"II*\x00", "tiff"), (b"MM\x00*", "tiff"), (b"II+\x00", "tiff"), (b"MM\x00+", "tiff"), (b"GIF87a", "gif"), (b"GIF89a", "gif"),
 )
 # DL1.2: only types with a certain signature are judged; the rest are never warned about.
 _EXPECTED = {
@@ -421,17 +421,14 @@ def _is_office(handle: BinaryIO, expected: str) -> bool | None:
             listed = names.get("[content_types].xml")
             if listed is None:
                 return False
-            with archive.open(listed) as part:
-                data = part.read(CONTENT_TYPES_MAX_BYTES + 1)
-            if len(data) > CONTENT_TYPES_MAX_BYTES:
-                return None
-            types = _content_types(data)
-    except (ZipListTooLong, zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, OSError, ValueError):
+            types = _content_types(read_entry(archive, listed, max_bytes=CONTENT_TYPES_MAX_BYTES))
+    except (ZipListTooLong, EntryRefused, zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, OSError, ValueError):
         return None
+    extensions = {name.rpartition(".")[2] for name in names if "." in name}
     for kind, key, content_type in types:
         if content_type.endswith("main+xml") and any(mark in content_type for mark in _OFFICE_MAIN[expected]):
             # A writer may give the type to the extension instead of the part.
-            if key in names if kind == "Override" else any(name.endswith(f".{key}") for name in names):
+            if key in (names if kind == "Override" else extensions):
                 return True
     return False
 
@@ -448,6 +445,10 @@ class TypeCheck:
 def check_type(expected: str | None, detected: str, handle: BinaryIO) -> TypeCheck:
     if expected is None or detected == expected:
         return TypeCheck()
+    if expected in _OFFICE_MAIN and detected == "binary":
+        handle.seek(0)
+        if handle.read(len(cf.OLE_MAGIC)) == cf.OLE_MAGIC:  # with a password, or in the old format
+            return TypeCheck(unsure=f"Could not check that this is {_TYPE_NAMES[expected]}")
     received = _TYPE_NAMES.get(detected, "a different kind of file")
     if detected == "zip" and expected in _OFFICE_MAIN:
         office = _is_office(handle, expected)

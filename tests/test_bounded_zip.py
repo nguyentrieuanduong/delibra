@@ -8,7 +8,7 @@ import zipfile
 
 import pytest
 
-from app.bounded_zip import ZipListTooLong, open_zip
+from app.bounded_zip import EntryRefused, ZipListTooLong, open_zip, read_entry
 from app.download_rules import check_type
 
 
@@ -47,3 +47,25 @@ def test_an_office_check_gives_up_on_a_list_that_is_too_long(monkeypatch) -> Non
     assert check_type("docx", "zip", data).warning == "Expected a Word file, received a zip file"
     monkeypatch.setattr("app.download_rules.ZIP_LIST_MAX_ENTRIES", 49)
     assert check_type("docx", "zip", data).warning is None  # unknown: no warning
+
+
+@pytest.mark.parametrize("method", [zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA])
+def test_an_entry_whose_unpacking_has_no_limit_is_not_read(method: int) -> None:
+    """zipfile unpacks all it read of these at once, whatever size is asked for: 600 bytes became 900 MB."""
+
+    whole = io.BytesIO()
+    with zipfile.ZipFile(whole, "w", method) as archive:
+        archive.writestr("a", b"small")
+    with open_zip(whole, max_bytes=1000, max_entries=10) as archive, pytest.raises(EntryRefused):
+        read_entry(archive, "a", max_bytes=1000)
+
+
+def test_an_entry_is_read_within_its_limit() -> None:
+    whole = io.BytesIO()
+    with zipfile.ZipFile(whole, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("fits", b"x" * 1000)
+        archive.writestr("over", b"x" * 1001)
+    with open_zip(whole, max_bytes=1000, max_entries=10) as archive:
+        assert read_entry(archive, "fits", max_bytes=1000) == b"x" * 1000
+        with pytest.raises(EntryRefused):
+            read_entry(archive, "over", max_bytes=1000)

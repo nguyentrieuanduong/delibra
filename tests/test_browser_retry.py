@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -199,3 +200,22 @@ async def test_the_browsers_result_is_named_by_the_download_rules(tmp_path: Path
     assert (refused.state, refused.reason) == ("failed", "executable file type refused (.dmg)")
     page = await run(manager, store, records, request(records, "http://files.test/view").id)
     assert (page.detected_type, page.path) == ("html", "raw/files.test/in")  # as the browser's answer declared
+
+
+@pytest.mark.asyncio
+async def test_no_page_opens_while_the_pack_changes(tmp_path: Path, pack, monkeypatch) -> None:
+    store, records, settings = project_with(tmp_path, browser_retry=True)
+    browser = FakeBrowser(tmp_path, PDF)
+    manager = DownloadManager(settings, {}, browse=browser, fetcher=server_fetcher({"/p.pdf": (403, {}, b"")}))
+    rid = request(records, "http://files.test/p.pdf").id
+    async with manager.changing_browser():
+        assert manager.browsing()
+        manager._enqueue(store.project.id, store.project_path, records, rid)
+        for _ in range(200):
+            if records.get(rid).browser_retry_used:
+                break
+            await asyncio.sleep(0.02)
+        assert records.get(rid).browser_retry_used and browser.calls == []
+        monkeypatch.setattr(browser_env, "installed", lambda home: None)  # removed meanwhile
+    await manager.idle()
+    assert browser.calls == [] and records.get(rid).reason == "the browser pack is not installed"

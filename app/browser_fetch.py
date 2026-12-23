@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+import contextlib
 from dataclasses import dataclass
 import json
 import logging
@@ -25,6 +26,7 @@ PAGE_SECONDS = 60
 SETTLE_SECONDS = 10  # for a page that checks the browser by script before it sends the file
 GRACE_SECONDS = 15  # start, settle and close, on top of the page's time
 MEMORY_LIMIT_BYTES = 3 * 1024 ** 3 // 2
+DISK_LIMIT_BYTES = 300 * 1024 ** 2  # of the job's folder: a page can unpack or make more than it receives
 POLL_SECONDS = 0.5
 LINE_MAX_BYTES = 256 * 1024
 WORKER = Path(__file__).with_name("browser_worker.py")
@@ -109,13 +111,24 @@ class _Tree:
         psutil.wait_procs(list(self.seen - {self.root}), timeout=5)
 
 
-async def _watch(tree: _Tree, proxy: JobProxy) -> str:
+def _disk_use(directory: Path) -> int:
+    total = 0
+    for folder, _, names in os.walk(directory):
+        for name in names:
+            with contextlib.suppress(OSError):  # gone meanwhile
+                total += os.lstat(os.path.join(folder, name)).st_blocks * 512
+    return total
+
+
+async def _watch(tree: _Tree, proxy: JobProxy, directory: Path) -> str:
     peak = 0
     while True:
         used = await asyncio.to_thread(tree.rss)
         peak = max(peak, used)
         if used > MEMORY_LIMIT_BYTES:
             return "the page used too much memory"
+        if await asyncio.to_thread(_disk_use, directory) > DISK_LIMIT_BYTES:
+            return "the page used too much disk space"
         if proxy.exhausted:
             return "the page is over the 100 MB limit or the run download budget"
         await asyncio.sleep(POLL_SECONDS)
@@ -157,7 +170,7 @@ async def browse(
             async with JobProxy(vetted, granted) as proxy:
                 rules = NavigationRules(check_first=check_first, filename=filename)
                 job = {"url": url, "expect_file": expect_file, "directory": str(directory), "seconds": seconds,
-                       "settle": SETTLE_SECONDS,
+                       "settle": SETTLE_SECONDS, "file_limit": FILE_MAX_BYTES + 1024 ** 2,
                        "port": proxy.port, "username": proxy.username, "password": proxy.password}
                 result = await _run(browser, job, rules, proxy, directory, seconds + GRACE_SECONDS)
                 if not rules.gave(str(result["url"])):
@@ -181,7 +194,7 @@ async def _run(browser: Browser, job: dict, rules: NavigationRules, proxy: JobPr
     )
     tree = _Tree(process.pid)
     talking = asyncio.create_task(_talk(process, job, rules))
-    watching = asyncio.create_task(_watch(tree, proxy))
+    watching = asyncio.create_task(_watch(tree, proxy, directory))
     try:
         done, _ = await asyncio.wait((talking, watching), timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
         if talking in done:

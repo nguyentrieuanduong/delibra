@@ -163,7 +163,8 @@ async function addDownloadFile(button, file, send, alertFn, refresh) {
       body: file,
     });
     if (!response.ok) {
-      alertFn(chatErrorMessage(response.status, await response.text()));
+      const text = await response.text();
+      alertFn(response.status === 413 ? "The file is over the 100 MB limit." : chatErrorMessage(response.status, text));
     }
   } catch (error) {
     alertFn("The file could not be sent.");

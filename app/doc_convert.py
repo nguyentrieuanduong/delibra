@@ -34,7 +34,7 @@ from typing import Literal
 import psutil
 
 from app import converter_bwrap, platform_support
-from app.converter_formats import KINDS
+from app.converter_formats import KINDS, OLE_MAGIC
 from app.config import CONVERTER_MEMORY_DEFAULT_GIB
 from app.storage import (
     RESERVED_SHARED_ROOTS,
@@ -50,7 +50,6 @@ LABEL = re.compile(r"[a-z0-9_]{1,40}")
 ERROR_TYPE = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,79}")
 ERROR_MAX_BYTES = 4096
 NOT_REGULAR = "converter output is not a regular file"
-OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 EXPECTED_BYTES = {"pdf": "pdf", "docx": "zip", "xlsx": "zip", "pptx": "zip", "doc": "ole", "xls": "ole"}
 INPUT_MAX_BYTES = 100 * 1024**2
 OUTPUT_MAX_BYTES = 20 * 1024**2

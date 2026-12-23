@@ -1178,6 +1178,11 @@ async def _install_browser(app) -> None:
     app.state.browser_pack_error = None if code == 0 else (lines[-1] if lines else f"exit {code}")[:300]
 
 
+async def _change_browser(app) -> None:
+    async with app.state.download_manager.changing_browser():
+        await _install_browser(app)
+
+
 @router.post("/settings/browser-pack/{action}")
 async def change_browser_pack(request: Request, action: Literal["install", "remove"]):
     _require_local(request)
@@ -1191,12 +1196,13 @@ async def change_browser_pack(request: Request, action: Literal["install", "remo
         problem = "The hidden browser is in use; try again when its download ends"
     elif action == "remove":
         try:
-            await asyncio.to_thread(browser_env.remove, app.state.settings.home)
+            async with app.state.download_manager.changing_browser():
+                await asyncio.to_thread(browser_env.remove, app.state.settings.home)
         except (browser_env.InstallError, OSError) as exc:
             problem = str(exc)
     else:
         app.state.browser_pack_error = None
-        app.state.browser_pack_task = asyncio.create_task(_install_browser(app), name="delibra-browser-pack")
+        app.state.browser_pack_task = asyncio.create_task(_change_browser(app), name="delibra-browser-pack")
     if problem is not None:
         settings = app.state.settings
         return _settings_page(request, "access", None, settings.allowed_clients, settings.allowed_hosts,

@@ -137,3 +137,14 @@ def test_the_project_switch_is_off_until_saved(tmp_path: Path) -> None:
     assert ProjectStore(project).coding_policy().downloads.browser_retry is True
     with pytest.raises(CodingPolicyError):
         DownloadPolicy.from_dict({"browser_retry": "yes"})
+
+
+def test_a_pack_being_installed_is_not_removed(tmp_path: Path) -> None:
+    import fcntl
+
+    be.install(tmp_path, run=fake_run("151"))
+    with open(tmp_path / "envs/.browser.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(be.InstallError, match="already running"):
+            be.remove(tmp_path)
+    assert be.pack_info(tmp_path) is not None

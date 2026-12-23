@@ -1,4 +1,4 @@
-import asyncio, hashlib, threading, time
+import asyncio, gzip, hashlib, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import pytest
@@ -243,3 +243,13 @@ async def test_a_download_that_cannot_be_quarantined_is_not_saved(project, monke
     with pytest.raises(FetchError, match=r"could not mark the file as downloaded from the internet \(quarantine\)"):
         await fetch(fetcher, project, "http://files.test/p", name="paper.pdf")
     assert [p for p in project.rglob("*") if p.is_file()] == []  # neither the file nor its .part
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["d.csv.gz", "d.tgz"])
+async def test_a_gzip_file_sent_with_a_gzip_encoding_header_stays_a_gzip_file(project, name):
+    body = gzip.compress(b"a,b\n1,2\n")
+    server = Server({f"/{name}": (200, {"Content-Encoding": "gzip"}, body)})
+    fetcher = Fetcher(resolve=server.resolve({"files.test": "127.0.0.1"}), address_allowed=lambda a: True)
+    result = await fetch(fetcher, project, f"http://files.test/{name}")
+    assert (result.type_warning, result.detected_type, (project / result.path).read_bytes()) == (None, "gzip", body)

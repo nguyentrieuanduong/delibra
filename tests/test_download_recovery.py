@@ -503,3 +503,25 @@ async def test_a_second_mismatch_never_displaces_the_selected_file(tmp_path: Pat
     claimed = manager.claim_file(store.project_path, store.root, first.id, "paper.pdf")
     done = await manager.add_file(store.project.id, store.project_path, store.root, claimed, "paper.pdf", "", chunks(PDF))
     assert (done.path, done.warning, done.converted_path) == ("raw/files.test/paper.pdf", None, None)
+
+
+@pytest.mark.asyncio
+async def test_a_retry_is_judged_by_the_type_the_first_redirect_named(tmp_path: Path) -> None:
+    store, records, settings = project_with(tmp_path)
+    routes = {"/view": (302, {"Location": "/paper.pdf"}, b""), "/paper.pdf": (500, {}, b""), "/login": (200, {}, PAGE)}
+    manager = DownloadManager(settings, {}, fetcher=server_fetcher(routes))
+    rid = request(records, "http://files.test/view").id
+    assert (await run(manager, store, records, rid)).promised == "pdf"
+    routes["/view"] = (302, {"Location": "/login"}, b"")
+    record = await run(manager, store, records, rid)
+    assert (record.warning, record.needs_file, record.expected) == ("Expected a PDF, received a web page", True, "pdf")
+
+
+def test_a_file_kept_over_a_restart_offers_its_conversion(tmp_path: Path) -> None:
+    _store, records, _settings = project_with(tmp_path)
+    kept = [request(records, "http://files.test/p.pdf", convert=convert).id for convert in (True, False)]
+    for rid in kept:
+        records.update(rid, state="downloading", path="raw/files.test/p.html", sha256="0" * 64)
+    records.recover()
+    assert [(records.get(rid).state, records.get(rid).convert_state, records.get(rid).convert_reason) for rid in kept] == [
+        ("downloaded", "failed", "interrupted by restart"), ("downloaded", None, None)]
