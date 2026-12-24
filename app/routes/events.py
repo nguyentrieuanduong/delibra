@@ -2,7 +2,7 @@
 
 Run output stays on its round and Auto streams. This channel carries what is
 not tied to one run: the page's project transfers (downloads, conversions,
-access requests) and the account-wide quota. See app/events.py.
+access requests, workflow changes) and the account-wide quota. See app/events.py.
 """
 
 from __future__ import annotations
@@ -68,6 +68,9 @@ async def page_events(request: Request, project: Project | None) -> AsyncIterato
                 yield event
         if "notes" in kinds:
             yield {"event": "notes", "data": ""}  # the page re-reads the list it shows
+        if "workflow" in kinds and project is not None:
+            # No data: an open workflow page fetches its own fragment.
+            yield {"event": "workflow", "data": ""}
         if "usage" in kinds:
             # No data and no file read: the page fetches /usage/badge, which
             # renders the monitor's memory.

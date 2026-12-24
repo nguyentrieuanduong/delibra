@@ -275,6 +275,23 @@ class TimeoutExtensionResult:
 
 
 @dataclass(frozen=True)
+class WorkflowTurn:
+    """One turn of a workflow task. It runs as a chat reply does (skills, downloads, code
+    execution, access and commit requests), with the workflow's material staged for it."""
+
+    run_id: str
+    phase: str
+    # The prompt, given the staged material's path; ignored without material.
+    prompt: Callable[[str], str]
+    # The saved material and its digest; None when a chat goes on in its own session.
+    context: Path | None
+    context_sha256: str | None
+    # Called under the launch locks, after the last wait and before the round exists: raises when
+    # what the agent or the run may do has changed since the turn got its slot.
+    check: Callable[[ProjectStore, SessionConfig], None]
+
+
+@dataclass(frozen=True)
 class RunRequest:
     prompt: str
     source: SourceDescriptor | None = None
@@ -292,6 +309,11 @@ class RunRequest:
     # False when a network client asked: checked again under the session lock
     # against the agent's current flag (R1-R7; the route's check may be stale).
     local: bool = True
+    workflow: WorkflowTurn | None = None
+
+    @property
+    def has_workflow_material(self) -> bool:
+        return self.workflow is not None and self.workflow.context is not None
 
 
 @dataclass(frozen=True)
@@ -418,6 +440,23 @@ class RunManager:
         finally:
             await self.release_setup_lease(lease)
 
+    async def start_workflow_turn(
+        self, project_id: str, session_id: str, turn: WorkflowTurn, *, local: bool
+    ) -> RunKey:
+        """Start one turn of the executing workflow. The workflow manager has already waited for
+        a free slot, so the project's other workflow turns may be running."""
+
+        lease, warning = await self._chat_docker_lease(project_id, session_id, local=local, workflow=turn.run_id)
+        try:
+            async with self.locks.registry_project_sessions(project_id, [session_id]):
+                return await self._start_locked(
+                    project_id, session_id,
+                    RunRequest(prompt=turn.prompt(""), workflow=turn, local=local,
+                               docker_lease=lease, docker_warning=warning),
+                )
+        finally:
+            await self.release_setup_lease(lease)
+
     async def release_setup_lease(self, lease: TurnLease | None) -> None:
         """The turn setup's release: only while no registered turn owns the lease."""
 
@@ -425,7 +464,7 @@ class RunManager:
             await lease.release()
 
     async def _chat_docker_lease(
-        self, project_id: str, session_id: str, *, local: bool
+        self, project_id: str, session_id: str, *, local: bool, workflow: str | None = None
     ) -> tuple[TurnLease | None, str | None]:
         """Docker for a code-execution chat reply, leased before the locks (a cold
         start may take minutes). A failure runs the reply without Docker."""
@@ -446,7 +485,7 @@ class RunManager:
             return None, f"Docker unavailable: {refusal}"
         # A send that will be refused under the locks must not wait on a
         # cold start first (review round 1, LM2); the locked checks repeat these.
-        self._require_chat_turn_possible(store, project_id, session_id, config)
+        self._require_chat_turn_possible(store, project_id, session_id, config, workflow)
         owner = setup_owner(project_id, session_id)
         try:
             access, state = await self.docker.lease(project_id, store.project_path, policy, owner=owner)
@@ -458,15 +497,30 @@ class RunManager:
         return TurnLease(owner, access, state, controller=self.docker, project_root=store.project_path), None
 
     def _require_chat_turn_possible(
-        self, store: ProjectStore, project_id: str, session_id: str, config: SessionConfig
+        self, store: ProjectStore, project_id: str, session_id: str, config: SessionConfig,
+        workflow: str | None = None,
     ) -> None:
         """Lock-free: the refusals `_start_locked` would give a manual turn."""
 
-        store.require_auto_inactive()
+        self._require_turn_owner(store, config, workflow)
         if config.status == "running" or any(
             key.project_id == project_id and key.session_id == session_id for key in self._active
         ):
             raise SessionBusy("session already has a running agent")
+
+    @staticmethod
+    def _require_turn_owner(store: ProjectStore, config: SessionConfig, workflow: str | None) -> None:
+        """A workflow's turns need its reservation and its own sessions; every other turn needs a
+        project without Auto or a workflow, and one of the project's agents."""
+
+        if workflow is None:
+            store.require_auto_inactive()
+            if config.workflow is not None:
+                raise ConflictError("This conversation belongs to a workflow; use the workflow page")
+            return
+        store.require_workflow_owner(workflow)
+        if config.workflow is None or config.workflow.run_id != workflow:
+            raise ConflictError("The agent does not belong to this workflow run")
 
     async def clear_context(self, project_id: str, session_id: str) -> SessionConfig:
         """Retire every round and the native session in one write.
@@ -537,6 +591,8 @@ class RunManager:
         session_id: str,
     ) -> SessionConfig:
         config = store.load_session(session_id)
+        if config.workflow is not None:
+            raise ConflictError("This conversation belongs to a workflow; use the workflow page")
         if config.status == "running" or any(
             key.project_id == project_id and key.session_id == session_id
             for key in self._active
@@ -904,6 +960,8 @@ class RunManager:
         plan = await self._prepare_code(store, session_id, config, request)
         if request.auto is None and not request.compact:
             await self._prepare_chat(store, project_id, session_id, config, request, prompts, plan)
+        if request.workflow is not None:
+            request.workflow.check(store, config)
         # Nothing may suspend from here to the registration: the listener state and the
         # setting that chose the channel are the ones registered (R15).
         workspace = store.workspace_dir(session_id)
@@ -931,6 +989,13 @@ class RunManager:
                 scope_paths=plan.code_paths, config=config,
             )
         watch = await self._watch_writes(store, config, coding_context, writable_roots, workspace)
+        if request.workflow is not None:
+            # Again: nothing below waits before the CLI starts, so what is allowed now holds then.
+            try:
+                request.workflow.check(store, config)
+            except Exception:
+                self._cleanup_input_root(staged.root)
+                raise
         context = RunContext(
             # Only the CLI gets the marking sentence: the saved prompt stays the user's own.
             user_prompt=staged.prompt + self._marking_note(store, session_id, config, plan, session, tools),
@@ -1029,7 +1094,7 @@ class RunManager:
         if request.auto is not None:
             auto_record = self._validate_auto_request(store, config, request.auto)
         else:
-            store.require_auto_inactive()
+            self._require_turn_owner(store, config, request.workflow.run_id if request.workflow is not None else None)
         if config.status == "running" or any(
             key.project_id == project_id and key.session_id == session_id
             for key in self._active
@@ -1196,6 +1261,9 @@ class RunManager:
         try:
             if request.auto is not None:
                 self._stage_auto_context(store, session_id, round_n, request.auto, staged)
+            elif request.has_workflow_material:
+                assert request.workflow is not None
+                self._stage_workflow_context(store, session_id, round_n, request.workflow, staged)
             elif request.compact:
                 staged.root, staged.history = self._stage_compaction_input(store, config, round_n)
             elif strategy == "stateless":
@@ -1238,6 +1306,22 @@ class RunManager:
         staged.record_source = SourceDescriptor(
             type="auto", staged_file=staged.source.as_posix(), source_sha256=digest)
         staged.prompt = auto.execution_prompt
+
+    def _stage_workflow_context(
+        self, store: ProjectStore, session_id: str, round_n: int, workflow: WorkflowTurn, staged: StagedInputs,
+    ) -> None:
+        """Material for this turn only: the session's own history is not staged beside it."""
+
+        assert workflow.context is not None and workflow.context_sha256 is not None
+        staged.root = self._create_input_root(store, session_id, round_n)
+        staged.source = Path("inputs") / f"round-{round_n:02d}" / "workflow-context.md"
+        digest = safe_copy_file(
+            workflow.context, store.root / "workflow-runs", store.workspace_dir(session_id) / staged.source, staged.root)
+        if digest != workflow.context_sha256:
+            raise ConflictError("The workflow material changed")
+        staged.record_source = SourceDescriptor(
+            type="workflow", staged_file=staged.source.as_posix(), source_sha256=digest)
+        staged.prompt = workflow.prompt(staged.source.as_posix())
 
     def _stage_pass_source(
         self, store: ProjectStore, session_id: str, round_n: int, source: tuple[SessionConfig, int, Path],
@@ -3142,13 +3226,13 @@ class RunManager:
             None,
         )
 
-    async def cancel(self, key: RunKey) -> None:
+    async def cancel(self, key: RunKey, *, workflow: str | None = None) -> None:
         active = self._active.get(key)
         if active is None:
             return
         async with self.locks.project_sessions(key.project_id, [key.session_id]):
-            project = self.registry.get(key.project_id)
-            ProjectStore(project).require_auto_inactive()
+            store = ProjectStore(self.registry.get(key.project_id))
+            self._require_turn_owner(store, store.load_session(key.session_id), workflow)
             active.cancel_requested = True
         await self._terminate(active)
         await asyncio.shield(active.completion)
