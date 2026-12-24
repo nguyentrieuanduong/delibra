@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
-from app.models import Project
+from app.models import Project, SessionConfig
 from app.notes import NOTE_ID, NOTE_MAX_CHARS, NoteStore, chat_note_store
 from app.project_routing import request_project
 from app.routes.auto import continue_cursor, project_auto_record
@@ -30,6 +30,16 @@ router = APIRouter()
 
 OTHER_RUN = "This page showed an earlier Auto run and is now up to date. Check your note, then send it again"
 IDLE_ONLY = "Notes can be edited only while no agent is running"
+
+
+def _agent(store: ProjectStore, session_id: str) -> SessionConfig:
+    """An agent of the project. A workflow's copy takes notes only on its task, where the check
+    counts every agent of the run (R7)."""
+
+    session = store.load_session(session_id)
+    if session.workflow is not None:
+        raise ConflictError("This conversation belongs to a workflow; write the note on its task")
+    return session
 
 
 def _render_list(request: Request, project: Project) -> HTMLResponse:
@@ -97,6 +107,7 @@ def _require_project_idle(request: Request, store: ProjectStore, project_id: str
     if (
         request.app.state.manager.has_active_project(project_id)
         or request.app.state.auto_manager.has_active_project(project_id)
+        or request.app.state.workflow_manager.has_active_project(project_id)
     ):
         raise ConflictError(IDLE_ONLY)
     try:
@@ -169,7 +180,7 @@ async def _post_chat_note(
     validate_id(session_id, "session id")
     async with request.app.state.locks.sessions(project.id, [session_id]):
         store = ProjectStore(project)
-        session = store.load_session(session_id)
+        session = _agent(store, session_id)
         require_local_for_agents(request, store, [session.id])
         # The page sent "chat" because it showed a reply; if that reply has
         # ended, refuse rather than send the note somewhere else.
@@ -191,7 +202,9 @@ async def delete_chat_note(
         raise NotFoundError("note not found")
     project = request_project(request, project_id)
     async with request.app.state.locks.sessions(project.id, [session_id]):
-        chat_note_store(ProjectStore(project), session_id).delete(note_id)
+        store = ProjectStore(project)
+        _agent(store, session_id)
+        chat_note_store(store, session_id).delete(note_id)
     return _render_chat_list(request, project, session_id)
 
 
@@ -208,7 +221,7 @@ async def edit_chat_note(
     text = validate_field(text, "Note", maximum=NOTE_MAX_CHARS)
     project = request_project(request, project_id)
     async with _idle_project(request, project) as store:
-        store.load_session(session_id)  # an unknown agent is a 404
+        _agent(store, session_id)  # an unknown agent is a 404
         require_local_for_agents(request, store, [session_id])
         chat_note_store(store, session_id).edit(note_id, text)
     return _render_chat_list(request, project, session_id)

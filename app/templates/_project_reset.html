@@ -29,12 +29,13 @@
     and the Python environment are never touched; only the full reset deletes
     the project's Docker VM. Needs no Auto run active and every agent idle.
   </p>
+  {% set paused_note = "" if not paused_workflow_runs else " Paused workflow run" ~ ("" if paused_workflow_runs|length == 1 else "s") ~ " " ~ paused_workflow_runs|join(", ") ~ " can then no longer be resumed." %}
   {% for scope, label, warning in [
-    ("history", "Clear discussion history", "Clear discussion history: remove every Auto run, every question (dismissed ones too), every note, and every agent's rounds and context? Agents and settings stay. A zip copy is saved in .delibra/archive/."),
-    ("agents", "Clear history and agents", "Clear history and agents: remove all discussion history and every agent? Settings stay. A zip copy is saved in .delibra/archive/."),
-    ("full", "Full reset", "Full reset: remove all discussion history and every agent, and reset this project's settings to defaults, and delete its Docker VM if it has one? Name, path and Python environment stay. A zip copy is saved in .delibra/archive/."),
+    ("history", "Clear discussion history", "Clear discussion history: remove every Auto run, every question (dismissed ones too), every note, and every agent's rounds and context, and every workflow run (paused ones too)? Agents, settings and saved workflows stay. A zip copy is saved in .delibra/archive/."),
+    ("agents", "Clear history and agents", "Clear history and agents: remove all discussion history, every workflow run (paused ones too) and every agent? Settings and saved workflows stay. A zip copy is saved in .delibra/archive/."),
+    ("full", "Full reset", "Full reset: remove all discussion history, every workflow run (paused ones too) and every agent, and reset this project's settings to defaults, and delete its Docker VM if it has one? Name, path and Python environment stay. A zip copy is saved in .delibra/archive/."),
   ] %}
-    <form method="post" action="{{ reset_url }}" onsubmit="return confirm({{ warning|tojson|forceescape }})">
+    <form method="post" action="{{ reset_url }}" onsubmit="return confirm({{ (warning ~ paused_note)|tojson|forceescape }})">
       <input type="hidden" name="scope" value="{{ scope }}">
       <button type="submit" {% if auto_active %}disabled{% endif %}>{{ label }}</button>
     </form>

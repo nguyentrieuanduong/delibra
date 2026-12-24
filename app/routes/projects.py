@@ -79,6 +79,7 @@ from app.storage import (
     normalize_writable_roots,
     utc_now,
 )
+from app.workflow_runs import paused_runs
 from app.urls import project_url
 from app.views import project_card
 
@@ -140,6 +141,9 @@ def _settings_lock_context(store: ProjectStore, tab: str) -> dict[str, object]:
         except StorageError:
             number = None
     locked = LOCKED_ON_TAB[tab]
+    if auto_id is None and store.active_workflow_run_id() is not None:
+        return {"lock_active": True, "lock_line": None if locked is None else (
+            f"A workflow is running: {locked[0]} {locked[1]} locked until you pause it or it ends.")}
     return {
         "lock_active": auto_id is not None,
         "lock_line": (
@@ -181,6 +185,9 @@ def _reject_running_sessions(store: ProjectStore) -> None:
 
 
 def reject_in_memory_work(request: Request, project_id: str) -> None:
+    # First: its turns count as agent work too, and only this says what to do.
+    if request.app.state.workflow_manager.has_active_project(project_id):
+        raise ConflictError("A workflow is running in this project; pause it first")
     if request.app.state.manager.has_active_project(project_id):
         raise ConflictError("project has active agent work")
     if request.app.state.auto_manager.has_active_project(project_id):
@@ -318,7 +325,7 @@ async def rebind_project(
         await _settle_restore_locked(request, candidate_path)
     candidate = registry.preview_rebind(resolved_project_id, candidate_path)
     candidate_store = ProjectStore(candidate)
-    session_ids = [session.id for session in candidate_store.list_sessions()]
+    session_ids = [session.id for session in candidate_store.list_all_sessions()]
     async with request.app.state.locks.registry_project_sessions(
         resolved_project_id,
         session_ids,
@@ -331,8 +338,9 @@ async def rebind_project(
         candidate_store = ProjectStore(candidate)
         candidate_store.clear_native_session_ids_for_relocation()
         candidate_store.migrate_session_directories()
-        for session in candidate_store.list_sessions():
+        for session in candidate_store.list_all_sessions():
             candidate_store.reconcile_session(session.id)
+        request.app.state.workflow_manager.recover(candidate_store)
         auto_migration = candidate_store.migrate_auto_run_directories()
         request.app.state.auto_manager.reconcile_store_locked(
             candidate_store,
@@ -439,8 +447,8 @@ async def _unregister_project(request: Request, project_id: str):
                 if active_id is not None:
                     raise ConflictError("project has an active Auto run")
                 _reject_running_sessions(store)
-        if store is None:
-            reject_in_memory_work(request, resolved_project_id)
+        # Always: the saved agents do not show a workflow's, which work as copies.
+        reject_in_memory_work(request, resolved_project_id)
         require_no_docker_preparation(request.app, resolved_project_id, docker)
         # The canonical disk decides, not the manifest: it may be unreadable.
         vm = controller.existing_instance(resolved_project_id)
@@ -509,7 +517,7 @@ async def reset_project(request: Request, project_id: str, scope: str = Form(...
         raise StorageError("unknown reset scope")
     project = request_project(request, project_id)
     resolved_project_id = project.id
-    session_ids = [session.id for session in ProjectStore(project).list_sessions()]
+    session_ids = [session.id for session in ProjectStore(project).list_all_sessions()]
     controller = request.app.state.docker_controller
     vm = deleting = local = None
     try:
@@ -520,7 +528,7 @@ async def reset_project(request: Request, project_id: str, scope: str = Form(...
             project = request.app.state.registry.get(resolved_project_id)
             store = ProjectStore(project)
             store.require_auto_inactive()
-            if sorted(session.id for session in store.list_sessions()) != sorted(session_ids):
+            if sorted(session.id for session in store.list_all_sessions()) != sorted(session_ids):
                 raise ConflictError("agents changed while clearing; try again")
             if scope == "full":
                 # The full level deletes the project's VM too (P4).
@@ -1231,7 +1239,9 @@ async def render_project_settings(
             "sessions": sessions,
             "health": request.app.state.health,
             "effort_levels": EFFORT_LEVELS,
-            "auto_active": store.active_auto_run_id() is not None,
+            # A running workflow locks the same controls as Auto.
+            "auto_active": store.active_auto_run_id() is not None or store.active_workflow_run_id() is not None,
+            "paused_workflow_runs": paused_runs(store) if tab == "reset" else [],
             "browser_ready": browser_env.installed(request.app.state.settings.home) is not None,
             "browser_outdated": browser_env.pack_info(request.app.state.settings.home) is not None,
             "legacy_session_ids": frozenset(migration.legacy_session_ids),

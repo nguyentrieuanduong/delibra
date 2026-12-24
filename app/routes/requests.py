@@ -22,6 +22,7 @@ from app.access_requests import (
     RequestStore,
     CLEARED_CONTEXT,
     chat_continuation_prompt,
+    grant_owners,
     sensitive_reason,
 )
 from app.auto import reconstruct_resume_cursor
@@ -42,6 +43,7 @@ APPROVE_HERE = "Only this machine can approve access."
 DECIDE_FIRST = "Decide every item first."
 NOT_PAUSED = "Auto is not paused for this request."
 NOT_LATEST = "Only the agent's latest reply continues."
+IN_WORKFLOW = "This agent works in a workflow; go on from its run page."
 NOT_BLOCKING = "Only a blocking request continues a turn."
 REPLYING = "The agent is replying; wait for it to finish."
 SHOWN = 20
@@ -76,6 +78,8 @@ def continue_refusal(store: ProjectStore, access: AccessRequest) -> str | None:
         config = store.load_session(access.agent)
     except NotFoundError:
         return NOT_LATEST
+    if config.workflow is not None:
+        return IN_WORKFLOW
     if access.round <= config.context_baseline_round:
         return CLEARED_CONTEXT
     if max((item.n for item in config.rounds), default=0) != access.round:
@@ -229,7 +233,8 @@ async def decide_item(
         agent = requests.load().find(request_id).agent  # never changes once filed
     # An approval for the agent rewrites its config, which the runner saves at turn end
     # under the session lock only: hold both (project, then session, as elsewhere).
-    async with locks.project_sessions(project.id, [agent]):
+    owners = await asyncio.to_thread(grant_owners, requests.store, agent)
+    async with locks.project_sessions(project.id, owners):
         await asyncio.to_thread(requests.decide, request_id, number - 1, decision)
     _publish(request, project.id)
     return Response(status_code=204, headers={"HX-Trigger": CHANGED})
@@ -309,8 +314,27 @@ async def remove_agent_grant(
         listed.remove(value)
 
     session_id = validate_id(session_id, "session id")
-    async with request.app.state.locks.project_sessions(project.id, [session_id]):
-        config = await asyncio.to_thread(store.update_session_grants, session_id, remove)
+    # Workflow tasks run as copies of the agent: a removed grant is removed there too. The copies go
+    # first, so after an interruption the agent still shows the grant and it can be removed again.
+    # A copy can hold a narrower grant, inside a folder the agent has as a whole: that goes too.
+    # The project lock keeps new copies from being made meanwhile.
+    def covered(held: str) -> bool:
+        return held == value or (kind == "write" and held.startswith(f"{value}/"))
+
+    def remove_covered(config: SessionConfig) -> None:
+        listed = config.code_grants if kind == "write" else config.code_hosts
+        listed[:] = [held for held in listed if not covered(held)]
+
+    locks = request.app.state.locks
+    async with locks.project_lock(project.id):
+        copies = [copy.id for copy in store.list_workflow_sessions()
+                  if copy.workflow is not None and copy.workflow.source_id == session_id
+                  and any(map(covered, copy.code_grants if kind == "write" else copy.code_hosts))]
+        for copy_id in copies:
+            async with locks.sessions(project.id, [copy_id]):
+                await asyncio.to_thread(store.update_session_grants, copy_id, remove_covered)
+        async with locks.sessions(project.id, [session_id]):
+            config = await asyncio.to_thread(store.update_session_grants, session_id, remove)
     return request.app.state.templates.TemplateResponse(
         request=request, name="_code_grants.html", context={"grants": agent_grants_view(project, config, True)}
     )

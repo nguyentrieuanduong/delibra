@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Iterator
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 import logging
@@ -322,6 +322,9 @@ class DownloadManager:
         self.fetcher = fetcher or Fetcher()
         self.model_check = model_check or run_model_check
         self.converter = converter or convert_file
+        # Taken around saving converted Markdown, which replaces a file: main.py sets the workflow
+        # pool's gate, so a save waits for another workflow agent's writing turn (R7).
+        self.saving: Callable[[str, str], AbstractAsyncContextManager[None]] = lambda _project, _session: nullcontext()
         # One conversion at a time per server: Docling can use several GB (design).
         self._convert_slot = asyncio.Semaphore(1)
         # Positions change in every project when one conversion ends: tell them all.
@@ -801,10 +804,12 @@ class DownloadManager:
             elif result.refusal:
                 update("failed", result.refusal)
             elif isinstance(record, ConversionRecord):
-                changes = self._request_result(store.project_path, target.folder, target.destination, result)
+                async with self.saving(project.id, record.agent):
+                    changes = self._request_result(store.project_path, target.folder, target.destination, result)
                 update(**changes)
             else:
-                saved = self._download_result(store.project_path, downloads, record, result)
+                async with self.saving(project.id, record.agent):
+                    saved = self._download_result(store.project_path, downloads, record, result)
                 self._refresh(project.id, store.project_path, downloads, saved)
         except asyncio.CancelledError:
             if job.cancelled:
@@ -893,7 +898,8 @@ class DownloadManager:
             changed()
 
         done = await self._run_conversion(job, project_root, store_root, record.path, started, reusable)
-        return self._request_result(project_root, folder, output, done)
+        async with self.saving(job.project_id, record.agent):
+            return self._request_result(project_root, folder, output, done)
 
     @staticmethod
     def _request_result(project_root: Path, folder: str, output: str, done: _Conversion) -> dict[str, Any]:
@@ -1377,7 +1383,8 @@ class DownloadManager:
             done = await self._run_conversion(job, project_root, store.root, record.path, started)
         except ConversionCancelled:
             return store.update(record.id, convert_state="cancelled", convert_reason=CANCELLED)
-        return self._download_result(project_root, store, record, done)
+        async with self.saving(job.project_id, record.agent):
+            return self._download_result(project_root, store, record, done)
 
     @staticmethod
     def _download_result(project_root: Path, store: DownloadStore, record: DownloadRecord,

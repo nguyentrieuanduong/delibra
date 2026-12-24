@@ -1,0 +1,73 @@
+{% set task_url = run_url ~ "/tasks/" ~ task.id %}
+<article class="workflow-task" id="task-{{ task.id }}" data-state="{{ task.state }}">
+  <h3>{{ task.name }} <span class="workflow-state">{{ task.status }}{% if task.cycles and task.turns %} · cycle {{ task.cycles }}{% endif %}</span></h3>
+  <p class="hint">{{ task.mode }} · {% for item in task.agents %}{{ item.role }}: {{ item.agent.name }} ({{ item.agent.agent }}, {{ item.agent.model|model_label }}, {{ item.agent.effort }}){% if not loop.last %} · {% endif %}{% endfor %}</p>
+  {% if task.reason %}<p class="notice" role="status">{{ task.reason }}</p>{% endif %}
+  {% if task.message_error %}<p class="notice" role="status">Your last message got no answer: {{ task.message_error }}</p>{% endif %}
+  <details id="about-{{ task.id }}" hx-preserve="true"><summary>Instructions and inputs</summary>
+    <p class="workflow-text">{{ task.instructions or "No instructions." }}</p>
+    <p class="hint">Receives the topic{% if task.inputs %} and the results of: {{ task.inputs|join(", ") }}{% endif %}.</p>
+  </details>
+  {% for turn in task.turns %}
+    {% if turn.status == "running" and turn.session_id in live_sessions %}
+      {% with key=live_key(project.id, turn.session_id, turn.round_n), session=live_sessions[turn.session_id], dom_id=turn.dom_id, workflow_view=true, chat_view=false %}{% include "_live.html" %}{% endwith %}
+    {% else %}
+      <details class="workflow-turn" id="turn-{{ turn.dom_id }}{{ '-result' if turn.result }}" hx-preserve="true"{% if turn.result %} open{% endif %}>
+        <summary>{{ turn.label }} · {{ turn.role }}{% if turn.agrees %} · agrees{% endif %}{% if turn.status != "complete" %} · {{ "stopped" if turn.status == "cancelled" else "failed" }}{% endif %}{% if turn.question %} · “{{ turn.question|truncate(80) }}”{% endif %}</summary>
+        <div hx-get="{{ run_url }}/turns/{{ turn.session_id }}/{{ turn.round_n }}" hx-trigger="{{ 'load' if turn.result else 'toggle from:closest details once' }}" hx-swap="innerHTML">Loading…</div>
+      </details>
+    {% endif %}
+  {% endfor %}
+  {% if task.decision %}
+    <div class="workflow-decision"><strong>Your decision</strong><p class="workflow-text">{{ task.decision.choice }}</p>
+      {% if task.decision.reason %}<p class="workflow-text">Reason: {{ task.decision.reason }}</p>{% endif %}
+      {% if task.decision.constraints %}<p class="workflow-text">Limits: {{ task.decision.constraints }}</p>{% endif %}</div>
+  {% endif %}
+  {% if task.can_stop or task.can_retry %}
+    <div class="workflow-item-head">
+      {% if task.can_stop %}{{ action(task_url ~ "/stop", "Stop") }}{% endif %}
+      {% if task.can_retry %}{{ action(task_url ~ "/retry", "Retry") }}{% endif %}
+    </div>
+  {% endif %}
+  {% if task.can_chat or task.can_ask %}
+    {% set again = "-" ~ task.unsent_key if task.unsent_key else "" %}
+    <form method="post" hx-post="{{ task_url }}/message" data-refusal-popup hx-swap="none" {{ cleared() }}>
+      {% if task.can_ask %}
+        <label>Ask one agent (the discussion stays where it is)
+          <select id="role-{{ task.id }}{{ again }}" name="role" hx-preserve="true">{% for role in task.roles %}<option value="{{ role }}"{% if again and role == task.unsent_role %} selected{% endif %}>{{ role }}</option>{% endfor %}</select>
+        </label>
+      {% endif %}
+      <textarea id="message-{{ task.id }}{{ again }}" name="text" rows="3" maxlength="20000" aria-label="Message" required hx-preserve="true">
+{{ task.unsent or "" }}</textarea>
+      <button type="submit">Send</button>
+    </form>
+  {% endif %}
+  {% if task.can_add_cycles %}
+    <form method="post" class="inline-form" hx-post="{{ task_url }}/cycles" data-refusal-popup hx-swap="none">
+      <label class="auto-choice">Discuss for <input type="number" id="cycles-{{ task.id }}" name="cycles" min="1" max="50" value="1" required hx-preserve="true"> more cycle(s)</label>
+      <button type="submit">Add cycles</button>
+    </form>
+  {% endif %}
+  {% if task.can_approve %}
+    <form method="post" class="workflow-approve" hx-post="{{ task_url }}/approve" data-refusal-popup hx-swap="none">
+      <input type="hidden" name="shown" value="{{ task.turn_count }}">
+      {% if task.asks_decision %}
+        <label>What do you choose? <textarea id="choice-{{ task.id }}" name="choice" rows="3" maxlength="20000" required hx-preserve="true"></textarea></label>
+        <label>Why? (optional) <textarea id="reason-{{ task.id }}" name="reason" rows="2" maxlength="20000" hx-preserve="true"></textarea></label>
+        <label>Limits the next tasks must respect (optional) <textarea id="constraints-{{ task.id }}" name="constraints" rows="2" maxlength="20000" hx-preserve="true"></textarea></label>
+        <label class="auto-choice"><input type="radio" id="next-{{ task.id }}-continue" name="next_step" value="continue" checked hx-preserve="true"> Continue with the next task</label>
+        <label class="auto-choice"><input type="radio" id="next-{{ task.id }}-stop" name="next_step" value="stop" hx-preserve="true"> Stop the workflow here</label>
+      {% endif %}
+      <button type="submit">{{ "Save my decision" if task.asks_decision else "Approve and continue" }}</button>
+    </form>
+  {% endif %}
+  {% if task.notes %}<ul class="workflow-notes">{% for note in task.notes %}<li class="workflow-text">{{ note.text }}</li>{% endfor %}</ul>{% endif %}
+  {% if task.can_note %}
+    <details id="note-{{ task.id }}" hx-preserve="true"><summary>Add a note</summary>
+      <form method="post" hx-post="{{ task_url }}/note" data-refusal-popup hx-swap="none" {{ cleared() }}>
+        <label>Agents read it from this task's next turn <textarea name="text" rows="2" maxlength="20000" required></textarea></label>
+        <button type="submit">Save note</button>
+      </form>
+    </details>
+  {% endif %}
+</article>

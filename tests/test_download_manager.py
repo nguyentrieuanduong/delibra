@@ -1535,3 +1535,36 @@ def test_tool_turn_notes_name_the_tools_and_leave_no_spool(tmp_path) -> None:
     assert "requests/" not in notes
     assert not (tmp_path / "downloads" / "requests").exists() and not (tmp_path / "convert" / "requests").exists()
     assert (tmp_path / "downloads").is_dir() and (tmp_path / "convert").is_dir()
+
+
+@pytest.mark.asyncio
+async def test_converted_markdown_is_saved_only_inside_the_saving_gate(tmp_path):
+    """A workflow's writing turn holds the gate; a save by another agent waits for it (WF1, R7)."""
+
+    from contextlib import asynccontextmanager
+
+    from app.convert_store import ConversionStore
+
+    manager, turn = setup(tmp_path)
+    source = turn.project_root / "report.pdf"
+    source.write_bytes(b"%PDF-1.7 synthetic file")
+    opened, asked = asyncio.Event(), []
+
+    async def fake(staged, **kwargs):
+        return ConvertResult("converted", None, b"Sample report", "pdf")
+
+    @asynccontextmanager
+    async def gate(project_id, session_id):
+        asked.append((project_id, session_id))
+        await opened.wait()
+        yield
+
+    manager.converter, manager.saving = fake, gate
+    row = manager.convert_manual(turn.project_root, turn.store_root, turn.project_id, "raw", source.name)
+    await until(lambda: bool(asked))
+    assert asked == [("p1", "")]
+    assert not list(turn.project_root.rglob("*.md"))
+    opened.set()
+    await drain(manager)
+    saved = next(item for item in ConversionStore(turn.store_root).load() if item.id == row.id)
+    assert saved.state == "converted" and (turn.project_root / saved.output).read_bytes() == b"Sample report"

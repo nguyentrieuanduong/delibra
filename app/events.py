@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 # Account-wide kinds reach every page, with or without a project.
 ACCOUNT_KINDS = frozenset({"usage"})
 # Project kinds reach only pages of their project.
-PROJECT_KINDS = frozenset({"transfers", "notes"})
+PROJECT_KINDS = frozenset({"transfers", "notes", "workflow"})
 # How long a wake carrying quota waits for the rest of its burst: parallel turns
 # (several projects, several agents) record within moments of each other, and
 # each badge fetch is a request. At most about two per second per page.

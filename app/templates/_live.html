@@ -28,6 +28,8 @@
   <pre class="live-text" sse-swap="text_delta,snapshot" hx-swap="beforeend"></pre>
   <div class="live-progress" sse-swap="progress" hx-swap="beforeend"></div>
   <span class="live-reset" sse-swap="reset" hx-swap="none" hidden></span>
+  {# A workflow's turn is stopped and followed on the workflow page. #}
+  {% if not workflow_view|default(false) %}
   <button
     type="button"
     data-disable-during-auto
@@ -42,6 +44,7 @@
     hx-target="#{{ dom_id }}"
     hx-swap="outerHTML"
   ></span>
+  {% endif %}
 </section>
 {% if usage_badge_oob|default(false) %}{% include "_usage_badge.html" %}{% endif %}
 {% if agent_card_oob|default(false) %}{% include "_agent_card_oob.html" %}{% endif %}

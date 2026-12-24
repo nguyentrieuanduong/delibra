@@ -1264,6 +1264,51 @@ budget but a fresh timeout version and extension audit. Rejected stale, late, or
 over-cap submissions refresh the authoritative controls and never revive a
 finished process.
 
+## Workflows
+
+A workflow runs a sequence of tasks on one topic. **Settings → Workflows** (this machine only)
+lists the built-in **Research and report** workflow, in a two-agent and a one-agent form, and your
+own. Copy one or create one, then add, remove, rename and reorder stages, sub-stages and tasks.
+Saved workflows are shared by every project and live in `$DELIBRA_HOME/workflows/`, one JSON file each.
+To share or back up a workflow, copy its file; the list names it. **Import** adds such a file and never
+replaces a workflow: one that differs from yours, or whose name is taken, is added under a new name.
+The file holds the task instructions but no agents, permissions, project paths or runs.
+
+- **Tasks.** *Chat* talks with you until you finish it. *Single agent* runs one turn. *Debate* uses
+  Auto's preparation, discussion and agreement rules. A task, sub-stage or stage can wait for your
+  approval, and a task can ask for your decision: what you choose, why, and limits for later tasks.
+  A new task is a debate in which every agent first prepares alone, or a single turn where only one
+  agent works. In the built-in workflow every task but the draft prepares first, and the plan
+  waits for your approval. Preparation adds one turn per agent; untick it to save them. A new debate
+  has at most 3 cycles.
+- **Agents.** A workflow names roles. When you start it on a project's **Workflows** page, you choose
+  a different project agent for each role. Tasks inherit their agents from the sub-stage, stage or
+  workflow unless they name their own. Each agent works in a private copy per task, with its own
+  history and workspace; its own chat is neither read nor changed.
+- **What a task receives.** Your decisions and your notes for that task, the topic, and the results of
+  every earlier task (for a debate, each agent's last reply). What does not fit the byte limit
+  (`DELIBRA_STATELESS_HISTORY_LIMIT`) is named by its file so the agent can read it.
+- **Steering.** Notes reach a task's next turn, not the one under way. While a debate waits, you can
+  ask one agent directly or add cycles. **Stop** ends one task's turn; **Retry** repeats only what has
+  no result. A provider's quota limit pauses only the tasks using it. Agents cannot ask
+  live questions in a workflow yet.
+- **One at a time.** A project runs one workflow, and Chat, Auto, resets and agent changes wait for
+  it. **Pause** lets current turns finish and frees the project; **Resume** goes on. After a restart a
+  run is paused, and nothing is repeated until you press Retry or Resume.
+- **Agents working at once.** Two turns in all projects together and one per project by default
+  (Settings → Workflows, up to 16). Turns that can write shared project folders run one at a time in a
+  project, and a converted document is saved only while no other agent's writing turn runs. Download
+  checks run separately and can overlap.
+- **Storage.** Runs are in `.delibra/workflow-runs/run-<n>/`: the version of the workflow the run
+  started with, its state and the exact material each turn received. Every **Clear and reset** level
+  archives and removes them, paused ones included; saved workflows stay. **Restore**
+  brings runs back as ended: you can read them, not go on with them.
+
+Accepted risks: agents of one run can read each other's files, as elsewhere in Delibra. An agent
+without a sandbox, or one using local Docker, can write anywhere you can, including saved history.
+Its turns run alone in the project, and the start and run pages say so. A network client that may not
+run code execution cannot start or steer a run in which any agent has it.
+
 ## Auto questions
 
 An Auto agent that needs something only you can decide asks through its

@@ -18,6 +18,7 @@ from app.code_execution import (
 from app.models import AutoRunRecord
 from app.security import is_loopback_client, require_code_execution_local
 from app.storage import ProjectStore
+from app.workflow_runs import WorkflowRun
 
 
 def code_execution_allowed_here(request: Request) -> bool:
@@ -51,6 +52,15 @@ def require_local_for_agents(request: Request, store: ProjectStore, session_ids:
 
 def require_local_for_run(request: Request, store: ProjectStore, record: AutoRunRecord) -> None:
     require_local_for_agents(request, store, (item.session_id for item in record.participants))
+
+
+def require_local_for_workflow(request: Request, store: ProjectStore, run: WorkflowRun) -> None:
+    """Every action that starts or steers a turn of the run: all its agents count (R7)."""
+
+    require_local_for_agents(request, store, {
+        *(agent.session_id for agent in run.agents.values()),
+        *(session_id for task in run.tasks.values() for session_id in task.sessions.values()),
+    })
 
 
 def require_local_for_project(request: Request, store: ProjectStore) -> None:

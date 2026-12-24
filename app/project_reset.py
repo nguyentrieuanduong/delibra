@@ -14,6 +14,7 @@ from app.archive import write_archive
 from app.notes import NoteStore, chat_note_store
 from app.questions import QuestionStore
 from app.storage import ProjectStore, StorageError
+from app.workflow_runs import WorkflowRunStore
 
 CLEAR_SCOPES = ("history", "agents", "full")
 
@@ -43,7 +44,8 @@ def reset_sources(store: ProjectStore, scope: str) -> list[Path]:
         questions.view_path,
         *_with_backup(notes.history_path),
         notes.view_path,
-        *(store.session_dir(session.id) for session in store.list_sessions()),
+        WorkflowRunStore(store).root,
+        *(store.session_dir(session.id) for session in store.list_all_sessions()),
         *(_with_backup(store.manifest_path) if scope == "full" else ()),
     ]
 
@@ -61,11 +63,17 @@ def clear_project(store: ProjectStore, scope: str, *, view_limit: int) -> Path:
     sessions = store.list_sessions()
     if scope != "history":
         remember(store, [session.id for session in sessions])  # before anything goes
+    # Every level removes the workflow runs with their agents' copies, paused runs included (R7).
+    workflow_sessions = store.list_workflow_sessions()
+    workflow_runs = WorkflowRunStore(store)
     archive = write_archive(store.root, scope, reset_sources(store, scope), project_id=store.project.id, level=scope)
     try:
         store.clear_auto_runs()
         questions.clear()
         notes.clear()
+        workflow_runs.clear()
+        for session in workflow_sessions:
+            store.delete_session(session.id)
         for session in sessions:
             if scope == "history":
                 store.clear_session_history(session.id)

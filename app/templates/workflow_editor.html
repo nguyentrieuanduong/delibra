@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}{{ draft.name }} · Workflow · Delibra{% endblock %}
+{% block body_class %}settings-page{% endblock %}
+{% block content %}
+  <h1>Global settings</h1>
+  {% if error %}<div hidden data-page-alert>{{ error }}</div>{% endif %}
+  {% include "_settings_tabs.html" %}
+  <p><a href="/settings/workflows">All workflows</a></p>
+  {% if read_only %}
+    <form method="post" action="/settings/workflows/{{ draft.id }}/copy" class="inline-form">
+      <p class="notice">A built-in workflow cannot be changed. <button type="submit">Copy to edit</button></p>
+    </form>
+  {% endif %}
+  {% include "_workflow_form.html" %}
+{% endblock %}

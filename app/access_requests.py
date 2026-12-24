@@ -505,6 +505,17 @@ async def private_host_warnings(
     return warnings
 
 
+def grant_owners(store: ProjectStore, agent_id: str) -> list[str]:
+    """Whose config an agent's grant goes to. A workflow runs copies of the agent: the grant is the
+    agent's own too, and first, so its settings always show it and removing it reaches the copies."""
+
+    try:
+        copied = store.load_session(agent_id).workflow
+    except NotFoundError:
+        copied = None
+    return [agent_id] if copied is None else [copied.source_id, agent_id]
+
+
 def _grant(store: ProjectStore, agent_id: str, item: AccessItem, *, for_project: bool) -> None:
     if item.kind == "host":
         if for_project:
@@ -514,8 +525,9 @@ def _grant(store: ProjectStore, agent_id: str, item: AccessItem, *, for_project:
                 store.set_network_allowlist([*policy.network_allowlist, item.target],
                                             warnings=list(dict.fromkeys(warnings)))
         else:
-            store.update_session_grants(agent_id, lambda config: config.code_hosts.extend(
-                [item.target] if item.target not in config.code_hosts else []))
+            for owner in grant_owners(store, agent_id):
+                store.update_session_grants(owner, lambda config: config.code_hosts.extend(
+                    [item.target] if item.target not in config.code_hosts else []))
         return
     normalize_code_grants([item.target], reserved=git_reserved(store.project_path).folders)
     agent = store.load_session(agent_id).agent
@@ -533,7 +545,8 @@ def _grant(store: ProjectStore, agent_id: str, item: AccessItem, *, for_project:
         def add(config: SessionConfig) -> None:
             config.code_grants = normalize_code_grants([*config.code_grants, item.target])
 
-        store.update_session_grants(agent_id, add)
+        for owner in grant_owners(store, agent_id):
+            store.update_session_grants(owner, add)
 
 
 def _materialize(project: Path, item: AccessItem) -> None:

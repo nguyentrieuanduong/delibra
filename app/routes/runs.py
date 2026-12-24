@@ -15,10 +15,13 @@ from app.auto import ACTIVE_AUTO_STATUSES
 from app.models import RunKey, SourceDescriptor
 from app.project_routing import request_project
 from app.routes.usage import usage_badge_context
-from app.routes.guards import code_execution_allowed_here, require_local_for_agents, require_local_for_run
+from app.routes.guards import (
+    code_execution_allowed_here, require_local_for_agents, require_local_for_run, require_local_for_workflow,
+)
 from app.security import validate_field, validate_pass_prompt_template_field
 from app.storage import ConflictError, NotFoundError, ProjectStore, validate_id
 from app.views import agent_views, round_dom_id
+from app.workflow_runs import WorkflowRunStore
 
 
 router = APIRouter()
@@ -122,7 +125,7 @@ async def timeout_fragment(
 
 def _require_local_for_round(request: Request, project_id: str, session_id: str, round_n: int) -> None:
     """More time is more shell time: this machine only for an agent with code
-    execution, or a turn of an Auto run that has one (review round 1)."""
+    execution, or a turn of an Auto run or a workflow that has one (review round 1)."""
 
     validate_id(session_id, "session id")
     store = ProjectStore(request_project(request, project_id))
@@ -131,6 +134,8 @@ def _require_local_for_round(request: Request, project_id: str, session_id: str,
     round_record = next((item for item in config.rounds if item.n == round_n), None)
     if round_record is not None and round_record.auto is not None:
         require_local_for_run(request, store, store.load_auto_run(round_record.auto.auto_id))
+    if config.workflow is not None:
+        require_local_for_workflow(request, store, WorkflowRunStore(store).by_id(config.workflow.run_id))
 
 
 @router.post(

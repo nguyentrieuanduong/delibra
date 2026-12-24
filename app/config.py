@@ -221,6 +221,34 @@ def save_longest_conversion_minutes(home: Path, minutes: object) -> None:
     _save_setting(home, CONVERSION_MINUTES_KEY, minutes, _conversion_minutes_ok, CONVERSION_MINUTES_REFUSED)
 
 
+# How many workflow turns (CLI processes) may run at once (workflow design, R8).
+WORKFLOW_POOLS_KEY = "workflow_pools"
+WORKFLOW_POOLS_DEFAULT = {"global": 2, "project": 1}
+WORKFLOW_POOL_MAX = 16
+WORKFLOW_POOLS_REFUSED = (
+    f"workflow limits must be whole numbers from 1 to {WORKFLOW_POOL_MAX}, and a project's limit cannot be above "
+    "the limit for all projects"
+)
+
+
+def _workflow_pools_ok(value: object) -> bool:
+    return (isinstance(value, dict) and set(value) == set(WORKFLOW_POOLS_DEFAULT)
+            and all(type(item) is int and 1 <= item <= WORKFLOW_POOL_MAX for item in value.values())
+            and value["project"] <= value["global"])
+
+
+def read_workflow_pools(home: Path) -> tuple[int, int]:
+    """(all projects, one project); the defaults when absent, invalid or unreadable."""
+
+    pools = _read_setting(home, WORKFLOW_POOLS_KEY, _workflow_pools_ok, WORKFLOW_POOLS_DEFAULT)
+    return pools["global"], pools["project"]
+
+
+def save_workflow_pools(home: Path, total: object, project: object) -> None:
+    _save_setting(home, WORKFLOW_POOLS_KEY, {"global": total, "project": project}, _workflow_pools_ok,
+                  WORKFLOW_POOLS_REFUSED)
+
+
 # Which channel agents' requests use, per provider (MCP design, amendment 2026-12-17 M4).
 REQUEST_CHANNELS_KEY = "request_channels"
 REQUEST_CHANNEL_PROVIDERS = ("claude", "codex")

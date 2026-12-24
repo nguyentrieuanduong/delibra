@@ -55,7 +55,7 @@ async def test_a_project_page_first_gets_its_transfers_and_the_quota(tmp_path: P
 
         first = await anext(stream)  # the page compares it with its own mark (AR-20)
         assert first == {"event": "restored", "data": app.state.restore_gate.mark(project.id)}
-        assert await _names(stream, 5) == ["downloads", "conversions", "access", "notes", "usage"]
+        assert await _names(stream, 6) == ["downloads", "conversions", "access", "notes", "workflow", "usage"]
         await stream.aclose()
 
 
@@ -66,7 +66,7 @@ async def test_quota_from_parallel_turns_reaches_the_page_once_without_a_file_re
     app, project = _app(tmp_path)
     async with app.router.lifespan_context(app):
         stream = events_route.page_events(_request(app), project)
-        await _names(stream, 6)
+        await _names(stream, 7)
 
         def no_file_read(*_args, **_kwargs):
             raise AssertionError("a quota event must not re-read project files")

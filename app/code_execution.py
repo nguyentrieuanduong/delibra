@@ -352,7 +352,8 @@ def agents_have_code_execution(store: ProjectStore, session_ids: Iterable[str]) 
     """Whether any of these agents has the code execution flag (deleted ones are skipped)."""
 
     wanted = set(session_ids)
-    return any(session.code_execution for session in store.list_sessions() if session.id in wanted)
+    # Workflow sessions included: a guard on one of them must see its flag.
+    return any(session.code_execution for session in store.list_all_sessions() if session.id in wanted)
 
 
 def project_has_code_execution(store: ProjectStore) -> bool:

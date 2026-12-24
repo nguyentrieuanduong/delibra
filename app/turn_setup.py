@@ -69,7 +69,7 @@ def choose_session(
         # that cannot be rolled back if the commit then fails. The native id is surrendered
         # on commit, not here.
         return SessionChoice("stateless")
-    if request.force_stateless or replay_code_chat or fresh_native:
+    if request.force_stateless or replay_code_chat or fresh_native or request.has_workflow_material:
         return SessionChoice("stateless", forget_native=True)
     return SessionChoice("native" if round_n == 1 or config.cli_session_id else "stateless", config.cli_session_id)
 
@@ -122,7 +122,7 @@ def new_round(
     staged: StagedInputs, coding_warnings: Sequence[str], timeout: TimeoutRecord,
 ) -> RoundRecord:
     warnings = [STATELESS_CONTINUATION_WARNING] if (
-        request.auto is None and round_n > 1 and strategy == "stateless") else []
+        request.auto is None and not request.has_workflow_material and round_n > 1 and strategy == "stateless") else []
     if plan.code_paths is not None:
         warnings += [f"Default root for code execution skipped: {item}" for item in plan.code_paths.skipped]
         warnings += plan.code_paths.warnings

@@ -307,6 +307,16 @@ async def edit_session(
     ))
 
 
+def _project_agent(store: ProjectStore, session_id: str) -> SessionConfig:
+    """An agent the user manages. A workflow's copy of one is steered only on the workflow's page,
+    where the check counts every agent of the run (R7)."""
+
+    config = store.load_session(session_id)
+    if config.workflow is not None:
+        raise ConflictError("This conversation belongs to a workflow; use the workflow page")
+    return config
+
+
 async def _edit_session(
     request: Request,
     project_id: str,
@@ -347,7 +357,7 @@ async def _edit_session(
         project = request.app.state.registry.get(resolved_project_id)
         store = ProjectStore(project)
         store.require_auto_inactive()
-        config = store.load_session(session_id)
+        config = _project_agent(store, session_id)
         if config.status == "running":
             raise ConflictError("cannot edit a running session")
         if refuse_code:
@@ -483,7 +493,7 @@ async def _set_permanent_session_name(
         project = request.app.state.registry.get(resolved_project_id)
         store = ProjectStore(project)
         store.require_auto_inactive()
-        config = store.load_session(session_id)
+        config = _project_agent(store, session_id)
         if config.status == "running":
             raise ConflictError("cannot name a running session")
         store.set_legacy_session_name(session_id, name)
@@ -543,6 +553,7 @@ async def _delete_session(
         project = request.app.state.registry.get(resolved_project_id)
         store = ProjectStore(project)
         store.require_auto_inactive()
+        _project_agent(store, session_id)
         store.delete_session(session_id)
     if return_to == "settings":
         return _back_to_agents_tab(project)
