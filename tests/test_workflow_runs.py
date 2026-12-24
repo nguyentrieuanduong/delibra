@@ -9,7 +9,7 @@ import pytest
 
 from app.models import SessionConfig
 from app.storage import ConflictError, NotFoundError, ProjectStore, RegistryStore, StorageError
-from app.workflow_forms import FormError, clean_decision, clean_items
+from app.workflow_forms import FormError, clean_decision, clean_items, clean_review
 from app.workflow_paths import Review, RunPath
 from app.workflow_prompts import form_states, render_context, turn_prompt
 from app.workflow_runs import (
@@ -398,6 +398,7 @@ def test_a_change_says_what_else_it_does(store: ProjectStore) -> None:
     lambda data: data["tasks"]["a"].update(origin=["a"]),
     lambda data: data["approval_log"][0].update(tasks={"a": "1"}),
     lambda data: data["lists"]["b"].update(made=1),
+    lambda data: data["tasks"]["c"]["forms"][0]["content"].update(outcome="maybe"),
 ])
 def test_a_damaged_path_makes_the_run_unreadable(store: ProjectStore, damage) -> None:
     files, run = make(store, definition({"id": "s", "name": "S", "items": [
@@ -410,6 +411,10 @@ def test_a_damaged_path_makes_the_run_unreadable(store: ProjectStore, damage) ->
     log_approval(run, "s", "now")
     run.history.append(TaskRun("a", 3, focus=Focus("why", "user"), review=Review([1], "joint", "user", "now")))
     run.tasks["a"].origin = ["a", 1]
+    add_form(run.tasks["c"], "review", reply(store, run, "c", "Lead", "single", "x"), clean_review({
+        "outcome": "return", "summary": "s", "paths": [{"path": 1, "assessment": "x"}], "tasks": ["a"],
+        "question": "q"}), confirmed=True)
+    run.tasks["c"].inputs = versions(run, "c")
     files.save(run)
     assert files.load(1) == run
     data = json.loads(json.dumps(run.to_dict()))

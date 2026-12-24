@@ -24,7 +24,7 @@ from app.storage import (
     atomic_write_json, atomic_write_json_recovery_pair, ensure_owned_directory, load_owned_json_recover, utc_now,
     validate_id,
 )
-from app.workflow_forms import FormError, changed_workflow, clean_change, clean_decision, clean_items, digest
+from app.workflow_forms import FormError, changed_workflow, clean_change, clean_decision, clean_items, clean_review, digest
 from app.workflow_paths import REPORTS, Review, RunPath, expand_paths, prefix
 from app.workflows import (
     Expansion, Instance, ItemList, OpenRepeat, Spot, SubStage, Task, Workflow, WorkflowError, WorkItem,
@@ -257,9 +257,10 @@ class StageApproval:
 
 def _saved_form(data: dict[str, Any]) -> FormVersion:
     form = _checked(FormVersion(**data))
-    if form.kind not in ("decision", "items"):
+    if form.kind not in ("decision", "items", "review"):
         raise TypeError("a form's kind is invalid")
-    form.content = clean_decision(form.content) if form.kind == "decision" else clean_items(form.content, "adaptive")
+    form.content = (clean_decision(form.content) if form.kind == "decision" else
+                    clean_review(form.content) if form.kind == "review" else clean_items(form.content, "adaptive"))
     return form
 
 

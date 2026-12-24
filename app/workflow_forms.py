@@ -1,4 +1,5 @@
-"""What agents submit in a workflow: a decision record, a repeat's list, a plan change (R2, D13).
+"""What agents submit in a workflow: a decision record, a repeat's list, a review of the paths,
+a plan change (R2, R4, D13).
 
 Pure: each `clean_*` checks one submission and returns its canonical content; the same rules hold
 for a file, an MCP call and what the user edits. Nothing here can approve anything.
@@ -13,6 +14,7 @@ import json
 import re
 from typing import Any
 
+from app.workflow_paths import REPORTS
 from app.workflows import (
     INSTRUCTIONS_MAX, MAX_ITEMS, MODES, NAME_MAX, ItemList, Workflow, WorkflowError, WorkItem,
     clean_text, new_item_id,
@@ -140,6 +142,48 @@ def item_list(content: dict[str, Any], allowed: int | None) -> ItemList:
 
     items = tuple(WorkItem(item["title"], tuple(item["aspects"]), tuple(item["sources"])) for item in content["items"])
     return ItemList(items, len(items) if allowed is None else min(allowed, len(items)))
+
+
+# --- The review of the paths (D12, R4) -------------------------------------------------------------
+
+OUTCOMES = ("proceed", "return", "branch")
+
+
+def clean_review(raw: object) -> dict[str, Any]:
+    """The shape only; app/workflow_branches.py checks it against the run's paths and tasks. A run may
+    have any number of both, so only the form's size limits them."""
+
+    data = _keys(raw, ("outcome", "summary", "paths", "report", "tasks", "question", "name"), "the review")
+    outcome = data.get("outcome")
+    if outcome not in OUTCOMES:
+        raise FormError("outcome must be proceed, return or branch")
+    paths = []
+    for place, raw_path in enumerate(_list(data, "paths", "paths", FORM_MAX_BYTES, required=True), start=1):
+        label = f"Path entry {place}"
+        path = _keys(raw_path, ("path", "accept", "assessment"), label)
+        if type(path.get("path")) is not int or type(path.get("accept", False)) is not bool:
+            raise FormError(f"{label}: give the path's number, and accept as true or false")
+        paths.append({"path": path["path"], "accept": path.get("accept", False) and outcome == "proceed",
+                      "assessment": _text(path, "assessment", f"{label}: assessment", required=True)})
+    if len({path["path"] for path in paths}) != len(paths):
+        raise FormError("a path is in the review twice")
+    review: dict[str, Any] = {
+        "outcome": outcome, "summary": _text(data, "summary", "summary", required=True),
+        "paths": sorted(paths, key=lambda path: path["path"])}
+    if outcome == "proceed":
+        report = data.get("report", "joint")
+        if report not in REPORTS:
+            raise FormError("report must be joint or separate")
+        if not any(path["accept"] for path in paths):
+            raise FormError("accept at least one path, or choose return or branch")
+        return _sized({**review, "report": report})
+    review |= {"tasks": _texts(data, "tasks", "Task", FORM_MAX_BYTES, 60),
+               "question": _text(data, "question", "question", required=True)}
+    if not review["tasks"]:
+        raise FormError("name at least one task to do again")
+    if outcome == "branch":
+        review["name"] = _text(data, "name", "name", NAME_MAX, required=True, lines=False)
+    return _sized(review)
 
 
 # --- A change to the plan (D1, C14) ----------------------------------------------------------------
@@ -276,6 +320,23 @@ FORMS: dict[str, FormKind] = {
              "sources": {"type": "array", "maxItems": MAX_SOURCES, "items": _string(1_000)}}, ["title"])}},
             ["items"]),
         '{"items": [{"title": "...", "aspects": ["...", "..."], "sources": ["earlier task name, file path or URL"]}]}'),
+    "review": FormKind(
+        "submit_path_review", "path-review.json", "review of the paths",
+        "Submit what follows from comparing the paths: proceed to the report, return to earlier tasks, or branch.",
+        _schema(
+            {"outcome": {"enum": list(OUTCOMES)}, "summary": _string(description="What the comparison shows"),
+             "paths": {"type": "array", "minItems": 1, "items": _object(
+                 {"path": {"type": "integer", "minimum": 1}, "accept": {"type": "boolean"},
+                  "assessment": _string(description="Findings, gaps and doubts of this path")}, ["path", "assessment"])},
+             "report": {"enum": list(REPORTS)},
+             "tasks": {"type": "array", "items": _string(60),
+                       "description": "return or branch: ids of tasks of one path and one stage to do again"},
+             "question": _string(description="return or branch: what to recheck or explore"),
+             "name": _string(NAME_MAX, "branch: a short name")},
+            ["outcome", "summary", "paths"]),
+        '{"outcome": "proceed", "summary": "...", "paths": [{"path": 1, "accept": true, "assessment": "..."}], '
+        '"report": "joint"} or {"outcome": "return", "summary": "...", "paths": [{"path": 1, "assessment": "..."}], '
+        '"tasks": ["task id"], "question": "..."} or the same with "outcome": "branch" and "name": "..."'),
     "change": FormKind(
         "propose_plan_change", "plan-change.json", "plan change",
         "Propose adding, changing or removing tasks that have not started. Only the user can approve it.",
