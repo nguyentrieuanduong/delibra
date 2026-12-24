@@ -147,6 +147,8 @@ PAUSE_ON = (
     "unless your turn ends the run by agreement or the cycle limit, the run then pauses for the "
     "user after your turn"
 )
+# A workflow turn: only its own task waits (WF2).
+PAUSE_TASK = "this task then waits for the user after your turn"
 PAUSE_OFF = "this run does not pause, so continue on your stated assumption"
 MARKING = (
     " After you read a note, record it in {marks} as JSON "
@@ -510,7 +512,7 @@ _SPECS = (
                          ("Delibra tools (MCP)", QUESTION_TOOL_RULES))),
             _p("max_questions", "the per-turn limit", sample="3"),
             _p("pause", "what a blocking question does", locked=True, sample=PAUSE_ON,
-               variants=(("Pause on", PAUSE_ON), ("Pause off", PAUSE_OFF))),
+               variants=(("Pause on", PAUSE_ON), ("Pause off", PAUSE_OFF), ("Workflow", PAUSE_TASK))),
         ),
     ),
     PromptSpec(

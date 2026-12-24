@@ -34,6 +34,7 @@ from app.storage import (
     load_owned_json_recover,
     utc_now,
 )
+from app.workflows import shown_name, without_hidden
 
 
 QUESTIONS_DIR = "questions"
@@ -42,6 +43,7 @@ ASSUMPTION_MAX_CHARS = 2_000
 ANSWER_MAX_CHARS = 20_000
 QUESTION_ID = re.compile(r"Q[1-9][0-9]{0,8}")
 _OUTBOX_KEYS = frozenset({"question", "assumption", "blocking"})
+_SURROGATE = re.compile("[\ud800-\udfff]")  # legal in JSON, but no file or page can hold one
 VIEW_COPY_NAME = "questions.json"
 # Live questions: one JSON file per question (or batch) in this directory.
 SPOOL_NAME = "outbox"
@@ -91,10 +93,15 @@ def proposal(item: Any, *, label: str) -> ProposedQuestion:
         raise OutboxError(f"{label} must be an object")
     unknown = sorted(set(item) - _OUTBOX_KEYS)
     if unknown:
-        raise OutboxError(f"{label} has unknown keys: {', '.join(unknown)}")
+        raise OutboxError(f"{label} has unknown keys: {', '.join(shown_name(key) for key in unknown[:10])}")
     question = item.get("question")
     assumption = item.get("assumption", "")
     blocking = item.get("blocking", False)
+    # The user answers what the page shows, so agents must not read more than that in it.
+    question = without_hidden(question) if isinstance(question, str) else question
+    assumption = without_hidden(assumption) if isinstance(assumption, str) else assumption
+    if any(isinstance(text, str) and _SURROGATE.search(text) for text in (question, assumption)):
+        raise OutboxError(f"{label} must be valid Unicode text")
     if (
         not isinstance(question, str)
         or not question.strip()
@@ -805,9 +812,10 @@ def remove_spool_entry(spool_dir: Path, name: str) -> None:
 
 def questions_prompt(
     view_path: Path, spool_dir: Path | None, *, pause_enabled: bool, prompts: Prompts = BUILT_IN,
-    tool: bool = False,
+    tool: bool = False, pause: str | None = None,
 ) -> str:
-    """Read answers on every turn; ask through the tool, or when a spool is available."""
+    """Read answers on every turn; ask through the tool, or when a spool is available. `pause`
+    replaces the text on what a blocking question does."""
 
     read_view = " " + prompts.render("questions_read", view_path=view_path.as_posix())
     if not tool and spool_dir is None:
@@ -817,7 +825,7 @@ def questions_prompt(
         question_file=QUESTION_TOOL if tool else QUESTION_FILE.format(spool=spool_dir.as_posix()),
         file_rules=QUESTION_TOOL_RULES if tool else question_file_rules(prompts.template("questions_ask")),
         max_questions=str(TURN_MAX_QUESTIONS),
-        pause=PAUSE_ON if pause_enabled else PAUSE_OFF,
+        pause=pause or (PAUSE_ON if pause_enabled else PAUSE_OFF),
     )
 
 

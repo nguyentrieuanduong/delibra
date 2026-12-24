@@ -60,7 +60,7 @@ class LiveQuestions:
     spool_dir: Path
     asked_by: str
     asked_by_name: str
-    auto_run: int
+    auto_run: int | None  # None: a workflow's own questions
     cycle: int | None
     round_n: int
     asked: list[Question] = field(default_factory=list)

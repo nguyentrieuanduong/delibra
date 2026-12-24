@@ -1,0 +1,59 @@
+{# The forms of a run: read-only views, and the fields the user edits. Preserved blocks carry the version in their
+   id: typed text survives a refresh, and a newer version replaces the fields. #}
+{% macro record_view(content) %}
+  <dl class="workflow-record">
+    {% for key, label in record_texts %}{% if content[key] %}<dt>{{ label }}</dt><dd class="workflow-text">{{ content[key] }}</dd>{% endif %}{% endfor %}
+    {% for option in content.options %}
+      <dt>Option {{ loop.index }}: {{ option.name }}</dt>
+      <dd>{% for key, label in option_texts %}{% if option[key] %}<p class="workflow-text"><strong>{{ label }}:</strong> {{ option[key] }}</p>{% endif %}{% endfor %}
+        {% if option.sources %}<p class="workflow-text"><strong>Sources:</strong> {{ option.sources|join("\n") }}</p>{% endif %}</dd>
+    {% endfor %}
+  </dl>
+{% endmacro %}
+{% macro items_view(items) %}
+  <ol>{% for item in items %}<li>{{ item.title }}{% if item.aspects and item.aspects|list != [item.title] %}: {{ item.aspects|join("; ") }}{% endif %}{% if item.sources %} <span class="hint">Sources: {{ item.sources|join("; ") }}</span>{% endif %}</li>{% endfor %}</ol>
+{% endmacro %}
+{% macro versions_view(versions, task_id) %}
+  <details id="versions-{{ task_id }}-{{ versions|length }}" hx-preserve="true"><summary>What the agents submitted ({{ versions|length }})</summary>
+    <div class="workflow-versions">
+      {% for version in versions %}<div><strong>{{ form_titles[version.kind]|capitalize }}, version {{ version.n }} · {{ version.role }}</strong>
+        {% if version.kind == "decision" %}{{ record_view(version.content) }}{% else %}{{ items_view(version.content["items"]) }}{% endif %}</div>{% endfor %}
+    </div>
+  </details>
+{% endmacro %}
+{% macro area(name, label, value, most=4000) %}<label>{{ label }} <textarea name="{{ name }}" rows="2" maxlength="{{ most }}">{{ value }}</textarea></label>{% endmacro %}
+{# A one-line field shows only its beginning. #}
+{% macro full(text) %}{% if text|default("", true)|length > 40 %}<span class="hint" data-full>In full: {{ text }}</span>{% endif %}{% endmacro %}
+{# `early`: the agents still work on it, so the long form starts folded. #}
+{% macro record_fields(record, task_id, early) %}
+  {% set key = "record-" ~ task_id ~ "-" ~ (record.version.n if record.version else 0) %}
+  {% set content = record.content or {} %}
+  <details id="{{ key }}" class="workflow-edit" hx-preserve="true"{% if not early %} open{% endif %}><summary>Decision record{% if record.version %} (version {{ record.version.n }} by {{ record.version.role }}{% if not record.settled %}, not agreed{% endif %}){% else %} (the agents submitted none){% endif %}</summary>
+    {% for name, label in record_texts %}{{ area("record_" ~ name, label, content[name]|default("")) }}{% endfor %}
+    {% for option in (content.options|default([], true)) + [{}] %}
+      {% if not option %}<details><summary>Add another option</summary>{% endif %}
+      <fieldset><legend>{% if option %}Option {{ loop.index }}{% else %}Another option{% endif %}</legend>
+        <label>Name <input name="option_name" value="{{ option.name|default("") }}" maxlength="300">{{ full(option.name) }}</label>
+        {% for name, label in option_texts %}{{ area("option_" ~ name, label, option[name]|default("")) }}{% endfor %}
+        {{ area("option_sources", "Sources, one per line", option.sources|default([])|join("\n"), 31000) }}
+      </fieldset>
+      {% if not option %}</details>{% endif %}
+    {% endfor %}
+  </details>
+{% endmacro %}
+{% macro item_fields(rows, grouping, key) %}
+  <div class="workflow-items" id="{{ key }}" hx-preserve="true">
+    {% for item in (rows + [{}, {}, {}])[:limits_max] %}
+      <div class="workflow-item-head">
+        <label><span>{{ "Item" if grouping == "separate" else "Group" }} <span data-row-number>{{ loop.index }}</span></span> <input name="item_title" value="{{ item.title|default("") }}" maxlength="300">{{ full(item.title) }}</label>
+        {% set aspects = item.aspects|default([])|list %}
+        {# Its only aspect is the title, as the user edits it, unless the agents named another one. #}
+        {% if grouping == "separate" and aspects in ([], [item.title]) %}<input type="hidden" name="item_aspects" value="">
+        {% elif grouping == "separate" %}<label>Aspect to research <input name="item_aspects" value="{{ aspects[0] }}" maxlength="300">{{ full(aspects[0]) }}</label>
+        {% else %}<label>Aspects, one per line <textarea name="item_aspects" rows="2">{{ item.aspects|default([])|join("\n") }}</textarea></label>{% endif %}
+        <label>Sources, one per line <textarea name="item_sources" rows="2" placeholder="earlier task name, file or link">{{ item.sources|default([])|join("\n") }}</textarea></label>
+      </div>
+    {% endfor %}
+    <button type="button" data-add-item data-most="{{ limits_max }}"{% if rows|length + 3 >= limits_max %} hidden{% endif %}>Add a row</button>
+  </div>
+{% endmacro %}

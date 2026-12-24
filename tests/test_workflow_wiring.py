@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
+import re
 import time
 from urllib.parse import quote
 import zipfile
@@ -308,6 +309,25 @@ def test_a_question_without_an_answer_is_offered_to_the_same_agent(tmp_path: Pat
         page = client.get(f"{site.url}/1").text
     assert "Why?</textarea>" in page and '<option value="Second" selected>' in page
     assert '<option value="Lead">' in page
+
+
+def test_the_same_question_to_another_agent_is_offered_to_that_one(tmp_path: Path) -> None:
+    """The page keeps what a field it already shows holds, so each agent needs a field of its own."""
+
+    site = Site(tmp_path, definition(task("a", "debate", max_cycles=1)),
+                [PlannedOutput("1", "continue"), PlannedOutput("2", "continue"),
+                 PlannedOutput("x", provider_error=True), PlannedOutput("x", provider_error=True)])
+    fields = []
+    with site.client() as client:
+        site.start(client)
+        site.until(lambda run: run.tasks["a"].status == "paused")
+        for count, role in ((3, "Second"), (4, "Lead")):
+            assert client.post(f"{site.url}/1/tasks/a/message", data={"text": "Why?", "role": role}).status_code == 204
+            site.until(lambda run: len(run.tasks["a"].turns) == count and run.tasks["a"].message_error)
+            page = client.get(f"{site.url}/1").text
+            assert f'<option value="{role}" selected>' in page
+            fields.append(re.search(r'<select id="(role-a[^"]*)"', page)[1])
+    assert len(set(fields)) == 2
 
 
 def test_removing_a_grant_reaches_a_narrower_one_of_a_copy(tmp_path: Path) -> None:

@@ -1,6 +1,7 @@
 {% macro action(url, label, confirm=none) %}<form method="post" class="inline-form" hx-post="{{ url }}" data-refusal-popup hx-swap="none"{% if confirm %} hx-confirm="{{ confirm }}"{% endif %}><button type="submit">{{ label }}</button></form>{% endmacro %}
 {# After success only this field is emptied; a refusal keeps the text. #}
 {% macro cleared() %}hx-on::after-request="if (event.detail.successful) this.reset()"{% endmacro %}
+{% from "_workflow_forms.html" import record_view, items_view, versions_view, record_fields, item_fields with context %}
 <div id="workflow-status">
   <h1>Run {{ run.number }} · {{ run.workflow.name }}</h1>
   <p class="workflow-state">{{ run_status }} · {{ progress }}{% if run.reason %} · {{ run.reason }}{% endif %}</p>
@@ -12,13 +13,52 @@
   {% if active %}<p class="hint">Pause lets the current turns finish; then you can use Chat and Auto, and resume later.</p>{% endif %}
   {% if open and alone_agents %}<p class="notice">{{ alone_agents|join(", ") }}: Delibra cannot limit what {{ "this agent writes" if alone_agents|length == 1 else "these agents write" }}, so {{ "its" if alone_agents|length == 1 else "their" }} turns run alone in this project.</p>{% endif %}
   <details id="workflow-topic" hx-preserve="true"><summary>Topic</summary><p class="workflow-text">{{ run.topic }}</p></details>
+  {% for proposal in proposals %}
+    <section class="notice workflow-proposal" aria-label="Proposed change {{ proposal.id }}">
+      <h2>{{ proposal.role }} proposes a change to the plan</h2>
+      <p class="workflow-text">{{ proposal.reason }}</p>
+      <ul>
+        {% for change in proposal.changes %}<li>
+          {% if change.action == "add" %}Add “{{ change.name }}” ({{ change.mode }}) after “{{ change.target }}”
+          {% elif change.action == "remove" %}Remove “{{ change.target }}”
+          {% else %}Change “{{ change.target }}”{% if change.name %}: rename it to “{{ change.name }}”{% endif %}{% endif %}{% if change.note %}. {{ change.note }}{% endif %}
+          {% if change.instructions %}<details id="change-{{ proposal.id }}-{{ loop.index }}" hx-preserve="true" open><summary>{{ "New instructions" if change.action == "change" else "Instructions" }}</summary><p class="workflow-text">{{ change.instructions }}</p>{% if change.before %}<p class="hint">Now:</p><p class="workflow-text">{{ change.before }}</p>{% endif %}</details>{% endif %}
+        </li>{% endfor %}
+      </ul>
+      {% if open %}<p class="hint">No new task starts until you decide. The saved workflow stays as it is; only this run changes.</p>
+      <div class="workflow-item-head">
+        <form method="post" class="inline-form" hx-post="{{ run_url }}/changes/{{ proposal.id }}" data-refusal-popup hx-swap="none"><input type="hidden" name="approve" value="true"><button type="submit">Approve the change</button></form>
+        <form method="post" class="inline-form" hx-post="{{ run_url }}/changes/{{ proposal.id }}" data-refusal-popup hx-swap="none"><button type="submit">Keep the plan</button></form>
+      </div>{% endif %}
+    </section>
+  {% endfor %}
   {% for stage in stages %}
     <section class="workflow-stage" aria-label="Stage {{ loop.index }}: {{ stage.name }}">
       <h2>{{ loop.index }}. {{ stage.name }}</h2>
       {% for part in stage.parts %}
-        {% if part.name %}<h3>{{ part.name }}</h3>{% endif %}
+        {% if part.name %}<h3>{{ part.name }}{% if part.item %}: {{ part.item.title }}{% endif %}</h3>{% endif %}
         {% for task in part.tasks %}{% include "_workflow_task.html" %}{% endfor %}
         {% if part.waiting %}<div class="notice">Sub-stage finished. {{ action(run_url ~ "/approve/" ~ part.id, "Approve and continue") }}</div>{% endif %}
+      {% endfor %}
+      {% for repeat in stage.repeats %}
+        <div class="workflow-task" id="list-{{ repeat.key }}">
+          <h3>{{ repeat.name }}{% if repeat.lane %} (run {{ repeat.lane }}){% endif %} <span class="workflow-state">{% if repeat.list %}{{ repeat.waiting|length }} more waiting{% else %}Needs its list{% endif %}</span></h3>
+          {% if repeat.list %}
+            {% if repeat.list.allowed %}<p>{{ repeat.list.allowed }} of {{ repeat.list["items"]|length }} may run. These wait for you:</p>{% else %}<p>You have not said how many may run. These wait for you:</p>{% endif %}
+            {{ items_view(repeat.waiting) }}
+            {% if open %}<div class="workflow-item-head">
+              <form method="post" class="inline-form" hx-post="{{ run_url }}/lists/{{ repeat.key }}/extra" data-refusal-popup hx-swap="none"><input type="hidden" name="shown" value="{{ repeat.list["items"]|length }}"><input type="hidden" name="allow" value="true"><button type="submit">Run them</button></form>
+              {% if repeat.list.allowed %}<form method="post" class="inline-form" hx-post="{{ run_url }}/lists/{{ repeat.key }}/extra" data-refusal-popup hx-swap="none"><input type="hidden" name="shown" value="{{ repeat.list["items"]|length }}"><button type="submit">Leave them out</button></form>{% endif %}
+            </div>{% endif %}
+          {% elif repeat.agents_write %}<p class="hint">Runs once per item. The agents write the list in an earlier task.</p>
+          {% elif open %}
+            <form method="post" hx-post="{{ run_url }}/lists/{{ repeat.key }}" data-refusal-popup hx-swap="none">
+              <p class="hint">This runs once per {{ "item" if repeat.grouping == "separate" else "group" }}. Write the list; empty rows are ignored.</p>
+              {{ item_fields([], repeat.grouping, "items-" ~ repeat.key) }}
+              <button type="submit">Save the list</button>
+            </form>
+          {% endif %}
+        </div>
       {% endfor %}
       {% if stage.waiting %}<div class="notice">Stage finished. {{ action(run_url ~ "/approve/" ~ stage.id, "Approve and continue") }}</div>{% endif %}
     </section>

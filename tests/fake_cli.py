@@ -109,6 +109,28 @@ def main() -> int:
         (project / "figures" / "gone.txt").unlink()
         (project / ".venv" / "lib.py").write_text("installed\n", encoding="utf-8")
         mode = "success"
+    if mode.startswith("workflow-"):
+        # A workflow turn that submits what the mode names, as files: record, list, question, change.
+        folder = Path("questions")
+        forms = {
+            "record": ("decision-record.json", {
+                "question": "Which tool fits?", "constraints": "Offline use", "recommendation": "Use the small tool",
+                "objection": "It has no import", "uncertainty": "Its price next year", "would_change": "A larger team",
+                "options": [{"name": "Small tool", "solves": "Daily notes", "costs": "Free",
+                             "sources": ["https://example.org/small"]},
+                            {"name": "Large tool", "shortfalls": "Needs a server", "costs": "90 USD a year"}]}),
+            "list": ("item-list.json", {"items": [
+                {"title": "Cost", "aspects": ["licence", "training"]}, {"title": "Safety", "aspects": ["backups"]}]}),
+            "question": ("outbox/q1.json", {"questions": [
+                {"question": "Which year matters?", "assumption": "This year", "blocking": True}]}),
+            "change": ("plan-change.json", {"revision": 1, "reason": "Nobody checks the licence.", "changes": [
+                {"action": "add", "after": "a", "name": "Check the licence", "mode": "single",
+                 "instructions": "Read the licence text."}]}),
+        }
+        for part in mode.split("-")[1:]:
+            name, content = forms[part]
+            (folder / name).write_text(json.dumps(content), encoding="utf-8")
+        mode = "success"
     if mode == "commit-request":
         # A code-execution turn that writes a file into figures/, asks Delibra to
         # commit it and to commit README.md (outside its scope), then reads both results.
@@ -164,7 +186,7 @@ def main() -> int:
             time.sleep(0.3)
         emit({"kind": "result", "text": "done"})
         return 0
-    if mode in {"mcp-ask", "refuse-then-ask", "mcp-ask-claude", "mcp-ask-fail"}:
+    if mode in {"mcp-ask", "refuse-then-ask", "mcp-ask-claude", "mcp-ask-fail", "mcp-ask-silent"}:
         # A real MCP client over HTTP (stdlib only): discovery, then one tools/call per item.
         import urllib.error
         import urllib.request
@@ -177,7 +199,7 @@ def main() -> int:
                 with urllib.request.urlopen(request, timeout=10) as reply:
                     body = reply.read()
             except urllib.error.HTTPError as refused:
-                body = refused.read()
+                body = refused.read() if "json" in refused.headers.get("content-type", "") else b""
             return json.loads(body) if body else {}
 
         if mode == "refuse-then-ask":
@@ -190,10 +212,15 @@ def main() -> int:
                          "clientInfo": {"name": "fake", "version": "1"}}})
         post({"jsonrpc": "2.0", "method": "notifications/initialized"})
         post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        calls = json.loads(args.mcp_calls or "[]")
+        names = [arguments.get("__tool", "ask_user") for arguments in calls]
         # MCP step 2: an item may name its tool ("__tool"); the default is ask_user.
         answers = [post({"jsonrpc": "2.0", "id": 3 + index, "method": "tools/call",
                          "params": {"name": arguments.pop("__tool", "ask_user"), "arguments": arguments}})
-                   for index, arguments in enumerate(json.loads(args.mcp_calls or "[]"))]
+                   for index, arguments in enumerate(calls)]
+        if mode != "mcp-ask-silent":  # as the real CLIs do, report each call in the output
+            for name, answer in zip(names, answers):
+                emit({"kind": "mcp_call", "tool": name, "ok": not answer.get("result", {"isError": True}).get("isError")})
         if mode == "mcp-ask-fail":  # the calls were made, then the provider failed
             emit({"kind": "error", "text": "provider failed"})
             return 1

@@ -1,12 +1,13 @@
 """Workflow definitions: the plan a user writes, and how it resolves into tasks.
 
-Design: docs/specs/2026-12-17-custom-workflows-design.md (D4, D5, D7, R6). Pure: no I/O.
+Design: docs/specs/2026-12-17-custom-workflows-design.md (D3 to D7, R6). Pure: no I/O.
 A definition names agent *roles* ("Lead", "Second"); each project binds roles to its own agents
 when a run starts, so one definition is reusable everywhere.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 import re
 from typing import Any
@@ -23,19 +24,30 @@ MAX_STAGES = 20
 MAX_TASKS = 100
 MAX_CYCLES = 50
 DEFAULT_CYCLES = 3
+# How a repeated task or sub-stage divides its work (D7): one run per aspect, or per related group.
+GROUPINGS = ("separate", "adaptive")
+MAX_ITEMS = 50
 ITEM_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 # Text a reader is not shown but an agent reads. Zero-width characters that come along when copying
 # from a web page are dropped. The rest is refused: controls, direction overrides, blank letters, tags
 # (except in a flag), and joiners, marks and variation selectors in a row or where they change
 # nothing, which can spell out hidden words. Emoji and scripts keep the single ones they need.
 DROPPED = re.compile("[\u00ad\u200b\u2060\ufeff]")
-_FLAG = re.compile("\U0001f3f4[\U000e0030-\U000e0039\U000e0061-\U000e007a]{3,6}\U000e007f")
-_JOINERS, _VARIATION = "\u200c\u200d", "\u180b-\u180d\ufe00-\ufe0f\U000e0100-\U000e01ef"
+# England, Scotland and Wales, the only flags fonts draw from tags. Others look like a black flag but can spell words.
+_FLAG = re.compile("\U0001f3f4(?:%s)\U000e007f" % "|".join(
+    "".join(chr(0xE0000 + ord(letter)) for letter in place) for place in ("gbeng", "gbsct", "gbwls")))
+_JOINERS, _VARIATION = "\u200c\u200d", "\u180b-\u180d\u180f\ufe00-\ufe0f\U000e0100-\U000e01ef"
 INVISIBLE = re.compile(
-    "[\x80-\x9f\u034f\u115f\u1160\u17b4\u17b5\u180e\u2028-\u202e\u2061-\u206f\u2800\u3164\uffa0\ufff9-\ufffb"
-    "\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e007f]"
+    "[\x80-\x9f\u034f\u115f\u1160\u17b4\u17b5\u180e\u2028-\u202e\u2061-\u206f\u2800\u3164\uffa0\ufff0-\ufffb"
+    "\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e00ff\U000e01f0-\U000e0fff]"
     f"|[{_VARIATION}]{{2}}|[{_JOINERS}]{{2}}|[{_VARIATION}{_JOINERS}\u061c\u200e\u200f]{{3}}"
     "|(?<![\u3400-\u9fff\uf900-\ufaff\U00020000-\U0003ffff])[\U000e0100-\U000e01ef]")
+# Flags, and the separator that belongs to Mongolian spelling.
+_KEPT_OR_HIDDEN = re.compile(
+    f"(?P<kept>{_FLAG.pattern}|(?<=[\u1820-\u18aa])\u180e(?=[\u1820-\u18aa]))|{INVISIBLE.pattern}")
+# NUL stays, for the caller to refuse: it is never part of a text.
+_SEPARATORS = str.maketrans({**{code: None for code in (*range(1, 32), 127) if chr(code) not in "\t\n"},
+                             "\r": "\n", "\u2028": "\n", "\u2029": "\n", "\x85": "\n", "\u2800": " "})
 
 
 class WorkflowError(ValueError):
@@ -46,7 +58,9 @@ def new_item_id() -> str:
     return uuid4().hex[:12]
 
 
-def _text(value: object, label: str, maximum: int, *, required: bool = True, lines: bool = False) -> str:
+def clean_text(value: object, label: str, maximum: int, *, required: bool = True, lines: bool = False) -> str:
+    """The rules for all text in a workflow, from the user, a file or an agent."""
+
     if not isinstance(value, str):
         raise WorkflowError(f"{label} must be text")
     text = DROPPED.sub("", value.replace("\r\n", "\n")).strip()
@@ -64,7 +78,16 @@ def _text(value: object, label: str, maximum: int, *, required: bool = True, lin
     return text
 
 
-def _shown(name: str) -> str:
+def without_hidden(text: str) -> str:
+    """The text as a page shows it. For words that must not be lost, where `clean_text` would refuse them."""
+
+    text = DROPPED.sub("", text.replace("\r\n", "\n")).translate(_SEPARATORS)
+    while (left := _KEPT_OR_HIDDEN.sub(lambda found: found.group() if found.group("kept") else "", text)) != text:
+        text = left  # what stood around a hidden character may now be a hidden sequence itself
+    return text
+
+
+def shown_name(name: str) -> str:
     """A name from the file inside a message: whatever a page cannot hold is spelled out."""
 
     return (name if name.isprintable() else ascii(name))[:60]
@@ -81,7 +104,7 @@ def _keys(data: object, allowed: set[str], label: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise WorkflowError(f"{label} must be an object")
     if unknown := sorted(set(data) - allowed):
-        raise WorkflowError(f"{label} has unknown fields: {', '.join(_shown(item) for item in unknown)}")
+        raise WorkflowError(f"{label} has unknown fields: {', '.join(shown_name(item) for item in unknown)}")
     return data
 
 
@@ -98,10 +121,42 @@ def _agents(value: object, label: str) -> tuple[str, ...] | None:
         return None
     if not isinstance(value, list) or not value or any(not isinstance(item, str) for item in value):
         raise WorkflowError(f"{label}: choose at least one agent role, or inherit")
-    roles = tuple(_text(item, f"{label}: agent role", 40) for item in value)
+    roles = tuple(clean_text(item, f"{label}: agent role", 40) for item in value)
     if len(set(roles)) != len(roles):
         raise WorkflowError(f"{label}: each agent role can be chosen once")
     return roles
+
+
+@dataclass(frozen=True)
+class Repeat:
+    """A task or sub-stage that runs once per item of a list (D3, D5)."""
+
+    grouping: str
+    # Runs allowed without asking the user again; None: the user has not said yet, so all wait.
+    limit: int | None = None
+    # The task whose agents write the list; "" when the user writes it.
+    source: str = ""
+
+    @classmethod
+    def from_dict(cls, raw: object, label: str) -> "Repeat | None":
+        if raw is None:
+            return None
+        data = _keys(raw, {"grouping", "limit", "source"}, f"{label}: the repeat setting")
+        if data.get("grouping") not in GROUPINGS:
+            raise WorkflowError(f"{label}: choose one run per item or per group of items")
+        source = data.get("source", "")
+        return cls(data["grouping"], repeat_limit(data.get("limit"), label), _item_id(source) if source else "")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"grouping": self.grouping, "limit": self.limit, "source": self.source}
+
+
+def repeat_limit(value: object, label: str) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or not 1 <= value <= MAX_ITEMS:
+        raise WorkflowError(f"{label}: the number of runs must be a whole number from 1 to {MAX_ITEMS}")
+    return value
 
 
 @dataclass(frozen=True)
@@ -123,14 +178,15 @@ class Task:
     max_cycles: int = DEFAULT_CYCLES
     # Runs alongside the task before it, in the same stage or sub-stage (D8).
     with_previous: bool = False
+    repeat: Repeat | None = None
 
     KEYS = {"kind", "id", "name", "mode", "instructions", "agents", "approval", "decision", "prepare",
-            "agreement", "agreement_threshold", "max_cycles", "with_previous"}
+            "agreement", "agreement_threshold", "max_cycles", "with_previous", "repeat"}
 
     @classmethod
     def from_dict(cls, raw: object) -> "Task":
         data = _keys(raw, cls.KEYS, "a task")
-        name = _text(data.get("name"), "Task name", NAME_MAX)
+        name = clean_text(data.get("name"), "Task name", NAME_MAX)
         mode = data.get("mode")
         if mode not in MODES:
             raise WorkflowError(f"{name}: choose Chat, Single agent or Debate")
@@ -148,13 +204,13 @@ class Task:
         decision = _flag(data, "decision")
         return cls(
             id=_item_id(data.get("id")), name=name, mode=mode,
-            instructions=_text(data.get("instructions", ""), f"{name}: instructions", INSTRUCTIONS_MAX,
+            instructions=clean_text(data.get("instructions", ""), f"{name}: instructions", INSTRUCTIONS_MAX,
                                required=False, lines=True),
             agents=_agents(data.get("agents"), name),
             approval=_flag(data, "approval") or decision or mode == "chat",
             decision=decision, prepare=_flag(data, "prepare") and mode == "debate",
             agreement=agreement, agreement_threshold=threshold, max_cycles=cycles,
-            with_previous=_flag(data, "with_previous"),
+            with_previous=_flag(data, "with_previous"), repeat=Repeat.from_dict(data.get("repeat"), name),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -163,7 +219,7 @@ class Task:
             "instructions": self.instructions, "agents": None if self.agents is None else list(self.agents),
             "approval": self.approval, "decision": self.decision, "prepare": self.prepare,
             "agreement": self.agreement, "agreement_threshold": self.agreement_threshold, "max_cycles": self.max_cycles,
-            "with_previous": self.with_previous,
+            "with_previous": self.with_previous, "repeat": None if self.repeat is None else self.repeat.to_dict(),
         }
 
 
@@ -174,23 +230,26 @@ class SubStage:
     approval: bool = False
     agents: tuple[str, ...] | None = None
     tasks: tuple[Task, ...] = ()
+    repeat: Repeat | None = None
 
     @classmethod
     def from_dict(cls, raw: object) -> "SubStage":
-        data = _keys(raw, {"kind", "id", "name", "approval", "agents", "tasks"}, "a sub-stage")
-        name = _text(data.get("name"), "Sub-stage name", NAME_MAX)
+        data = _keys(raw, {"kind", "id", "name", "approval", "agents", "tasks", "repeat"}, "a sub-stage")
+        name = clean_text(data.get("name"), "Sub-stage name", NAME_MAX)
         tasks = data.get("tasks")
         if not isinstance(tasks, list) or not tasks:
             raise WorkflowError(f"{name}: add at least one task")
         if any(isinstance(item, dict) and item.get("kind") == "substage" for item in tasks):
             raise WorkflowError(f"{name}: a sub-stage cannot contain another sub-stage")
         return cls(id=_item_id(data.get("id")), name=name, approval=_flag(data, "approval"),
-                   agents=_agents(data.get("agents"), name), tasks=tuple(Task.from_dict(item) for item in tasks))
+                   agents=_agents(data.get("agents"), name), tasks=tuple(Task.from_dict(item) for item in tasks),
+                   repeat=Repeat.from_dict(data.get("repeat"), name))
 
     def to_dict(self) -> dict[str, Any]:
         return {"kind": "substage", "id": self.id, "name": self.name, "approval": self.approval,
                 "agents": None if self.agents is None else list(self.agents),
-                "tasks": [item.to_dict() for item in self.tasks]}
+                "tasks": [item.to_dict() for item in self.tasks],
+                "repeat": None if self.repeat is None else self.repeat.to_dict()}
 
 
 @dataclass(frozen=True)
@@ -204,7 +263,7 @@ class Stage:
     @classmethod
     def from_dict(cls, raw: object) -> "Stage":
         data = _keys(raw, {"id", "name", "approval", "agents", "items"}, "a stage")
-        name = _text(data.get("name"), "Stage name", NAME_MAX)
+        name = clean_text(data.get("name"), "Stage name", NAME_MAX)
         items = data.get("items")
         if not isinstance(items, list) or not items:
             raise WorkflowError(f"{name}: add at least one task")
@@ -236,11 +295,11 @@ class Workflow:
         data = _keys(raw, {"format", "id", "name", "description", "roles", "agents", "stages"}, "the workflow")
         if data.get("format") != FORMAT:
             raise WorkflowError("this workflow was saved in a format this version cannot read")
-        name = _text(data.get("name"), "Workflow name", NAME_MAX)
+        name = clean_text(data.get("name"), "Workflow name", NAME_MAX)
         roles = data.get("roles")
         if not isinstance(roles, list) or not 1 <= len(roles) <= MAX_ROLES:
             raise WorkflowError(f"define 1 to {MAX_ROLES} agent roles")
-        names = tuple(_text(item, "Agent role", 40) for item in roles)
+        names = tuple(clean_text(item, "Agent role", 40) for item in roles)
         if len({item.casefold() for item in names}) != len(names):
             raise WorkflowError("agent roles must have different names")
         stages = data.get("stages")
@@ -248,7 +307,7 @@ class Workflow:
             raise WorkflowError(f"add 1 to {MAX_STAGES} stages")
         workflow = cls(id=_item_id(data.get("id")), name=name, roles=names,
                        stages=tuple(Stage.from_dict(item) for item in stages),
-                       description=_text(data.get("description", ""), "Description", DESCRIPTION_MAX,
+                       description=clean_text(data.get("description", ""), "Description", DESCRIPTION_MAX,
                                          required=False, lines=True),
                        agents=_agents(data.get("agents") or list(names), "The workflow") or names)
         planned = plan(workflow)  # checks every task's team
@@ -266,6 +325,7 @@ class Workflow:
             raise WorkflowError("an item id is invalid")
         if len(set(ids)) != len(ids):
             raise WorkflowError("two items have the same id")
+        _check_sources(workflow, planned)
         return workflow
 
     def to_dict(self) -> dict[str, Any]:
@@ -327,17 +387,212 @@ def plan(workflow: Workflow) -> list[PlannedTask]:
     return planned
 
 
+# --- Repeats ----------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class WorkItem:
+    """One entry of a repeat's list: an aspect, or a group of related ones (D7)."""
+
+    title: str
+    aspects: tuple[str, ...] = ()
+    # What this item needs: names of earlier tasks, files and links. Naming an earlier task puts
+    # its result into the item's material and the other results behind file names (D7).
+    sources: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ItemList:
+    """The settled list of one repeat. The first `allowed` items run; the rest wait for the user."""
+
+    items: tuple[WorkItem, ...]
+    allowed: int
+    # Items the user decided not to run, kept for the record.
+    left_out: tuple[WorkItem, ...] = ()
+
+
+@dataclass(frozen=True)
+class Part:
+    """Which item of which repeat a task instance works on."""
+
+    repeat_id: str
+    number: int
+    items: tuple[WorkItem, ...]
+
+    @property
+    def item(self) -> WorkItem:
+        return self.items[self.number - 1]
+
+
+@dataclass(frozen=True)
+class Instance(PlannedTask):
+    """A planned task as it runs: once, or once per item (`<task id>_<number>`)."""
+
+    id: str = ""
+    # The sub-stage run it belongs to: tasks of different runs do not see each other.
+    lane: int | None = None
+    parts: tuple[Part, ...] = ()
+
+    def after(self, group: int, substage: SubStage | None, lane: int | None) -> bool:
+        """Whether this task comes after work in that group and sub-stage run."""
+
+        return group < self.group and (lane is None or substage is not self.substage or lane == self.lane)
+
+
+@dataclass(frozen=True)
+class OpenRepeat:
+    """A repeat with items that may not run yet: no list, or more items than allowed."""
+
+    key: str
+    item: Task | SubStage
+    stage: Stage
+    substage: SubStage | None
+    lane: int | None
+    group: int  # the last group it covers
+
+
+@dataclass(frozen=True)
+class Place:
+    """A stage, or one run of a sub-stage, with the tasks inside."""
+
+    id: str
+    item: Stage | SubStage
+    lane: int | None
+    tasks: tuple[Instance, ...]
+    open: tuple[OpenRepeat, ...]
+
+
+@dataclass(frozen=True)
+class Expansion:
+    tasks: tuple[Instance, ...]
+    places: tuple[Place, ...]
+    open: tuple[OpenRepeat, ...]
+
+
+def repeated_items(workflow: Workflow) -> list[tuple[Task | SubStage, SubStage | None]]:
+    """Every repeated task and sub-stage, with the sub-stage a repeated task is in."""
+
+    found: list[tuple[Task | SubStage, SubStage | None]] = []
+    for stage in workflow.stages:
+        for item in stage.items:
+            if item.repeat is not None:
+                found.append((item, None))
+            if isinstance(item, SubStage):
+                found += [(task, item) for task in item.tasks if task.repeat is not None]
+    return found
+
+
+def fed_repeat(workflow: Workflow, task_id: str) -> tuple[Task | SubStage, SubStage | None] | None:
+    """The repeat whose list this task's agents write."""
+
+    return next((entry for entry in repeated_items(workflow)
+                 if entry[0].repeat is not None and entry[0].repeat.source == task_id), None)
+
+
+def list_key(item: Task | SubStage, substage: SubStage | None, lane: int | None) -> str:
+    """Where a repeat's list is kept. Inside a repeated sub-stage every run has its own list,
+    unless one task before the sub-stage writes it for all of them."""
+
+    assert item.repeat is not None
+    own = substage is not None and lane is not None and (
+        not item.repeat.source or any(task.id == item.repeat.source for task in substage.tasks))
+    return f"{item.id}_{lane}" if own else item.id
+
+
+def _check_sources(workflow: Workflow, planned: list[PlannedTask]) -> None:
+    where = {item.task.id: item for item in planned}
+    sources: set[str] = set()
+    for item, substage in repeated_items(workflow):
+        assert item.repeat is not None
+        source = item.repeat.source
+        if not source:
+            continue
+        writer = where.get(source)
+        first = where[item.id if isinstance(item, Task) else item.tasks[0].id]
+        if writer is None or writer.group >= first.group:
+            raise WorkflowError(f"{item.name}: the task that writes its list must come before it")
+        if writer.task.repeat is not None or (
+            writer.substage is not None and writer.substage.repeat is not None and writer.substage is not substage
+        ):
+            raise WorkflowError(f"{item.name}: the task that writes its list must run only once")
+        if source in sources:
+            raise WorkflowError(f"{writer.task.name}: one task can write the list for only one repeat")
+        sources.add(source)
+
+
+def expand(workflow: Workflow, lists: Mapping[str, ItemList]) -> Expansion:
+    """The plan as it runs, with every repeat whose list is known turned into its tasks."""
+
+    template = {item.task.id: item for item in plan(workflow)}
+    tasks: list[Instance] = []
+    places: list[Place] = []
+    waiting: list[OpenRepeat] = []
+
+    def parts(item: Task | SubStage, substage: SubStage | None, lane: int | None, stage: Stage) -> list[Part | None]:
+        if item.repeat is None:
+            return [None]
+        key = list_key(item, substage, lane)
+        found = lists.get(key)
+        if found is None or len(found.items) > found.allowed:
+            last = item if isinstance(item, Task) else item.tasks[-1]
+            waiting.append(OpenRepeat(key, item, stage, substage, lane, template[last.id].group))
+        if found is None:
+            return []
+        return [Part(item.id, number, found.items) for number in range(1, min(found.allowed, len(found.items)) + 1)]
+
+    def add(task: Task, stage: Stage, substage: SubStage | None, outer: Part | None) -> None:
+        lane = outer.number if outer is not None else None
+        base = template[task.id]
+        for part in parts(task, substage, lane, stage):
+            both = tuple(entry for entry in (outer, part) if entry is not None)
+            tasks.append(Instance(
+                base.task, base.stage, base.substage, base.roles, base.roles_from, base.group,
+                id="_".join([task.id, *(str(entry.number) for entry in both)]), lane=lane, parts=both))
+
+    for stage in workflow.stages:
+        stage_tasks, stage_open = len(tasks), len(waiting)
+        for item in stage.items:
+            if isinstance(item, Task):
+                add(item, stage, None, None)
+                continue
+            for part in parts(item, None, None, stage):
+                first_task, first_open = len(tasks), len(waiting)
+                for task in item.tasks:
+                    add(task, stage, item, part)
+                lane = part.number if part is not None else None
+                places.append(Place(item.id if lane is None else f"{item.id}_{lane}", item, lane,
+                                    tuple(tasks[first_task:]), tuple(waiting[first_open:])))
+        places.append(Place(stage.id, stage, None, tuple(tasks[stage_tasks:]), tuple(waiting[stage_open:])))
+    return Expansion(tuple(tasks), tuple(places), tuple(waiting))
+
+
 def used_roles(workflow: Workflow) -> list[str]:
     used = {role for item in plan(workflow) for role in item.roles}
     return [role for role in workflow.roles if role in used]
 
 
-def most_turns(workflow: Workflow) -> int:
-    """The agent turns a run takes when every debate uses all its cycles, without retries,
-    added cycles or chat messages: the workload shown before starting (D6)."""
+# Short extra turns after an agreement, to settle what the agents submit (R2).
+MAX_FORM_TURNS = 3
 
-    return sum(len(item.roles) * (item.task.max_cycles + item.task.prepare) if item.task.mode == "debate" else 1
-               for item in plan(workflow))
+
+def most_turns(workflow: Workflow, limits: Mapping[str, int | None] | None = None) -> int:
+    """The agent turns a run takes when every debate uses all its cycles and every form all its
+    extra turns, without retries, added cycles or chat messages: the workload shown before
+    starting (D6). A repeat without a limit counts once."""
+
+    def times(item: Task | SubStage | None) -> int:
+        if item is None or item.repeat is None:
+            return 1
+        return (limits[item.id] if limits and item.id in limits else item.repeat.limit) or 1
+
+    total = 0
+    for item in plan(workflow):
+        task = item.task
+        turns = len(item.roles) * (task.max_cycles + task.prepare) if task.mode == "debate" else 1
+        if task.mode != "chat" and (task.decision or fed_repeat(workflow, task.id) is not None):
+            turns += MAX_FORM_TURNS
+        total += turns * times(task) * times(item.substage)
+    return total
 
 
 def copy_workflow(workflow: Workflow, name: str) -> Workflow:
@@ -365,7 +620,8 @@ strongest objection and say what evidence would change your recommendation. Leav
 
 PLAN = """\
 Turn the user's approved decision into a research plan. List the research questions, the aspects to \
-analyze, the sources to use and the evidence each question needs. Follow the user's choice even where you \
+analyze, the sources to use and the evidence each question needs. Group aspects that use the same evidence \
+or must be compared; keep independent ones apart. Follow the user's choice even where you \
 recommended something else. Do not start the research."""
 
 COLLECT = """\
@@ -373,7 +629,7 @@ Collect the documents and data the approved plan needs. For each source give its
 supports, the relevant excerpt and any doubt about it. Say what you could not find."""
 
 ANALYZE = """\
-Analyze every aspect in the approved plan, keeping a separate result for each one. Give findings with \
+Analyze every aspect you are given, keeping a separate result for each one. Give findings with \
 their evidence, and list the objections that remain."""
 
 EVALUATE = """\
@@ -396,8 +652,9 @@ def research_template() -> Workflow:
 
     Agents prepare independently before every debate except the draft: two complete drafts would leave
     the debate choosing between texts. The user approves the clarified topic, and the plan before the
-    research starts: on the task, not the stage, because only a task can still be discussed then.
-    In WF1 Evaluate always stops for the user, because agents cannot yet propose what happens next."""
+    research starts: on the task, not the stage, because only a task can still be
+    discussed, and its list edited, then. Evaluate always stops for the user, because agents
+    cannot yet propose to go back or to branch (WF3)."""
 
     def task(item_id: str, name: str, instructions: str, **more: Any) -> dict[str, Any]:
         return {"kind": "task", "id": item_id, "name": name, "mode": "debate", "instructions": instructions, **more}
@@ -412,7 +669,9 @@ def research_template() -> Workflow:
                 task("plan", "Develop the research plan", PLAN, prepare=True, approval=True)]},
             {"id": "research", "name": "Research & Analyze", "items": [
                 task("collect", "Collect documents and data", COLLECT, prepare=True),
-                task("analyze", "Analyze research aspects", ANALYZE, prepare=True)]},
+                # No limit is set here: the user sets it when approving the topic (D3).
+                task("analyze", "Analyze research aspects", ANALYZE, prepare=True,
+                     repeat={"grouping": "adaptive", "limit": None, "source": "plan"})]},
             {"id": "conclude", "name": "Conclude & Report", "items": [
                 task("evaluate", "Evaluate findings and conclusions", EVALUATE, prepare=True, approval=True),
                 task("draft", "Draft the report", DRAFT),

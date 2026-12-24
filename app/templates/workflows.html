@@ -18,7 +18,7 @@
     <ol class="workflow-outline">
       {% for task in tasks %}<li>{{ task.name }} <span class="hint">· {{ task.stage }} · {{ task.mode }} · {{ task.roles|join(", ") }}</span></li>{% endfor %}
     </ol>
-    <p class="hint">At most {{ most_turns }} agent turn{{ "" if most_turns == 1 else "s" }} if every debate uses all its cycles, without retries, added cycles or chat messages.</p>
+    <p class="hint">At most {{ most_turns }} agent turn{{ "" if most_turns == 1 else "s" }} if every debate uses all its cycles, without retries, added cycles or chat messages.{% if repeats %} Repeated work without a limit counts once.{% endif %}</p>
     {% if not agents %}
       <p class="notice">This project has no agents yet. <a href="{{ project_url(project.name, '/chat') }}">Create one first.</a></p>
     {% else %}
@@ -33,6 +33,12 @@
               {% for agent in agents %}<option value="{{ agent.id }}"{% if agent.id == selected %} selected{% endif %}>{{ agent.name }} · {{ agent.agent }} · {{ agent.model|model_label }} · {{ agent.effort }}{% if agent.code_execution %} · code execution{% endif %}</option>{% endfor %}
             </select>
           </label>
+        {% endfor %}
+        {% for item in repeats %}
+          <label>{{ item.name }} runs {{ item.label }}. At most
+            <input type="number" name="limit.{{ item.id }}" min="1" max="{{ max_items }}" value="{{ (typed.form|default({})).get("limit." ~ item.id, item.limit or "") }}" placeholder="ask me">
+          </label>
+          <p class="hint">Each further run adds at most {{ item.more }} turn{{ "" if item.more == 1 else "s" }}. Items beyond the limit wait for you; left empty, you decide during the run.</p>
         {% endfor %}
         {% if alone_agents %}<p class="notice">{{ alone_agents|join(", ") }}: Delibra cannot limit what {{ "this agent writes" if alone_agents|length == 1 else "these agents write" }}, so {{ "its" if alone_agents|length == 1 else "their" }} turns run alone in this project.</p>{% endif %}
         <p class="hint">The agents work in their own copies: their chats here are not used or changed. Chat and Auto wait until the workflow is paused or ends.</p>

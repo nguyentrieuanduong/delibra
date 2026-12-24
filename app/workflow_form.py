@@ -13,7 +13,7 @@ from typing import Any
 from app.config import WORKFLOW_POOL_MAX, read_workflow_pools
 from app.workflow_library import WorkflowLibrary
 from app.workflows import (
-    DEFAULT_CYCLES, FORMAT, MAX_ROLES, Workflow, WorkflowError, built_in_workflows, new_item_id, plan,
+    DEFAULT_CYCLES, FORMAT, MAX_ITEMS, MAX_ROLES, Workflow, WorkflowError, built_in_workflows, new_item_id, plan,
 )
 
 FLAGS = ("approval", "decision", "prepare", "with_previous")
@@ -25,7 +25,7 @@ def new_task(agents: list[str]) -> dict[str, Any]:
     return {"kind": "task", "id": new_item_id(), "name": "New task", "mode": "debate" if len(agents) > 1 else "single",
             "instructions": "", "agents": None, "approval": False, "decision": False, "prepare": True,
             "agreement": "first_agree", "agreement_threshold": None, "max_cycles": DEFAULT_CYCLES,
-             "with_previous": False}
+            "with_previous": False, "repeat": None}
 
 
 def new_stage(agents: list[str], name: str = "New stage") -> dict[str, Any]:
@@ -48,6 +48,14 @@ def _number(typed: str) -> int | str:
 
     typed = typed.strip()
     return int(typed) if typed.isascii() and typed.isdigit() and len(typed) < 5 else typed
+
+
+def _repeat(form: Any, item_id: str) -> dict[str, Any] | None:
+    grouping = _text(form, f"{item_id}.repeat")
+    if not grouping:
+        return None
+    return {"grouping": grouping, "limit": None if (most := _number(_text(form, f"{item_id}.repeat_limit"))) == "" else most,
+            "source": _text(form, f"{item_id}.repeat_source")}
 
 
 def _roles(form: Any) -> tuple[list[str], dict[str, str]]:
@@ -81,7 +89,7 @@ def parse_form(workflow_id: str, form: Any) -> dict[str, Any]:
             raise WorkflowError("the form is incomplete; reload the page")
         if kind == "substage":
             substage = {"kind": "substage", "id": item_id, "name": name, "approval": approval,
-                        "agents": agents(f"{item_id}.agents"), "tasks": []}
+                        "agents": agents(f"{item_id}.agents"), "tasks": [], "repeat": _repeat(form, item_id)}
             stages[-1]["items"].append(substage)
         elif kind == "end":
             substage = None
@@ -91,6 +99,7 @@ def parse_form(workflow_id: str, form: Any) -> dict[str, Any]:
                     "agreement": _text(form, f"{item_id}.agreement", "first_agree"),
                     "agreement_threshold": _number(_text(form, f"{item_id}.agreement_threshold")) or None,
                     "max_cycles": _number(_text(form, f"{item_id}.max_cycles", str(DEFAULT_CYCLES))),
+                    "repeat": _repeat(form, item_id),
                     **{flag: _text(form, f"{item_id}.{flag}") == "true" for flag in FLAGS}}
             (substage["tasks"] if substage is not None else stages[-1]["items"]).append(task)
         else:
@@ -118,9 +127,33 @@ def _agents_above(data: dict[str, Any], item_id: str) -> list[str]:
     return parent["agents"] or data["agents"]
 
 
-def edit(data: dict[str, Any], operation: str) -> None:
-    """Apply one button of the editor to a draft."""
+def _writers(data: dict[str, Any]) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
+    """Each item with the earlier tasks that could write its list: those that run once."""
 
+    found, earlier = [], []
+    for stage in data["stages"]:
+        for item in stage["items"]:
+            found.append((item, list(earlier)))
+            inside = item["tasks"] if item["kind"] == "substage" else []
+            for place, task in enumerate(inside):
+                found.append((task, [*earlier, *(other for other in inside[:place] if not other.get("repeat"))]))
+            if not item.get("repeat"):
+                earlier += [task for task in inside or [item] if not task.get("repeat")]
+    return found
+
+
+def edit(data: dict[str, Any], operation: str) -> None:
+    """Apply one button of the editor to a draft. A list whose writer was removed or moved behind
+    it becomes the user's to write."""
+
+    _edit(data, operation)
+    for item, writers in _writers(data):
+        repeat = item.get("repeat")
+        if repeat and repeat["source"] not in {task["id"] for task in writers}:
+            repeat["source"] = ""
+
+
+def _edit(data: dict[str, Any], operation: str) -> None:
     action, _, item_id = operation.partition(":")
     if action == "refresh":  # a changed mode or role list: only draw the page again
         return
@@ -142,8 +175,8 @@ def edit(data: dict[str, Any], operation: str) -> None:
                 children.append(new_task(item["agents"] or _agents_above(data, item_id)))
             elif action == "add-substage" and "items" in item:
                 children.append({"kind": "substage", "id": new_item_id(), "name": "New sub-stage",
-                                 "approval": False, "agents": None,
-                                  "tasks": [new_task(item["agents"] or data["agents"])]})
+                                 "approval": False, "agents": None, "repeat": None,
+                                 "tasks": [new_task(item["agents"] or data["agents"])]})
             return
     raise WorkflowError("that item is no longer in the workflow; reload the page")
 
@@ -155,6 +188,8 @@ def editor_view(data: dict[str, Any]) -> dict[str, Any]:
         item["inherited"], item["inherited_from"] = inherited, source
         return (item["agents"], own) if item["agents"] else (inherited, source)
 
+    for item, writers in _writers(data):
+        item["writers"] = writers
     for stage in data["stages"]:
         team, source = level(stage, data["agents"], "workflow", "stage")
         for item in stage["items"]:
@@ -164,7 +199,8 @@ def editor_view(data: dict[str, Any]) -> dict[str, Any]:
                     level(task, inner, inner_source, "task")
             else:
                 level(item, team, source, "task")
-    return {"draft": data, "role_rows": [*data["roles"], *([""] if len(data["roles"]) < MAX_ROLES else [])]}
+    return {"draft": data, "max_items": MAX_ITEMS,
+            "role_rows": [*data["roles"], *([""] if len(data["roles"]) < MAX_ROLES else [])]}
 
 
 def library_context(home: Path, typed_pools: dict[str, str] | None = None) -> dict[str, Any]:

@@ -1290,8 +1290,28 @@ The file holds the task instructions but no agents, permissions, project paths o
   (`DELIBRA_STATELESS_HISTORY_LIMIT`) is named by its file so the agent can read it.
 - **Steering.** Notes reach a task's next turn, not the one under way. While a debate waits, you can
   ask one agent directly or add cycles. **Stop** ends one task's turn; **Retry** repeats only what has
-  no result. A provider's quota limit pauses only the tasks using it. Agents cannot ask
-  live questions in a workflow yet.
+  no result. A provider's quota limit pauses only the tasks using it.
+- **Questions.** Agents of a debate or a single turn can ask you while they work. The task goes on with
+  the stated assumption; a *blocking* question pauses that task, also after an agreement, until you
+  answer or dismiss it. The run's later debate and single-agent turns can read your answers.
+- **Decision records.** Where a task asks for your decision, its agents fill in a record: options,
+  costs, risks, a recommendation, the strongest objection and what is uncertain. You edit it before you
+  save, and your version is kept beside theirs. In a debate, the record is agreed when every other agent has
+  completed a turn that showed it the newest version. An agent whose own form was refused has not agreed until
+  a form from it is accepted. Delibra adds at most three turns for this and then asks you. You can also finish such a task yourself while it is paused, once an agent has
+  answered and you have answered or dismissed its blocking question; the record is then marked as not agreed.
+- **Repeats.** A task or sub-stage can run once per aspect, or once per group of aspects. An earlier
+  task's agents write the list, or you do on the run page. Set how many may run in the editor, when you
+  start, or with your decision. Items beyond that number wait for you, and so do all items while no
+  number is set. A list you approve or write yourself runs in full. A list has at most 50 items. An item
+  names its sources: its agents get the results of those earlier tasks in full and the others by file name;
+  without a named task they get all in full. Runs of one repeated part do not see each other's results.
+  There is no limit on the tasks in a run, but the work and the page grow with them.
+- **Plan changes.** An agent can propose to add, change or remove tasks that have not started. No new
+  task starts until you decide. The change applies to this run only; the saved workflow stays as it is.
+- **Files or Delibra tools.** Questions, records, lists and proposals use the channel chosen for the
+  provider in Settings. When the provider's own report does not confirm a tool call that Delibra
+  accepted, the task waits for your approval with a warning.
 - **One at a time.** A project runs one workflow, and Chat, Auto, resets and agent changes wait for
   it. **Pause** lets current turns finish and frees the project; **Resume** goes on. After a restart a
   run is paused, and nothing is repeated until you press Retry or Resume.
@@ -1300,7 +1320,8 @@ The file holds the task instructions but no agents, permissions, project paths o
   project, and a converted document is saved only while no other agent's writing turn runs. Download
   checks run separately and can overlap.
 - **Storage.** Runs are in `.delibra/workflow-runs/run-<n>/`: the version of the workflow the run
-  started with, its state and the exact material each turn received. Every **Clear and reset** level
+  started with, its state, your questions and answers (`questions-history.json`), every approved
+  version of the plan (`plans/`) and the exact material each turn received. Every **Clear and reset** level
   archives and removes them, paused ones included; saved workflows stay. **Restore**
   brings runs back as ended: you can read them, not go on with them.
 

@@ -15,9 +15,11 @@ from app.models import SessionConfig, WorkflowSession
 from app.project_reset import clear_project
 from app.storage import ProjectStore, RegistryStore, StorageError
 from app.workflow_runs import BoundAgent, TurnRef, WorkflowRunStore
+from tests.test_auto import PlannedOutput
 from tests.test_restore import rewrite
 from tests.test_routes_projects import project_app
-from tests.test_workflow_wiring import definition, task
+from tests.test_workflow_requests import files
+from tests.test_workflow_wiring import Site, definition, task
 
 ANN, COPY = "1" * 32, "a" * 32
 
@@ -222,7 +224,38 @@ def test_a_run_record_with_wrong_values_is_unreadable_not_a_server_error(store: 
         WorkflowRunStore(fresh(store)).load(1)
 
 
-@pytest.mark.parametrize("step", ["save", "contexts"])
+@pytest.mark.parametrize("change", [
+    lambda run: run["agents"].clear(), lambda run: run["tasks"]["a"].update(id="b"),
+])
+def test_a_run_whose_agents_or_tasks_do_not_fit_is_unreadable(store: ProjectStore, change) -> None:
+    path = store.root / "workflow-runs" / "run-1" / "run.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    change(data)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(StorageError, match="cannot be read"):
+        WorkflowRunStore(fresh(store)).load(1)
+
+
+def test_a_clear_that_stops_halfway_leaves_no_run_without_its_record(store: ProjectStore, monkeypatch) -> None:
+    """Such a run would keep the next archive from being restored."""
+
+    def dies(path: Path) -> None:
+        for record in path.glob("run.json*"):
+            record.unlink()
+        raise OSError("killed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("app.workflow_runs._remove_owned_entry", dies)
+        with pytest.raises(OSError, match="killed"):
+            WorkflowRunStore(store).clear()
+    assert WorkflowRunStore(fresh(store)).list() == ([], [])
+    archive = clear_project(fresh(store), "history", view_limit=1000)
+    assert {path.name for path in (store.root / "workflow-runs").iterdir()} == {"index.json", "index.json.bak"}
+    bring_back(fresh(store), archive.name)
+    assert WorkflowRunStore(fresh(store)).list() == ([], [])
+
+
+@pytest.mark.parametrize("step", ["save", "contexts", "keep_plan"])
 def test_a_run_that_could_not_be_saved_leaves_nothing_behind(store: ProjectStore, monkeypatch, step: str) -> None:
     """Its folder without a record would keep the next archive from being restored."""
 
@@ -239,3 +272,31 @@ def test_a_run_that_could_not_be_saved_leaves_nothing_behind(store: ProjectStore
     assert [run.number for run in runs.list()[0]] == [1] and runs.list()[1] == []
     archive = clear_project(fresh(store), "history", view_limit=1000)
     assert bring_back(fresh(store), archive.name).archived.workflows == 1
+
+
+def test_questions_forms_and_proposals_come_back_as_history(tmp_path: Path) -> None:
+    record = {"question": "Q", "options": [{"name": "Buy"}], "recommendation": "BUY IT"}
+    change = {"revision": 1, "reason": "A GAP", "changes": [{"action": "remove", "task": "b"}]}
+    turn = PlannedOutput("x", outbox=json.dumps({"questions": [
+        {"question": "WHICH YEAR?", "assumption": "", "blocking": True}]}),
+        shell=files("", decision=record, change=change).shell)
+    site = Site(tmp_path, definition(task("a", decision=True), task("b")), [turn])
+    with site.client() as client:
+        site.start(client)
+        site.until(lambda run: run.tasks["a"].status == "paused")
+    project = ProjectStore(site.store.project)
+    archive = clear_project(project, "history", view_limit=1000)
+    names = zipfile.ZipFile(archive).namelist()
+    assert "workflow-runs/run-1/questions-history.json" in names
+
+    bring_back(fresh(project), archive.name)
+
+    with site.client() as client:
+        page = client.get(f"{site.url}/1").text
+        assert "WHICH YEAR?" in page and "BUY IT" in page and "Save answer" not in page
+        assert "Approve the change" not in page
+        for path, data in (("questions/Q1", {"answer": "2025"}), ("changes/1", {"approve": "true"})):
+            assert client.post(f"{site.url}/1/{path}", data=data).status_code == 409
+    run = WorkflowRunStore(fresh(project)).load(1)
+    assert (run.status, run.tasks["a"].forms[0].content["recommendation"]) == ("stopped", "BUY IT")
+    assert run.proposals[0].status == "outdated"
