@@ -29,12 +29,21 @@ def as_form(data: dict, **changes: str) -> FormData:
         fields.extend((f"{item['id']}.{key}", str(item[key]))
                       for key in ("mode", "instructions", "agreement", "max_cycles"))
         fields.append((f"{item['id']}.agreement_threshold", str(item["agreement_threshold"] or "")))
+        repeat(item)
+
+    def repeat(item: dict) -> None:
+        setting = item["repeat"] or {"grouping": ""}
+        fields.append((f"{item['id']}.repeat", setting["grouping"]))
+        if item["repeat"]:
+            fields.extend([(f"{item['id']}.repeat_limit", str(setting["limit"] or "")),
+                           (f"{item['id']}.repeat_source", setting["source"])])
 
     for entry in data["stages"]:
         head("stage", entry)
         for item in entry["items"]:
             if item["kind"] == "substage":
                 head("substage", item)
+                repeat(item)
                 for inner in item["tasks"]:
                     one(inner)
                 fields.append(("item", f"end:{item['id']}"))
@@ -45,7 +54,8 @@ def as_form(data: dict, **changes: str) -> FormData:
 
 def nested() -> dict:
     return Workflow.from_dict(workflow(
-        stage("s1", task("a"), {"kind": "substage", "id": "u", "name": "u", "tasks": [task("b"), task("c")]},
+        stage("s1", task("a"), {"kind": "substage", "id": "u", "name": "u", "tasks": [task("b"), task("c", repeat={"grouping": "adaptive", "limit": None, "source": "b"})],
+                      "repeat": {"grouping": "separate", "limit": 4, "source": "a"}},
               task("d", mode="debate", prepare=True, agents=["Third", "Lead"], agreement="n_agree",
                    agreement_threshold=1)),
         stage("s2", task("e", decision=True)),
@@ -82,6 +92,7 @@ def test_edit_buttons_move_add_and_remove_items() -> None:
     assert [item["id"] for item in draft["stages"][:2]] == ["s2", "s1"]
     assert [item["id"] for item in draft["stages"][1]["items"]] == ["a", "d", "u"]
     assert [item["name"] for item in draft["stages"][1]["items"][2]["tasks"]] == ["c", "New task"]
+    assert draft["stages"][1]["items"][2]["tasks"][0]["repeat"]["source"] == ""  # b wrote its list
     Workflow.from_dict(draft)
     with pytest.raises(WorkflowError, match="no longer in the workflow"):
         edit(draft, "remove:b")
@@ -130,3 +141,13 @@ def test_a_cycle_count_that_is_no_number_is_refused_on_save() -> None:
 def test_a_new_debate_has_at_most_three_cycles() -> None:
     (first,) = new_workflow("W")["stages"]
     assert [item["max_cycles"] for item in first["items"]] == [3]
+
+
+def test_a_list_can_be_written_only_by_an_earlier_task_that_runs_once() -> None:
+    items = editor_view(nested())["draft"]["stages"][0]["items"]
+
+    def writers(item: dict) -> list[str]:
+        return [other["id"] for other in item["writers"]]
+
+    assert [writers(item) for item in items] == [[], ["a"], ["a"]]  # u repeats, so its tasks write no later list
+    assert [writers(item) for item in items[1]["tasks"]] == [["a"], ["a", "b"]]

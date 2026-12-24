@@ -23,6 +23,26 @@
 {% endmacro %}
 {% macro check(item, name, label) %}<label class="auto-choice"><input type="checkbox" name="{{ item.id }}.{{ name }}" value="true"{% if item[name] %} checked{% endif %}> {{ label }}</label>{% endmacro %}
 {% macro inherits(item) %}Same as {{ item.inherited_from }} ({{ item.inherited|join(", ") }}){% endmacro %}
+{% macro repeats(item, what) %}
+  {% set repeat = item.repeat or {} %}
+  <div class="workflow-item-head">
+    <label>Runs
+      <select name="{{ item.id }}.repeat" hx-post="{{ url }}/draft" hx-trigger="change" hx-target="#workflow-form" hx-swap="outerHTML" hx-include="#workflow-form">
+        {% for value, label in [("", "once, for everything"), ("separate", "once per item of a list"), ("adaptive", "once per group of related items")] %}<option value="{{ value }}"{% if (repeat.grouping or "") == value %} selected{% endif %}>{{ label }}</option>{% endfor %}
+      </select>
+    </label>
+    {% if repeat %}
+      <label>List written by
+        <select name="{{ item.id }}.repeat_source">
+          <option value="">me, on the run's page</option>
+          {% for task in item.writers %}<option value="{{ task.id }}"{% if task.id == repeat.source %} selected{% endif %}>the agents, in “{{ task.name }}”</option>{% endfor %}
+        </select>
+      </label>
+      <label>Runs at most <input type="number" name="{{ item.id }}.repeat_limit" value="{{ repeat.limit or "" }}" min="1" max="{{ max_items }}" placeholder="ask me"></label>
+    {% endif %}
+  </div>
+  {% if repeat %}<p class="hint">Items beyond the limit wait for you. Without a limit you set it when you start the run or approve a decision, or you allow the list when it arrives. Runs of this {{ what }} do not see each other.</p>{% endif %}
+{% endmacro %}
 {% macro task_fields(task, first, last) %}
   <fieldset class="workflow-task">
     <legend>Task</legend>
@@ -56,6 +76,7 @@
     {% if task.mode == "chat" %}<p class="hint">You finish a chat yourself, so it always waits for you.</p>
     {% else %}{{ check(task, "approval", "Wait for my approval of this task before the next one starts") }}{% endif %}
     {{ check(task, "decision", "Ask me for a decision when I approve (what I choose, why, and any limits)") }}
+    {{ repeats(task, "task") }}
     {% if not first %}{{ check(task, "with_previous", "May run at the same time as the task before it") }}{% endif %}
   </fieldset>
 {% endmacro %}
@@ -91,6 +112,7 @@
                 {{ tools(item, "sub-stage", loop.first, loop.last) }}
               </div>
               {{ check(item, "approval", "Wait for my approval after the whole sub-stage, when all its tasks are done") }}
+              {{ repeats(item, "sub-stage") }}
               {{ speakers(item.id ~ ".agents", item.agents, inherits(item), "Agents for this sub-stage") }}
               {% for task in item.tasks %}{{ task_fields(task, loop.first, loop.last) }}{% endfor %}
               {{ op("add-task:" ~ item.id, "Add task", "Add a task to this sub-stage") }}
