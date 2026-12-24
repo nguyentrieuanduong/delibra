@@ -16,6 +16,7 @@ from app.security import is_loopback_client
 from app.storage import NotFoundError, ProjectStore, StorageError
 from app.urls import project_url
 from app.views import round_views
+from app.workflow_forms import OPTION_TEXTS, RECORD_TEXTS
 from app.workflow_library import WorkflowLibrary
 from app.workflow_manager import WorkflowManager
 from app.workflow_runs import WorkflowRun
@@ -54,10 +55,11 @@ async def start_workflow(request: Request, project_id: str):
     chosen = {role: str(form.get(f"agent_{index}", "")) for index, role in enumerate(used_roles(workflow))}
     require_local_for_agents(request, ProjectStore(project), chosen.values())
     try:
-        run = await _manager(request).start(project.id, workflow, topic, chosen, local=is_loopback_client(request))
+        run = await _manager(request).start(project.id, workflow, topic, chosen, local=is_loopback_client(request),
+                                           limits=_limits(form))
     except StorageError as exc:
         return await _start_page(request, project, workflow_id, error=_sentence(str(exc)),
-                                 typed={"topic": topic, "agents": chosen}, status_code=422)
+                                 typed={"topic": topic, "agents": chosen, "form": dict(form)}, status_code=422)
     return RedirectResponse(_run_url(project, run.number), status_code=303)
 
 
@@ -72,7 +74,8 @@ def _run_page(request: Request, project: Project, number: int, name: str) -> HTM
     sessions = [item for item in store.list_all_sessions()
                 if item.id in {agent.session_id for agent in run.agents.values()}]
     context = run_context(run, busy=manager.busy_tasks(project.id, number),
-                          waiting=manager.pool.waiting_sessions(project.id))
+                          waiting=manager.pool.waiting_sessions(project.id),
+                          questions=manager.questions(manager.files(project.id), run).load().questions)
     live = {item.id: item for item in store.list_workflow_sessions()
             if any(turn.session_id == item.id for task in run.tasks.values() for turn in task.active())}
     return request.app.state.templates.TemplateResponse(
@@ -191,12 +194,97 @@ async def add_note(request: Request, project_id: str, number: int, task_id: str,
     return _done()
 
 
+def _whole(value: object, label: str) -> int | None:
+    """A number typed in a form; None when left empty."""
+
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if not (text.isascii() and text.isdigit() and len(text) < 5):
+        raise StorageError(f"{label} must be a whole number")
+    return int(text)
+
+
+def _typed(form: Any, name: str) -> list[str]:
+    return [value if isinstance(value, str) else "" for value in form.getlist(name)]
+
+
+def _limits(form: Any) -> dict[str, int | None]:
+    return {key.removeprefix("limit."): _whole(value, "The number of runs")
+            for key, value in form.multi_items() if key.startswith("limit.")}
+
+
+def _typed_record(form: Any) -> dict[str, Any] | None:
+    """The decision record as edited; None when the user left all of it empty."""
+
+    names = _typed(form, "option_name")
+    columns = {key: _typed(form, f"option_{key}") for key in (*(key for key, _ in OPTION_TEXTS), "sources")}
+    if any(len(column) != len(names) for column in columns.values()):
+        raise StorageError("The form is incomplete; reload the page")
+    options = []
+    for place, name in enumerate(names):
+        cells = {key: column[place] for key, column in columns.items()}
+        if name.strip() or any(cell.strip() for cell in cells.values()):
+            sources = _lines(cells.pop("sources"))
+            options.append({"name": name, **cells, "sources": sources})
+    texts = {key: str(form.get(f"record_{key}", "")) for key, _ in RECORD_TEXTS}
+    return {**texts, "options": options} if options or any(text.strip() for text in texts.values()) else None
+
+
+def _lines(text: str) -> list[str]:
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def _typed_items(form: Any) -> dict[str, Any]:
+    titles, aspects, sources = (_typed(form, f"item_{name}") for name in ("title", "aspects", "sources"))
+    if not len(titles) == len(aspects) == len(sources):
+        raise StorageError("The form is incomplete; reload the page")
+    return {"items": [{"title": title, "aspects": _lines(lines), "sources": _lines(places)}
+                      for title, lines, places in zip(titles, aspects, sources)
+                      if title.strip() or lines.strip() or places.strip()]}
+
+
 @router.post(TASK + "/approve")
-async def approve_task(request: Request, project_id: str, number: int, task_id: str, shown: int = Form(...),
-                       choice: str = Form(""), reason: str = Form(""), constraints: str = Form(""),
-                       next_step: str = Form("continue")):
+async def approve_task(request: Request, project_id: str, number: int, task_id: str):
+    form = await request.form()  # it can take long to arrive: who may act is checked after it
     project, _run = _steering(request, project_id, number)
-    await _manager(request).approve(project.id, number, task_id, shown=shown, choice=choice, reason=reason,
-                                    constraints=constraints,
-                                    action="stop" if next_step == "stop" else "approve")
+    shown = _whole(form.get("shown"), "shown")
+    if shown is None:
+        raise StorageError("The form is incomplete; reload the page")
+    await _manager(request).approve(
+        project.id, number, task_id, shown=shown, choice=str(form.get("choice", "")),
+        reason=str(form.get("reason", "")), constraints=str(form.get("constraints", "")),
+        action=str(form.get("next_step", "approve")), record=_typed_record(form), items=_typed_items(form),
+        limits=_limits(form))
+    return _done()
+
+
+@router.post(RUN + "/questions/{question_id}")
+async def answer_question(request: Request, project_id: str, number: int, question_id: str,
+                          answer: str = Form(""), dismiss: str = Form("")):
+    project, _run = _steering(request, project_id, number)
+    await _manager(request).answer(project.id, number, question_id, None if dismiss == "true" else answer)
+    return _done()
+
+
+@router.post(RUN + "/lists/{key}")
+async def write_list(request: Request, project_id: str, number: int, key: str):
+    form = await request.form()
+    project, _run = _steering(request, project_id, number)
+    await _manager(request).write_list(project.id, number, key, _typed_items(form))
+    return _done()
+
+
+@router.post(RUN + "/lists/{key}/extra")
+async def settle_extra(request: Request, project_id: str, number: int, key: str,
+                       shown: int = Form(...), allow: str = Form("")):
+    project, _run = _steering(request, project_id, number)
+    await _manager(request).settle_extra(project.id, number, key, shown=shown, allow=allow == "true")
+    return _done()
+
+
+@router.post(RUN + "/changes/{proposal_id}")
+async def decide_change(request: Request, project_id: str, number: int, proposal_id: int, approve: str = Form("")):
+    project, _run = _steering(request, project_id, number)
+    await _manager(request).decide_change(project.id, number, proposal_id, approve=approve == "true")
     return _done()

@@ -557,6 +557,21 @@ function resumeTyping(typing) {
   }
 }
 
+// One more empty row for a workflow's list, up to the number of items a list may have.
+function addListRow(button) {
+  const rows = button.parentElement.querySelectorAll(".workflow-item-head");
+  const last = rows[rows.length - 1];
+  const row = last.cloneNode(true);
+  row.querySelectorAll("input, textarea").forEach(function (field) {
+    field.value = "";
+    field.removeAttribute("value");
+  });
+  row.querySelector("[data-row-number]").textContent = String(rows.length + 1);
+  last.after(row);
+  button.hidden = rows.length + 1 >= Number(button.dataset.most);
+  row.querySelector("input").focus();
+}
+
 // Reading window.localStorage itself throws when storage is blocked.
 function browserStorage(win) {
   try {
@@ -2945,6 +2960,13 @@ if (typeof document !== "undefined") {
   // note goes; the main swap's handler may not run for hx-swap="none".
   document.addEventListener("htmx:oobAfterSwap", function () {
     syncAutoNotesAvailability(document);
+  });
+
+  document.addEventListener("click", function (event) {
+    const button = event.target.closest && event.target.closest("[data-add-item]");
+    if (button) {
+      addListRow(button);
+    }
   });
 
   document.addEventListener("click", function (event) {

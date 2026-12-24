@@ -195,3 +195,70 @@ def test_a_choice_survives_an_update_from_another_tab(live_server: LiveServer, p
     expect(page.locator("#workflow-status")).to_contain_text("Stopped by your decision", timeout=10_000)
     run = manager.get(app["project_id"], 1)
     assert (run.tasks["a"].decisions[-1].action, run.tasks["b"].status) == ("stop", "pending")
+
+
+@pytest.mark.browser
+def test_answers_records_and_lists_keep_what_is_typed(live_server: LiveServer, page: Any, tmp_path: Path) -> None:
+    app = live_server(["workflow-record-question", "workflow-record", "workflow-list", "success"], tmp_path)
+    _save(app, _task("a", decision=True), _task("b"),
+          _task("c", repeat={"grouping": "adaptive", "limit": None, "source": "b"}))
+    page.goto(f"{app['base_url']}/projects/Verify/workflows?workflow=mine")
+    page.fill("[name='topic']", "Which tool?")
+    page.get_by_role("button", name="Start workflow").click()
+    first, manager = page.locator("#task-a"), app["app"].state.workflow_manager
+    answer = first.locator("[name='answer']")
+    expect(answer).to_be_visible(timeout=15_000)
+    answer.fill("Last ye")
+    app["run"](manager.note(app["project_id"], 1, "a", "Another tab's note"))
+    expect(first).to_contain_text("Another tab's note", timeout=10_000)
+    expect(answer).to_have_value("Last ye")
+    answer.fill("Last year")
+    first.get_by_role("button", name="Save answer").click()
+
+    advice = first.locator("[name='record_recommendation']")
+    expect(first.locator(".workflow-turn")).to_have_count(2, timeout=15_000)
+    expect(advice).to_have_value("Use the small tool", timeout=15_000)
+    expect(first).to_contain_text("Your answer: Last year")
+    _settled(page)
+    advice.fill("Use the small tool for a year")
+    app["run"](manager.note(app["project_id"], 1, "a", "One more note"))
+    expect(first).to_contain_text("One more note", timeout=10_000)
+    expect(advice).to_have_value("Use the small tool for a year")
+    first.locator("[name='option_name']").first.fill("")
+    _settled(page)
+    assert "name" in _alert_after(page, first.get_by_role("button", name="Save my decision").click)
+    expect(advice).to_have_value("Use the small tool for a year")
+    first.locator("[name='option_name']").first.fill("Small tool")
+    first.locator("[name='limit.c']").fill("1")
+    first.get_by_role("button", name="Save my decision").click()
+
+    waiting = page.locator("#list-c")
+    expect(waiting).to_contain_text("1 of 2 may run", timeout=15_000)
+    expect(page.locator("#task-c_1")).to_contain_text("Cost")
+    _settled(page)
+    waiting.get_by_role("button", name="Leave them out").click()
+    expect(page.locator("#workflow-status")).to_contain_text("Finished", timeout=15_000)
+    expect(first).to_contain_text("Use the small tool for a year")
+
+
+@pytest.mark.browser
+def test_a_list_takes_as_many_items_as_a_run_may_have(live_server: LiveServer, page: Any, tmp_path: Path) -> None:
+    app = live_server(["success"], tmp_path)
+    _save(app, _task("b", repeat={"grouping": "adaptive", "limit": None, "source": ""}))
+    page.goto(f"{app['base_url']}/projects/Verify/workflows?workflow=mine")
+    page.fill("[name='topic']", "Which company?")
+    page.get_by_role("button", name="Start workflow").click()
+    rows, add = page.locator("#list-b .workflow-item-head"), page.get_by_role("button", name="Add a row")
+    expect(rows).to_have_count(3, timeout=15_000)
+    for place in range(4):
+        if place == 3:
+            add.click()
+        rows.nth(place).locator("[name='item_title']").fill(f"Company {place + 1}")
+        rows.nth(place).locator("[name='item_sources']").fill("https://example.org")
+    assert rows.nth(3).locator("label").first.inner_text().splitlines()[0].strip() == "Group 4"  # on one line
+    for _ in range(46):
+        add.click()
+    expect(rows).to_have_count(50)
+    expect(add).to_be_hidden()
+    page.get_by_role("button", name="Save the list").click()
+    expect(page.locator("#task-b_4")).to_contain_text("Company 4", timeout=15_000)

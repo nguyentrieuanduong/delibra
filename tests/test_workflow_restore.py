@@ -15,9 +15,11 @@ from app.models import SessionConfig, WorkflowSession
 from app.project_reset import clear_project
 from app.storage import ProjectStore, RegistryStore, StorageError
 from app.workflow_runs import BoundAgent, TurnRef, WorkflowRunStore
+from tests.test_auto import PlannedOutput
 from tests.test_restore import rewrite
 from tests.test_routes_projects import project_app
-from tests.test_workflow_wiring import definition, task
+from tests.test_workflow_requests import files
+from tests.test_workflow_wiring import Site, definition, task
 
 ANN, COPY = "1" * 32, "a" * 32
 
@@ -270,3 +272,30 @@ def test_a_run_that_could_not_be_saved_leaves_nothing_behind(store: ProjectStore
     assert [run.number for run in runs.list()[0]] == [1] and runs.list()[1] == []
     archive = clear_project(fresh(store), "history", view_limit=1000)
     assert bring_back(fresh(store), archive.name).archived.workflows == 1
+
+
+def test_questions_forms_and_proposals_come_back_as_history(tmp_path: Path) -> None:
+    record = {"question": "Q", "options": [{"name": "Buy"}], "recommendation": "BUY IT"}
+    change = {"revision": 1, "reason": "A GAP", "changes": [{"action": "remove", "task": "b"}]}
+    turn = PlannedOutput("x", outbox=json.dumps({"questions": [
+        {"question": "WHICH YEAR?", "assumption": "", "blocking": True}]}),
+        shell=files("", decision=record, change=change).shell)
+    site = Site(tmp_path, definition(task("a", decision=True), task("b")), [turn])
+    with site.client() as client:
+        site.start(client)
+        site.until(lambda run: run.tasks["a"].status == "paused")
+    project = ProjectStore(site.store.project)
+    archive = clear_project(project, "history", view_limit=1000)
+    names = zipfile.ZipFile(archive).namelist()
+    assert "workflow-runs/run-1/questions-history.json" in names
+
+    bring_back(fresh(project), archive.name)
+
+    with site.client() as client:
+        page = client.get(f"{site.url}/1").text
+        assert "WHICH YEAR?" in page and "BUY IT" in page and "Save answer" not in page
+        assert "Approve the change" not in page
+        for path, data in (("questions/Q1", {"answer": "2025"}), ("changes/1", {"approve": "true"})):
+            assert client.post(f"{site.url}/1/{path}", data=data).status_code == 409
+    run = WorkflowRunStore(fresh(project)).load(1)
+    assert (run.status, run.tasks["a"].forms[0].content["recommendation"]) == ("stopped", "BUY IT")
