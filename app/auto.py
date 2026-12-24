@@ -11,9 +11,7 @@ from functools import partial
 from hashlib import sha256
 import logging
 from pathlib import Path
-import re
 from typing import AsyncIterator, Literal, Sequence, TYPE_CHECKING
-import unicodedata
 from uuid import uuid4
 
 from app.auto_agreement import choice_problem, end_reason
@@ -139,24 +137,6 @@ AUTO_SUMMARY_LABEL = "Auto summary of retired material"
 
 # Continuation turns after access requests, per agent and cycle (Codex review B3).
 MAX_CONTINUATIONS_PER_CYCLE = 2
-
-
-AUTO_CONVERGENCE = re.compile(r"\bconverged\b|\bhội tụ\b", re.IGNORECASE)
-AUTO_NEGATED_CONVERGENCE = re.compile(
-    r"\b(?:not|(?:is|are|was|were|has|have|had)n['’]?t)"
-    r"(?:\s+(?:yet|fully|completely|sufficiently|quite)){0,2}"
-    r"\s+converged\b",
-    re.IGNORECASE,
-)
-# Prefix negation only, mirroring the English rule. A trailing ``chưa`` is the
-# Vietnamese question particle ("hội tụ chưa?"), not a negation; treating it as
-# one would invert the deliberate stop-bias.
-AUTO_NEGATED_CONVERGENCE_VI = re.compile(
-    r"\b(?:không hề|chưa hề|không|chưa|chẳng)"
-    r"(?:\s+(?:hoàn toàn|thực sự|thật sự|hẳn|đủ)){0,2}"
-    r"\s+hội tụ\b",
-    re.IGNORECASE,
-)
 
 
 def skill_paths_for(store: ProjectStore, mode: SkillMode) -> list[str]:
@@ -365,24 +345,6 @@ class ContextEntry:
     @property
     def audit_label(self) -> str:
         return f"{self.label} sha256={self.digest}" if self.digest else self.label
-
-
-def parse_auto_verdict(text: str) -> Literal["agree", "continue"]:
-    """Infer agreement from only the final three non-empty response lines."""
-
-    # Precomposed and decomposed Vietnamese do not compare equal, and combining
-    # marks break the ``\b`` boundaries the markers rely on.
-    normalized = unicodedata.normalize("NFC", text)
-    nonempty = [line for line in normalized.splitlines() if line.strip()]
-    tail = nonempty[-3:]
-    for line in tail:
-        without_negated_markers = AUTO_NEGATED_CONVERGENCE.sub("", line)
-        without_negated_markers = AUTO_NEGATED_CONVERGENCE_VI.sub(
-            "", without_negated_markers
-        )
-        if AUTO_CONVERGENCE.search(without_negated_markers) is not None:
-            return "agree"
-    return "continue"
 
 
 def _untrusted_section(label: str, content: bytes) -> bytes:

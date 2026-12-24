@@ -20,6 +20,7 @@ import pytest_asyncio
 from fastapi.testclient import TestClient
 
 from app.agents.base import AgentEvent, Command, DockerAccess, RunContext
+from app.auto_agreement import parse_auto_verdict
 from app.auto import (
     AUTO_MAX_INITIAL_CYCLES,
     AUTO_SUMMARY_LABEL,
@@ -32,7 +33,6 @@ from app.auto import (
     ResumeCursor,
     disagreement_note,
     guidance_gate_note,
-    parse_auto_verdict,
     reconstruct_resume_cursor,
     render_compaction_context,
     render_discussion_context,

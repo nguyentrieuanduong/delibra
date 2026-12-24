@@ -35,7 +35,8 @@ from app.agents.base import (
 )
 from app.security import CODE_EXECUTION_HERE
 from app.agents.errors import CODEX_AUTH_MARKERS, classify_text, fold_categories
-from app.auto import docker_note, parse_auto_verdict
+from app.auto import docker_note
+from app.auto_agreement import parse_auto_verdict
 from app.coding_env import checked_grants, developer_tools_dir
 from app.nested_private import PrivateWatch
 from app.docker_backend import DockerUnavailable, TurnLease, setup_owner, shown_reason, write_cli_config
