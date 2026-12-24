@@ -1307,6 +1307,25 @@ The file holds the task instructions but no agents, permissions, project paths o
   names its sources: its agents get the results of those earlier tasks in full and the others by file name;
   without a named task they get all in full. Runs of one repeated part do not see each other's results.
   There is no limit on the tasks in a run, but the work and the page grow with them.
+- **Going back.** From the run page, do finished tasks again with a new question. Delibra keeps the old
+  result as an earlier version, stops and redoes everything built on it, and leaves other work alone.
+  Approvals of what changed do not carry over; the run keeps a log of every approval. After a list is
+  written again, an item keeps its own earlier result and notes, also at another place in the list.
+  Going back counts once however many tasks it reopens; after three returns on a path, its agents need
+  your permission for another, and you are asked to confirm yours.
+- **Branches.** A branch explores an alternative on its own path. It copies the finished work of the
+  path it comes from, with its approvals, its numbers of runs and the answers you had given, does the
+  tasks you choose anew, and has its own plan, lists, questions and later results. A decision to stop ends only its own path or
+  separate report while another is open. When you start a run you can let its agents create a number of
+  branches without asking; otherwise you decide on each. Closing a path stops its work for good and
+  gives no return or branch back.
+- **Comparing paths.** A task marked **Compare all paths here** waits until every open path has finished.
+  Its agents read all paths and submit a review: go on to the report with one or more paths, send a path
+  back, or branch. When the comparison is the last task of a stage that needs your approval, a return or
+  branch waits for you. Accepted paths get one report that keeps their disagreements, or a report each. A new
+  branch, a corrected result or a closed path stops the comparison and the report and starts them again.
+  In the built-in workflow *Evaluate findings and conclusions* does this without waiting for you; tick
+  its approval in a copy to decide yourself.
 - **Plan changes.** An agent can propose to add, change or remove tasks that have not started. No new
   task starts until you decide. The change applies to this run only; the saved workflow stays as it is.
 - **Files or Delibra tools.** Questions, records, lists and proposals use the channel chosen for the
@@ -1316,16 +1335,18 @@ The file holds the task instructions but no agents, permissions, project paths o
   it. **Pause** lets current turns finish and frees the project; **Resume** goes on. After a restart a
   run is paused, and nothing is repeated until you press Retry or Resume.
 - **Agents working at once.** Two turns in all projects together and one per project by default
-  (Settings → Workflows, up to 16). Turns that can write shared project folders run one at a time in a
-  project, and a converted document is saved only while no other agent's writing turn runs. Download
-  checks run separately and can overlap.
+  (Settings → Workflows, up to 16). Turns that can write the same project folder, or one inside the
+  other, run one at a time; so do turns with code execution and any other writing turn. A converted
+  document is saved only while no other agent's turn runs that may write that file. Download checks run
+  separately and can overlap.
 - **Storage.** Runs are in `.delibra/workflow-runs/run-<n>/`: the version of the workflow the run
   started with, its state, your questions and answers (`questions-history.json`), every approved
   version of the plan (`plans/`) and the exact material each turn received. Every **Clear and reset** level
   archives and removes them, paused ones included; saved workflows stay. **Restore**
   brings runs back as ended: you can read them, not go on with them.
 
-Accepted risks: agents of one run can read each other's files, as elsewhere in Delibra. An agent
+Accepted risks: agents of one run can read each other's files, as elsewhere in Delibra. This includes
+other paths: their agents are asked not to open them, but nothing prevents it. An agent
 without a sandbox, or one using local Docker, can write anywhere you can, including saved history.
 Its turns run alone in the project, and the start and run pages say so. A network client that may not
 run code execution cannot start or steer a run in which any agent has it.
