@@ -396,7 +396,10 @@ class QuestionStore:
     def refresh_view(self) -> QuestionView:
         """Rewrite the agent view from the history and describe what it holds."""
 
-        view = render_view(self.load(), self.view_limit)
+        return self._write_views(self.load())
+
+    def _write_views(self, book: QuestionBook) -> QuestionView:
+        view = render_view(book, self.view_limit)
         atomic_write_bytes(self.view_path, view.data)
         return view
 
@@ -405,7 +408,7 @@ class QuestionStore:
         # the next refresh_view rewrites, never a view the history lacks.
         writer = atomic_write_json_recovery_pair if replace_recovery else atomic_write_json
         writer(self.history_path, book.to_dict())
-        atomic_write_bytes(self.view_path, render_view(book, self.view_limit).data)
+        self._write_views(book)
 
     def _change(
         self,
@@ -450,7 +453,7 @@ class QuestionStore:
         if added:
             atomic_write_json(self.history_path, book.to_dict())
             try:
-                atomic_write_bytes(self.view_path, render_view(book, self.view_limit).data)
+                self._write_views(book)
             except StorageError as exc:
                 raise QuestionsViewWriteError(added) from exc
         return added

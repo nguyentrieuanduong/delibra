@@ -153,9 +153,9 @@ async def resume_run(request: Request, project_id: str, number: int):
 
 
 @router.post(RUN + "/approve/{item_id}")
-async def approve_stage(request: Request, project_id: str, number: int, item_id: str):
+async def approve_stage(request: Request, project_id: str, number: int, item_id: str, shown: str = Form("")):
     project, _run = _steering(request, project_id, number)
-    await _manager(request).approve_stage(project.id, number, item_id)
+    await _manager(request).approve_stage(project.id, number, item_id, shown=shown)
     return _done()
 
 

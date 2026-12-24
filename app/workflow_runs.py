@@ -625,6 +625,15 @@ def asked_from(run: WorkflowRun, path: int) -> tuple[set[str], set[tuple[str, in
     return sessions, turns
 
 
+def asked_on_closed_path(run: WorkflowRun, session_id: str) -> bool:
+    """Whether the agent that asked works on a path, or its separate report, that is closed. A branch
+    has its own copy of what its parent was told, so nothing else needs the answer."""
+
+    return any(session_id in asked_from(run, path)[0]
+               or any(session_id in task.sessions.values() and task.id.startswith(prefix(path, True))
+                      for task in [*run.tasks.values(), *run.history]) for path in closed_paths(run))
+
+
 def closed_paths(run: WorkflowRun) -> set[int]:
     return {path.n for path in run.paths if path.closed_at is not None}
 
