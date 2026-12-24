@@ -73,8 +73,9 @@ def _opening(run: WorkflowRun, item: Instance, role: str) -> str:
             f"{_part_note(item)}{user_words(run, item.id)}")
 
 
-def form_states(run: WorkflowRun, item: Instance, phase: str, role: str) -> dict[str, str]:
-    """What each form is for and where it stands, for the turn's prompt (R2)."""
+def form_states(run: WorkflowRun, item: Instance, phase: str, role: str, *, material: bool = True) -> dict[str, str]:
+    """What each form is for and where it stands, for the turn's prompt (R2). `material`: the turn
+    gets the workflow material; a chat that goes on in its own session does not."""
 
     states = {}
     for kind in needed_forms(run, item):
@@ -85,7 +86,7 @@ def form_states(run: WorkflowRun, item: Instance, phase: str, role: str) -> dict
         else:
             fed = fed_repeat(run.workflow, item.task.id)
             assert fed is not None and fed[0].repeat is not None
-            repeated, limit = fed[0], run.limits.get(fed[0].id) or fed[0].repeat.limit
+            repeated, limit = fed[0], run.limit(fed[0])
             what = "part" if isinstance(repeated, SubStage) else "task"
             each = ("One item is one aspect." if fed[0].repeat.grouping == "separate" else
                     "One item is a group of aspects that use the same evidence or must be compared; keep independent "
@@ -105,7 +106,8 @@ def form_states(run: WorkflowRun, item: Instance, phase: str, role: str) -> dict
             stand = f"No {title} exists yet: submit one once you have a sound basis."
         else:
             agree = "If you agree with it, submit it unchanged" if refused else "Submit nothing if you agree with it"
-            stand = (f"The current {title} is version {version.n} by {version.role}, in the material. {agree}. If it needs "
+            where = "in the material" if material else "as you sent it in this conversation"
+            stand = (f"The current {title} is version {version.n} by {version.role}, {where}. {agree}. If it needs "
                      "a change, submit the whole form again; the others then see it before it counts as settled.")
         if refused:
             stand += (f" The last {title} you sent was refused: {refused}. That stays open until one from you is "
@@ -217,7 +219,7 @@ def render_context(run: WorkflowRun, files: WorkflowRunStore, task_id: str, phas
     heading = b"# Workflow material\n\n"
     used = len(heading) + sum(len(part) + 1 for part in fixed)
     # Room for the list of what was left out.
-    used += sum(len(f"- {entry.label}: {entry.path}\n".encode("utf-8")) for entry in entries) + 400
+    used += sum(len(f"- {_line(entry.label)}: {entry.path}\n".encode("utf-8")) for entry in entries) + 400
     if used > limit:
         raise StorageError("The topic, with this task's forms, is too long for one turn")
     kept: set[int] = set()
@@ -228,18 +230,25 @@ def render_context(run: WorkflowRun, files: WorkflowRunStore, task_id: str, phas
             kept.add(id(entry))
     parts = [*fixed, *(_section(entry) for entry in entries if id(entry) in kept)]
     if others := [entry for entry in entries if entry.linked]:
-        lines = "".join(f"- {entry.label}: {entry.path}\n" for entry in others)
+        lines = "".join(f"- {_line(entry.label)}: {entry.path}\n" for entry in others)
         parts.append(("## Other earlier results\n\nThey are not named as sources of your part. Read these files, relative "
                       f"to the project folder, if your part needs them after all:\n\n{lines}").encode("utf-8"))
     if omitted := [entry for entry in entries if not entry.linked and id(entry) not in kept]:
-        lines = "".join(f"- {entry.label}: {entry.path}\n" for entry in omitted)
+        lines = "".join(f"- {_line(entry.label)}: {entry.path}\n" for entry in omitted)
         parts.append(("## Left out because of the size limit\n\nRead these files, relative to the project "
                       f"folder, when they matter to the task:\n\n{lines}").encode("utf-8"))
     return heading + b"\n".join(parts)
 
 
 def _section(entry: _Entry) -> bytes:
-    return untrusted_section(entry.label[:200].replace("\n", " "), entry.text.encode("utf-8"))
+    return untrusted_section(_line(entry.label), entry.text.encode("utf-8"))
+
+
+def _line(label: str) -> str:
+    """Labels hold the agents' titles: one line, so that none can look like a section."""
+
+    line = " ".join(label.split())
+    return line if len(line) <= 200 else f"{line[:110]} … {line[-80:]}"  # its end names the agent
 
 
 def _json(content: dict[str, Any]) -> str:

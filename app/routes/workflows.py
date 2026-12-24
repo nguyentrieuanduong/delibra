@@ -210,8 +210,12 @@ def _typed(form: Any, name: str) -> list[str]:
 
 
 def _limits(form: Any) -> dict[str, int | None]:
-    return {key.removeprefix("limit."): _whole(value, "The number of runs")
-            for key, value in form.multi_items() if key.startswith("limit.")}
+    """The numbers of runs. One the page showed (`limit_was`) and the user left alone is not sent on:
+    it may have changed elsewhere since."""
+
+    typed = {key.removeprefix("limit."): value for key, value in form.multi_items() if key.startswith("limit.")}
+    return {name: _whole(value, "The number of runs") for name, value in typed.items()
+            if value != form.get(f"limit_was.{name}")}
 
 
 def _typed_record(form: Any) -> dict[str, Any] | None:

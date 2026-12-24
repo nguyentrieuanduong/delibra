@@ -45,8 +45,8 @@ from app.workflow_runs import (
     MAX_NOTES, MAX_TOTAL_CYCLES, TEXT_MAX, TOPIC_MAX, BoundAgent, Decision, Proposal, TaskRun, TurnRef,
     WorkflowNote, WorkflowRun, WorkflowRunStore, add_form, apply_change, can_review, current_form, cycle_verdicts,
     discussion_outcome, doubtful, fed_key, form_settled, held_by_proposal, interrupted, is_finished,
-    missing_preparations, needed_forms, next_form_role, open_for_input, open_repeat, preview_change, ready_tasks,
-    refused_form, set_list, unchanged_on_failure, waiting_approvals, writer_pending,
+    limit_lists, missing_preparations, needed_forms, next_form_role, open_for_input, open_repeat, preview_change,
+    ready_tasks, refused_form, set_list, unchanged_on_failure, waiting_approvals, writer_pending,
 )
 from app.workflows import (
     MAX_FORM_TURNS, Instance, ItemList, Workflow, WorkflowError, fed_repeat, repeat_limit, repeated_items, used_roles,
@@ -56,6 +56,7 @@ LOGGER = logging.getLogger(__name__)
 MAX_PROPOSALS = 100
 RESTARTED = "Delibra restarted"
 NOT_SAVED = "Delibra could not save how far this run got"
+DOUBTFUL = "Delibra could not match a form with the agent's own report; check it, then approve"
 LAN_OFF = "LAN clients may no longer run agents with code execution; resume from this machine"
 
 
@@ -394,11 +395,13 @@ class WorkflowManager:
             await self._settle(live, item, task)
             return
         if task.outcome == "limit":
-            raise _TaskPaused(f"No agreement after {task.max_cycles} cycle{'' if task.max_cycles == 1 else 's'}", "limit")
+            cycles = task.cycle - 1  # an answer at the limit may have added one
+            raise _TaskPaused(f"No agreement after {cycles} cycle{'' if cycles == 1 else 's'}", "limit")
         if item.task.mode == "single":
-            await self._turn(live, item, item.roles[0], "single")
+            turn = await self._turn(live, item, item.roles[0], "single")
             self._check_questions(task)  # after the answer the agent works on, with its reply at hand
-            task.outcome = "converged"
+            if not turn.answered:
+                task.outcome = "converged"
             return
         if missing := missing_preparations(live.run, task.id):
             # Together when the pools and write rules allow; each sees only the topic and earlier
@@ -410,7 +413,7 @@ class WorkflowManager:
                 raise next((entry for entry in errors if isinstance(entry, _TaskPaused)), errors[0])
             return
         role = item.roles[task.position]
-        await self._turn(live, item, role, "discussion", cycle=task.cycle)
+        turn = await self._turn(live, item, role, "discussion", cycle=task.cycle)
         outcome = discussion_outcome(
             item.task.agreement, item.task.agreement_threshold, cycle=task.cycle, max_cycles=task.max_cycles,
             participants=len(item.roles), verdicts=cycle_verdicts(task))
@@ -418,7 +421,7 @@ class WorkflowManager:
         if outcome == "limit":
             task.outcome = "limit"  # the question comes first; the limit still holds after the answer
         self._check_questions(task)  # an answer may change the agreement, so the discussion goes on after it
-        if outcome == "converged":
+        if outcome == "converged" and not turn.answered:
             task.outcome = "converged"
 
     @staticmethod
@@ -459,16 +462,13 @@ class WorkflowManager:
         if item.task.approval or any(form is None or doubtful(run, task.id, kind) for kind, form in forms.items()):
             task.status = "approval"
             if not item.task.approval:
-                task.reason = "Delibra could not match a form with the agent's own report; check it, then approve"
+                task.reason = DOUBTFUL
         else:
             task.status = "done"
             if (form := forms.get("items")) is not None and (key := fed_key(run, task.id)) is not None:
                 fed = fed_repeat(run.workflow, item.task.id)
                 assert fed is not None and fed[0].repeat is not None
-                try:
-                    set_list(run, key, item_list(form.content, run.limit(fed[0]) or 0))
-                except ConflictError as exc:
-                    raise _TaskPaused(str(exc), "form") from exc
+                set_list(run, key, item_list(form.content, run.limit(fed[0]) or 0))
 
     # --- One turn ------------------------------------------------------------------------------
 
@@ -533,7 +533,7 @@ class WorkflowManager:
                      if phase != "preparation" and (form := current_form(run, task.id, kind)) is not None}
             native_chat = phase == "chat" and message is not None and config.cli_session_id is not None
             context: tuple[Path, str] | None = None
-            requests = self._requests(live, item, config.id, role, phase, cycle)
+            requests = self._requests(live, item, config.id, role, phase, cycle, material=not native_chat)
             if not native_chat:
                 material = await asyncio.to_thread(
                     render_context, run, live.files, task.id, phase, limit=self.settings.stateless_history_limit)
@@ -619,7 +619,7 @@ class WorkflowManager:
         return QuestionStore(files.folder(run), self.settings.auto_questions_view_limit)
 
     def _requests(self, live: _Live, item: Instance, session_id: str, role: str, phase: str,
-                  cycle: int | None) -> TurnRequests | None:
+                  cycle: int | None, *, material: bool = True) -> TurnRequests | None:
         """The questions, forms and plan changes this turn may send."""
 
         run = live.run
@@ -628,7 +628,7 @@ class WorkflowManager:
         checks: dict[str, Callable[[object], dict[str, Any]]] = {
             "decision": clean_decision, "items": lambda raw: clean_items(raw, grouping)}
         forms = {kind: checks[kind] for kind in needed_forms(run, item)}
-        state = form_states(run, item, phase, role)
+        state = form_states(run, item, phase, role, material=material)
         if phase in ("discussion", "single", "chat"):
             forms["change"], state["change"] = lambda raw: self._checked_change(run, raw), plan_state(run, item)
         asks = phase in ("discussion", "single")  # in a chat the agent asks in its reply
@@ -674,8 +674,11 @@ class WorkflowManager:
                 (turn.accepted if form.confirmed else turn.unconfirmed).append(kind)
         if turn.status == "complete" and asked:
             book = self.questions(live.files, run).load()
-            still_open = {item.id for item in book.questions if item.status == "open"}  # answered during the turn?
-            task.blocked_by = [item.id for item in asked if item.blocking and item.id in still_open]
+            still_open = {item.id for item in book.questions if item.status == "open"}
+            blocking = [item.id for item in asked if item.blocking]
+            task.blocked_by = [question_id for question_id in blocking if question_id in still_open]
+            # Answered while it still worked: it could not use that, so another turn follows.
+            turn.answered = any(question_id not in still_open for question_id in blocking)
         turn.refused = {kind: reason for kind, reason in requests.refused.items() if kind != "change"}
         turn.warnings = list(dict.fromkeys(requests.warnings))
 
@@ -927,12 +930,17 @@ class WorkflowManager:
                 agreed=task.outcome == "converged" and form_settled(run, task_id, "decision")
                 and not doubtful(run, task_id, "decision"))
         allowed = checked_limits(run.workflow, limits or {})
+        # Only what the user changed: a list approved in full, also this task's own, stays as approved.
+        own = fed[0].id if fed is not None else None
+        changed = {entry.id for entry, _substage in repeated_items(run.workflow)
+                   if entry.id in allowed and entry.id != own and allowed[entry.id] != run.limit(entry)}
         with self._action(files, run, live):
             if chosen is not None:
                 key = fed_key(run, task_id)
                 assert key is not None
                 set_list(run, key, chosen)
             run.limits.update(allowed)
+            limit_lists(run, changed)
             if decision is not None:
                 task.decisions.append(decision)
             task.status, task.approved_at, task.reason, task.pause, task.blocked_by = "done", utc_now(), None, None, []

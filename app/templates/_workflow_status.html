@@ -21,12 +21,12 @@
         {% for change in proposal.changes %}<li>
           {% if change.action == "add" %}Add “{{ change.name }}” ({{ change.mode }}) after “{{ change.target }}”
           {% elif change.action == "remove" %}Remove “{{ change.target }}”
-          {% else %}Change “{{ change.target }}”{% if change.name %}: rename it to “{{ change.name }}”{% endif %}{% endif %}
-          {% if change.instructions %}<details id="change-{{ proposal.id }}-{{ loop.index }}" hx-preserve="true"><summary>{{ "New instructions" if change.action == "change" else "Instructions" }}</summary><p class="workflow-text">{{ change.instructions }}</p>{% if change.before %}<p class="hint">Now:</p><p class="workflow-text">{{ change.before }}</p>{% endif %}</details>{% endif %}
+          {% else %}Change “{{ change.target }}”{% if change.name %}: rename it to “{{ change.name }}”{% endif %}{% endif %}{% if change.note %}. {{ change.note }}{% endif %}
+          {% if change.instructions %}<details id="change-{{ proposal.id }}-{{ loop.index }}" hx-preserve="true" open><summary>{{ "New instructions" if change.action == "change" else "Instructions" }}</summary><p class="workflow-text">{{ change.instructions }}</p>{% if change.before %}<p class="hint">Now:</p><p class="workflow-text">{{ change.before }}</p>{% endif %}</details>{% endif %}
         </li>{% endfor %}
       </ul>
-      <p class="hint">No new task starts until you decide. The saved workflow stays as it is; only this run changes.</p>
-      {% if open %}<div class="workflow-item-head">
+      {% if open %}<p class="hint">No new task starts until you decide. The saved workflow stays as it is; only this run changes.</p>
+      <div class="workflow-item-head">
         <form method="post" class="inline-form" hx-post="{{ run_url }}/changes/{{ proposal.id }}" data-refusal-popup hx-swap="none"><input type="hidden" name="approve" value="true"><button type="submit">Approve the change</button></form>
         <form method="post" class="inline-form" hx-post="{{ run_url }}/changes/{{ proposal.id }}" data-refusal-popup hx-swap="none"><button type="submit">Keep the plan</button></form>
       </div>{% endif %}

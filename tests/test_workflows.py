@@ -10,7 +10,7 @@ from app.storage import ConflictError, NotFoundError
 from app.workflow_library import WorkflowLibrary
 from app.workflows import (
     CLARIFY, FORMAT, ItemList, Workflow, WorkflowError, WorkItem, built_in_workflows, copy_workflow, expand,
-    most_turns, plan, research_template,
+    most_turns, plan, research_template, clean_text, without_hidden,
 )
 
 
@@ -54,6 +54,8 @@ def test_the_workload_preview_counts_every_cycle_and_preparation() -> None:
     # Seven debates, two agents, three cycles, six with preparation; two forms with three extra turns each.
     assert most_turns(template) == 7 * 2 * 3 + 6 * 2 + 2 * 3
     assert most_turns(single) == 7 + 3  # in a chat the user finishes the form
+    limited = Workflow.from_dict(workflow(stage("s", task("a", repeat={"grouping": "adaptive", "limit": 4, "source": ""}))))
+    assert (most_turns(limited), most_turns(limited, {"a": None})) == (4, 1)
     assert most_turns(template, {"analyze": 3}) == most_turns(template) + 2 * (2 * 3 + 2)
 
 
@@ -218,3 +220,23 @@ def test_each_run_of_a_repeated_substage_has_its_own_lists_and_sees_only_itself(
 
     assert before("risk_1_2") == ["list_1"]
     assert before("compare") == ["list_1", "risk_1_1", "risk_1_2", "list_2"]
+
+
+def test_text_that_shows_as_nothing_is_refused_or_removed() -> None:
+    nothing = [*range(0xE0000, 0xE1000), *range(0xFFF0, 0xFFFC), 0x180F, 0x2060, 0x00AD, 0x200B]
+    for code in nothing:
+        assert without_hidden(f"a{chr(code) * 4}b") == "ab", hex(code)
+        if chr(code) not in "\u00ad\u200b\u2060\ufeff":  # dropped: often copied along
+            with pytest.raises(WorkflowError):
+                clean_text(f"a{chr(code) * 4}b", "Text", 99)
+
+
+@pytest.mark.parametrize("text, shown", [
+    ("first\u2028second\u2029third\x85fourth", "first\nsecond\nthird\nfourth"),
+    ("\u2813\u280a\u2800\u283d", "\u2813\u280a \u283d"),  # Braille's word space
+    *[(kept, kept) for kept in (
+        "\u182c\u1820\u180e\u1820", "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645", "\u0915\u094d\u200d\u0937",
+        "\U0001f468\u200d\U0001f469\u200d\U0001f467", "\u845b\U000e0100", "1\ufe0f\u20e3")],
+])
+def test_words_in_any_language_stay_readable(text: str, shown: str) -> None:
+    assert without_hidden(text) == shown

@@ -38,7 +38,7 @@
           {% for task in item.writers %}<option value="{{ task.id }}"{% if task.id == repeat.source %} selected{% endif %}>the agents, in “{{ task.name }}”</option>{% endfor %}
         </select>
       </label>
-      <label>Runs at most <input type="number" name="{{ item.id }}.repeat_limit" value="{{ repeat.limit or "" }}" min="1" max="{{ max_items }}" placeholder="ask me"></label>
+      <label>Runs at most <input type="number" name="{{ item.id }}.repeat_limit" value="{{ "" if repeat.limit is none else repeat.limit }}" min="1" max="{{ max_items }}" placeholder="ask me"></label>
     {% endif %}
   </div>
   {% if repeat %}<p class="hint">Items beyond the limit wait for you. Without a limit you set it when you start the run or approve a decision, or you allow the list when it arrives. Runs of this {{ what }} do not see each other.</p>{% endif %}

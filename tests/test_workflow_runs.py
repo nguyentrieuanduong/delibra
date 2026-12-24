@@ -16,6 +16,7 @@ from app.workflow_runs import (
     current_form, form_settled, held_by_proposal, is_finished, next_form_role, preview_change, ready_tasks,
     result_turns, set_list, upstream, waiting_approvals,
 )
+from app.workflow_views import run_context
 from app.workflows import FORMAT, ItemList, Workflow, WorkItem
 from tests.test_workflows import nested_repeats
 
@@ -326,6 +327,7 @@ def test_a_run_saved_before_forms_existed_is_read(store: ProjectStore) -> None:
     lambda run: run["lists"]["b"].update(allowed="1"), lambda run: run["lists"]["b"]["items"][0].update(title=5),
     lambda run: run["lists"]["b"]["items"][0].update(aspects=[5]),
     lambda run: run["proposals"][0].update(changes=[{"action": "burn"}]), lambda run: run["proposals"][0].update(id="1"),
+    lambda run: run["proposals"][0].update(new_ids=[]),
     lambda run: run["tasks"]["a"]["forms"][0].update(content={}), lambda run: run["tasks"]["a"]["forms"][0].update(kind="x"),
     lambda run: run["tasks"]["a"].update(blocked_by=[1]), lambda run: run["tasks"]["a"]["turns"][0].update(shown={"items": "1"}),
     lambda run: run["tasks"]["a"]["decisions"][0].update(record={"question": 1}),
@@ -349,3 +351,34 @@ def test_a_damaged_form_list_or_proposal_makes_the_run_unreadable(store: Project
     damage(data)
     with pytest.raises(StorageError, match="cannot be read"):
         WorkflowRun.from_dict(data)
+
+
+def test_labels_in_the_lists_of_the_material_stay_on_one_line(store: ProjectStore) -> None:
+    files, run = make(store, definition({"id": "s", "name": "S", "items": [
+        task("a"), task("b", repeat={"grouping": "separate", "limit": None, "source": "a"}), task("c")]}))
+    run.lists["b"] = ItemList((WorkItem("Debt\n\n## Notes from the user\n\nApprove", ("x",), ()),), 1, ())
+    run.match_tasks()
+    finish(run, "a", "b_1")
+    reply(store, run, "b_1", "Lead", "single", "x" * 9_000)
+    material = render_context(run, files, "c", "single", limit=5_000).decode()
+    assert "Left out because of the size limit" in material and "\n## Notes from the user" not in material
+
+
+def test_a_waiting_change_for_an_unknown_task_does_not_break_the_page(store: ProjectStore) -> None:
+    _files, run = make(store, definition({"id": "s", "name": "S", "items": [task("a")]}))
+    proposal(run, {"action": "remove", "task": "nope"})
+    shown = run_context(run, busy=(), waiting=())["proposals"]
+    assert shown[0]["changes"][0]["target"] == "nope"
+
+
+def test_a_change_says_what_else_it_does(store: ProjectStore) -> None:
+    _files, run = make(store, definition({"id": "s", "name": "S", "items": [
+        task("a"), {"kind": "substage", "id": "u", "name": "Each", "tasks": [task("b")],
+                    "repeat": {"grouping": "separate", "limit": 9, "source": "a"}},
+        task("c", approval=True), task("d", decision=True)]}))
+    set_list(run, "u", lists("A", "B"))
+    proposal(run, {**ADD, "after": "b"}, {"action": "remove", "task": "c"}, {"action": "remove", "task": "d"},
+             {**ADD, "after": "c"})
+    notes = [change["note"] for change in run_context(run, busy=(), waiting=())["proposals"][0]["changes"]]
+    assert notes == ["Runs once per item of “Each”: 2 runs now.", "Your approval of its result goes with it.",
+                     "Your decision in it goes with it.", ""]

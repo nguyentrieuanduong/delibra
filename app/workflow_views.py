@@ -14,11 +14,11 @@ from app.views import round_dom_id
 from app.workflow_library import WorkflowLibrary
 from app.workflow_forms import FORMS, OPTION_TEXTS, RECORD_TEXTS
 from app.workflow_runs import (
-    TaskRun, TurnRef, WorkflowRun, WorkflowRunStore, can_review, current_form, form_settled, interrupted,
+    TaskRun, TurnRef, WorkflowRun, WorkflowRunStore, can_review, current_form, doubtful, form_settled, interrupted,
     needed_forms, result_turns, upstream, visible_forms, waiting_approvals, writer_pending,
 )
 from app.workflows import (
-    MAX_ITEMS, Instance, SubStage, Workflow, built_in_workflows, fed_repeat, most_turns, plan, repeated_items,
+    MAX_ITEMS, Instance, SubStage, Task, Workflow, built_in_workflows, fed_repeat, most_turns, plan, repeated_items,
     used_roles,
 )
 
@@ -102,13 +102,16 @@ def _items(run: WorkflowRun, item: Instance) -> dict[str, Any] | None:
 
 
 def _limits(run: WorkflowRun, item: Instance) -> list[dict[str, Any]]:
-    """The repeats after a decision, whose number of runs the user sets with it (D3)."""
+    """The repeats after a decision, whose number of runs the user sets with it (D3). Not the one whose
+    list this task writes: what the user saves there runs in full."""
 
     if not item.task.decision:
         return []
+    fed = fed_repeat(run.workflow, item.task.id)
     groups = {entry.task.id: entry.group for entry in plan(run.workflow)}
     return [{"id": entry.id, "name": entry.name, "value": run.limit(entry)}
             for entry, _substage in repeated_items(run.workflow) if entry.repeat is not None
+            and (fed is None or entry.id != fed[0].id)
             and groups[entry.tasks[0].id if isinstance(entry, SubStage) else entry.id] > item.group]
 
 
@@ -150,6 +153,7 @@ def _task(run: WorkflowRun, item: Instance, busy: Collection[str], waiting: Coll
         "can_retry": open_run and idle and task.status == "paused" and not limit and not task.blocked_by,
         "can_add_cycles": open_run and idle and mode == "debate" and task.outcome is not None and task.status != "done",
         "can_approve": open_run and idle and can_review(run, task.id),
+        "doubtful": any(doubtful(run, task.id, kind) for kind in needed_forms(run, item)),
         "asks_decision": item.task.decision, "blocked_by": task.blocked_by,
         "can_chat": live and idle and mode == "chat" and task.status in ("chat", "paused"),
         "can_ask": live and idle and mode == "debate" and task.status in ("paused", "approval"),
@@ -171,17 +175,37 @@ def _open_repeats(run: WorkflowRun) -> list[dict[str, Any]]:
 
 
 def _proposals(run: WorkflowRun) -> list[dict[str, Any]]:
-    names = {task.id: task for stage in run.workflow.stages for entry in stage.items
+    tasks = {task.id: task for stage in run.workflow.stages for entry in stage.items
              for task in ([entry, *entry.tasks] if isinstance(entry, SubStage) else [entry])}
+    inside = {task.id: entry for stage in run.workflow.stages for entry in stage.items
+              if isinstance(entry, SubStage) and entry.repeat is not None for task in entry.tasks}
+
+    def note(change: dict[str, Any]) -> str:
+        """What the user would not see from the change itself."""
+
+        if change["action"] == "add" and (each := inside.get(change["after"])) is not None:
+            known = run.lists.get(each.id)
+            runs = min(known.allowed, len(known.items)) if known is not None else 0
+            count = f": {runs} run{'' if runs == 1 else 's'} now" if runs else ""
+            return f"Runs once per item of “{each.name}”{count}."
+        task = tasks.get(change.get("task", ""))
+        if change["action"] == "remove" and isinstance(task, Task):
+            if task.decision:
+                return "Your decision in it goes with it."
+            if task.approval:
+                return "Your approval of its result goes with it."
+        return ""
+
     shown = []
     for proposal in run.proposals:
         if proposal.status != "pending":
             continue
         shown.append({"id": proposal.id, "role": proposal.role, "reason": proposal.reason,
-                      "changes": [{**change, "mode": MODE_LABELS.get(change.get("mode", ""), ""),
-                                   "target": names[change.get("after") or change["task"]].name,
-                                   "before": getattr(names.get(change.get("task", "")), "instructions", "")}
-                                  for change in proposal.changes]})
+                      "changes": [{**change, "note": note(change), "mode": MODE_LABELS.get(change.get("mode", ""), ""),
+                                   # An archive's change may name a task its plan does not have.
+                                   "target": getattr(tasks.get(place), "name", place),
+                                   "before": getattr(tasks.get(change.get("task", "")), "instructions", "")}
+                                  for change in proposal.changes for place in [change.get("after") or change["task"]]]})
     return shown
 
 

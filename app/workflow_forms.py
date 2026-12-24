@@ -10,11 +10,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import re
 from typing import Any
 
 from app.workflows import (
     INSTRUCTIONS_MAX, MAX_ITEMS, MODES, NAME_MAX, ItemList, Workflow, WorkflowError, WorkItem,
-    clean_text, new_item_id, shown_name,
+    clean_text, new_item_id,
 )
 
 FORM_MAX_BYTES = 48_000  # below the MCP request limit (app/mcp_endpoint.py BODY_LIMIT)
@@ -41,16 +42,23 @@ def digest(content: dict[str, Any]) -> str:
 def _keys(data: object, allowed: tuple[str, ...], label: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise FormError(f"{label} must be an object")
-    if unknown := sorted(set(map(str, data)) - set(allowed)):
-        raise FormError(f"{label} has unknown fields: {', '.join(shown_name(item) for item in unknown[:10])}")
+    if unknown := set(data) - set(allowed):
+        # Counted, not named: reasons go into prompts, where an agent's words must not pass for Delibra's.
+        raise FormError(f"{label} has {len(unknown)} unknown field{'s' if len(unknown) > 1 else ''}; "
+                        f"allowed: {', '.join(allowed)}")
     return data
 
 
-def _text(data: dict[str, Any], key: str, label: str, maximum: int = TEXT_MAX, *, required: bool = False) -> str:
+def _text(data: dict[str, Any], key: str, label: str, maximum: int = TEXT_MAX, *, required: bool = False,
+          lines: bool = True) -> str:
+    value = data.get(key, "")
+    if not lines and isinstance(value, str):
+        value = value.replace("\t", " ")  # often copied from a table
     try:
-        return clean_text(data.get(key, ""), label, maximum, required=required, lines=True)
+        text = clean_text(value, label, maximum, required=required, lines=lines)
     except WorkflowError as exc:
         raise FormError(str(exc)) from exc
+    return text if lines else re.sub(" {2,}", " ", text)  # a gap would push the rest out of its field
 
 
 def _list(data: dict[str, Any], key: str, label: str, maximum: int, *, required: bool = False) -> list[Any]:
@@ -65,7 +73,7 @@ def _list(data: dict[str, Any], key: str, label: str, maximum: int, *, required:
 
 
 def _texts(data: dict[str, Any], key: str, label: str, maximum: int, length: int) -> list[str]:
-    return [_text({"value": value}, "value", f"{label} {place}", length, required=True)
+    return [_text({"value": value}, "value", f"{label} {place}", length, required=True, lines=False)
             for place, value in enumerate(_list(data, key, label, maximum), start=1)]
 
 
@@ -96,7 +104,7 @@ def clean_decision(raw: object) -> dict[str, Any]:
         label = f"Option {place}"
         option = _keys(raw_option, ("name", *(key for key, _ in OPTION_TEXTS), "sources"), label)
         options.append({
-            "name": _text(option, "name", f"{label}: name", SHORT_MAX, required=True),
+            "name": _text(option, "name", f"{label}: name", SHORT_MAX, required=True, lines=False),
             **{key: _text(option, key, f"{label}: {name}") for key, name in OPTION_TEXTS},
             "sources": _texts(option, "sources", f"{label}: source", MAX_SOURCES, 1_000)})
     if len({option["name"].casefold() for option in options}) != len(options):
@@ -113,7 +121,7 @@ def clean_items(raw: object, grouping: str) -> dict[str, Any]:
     for place, raw_item in enumerate(_list(data, "items", "The list", MAX_ITEMS, required=True), start=1):
         label = f"Item {place}"
         item = _keys(raw_item, ("title", "aspects", "sources"), label)
-        title = _text(item, "title", f"{label}: title", SHORT_MAX, required=True)
+        title = _text(item, "title", f"{label}: title", SHORT_MAX, required=True, lines=False)
         aspects = _texts(item, "aspects", f"{label}: aspect", MAX_ASPECTS, SHORT_MAX)
         if grouping == "separate" and len(aspects) > 1:
             raise FormError(f"{label} has {len(aspects)} aspects, but this workflow runs once per aspect")
@@ -176,6 +184,7 @@ def changed_workflow(workflow: Workflow, changes: list[dict[str, Any]], ids: lis
 
     data = workflow.to_dict()
     fresh = iter(ids if ids is not None else [new_item_id() for _ in changes])
+    added: set[str] = set()
 
     def place(item_id: str) -> tuple[list[dict[str, Any]], int]:
         for stage in data["stages"]:
@@ -183,19 +192,31 @@ def changed_workflow(workflow: Workflow, changes: list[dict[str, Any]], ids: lis
                 for index, item in enumerate(siblings):
                     if item["id"] == item_id:
                         return siblings, index
-        raise FormError(f"the plan has no item {item_id}")
+        raise FormError("a change names an item the plan does not have")
 
     for change in changes:
         siblings, index = place(change.get("after") or change["task"])
         if change["action"] == "add":
-            siblings.insert(index + 1, {
-                "kind": "task", "id": next(fresh), "name": change["name"], "mode": change["mode"],
+            index += 1
+            # Behind what runs at the same time as that task, and behind what was just added there.
+            grouped = siblings[index - 1]["kind"] == "task"
+            while index < len(siblings) and (
+                (grouped and siblings[index].get("with_previous")) or siblings[index]["id"] in added
+            ):
+                index += 1
+            added.add(new_id := next(fresh))
+            if not grouped and index < len(siblings) and siblings[index]["kind"] == "task":
+                siblings[index]["with_previous"] = False  # it meant nothing after a sub-stage, and still does
+            siblings.insert(index, {
+                "kind": "task", "id": new_id, "name": change["name"], "mode": change["mode"],
                 "instructions": change["instructions"], "prepare": change["mode"] == "debate"})
             continue
         if siblings[index]["kind"] != "task":
             raise FormError(f"{change['task']} is a sub-stage; name a task")
         if change["action"] == "remove":
-            del siblings[index]
+            removed = siblings.pop(index)
+            if index < len(siblings) and siblings[index]["kind"] == "task" and not removed.get("with_previous"):
+                siblings[index]["with_previous"] = False  # else it would join, and not wait for, the task before
         else:
             siblings[index].update({key: change[key] for key in ("name", "instructions") if key in change})
     try:

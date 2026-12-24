@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from html.parser import HTMLParser
 import json
+import re
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -143,6 +144,7 @@ def test_the_user_edits_the_agents_record_and_sets_the_number_of_runs(tmp_path: 
         page = client.get(f"{site.url}/1").text
         assert _Fields(client.get(f"{site.url}/1/status").text).lost == []
         assert "BUY &lt;b&gt;IT&lt;/b&gt;" in page and 'name="limit.c"' in page
+        assert "The agents recommend: BUY &lt;b&gt;IT" in page  # in full, whatever fits in the field
         texts = {f"record_{key}": "" for key in ("constraints", "objection", "uncertainty", "would_change")}
         cells = {f"option_{key}": ["", ""] for key in ("solves", "shortfalls", "costs", "risks")}
         typed = {"shown": "1", "next_step": "approve", "record_question": "Q", "record_recommendation": "MY TEXT", **texts,
@@ -160,10 +162,20 @@ def test_the_user_edits_the_agents_record_and_sets_the_number_of_runs(tmp_path: 
         site.until(lambda run: run.status == "done")
 
 
+def test_an_early_review_shows_what_an_empty_choice_accepts(tmp_path: Path) -> None:
+    asking = PlannedOutput("x", outbox=json.dumps({"questions": [
+        {"question": "Year?", "assumption": "", "blocking": True}]}), shell=files("", decision=FORM).shell)
+    site = Site(tmp_path, definition(task("a", decision=True)), [asking])
+    with site.client() as client:
+        assert client.post(site.url, data={"workflow": "mine", "topic": "T", "agent_0": ANN}).status_code == 303
+        site.until(lambda run: run.tasks["a"].status == "paused")
+        assert "The agents recommend: BUY &lt;b&gt;IT&lt;/b&gt;" in client.get(f"{site.url}/1/status").text
+
+
 def test_questions_lists_and_changes_are_handled_on_the_page(tmp_path: Path) -> None:
     change = {"revision": 1, "reason": "A GAP", "changes": [
         {"action": "add", "after": "a", "name": "Extra", "mode": "single", "instructions": "LOOK"},
-        {"action": "change", "task": "b", "name": "Renamed"}]}
+        {"action": "change", "task": "b", "name": "Renamed", "instructions": "NEW WORDS"}]}
     asking = PlannedOutput("x", outbox=json.dumps({"questions": [
         {"question": "WHICH <i>YEAR</i>?", "assumption": "", "blocking": True}]}), shell=files("", change=change).shell)
     site = Site(tmp_path, definition(task("a"), task("b", repeat={"grouping": "adaptive", "limit": 2, "source": ""})),
@@ -175,6 +187,8 @@ def test_questions_lists_and_changes_are_handled_on_the_page(tmp_path: Path) -> 
         assert _Fields(client.get(f"{site.url}/1/status").text).lost == []
         assert "WHICH &lt;i&gt;YEAR&lt;/i&gt;?" in page and "Needs its list" in page
         assert "Add “Extra” (Single agent) after “Task a”" in page and "rename it to “Renamed”" in page
+        assert re.search(r'<details id="change-1-2"[^>]* open>', page)  # what is approved is in sight
+        assert 'id="about-a-1"' in page
         for path, data in (("questions/Q1", {"answer": "2025"}), ("changes/1", {"approve": "true"}),
                            ("lists/b", {"item_title": ["Money", ""], "item_aspects": ["debt\ncash", ""],
                                          "item_sources": ["Task a\nhttps://example.org", ""]})):
@@ -182,6 +196,7 @@ def test_questions_lists_and_changes_are_handled_on_the_page(tmp_path: Path) -> 
         run = site.until(lambda run: run.status == "done")
         assert [(item.title, item.aspects) for item in run.lists["b"].items] == [("Money", ("debt", "cash"))]
         page = client.get(f"{site.url}/1").text
+        assert 'id="about-a-2"' in page  # a page already open gets the new instructions
         assert "Your answer: 2025" in page and "Renamed" in page and "Save answer" not in page
         assert client.post(f"{site.url}/1/questions/Q1", data={"answer": "2026"}).status_code == 409
 
@@ -250,3 +265,37 @@ class _Typed(HTMLParser):
 
     def handle_endtag(self, tag) -> None:
         self.area = ""
+
+
+def test_a_number_set_in_one_decision_is_not_undone_by_another(tmp_path: Path) -> None:
+    """Two decisions are open. The second page may still hold the number from before the first one."""
+
+    repeat = {"grouping": "adaptive", "limit": None, "source": "a"}
+    items = {"items": [{"title": "A"}, {"title": "B"}, {"title": "C"}]}
+    site = Site(tmp_path, definition(task("a"), task("d", decision=True), task("e", decision=True, with_previous=True),
+                                     task("c", repeat=repeat)),
+                [files("LIST", items=items), files("D", decision=FORM), files("E", decision=FORM), PlannedOutput("R")])
+    with site.client() as client:
+        assert client.post(site.url, data={"workflow": "mine", "topic": "T", "agent_0": ANN}).status_code == 303
+        site.until(lambda run: run.tasks["d"].status == run.tasks["e"].status == "approval")
+        page = client.get(f"{site.url}/1/status").text
+        assert 'id="limit-e-c-0"' in page and '<input type="hidden" name="limit_was.c" value="">' in page
+        typed = {"shown": "1", "next_step": "other", "choice": "Yes", "record_question": "Q", "record_recommendation": "R",
+                 **{f"record_{key}": "" for key in ("constraints", "objection", "uncertainty", "would_change")},
+                 "option_name": "Buy", "option_sources": "",
+                 **{f"option_{key}": "" for key in ("solves", "shortfalls", "costs", "risks")}, "limit_was.c": ""}
+        assert client.post(f"{site.url}/1/tasks/d/approve", data={**typed, "limit.c": "1"}).status_code == 204
+        assert 'id="limit-e-c-1"' in client.get(f"{site.url}/1/status").text  # another field: the new number shows
+        assert client.post(f"{site.url}/1/tasks/e/approve", data={**typed, "limit.c": ""}).status_code == 204
+        run = site.until(lambda run: "c_1" in run.tasks and run.tasks["c_1"].status == "done")
+        assert (run.limits, run.lists["c"].allowed) == ({"c": 1}, 1)
+
+
+def test_a_long_title_is_shown_in_full_beside_its_field(tmp_path: Path) -> None:
+    title = "A very long title " * 8 + "with its end"
+    site = Site(tmp_path, definition(task("a", approval=True), task("c", repeat={
+        "grouping": "adaptive", "limit": None, "source": "a"})), [files("LIST", items={"items": [{"title": title}]})])
+    with site.client() as client:
+        assert client.post(site.url, data={"workflow": "mine", "topic": "T", "agent_0": ANN}).status_code == 303
+        site.until(lambda run: run.tasks["a"].status == "approval")
+        assert f"In full: {title}" in client.get(f"{site.url}/1/status").text

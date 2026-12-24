@@ -54,7 +54,7 @@ def _repeat(form: Any, item_id: str) -> dict[str, Any] | None:
     grouping = _text(form, f"{item_id}.repeat")
     if not grouping:
         return None
-    return {"grouping": grouping, "limit": _number(_text(form, f"{item_id}.repeat_limit")) or None,
+    return {"grouping": grouping, "limit": None if (most := _number(_text(form, f"{item_id}.repeat_limit"))) == "" else most,
             "source": _text(form, f"{item_id}.repeat_source")}
 
 

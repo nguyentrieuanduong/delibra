@@ -566,6 +566,9 @@ function addListRow(button) {
     field.value = "";
     field.removeAttribute("value");
   });
+  row.querySelectorAll("[data-full]").forEach(function (note) {
+    note.remove();
+  });
   row.querySelector("[data-row-number]").textContent = String(rows.length + 1);
   last.after(row);
   button.hidden = rows.length + 1 >= Number(button.dataset.most);

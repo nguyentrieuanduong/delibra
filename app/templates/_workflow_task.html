@@ -4,7 +4,7 @@
   <p class="hint">{{ task.mode }} · {% for item in task.agents %}{{ item.role }}: {{ item.agent.name }} ({{ item.agent.agent }}, {{ item.agent.model|model_label }}, {{ item.agent.effort }}){% if not loop.last %} · {% endif %}{% endfor %}</p>
   {% if task.reason %}<p class="notice" role="status">{{ task.reason }}</p>{% endif %}
   {% if task.message_error %}<p class="notice" role="status">Your last message got no answer: {{ task.message_error }}</p>{% endif %}
-  <details id="about-{{ task.id }}" hx-preserve="true"><summary>Instructions and inputs</summary>
+  <details id="about-{{ task.id }}-{{ run.revision }}" hx-preserve="true"><summary>Instructions and inputs</summary>
     <p class="workflow-text">{{ task.instructions or "No instructions." }}</p>
     {% if task.parts %}{% for part in task.parts %}<p class="hint">Item {{ part.number }} of {{ part["items"]|length }}: {{ part.item.title }}{% if part.item.aspects|list != [part.item.title] %} ({{ part.item.aspects|join("; ") }}){% endif %}</p>{% endfor %}{% endif %}
     <p class="hint">Receives the topic{% if task.inputs %} and the results of: {{ task.inputs|join(", ") }}{% endif %}.</p>
@@ -72,8 +72,11 @@
     {% if task.review_early %}<p class="hint">You can also finish this task now, without the agents' agreement{% if task.blocked_by %}, once you have answered or dismissed {{ task.blocked_by|join(", ") }}{% endif %}:</p>{% endif %}
     <form method="post" class="workflow-approve" hx-post="{{ task_url }}/approve" data-refusal-popup hx-swap="none">
       <input type="hidden" name="shown" value="{{ task.turn_count }}">
+      {% if task.doubtful %}<p class="notice">Delibra could not match {{ "this record" if task.asks_decision else "this list" }} with the agent's own report. Another program may have sent it: check it before you save.</p>{% endif %}
       {% if task.asks_decision %}
         {{ record_fields(task.record, task.id, task.review_early) }}
+        {# In full: a field shows only its first lines, and an empty choice accepts all of it. #}
+        {% if task.record.version %}<p class="hint workflow-text">The agents recommend: {{ task.record.content.recommendation }}</p>{% endif %}
         <label class="auto-choice"><input type="radio" id="next-{{ task.id }}-approve" name="next_step" value="approve" checked hx-preserve="true"> Go on with the recommendation above</label>
         <label class="auto-choice"><input type="radio" id="next-{{ task.id }}-other" name="next_step" value="other" hx-preserve="true"> Go on with another direction</label>
         <label class="auto-choice"><input type="radio" id="next-{{ task.id }}-stop" name="next_step" value="stop" hx-preserve="true"> Stop the workflow here</label>
@@ -81,7 +84,7 @@
         <label>Why? (optional) <textarea id="reason-{{ task.id }}" name="reason" rows="2" maxlength="20000" hx-preserve="true"></textarea></label>
         <label>Limits the next tasks must respect (optional) <textarea id="constraints-{{ task.id }}" name="constraints" rows="2" maxlength="20000" hx-preserve="true"></textarea></label>
         {% for limit in task.limits %}
-          <label>At most this many runs of “{{ limit.name }}” <input type="number" id="limit-{{ task.id }}-{{ limit.id }}" name="limit.{{ limit.id }}" min="1" max="{{ limits_max }}" value="{{ limit.value or "" }}" placeholder="ask me" hx-preserve="true"></label>
+          <label>At most this many runs of “{{ limit.name }}” <input type="number" id="limit-{{ task.id }}-{{ limit.id }}-{{ limit.value or 0 }}" name="limit.{{ limit.id }}" min="1" max="{{ limits_max }}" value="{{ limit.value or "" }}" placeholder="ask me" hx-preserve="true"></label><input type="hidden" name="limit_was.{{ limit.id }}" value="{{ limit.value or "" }}">
         {% endfor %}
       {% endif %}
       {% if task["items"] %}

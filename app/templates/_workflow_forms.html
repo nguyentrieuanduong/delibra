@@ -21,7 +21,9 @@
     </div>
   </details>
 {% endmacro %}
-{% macro area(name, label, value) %}<label>{{ label }} <textarea name="{{ name }}" rows="2" maxlength="4000">{{ value }}</textarea></label>{% endmacro %}
+{% macro area(name, label, value, most=4000) %}<label>{{ label }} <textarea name="{{ name }}" rows="2" maxlength="{{ most }}">{{ value }}</textarea></label>{% endmacro %}
+{# A one-line field shows only its beginning. #}
+{% macro full(text) %}{% if text|default("", true)|length > 40 %}<span class="hint" data-full>In full: {{ text }}</span>{% endif %}{% endmacro %}
 {# `early`: the agents still work on it, so the long form starts folded. #}
 {% macro record_fields(record, task_id, early) %}
   {% set key = "record-" ~ task_id ~ "-" ~ (record.version.n if record.version else 0) %}
@@ -31,9 +33,9 @@
     {% for option in (content.options|default([], true)) + [{}] %}
       {% if not option %}<details><summary>Add another option</summary>{% endif %}
       <fieldset><legend>{% if option %}Option {{ loop.index }}{% else %}Another option{% endif %}</legend>
-        <label>Name <input name="option_name" value="{{ option.name|default("") }}" maxlength="300"></label>
+        <label>Name <input name="option_name" value="{{ option.name|default("") }}" maxlength="300">{{ full(option.name) }}</label>
         {% for name, label in option_texts %}{{ area("option_" ~ name, label, option[name]|default("")) }}{% endfor %}
-        {{ area("option_sources", "Sources, one per line", option.sources|default([])|join("\n")) }}
+        {{ area("option_sources", "Sources, one per line", option.sources|default([])|join("\n"), 31000) }}
       </fieldset>
       {% if not option %}</details>{% endif %}
     {% endfor %}
@@ -43,15 +45,15 @@
   <div class="workflow-items" id="{{ key }}" hx-preserve="true">
     {% for item in (rows + [{}, {}, {}])[:limits_max] %}
       <div class="workflow-item-head">
-        <label><span>{{ "Item" if grouping == "separate" else "Group" }} <span data-row-number>{{ loop.index }}</span></span> <input name="item_title" value="{{ item.title|default("") }}" maxlength="300"></label>
+        <label><span>{{ "Item" if grouping == "separate" else "Group" }} <span data-row-number>{{ loop.index }}</span></span> <input name="item_title" value="{{ item.title|default("") }}" maxlength="300">{{ full(item.title) }}</label>
         {% set aspects = item.aspects|default([])|list %}
         {# Its only aspect is the title, as the user edits it, unless the agents named another one. #}
         {% if grouping == "separate" and aspects in ([], [item.title]) %}<input type="hidden" name="item_aspects" value="">
-        {% elif grouping == "separate" %}<label>Aspect to research <input name="item_aspects" value="{{ aspects[0] }}" maxlength="300"></label>
+        {% elif grouping == "separate" %}<label>Aspect to research <input name="item_aspects" value="{{ aspects[0] }}" maxlength="300">{{ full(aspects[0]) }}</label>
         {% else %}<label>Aspects, one per line <textarea name="item_aspects" rows="2">{{ item.aspects|default([])|join("\n") }}</textarea></label>{% endif %}
         <label>Sources, one per line <textarea name="item_sources" rows="2" placeholder="earlier task name, file or link">{{ item.sources|default([])|join("\n") }}</textarea></label>
       </div>
     {% endfor %}
-    <button type="button" data-add-item data-most="{{ limits_max }}">Add a row</button>
+    <button type="button" data-add-item data-most="{{ limits_max }}"{% if rows|length + 3 >= limits_max %} hidden{% endif %}>Add a row</button>
   </div>
 {% endmacro %}

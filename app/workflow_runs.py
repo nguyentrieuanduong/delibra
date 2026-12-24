@@ -7,7 +7,7 @@ callers on the event loop change a record and save it without awaiting in betwee
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from copy import copy
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -27,7 +27,7 @@ from app.storage import (
 from app.workflow_forms import FormError, changed_workflow, clean_change, clean_decision, clean_items, digest
 from app.workflows import (
     Expansion, Instance, ItemList, OpenRepeat, SubStage, Task, Workflow, WorkflowError, WorkItem,
-    expand, fed_repeat, list_key, used_roles,
+    expand, fed_repeat, list_key, repeated_items, used_roles,
 )
 
 FORMAT = "delibra-workflow-run/1"
@@ -95,6 +95,8 @@ class TurnRef:
     # Forms it sent that the CLI's own report does not match (C8). Kept here because the same text
     # again makes no new version.
     unconfirmed: list[str] = field(default_factory=list)
+    # It asked something blocking and got the answer before it ended, so it did not end the task.
+    answered: bool = False
 
 
 @dataclass
@@ -225,6 +227,8 @@ def _saved_decision(data: dict[str, Any]) -> Decision:
 def _saved_proposal(data: dict[str, Any]) -> Proposal:
     proposal = _checked(Proposal(**data))
     clean_change({"revision": proposal.revision, "reason": proposal.reason, "changes": proposal.changes})
+    if len(proposal.new_ids) != len(proposal.changes):
+        raise TypeError("a proposed change has the wrong ids")
     return proposal
 
 
@@ -447,7 +451,8 @@ def add_form(task: TaskRun, kind: str, turn: TurnRef, content: dict[str, Any], *
     """Keep a new version. The newest text again is an agreement, not a version (C13)."""
 
     last = next((item for item in reversed(task.forms) if item.kind == kind), None)
-    if last is not None and turn.shown.get(kind) == last.n and digest(last.content) == digest(content):
+    # A chat knows its own last text without being shown it.
+    if last is not None and (turn.phase == "chat" or turn.shown.get(kind) == last.n) and digest(last.content) == digest(content):
         return False
     task.forms.append(FormVersion((last.n if last else 0) + 1, kind, turn.role, turn.session_id, turn.round_n,
                                   turn.phase, content, utc_now(), confirmed))
@@ -489,6 +494,27 @@ def set_list(run: WorkflowRun, key: str, items: ItemList) -> None:
 
     run.lists[key] = items
     run.match_tasks()
+
+
+def limit_lists(run: WorkflowRun, repeats: Collection[str]) -> None:
+    """Apply a new number of runs to lists that are settled already. Runs that have started stay."""
+
+    for item, substage in repeated_items(run.workflow):
+        if item.id not in repeats:
+            continue
+        started: dict[str, int] = {}
+        for entry in run.expansion.tasks:
+            for part in entry.parts:
+                if part.repeat_id == item.id:
+                    # Inside a repeated sub-stage the run of the sub-stage may have its own list.
+                    key = list_key(item, substage, entry.lane if substage is not None else None)
+                    begun = part.number if run.tasks[entry.id].status != "pending" else 0
+                    started[key] = max(started.get(key, 0), begun)
+        lanes = {place.lane for place in run.expansion.places if substage is not None and place.item == substage}
+        for key in {list_key(item, substage, lane) for lane in (None, *lanes)}:
+            if (known := run.lists.get(key)) is not None:
+                most = max(run.limit(item) or 0, started.get(key, 0))
+                set_list(run, key, ItemList(known.items, min(most, len(known.items)), known.left_out))
 
 
 def fed_key(run: WorkflowRun, task_id: str) -> str | None:
@@ -739,6 +765,9 @@ def settle_restored(staged: ProjectStore, live: ProjectStore) -> None:
                 turn.status = "error"
         if run.status not in ("done", "stopped"):
             run.status, run.reason, run.finished_at = "stopped", RESTORED, utc_now()
+        for proposal in run.proposals:
+            if proposal.status == "pending":
+                proposal.status, proposal.decided_at = "outdated", utc_now()
         # Its recovery copy too: an older state there could go on.
         atomic_write_json_recovery_pair(files._dir(run.number) / "run.json", run.to_dict())
     agents = {run.id: {item.session_id for item in run.agents.values()} for run in runs}

@@ -299,3 +299,4 @@ def test_questions_forms_and_proposals_come_back_as_history(tmp_path: Path) -> N
             assert client.post(f"{site.url}/1/{path}", data=data).status_code == 409
     run = WorkflowRunStore(fresh(project)).load(1)
     assert (run.status, run.tasks["a"].forms[0].content["recommendation"]) == ("stopped", "BUY IT")
+    assert run.proposals[0].status == "outdated"

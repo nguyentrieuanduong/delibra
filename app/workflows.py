@@ -36,12 +36,18 @@ DROPPED = re.compile("[\u00ad\u200b\u2060\ufeff]")
 # England, Scotland and Wales, the only flags fonts draw from tags. Others look like a black flag but can spell words.
 _FLAG = re.compile("\U0001f3f4(?:%s)\U000e007f" % "|".join(
     "".join(chr(0xE0000 + ord(letter)) for letter in place) for place in ("gbeng", "gbsct", "gbwls")))
-_JOINERS, _VARIATION = "\u200c\u200d", "\u180b-\u180d\ufe00-\ufe0f\U000e0100-\U000e01ef"
+_JOINERS, _VARIATION = "\u200c\u200d", "\u180b-\u180d\u180f\ufe00-\ufe0f\U000e0100-\U000e01ef"
 INVISIBLE = re.compile(
-    "[\x80-\x9f\u034f\u115f\u1160\u17b4\u17b5\u180e\u2028-\u202e\u2061-\u206f\u2800\u3164\uffa0\ufff9-\ufffb"
-    "\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e007f]"
+    "[\x80-\x9f\u034f\u115f\u1160\u17b4\u17b5\u180e\u2028-\u202e\u2061-\u206f\u2800\u3164\uffa0\ufff0-\ufffb"
+    "\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e00ff\U000e01f0-\U000e0fff]"
     f"|[{_VARIATION}]{{2}}|[{_JOINERS}]{{2}}|[{_VARIATION}{_JOINERS}\u061c\u200e\u200f]{{3}}"
     "|(?<![\u3400-\u9fff\uf900-\ufaff\U00020000-\U0003ffff])[\U000e0100-\U000e01ef]")
+# Flags, and the separator that belongs to Mongolian spelling.
+_KEPT_OR_HIDDEN = re.compile(
+    f"(?P<kept>{_FLAG.pattern}|(?<=[\u1820-\u18aa])\u180e(?=[\u1820-\u18aa]))|{INVISIBLE.pattern}")
+# NUL stays, for the caller to refuse: it is never part of a text.
+_SEPARATORS = str.maketrans({**{code: None for code in (*range(1, 32), 127) if chr(code) not in "\t\n"},
+                             "\r": "\n", "\u2028": "\n", "\u2029": "\n", "\x85": "\n", "\u2800": " "})
 
 
 class WorkflowError(ValueError):
@@ -69,6 +75,15 @@ def clean_text(value: object, label: str, maximum: int, *, required: bool = True
         raise WorkflowError(f"{label} must not contain control characters")
     if hidden := INVISIBLE.search(_FLAG.sub("", text)):
         raise WorkflowError(f"{label} must not contain invisible characters (U+{ord(hidden.group()[0]):04X})")
+    return text
+
+
+def without_hidden(text: str) -> str:
+    """The text as a page shows it. For words that must not be lost, where `clean_text` would refuse them."""
+
+    text = DROPPED.sub("", text.replace("\r\n", "\n")).translate(_SEPARATORS)
+    while (left := _KEPT_OR_HIDDEN.sub(lambda found: found.group() if found.group("kept") else "", text)) != text:
+        text = left  # what stood around a hidden character may now be a hidden sequence itself
     return text
 
 
@@ -568,7 +583,7 @@ def most_turns(workflow: Workflow, limits: Mapping[str, int | None] | None = Non
     def times(item: Task | SubStage | None) -> int:
         if item is None or item.repeat is None:
             return 1
-        return (limits or {}).get(item.id) or item.repeat.limit or 1
+        return (limits[item.id] if limits and item.id in limits else item.repeat.limit) or 1
 
     total = 0
     for item in plan(workflow):
