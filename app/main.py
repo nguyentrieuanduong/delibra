@@ -42,7 +42,9 @@ from app.project_routing import CanonicalProjectMiddleware, request_project
 from app.routes.auto import router as auto_router
 from app.routes.chat import router as chat_router
 from app.routes.files import router as files_router
-from app.routes.projects import record_docker_backend, recover_interrupted_docker, render_index
+from app.project_docker import record_docker_backend, recover_interrupted_docker
+from app.routes.project_docker import router as project_docker_router
+from app.routes.projects import render_index
 from app.routes.projects import router as projects_router
 from app.routes.notes import router as notes_router
 from app.routes.picker import router as picker_router
@@ -497,6 +499,7 @@ def create_app(
         home=app_settings.home,
     )
     app.include_router(projects_router)
+    app.include_router(project_docker_router)
     app.include_router(restore_router)
     app.include_router(auto_router)
     app.include_router(chat_router)
