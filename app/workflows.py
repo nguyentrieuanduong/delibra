@@ -29,7 +29,9 @@ ITEM_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 # (except in a flag), and joiners, marks and variation selectors in a row or where they change
 # nothing, which can spell out hidden words. Emoji and scripts keep the single ones they need.
 DROPPED = re.compile("[\u00ad\u200b\u2060\ufeff]")
-_FLAG = re.compile("\U0001f3f4[\U000e0030-\U000e0039\U000e0061-\U000e007a]{3,6}\U000e007f")
+# England, Scotland and Wales, the only flags fonts draw from tags. Others look like a black flag but can spell words.
+_FLAG = re.compile("\U0001f3f4(?:%s)\U000e007f" % "|".join(
+    "".join(chr(0xE0000 + ord(letter)) for letter in place) for place in ("gbeng", "gbsct", "gbwls")))
 _JOINERS, _VARIATION = "\u200c\u200d", "\u180b-\u180d\ufe00-\ufe0f\U000e0100-\U000e01ef"
 INVISIBLE = re.compile(
     "[\x80-\x9f\u034f\u115f\u1160\u17b4\u17b5\u180e\u2028-\u202e\u2061-\u206f\u2800\u3164\uffa0\ufff9-\ufffb"

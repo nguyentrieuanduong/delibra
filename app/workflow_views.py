@@ -59,6 +59,12 @@ def _turn(run: WorkflowRun, turn: TurnRef, results: list[TurnRef]) -> dict[str, 
     }
 
 
+def _field_key(task: TaskRun) -> str | None:
+    if not task.unsent or not task.message_error:
+        return None
+    return sha256(f"{task.unsent_role}\n{task.unsent}".encode()).hexdigest()[:8]
+
+
 def _task(run: WorkflowRun, item: PlannedTask, busy: Collection[str], waiting: Collection[str]) -> dict[str, Any]:
     task: TaskRun = run.tasks[item.task.id]
     mode, open_run = item.task.mode, run.status not in ("done", "stopped")
@@ -80,9 +86,9 @@ def _task(run: WorkflowRun, item: PlannedTask, busy: Collection[str], waiting: C
         "agents": [{"role": role, "agent": run.agents[role]} for role in item.roles],
         "inputs": [entry.task.name for entry in upstream(run, task.id)],
         "status": status, "state": task.status, "reason": task.reason, "message_error": task.message_error,
-        # Its own field per text: a page keeps what is typed in a field it already shows.
+        # Its own field per text and agent: a page keeps what is typed in a field it already shows.
         "unsent": task.unsent if task.message_error else None, "unsent_role": task.unsent_role,
-        "unsent_key": sha256(task.unsent.encode()).hexdigest()[:8] if task.unsent and task.message_error else None,
+        "unsent_key": _field_key(task),
         "cycles": f"{min(task.cycle, task.max_cycles)} of {task.max_cycles}" if mode == "debate" else None,
         "turns": turns, "turn_count": len(task.turns), "decision": task.decisions[-1] if task.decisions else None,
         "notes": [note for note in run.notes if note.task_id == task.id],

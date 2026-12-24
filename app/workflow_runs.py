@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 import re
 from typing import Any, Literal
+from uuid import uuid4
 
 from app.auto_agreement import agreed
 from app.storage import (
@@ -23,7 +24,7 @@ from app.storage import (
     atomic_write_json, atomic_write_json_recovery_pair, ensure_owned_directory, load_owned_json_recover, utc_now,
     validate_id,
 )
-from app.workflows import PlannedTask, Workflow, WorkflowError, plan
+from app.workflows import PlannedTask, Workflow, WorkflowError, plan, used_roles
 
 FORMAT = "delibra-workflow-run/1"
 INDEX_FORMAT = "delibra-workflow-runs/1"
@@ -196,6 +197,10 @@ class WorkflowRun:
             raise StorageError("This workflow run cannot be read: unknown status")
         if set(run.tasks) != {item.task.id for item in plan(run.workflow)}:
             raise StorageError("This workflow run cannot be read: its tasks do not match its plan")
+        if any(key != item.id for key, item in run.tasks.items()):
+            raise StorageError("This workflow run cannot be read: a task has another id")
+        if not set(used_roles(run.workflow)) <= set(run.agents):
+            raise StorageError("This workflow run cannot be read: a role has no agent")
         return run
 
 
@@ -392,8 +397,12 @@ class WorkflowRunStore:
             return
         number = self._next_number()
         for child in list(self.root.iterdir()):
-            if child.name not in {"index.json", "index.json.bak"}:
-                _remove_owned_entry(child)
+            if child.name in {"index.json", "index.json.bak"}:
+                continue
+            if RUN_FOLDER.fullmatch(child.name):
+                # Stopped halfway, a run without its record would spoil the next archive.
+                child = child.rename(self.root / f".removed-{uuid4().hex}")
+            _remove_owned_entry(child)
         atomic_write_json_recovery_pair(
             self.root / "index.json", {"format": INDEX_FORMAT, "next_number": number})
 

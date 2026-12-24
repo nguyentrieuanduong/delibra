@@ -97,12 +97,17 @@ def test_a_wrong_definition_is_refused_with_its_reason(change: dict, message: st
         Workflow.from_dict({**workflow(stage("s", task("a"))), **change})
 
 
-TAGS = "".join(chr(0xE0000 + ord(letter)) for letter in "obey")
+def tags(text: str) -> str:
+    return "".join(chr(0xE0000 + ord(letter)) for letter in text)
+
+
+TAGS = tags("obey")
+FLAGS = ["\U0001f3f4" + tags(place) + "\U000e007f" for place in ("gbeng", "gbsct", "gbwls")]
 
 
 @pytest.mark.parametrize("hidden", [
     TAGS, "\u202e", "\u2066", "\x85", "\u2028", "\u3164", "\u2800", "\u034f", "\U0001bca0",
-    "\u4e00\U000e0150\u200d\U000e0151", "\U000e0150", "\u200e\u200f\u200e", "\U0001f3f4" + TAGS, "\ufe00\ufe01", "\U000e0100\U000e0101", "\u200d\u200c",
+    "\u4e00\U000e0150\u200d\U000e0151", "\U000e0150", "\u200e\u200f\u200e", "\U0001f3f4" + TAGS, "\U0001f3f4" + TAGS + "\U000e007f", "\ufe00\ufe01", "\U000e0100\U000e0101", "\u200d\u200c",
 ])
 def test_text_the_user_cannot_see_is_refused(hidden: str) -> None:
     """An imported workflow must not tell the agents what its reader is not shown."""
@@ -113,7 +118,7 @@ def test_text_the_user_cannot_see_is_refused(hidden: str) -> None:
 
 @pytest.mark.parametrize("text", [
     "\u2764\ufe0f\u200d\U0001f525 \U0001f469\u200d\U0001f4bb", "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645", "\u0915\u094d\u200d\u0937",
-    "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f", "\u05d0\u200f!", "\u845b\U000e0100", "Ti\u1ebfng Vi\u1ec7t",
+    "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f", "\u05d0\u200f!", "\u845b\U000e0100", "Ti\u1ebfng Vi\u1ec7t", *FLAGS,
 ])
 def test_scripts_and_emoji_keep_the_joiners_they_need(text: str) -> None:
     made = Workflow.from_dict(workflow(stage("s", task("a", instructions=text))))

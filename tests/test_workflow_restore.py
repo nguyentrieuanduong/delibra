@@ -222,6 +222,37 @@ def test_a_run_record_with_wrong_values_is_unreadable_not_a_server_error(store: 
         WorkflowRunStore(fresh(store)).load(1)
 
 
+@pytest.mark.parametrize("change", [
+    lambda run: run["agents"].clear(), lambda run: run["tasks"]["a"].update(id="b"),
+])
+def test_a_run_whose_agents_or_tasks_do_not_fit_is_unreadable(store: ProjectStore, change) -> None:
+    path = store.root / "workflow-runs" / "run-1" / "run.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    change(data)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(StorageError, match="cannot be read"):
+        WorkflowRunStore(fresh(store)).load(1)
+
+
+def test_a_clear_that_stops_halfway_leaves_no_run_without_its_record(store: ProjectStore, monkeypatch) -> None:
+    """Such a run would keep the next archive from being restored."""
+
+    def dies(path: Path) -> None:
+        for record in path.glob("run.json*"):
+            record.unlink()
+        raise OSError("killed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("app.workflow_runs._remove_owned_entry", dies)
+        with pytest.raises(OSError, match="killed"):
+            WorkflowRunStore(store).clear()
+    assert WorkflowRunStore(fresh(store)).list() == ([], [])
+    archive = clear_project(fresh(store), "history", view_limit=1000)
+    assert {path.name for path in (store.root / "workflow-runs").iterdir()} == {"index.json", "index.json.bak"}
+    bring_back(fresh(store), archive.name)
+    assert WorkflowRunStore(fresh(store)).list() == ([], [])
+
+
 @pytest.mark.parametrize("step", ["save", "contexts"])
 def test_a_run_that_could_not_be_saved_leaves_nothing_behind(store: ProjectStore, monkeypatch, step: str) -> None:
     """Its folder without a record would keep the next archive from being restored."""
