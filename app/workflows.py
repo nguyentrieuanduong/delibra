@@ -24,13 +24,18 @@ MAX_TASKS = 100
 MAX_CYCLES = 50
 DEFAULT_CYCLES = 3
 ITEM_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
-# Characters a reader is not shown but an agent reads: C1 controls, zero-width spaces, direction
-# overrides, invisible operators, tags, and variation selectors or joiners in a row, which can spell
-# out hidden text. Single joiners and selectors stay: emoji and several scripts need them.
-_VARIATION = "\ufe00-\ufe0f\U000e0100-\U000e01ef"
+# Text a reader is not shown but an agent reads. Zero-width characters that come along when copying
+# from a web page are dropped. The rest is refused: controls, direction overrides, blank letters, tags
+# (except in a flag), and joiners, marks and variation selectors in a row or where they change
+# nothing, which can spell out hidden words. Emoji and scripts keep the single ones they need.
+DROPPED = re.compile("[\u00ad\u200b\u2060\ufeff]")
+_FLAG = re.compile("\U0001f3f4[\U000e0030-\U000e0039\U000e0061-\U000e007a]{3,6}\U000e007f")
+_JOINERS, _VARIATION = "\u200c\u200d", "\u180b-\u180d\ufe00-\ufe0f\U000e0100-\U000e01ef"
 INVISIBLE = re.compile(
-    "[\x80-\x9f\u180e\u200b\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb\U000e0000-\U000e007f]"
-    f"|[{_VARIATION}]{{2}}|[\u200c\u200d]{{2}}")
+    "[\x80-\x9f\u034f\u115f\u1160\u17b4\u17b5\u180e\u2028-\u202e\u2061-\u206f\u2800\u3164\uffa0\ufff9-\ufffb"
+    "\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e007f]"
+    f"|[{_VARIATION}]{{2}}|[{_JOINERS}]{{2}}|[{_VARIATION}{_JOINERS}\u061c\u200e\u200f]{{3}}"
+    "|(?<![\u3400-\u9fff\uf900-\ufaff\U00020000-\U0003ffff])[\U000e0100-\U000e01ef]")
 
 
 class WorkflowError(ValueError):
@@ -44,7 +49,7 @@ def new_item_id() -> str:
 def _text(value: object, label: str, maximum: int, *, required: bool = True, lines: bool = False) -> str:
     if not isinstance(value, str):
         raise WorkflowError(f"{label} must be text")
-    text = value.replace("\r\n", "\n").strip()
+    text = DROPPED.sub("", value.replace("\r\n", "\n")).strip()
     if required and not text:
         raise WorkflowError(f"{label} must not be empty")
     if len(text) > maximum:
@@ -54,7 +59,7 @@ def _text(value: object, label: str, maximum: int, *, required: bool = True, lin
     if any((ord(char) < 32 and char not in allowed) or ord(char) == 127 or 0xD800 <= ord(char) < 0xE000
            for char in text):
         raise WorkflowError(f"{label} must not contain control characters")
-    if hidden := INVISIBLE.search(text):
+    if hidden := INVISIBLE.search(_FLAG.sub("", text)):
         raise WorkflowError(f"{label} must not contain invisible characters (U+{ord(hidden.group()[0]):04X})")
     return text
 

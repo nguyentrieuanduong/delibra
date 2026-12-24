@@ -297,6 +297,32 @@ def test_a_message_without_an_answer_is_offered_again(tmp_path: Path) -> None:
             assert offered is (count == 2)
 
 
+def test_a_question_without_an_answer_is_offered_to_the_same_agent(tmp_path: Path) -> None:
+    site = Site(tmp_path, definition(task("a", "debate", max_cycles=1)),
+                [PlannedOutput("1", "continue"), PlannedOutput("2", "continue"), PlannedOutput("x", provider_error=True)])
+    with site.client() as client:
+        site.start(client)
+        site.until(lambda run: run.tasks["a"].status == "paused")
+        assert client.post(f"{site.url}/1/tasks/a/message", data={"text": "Why?", "role": "Second"}).status_code == 204
+        site.until(lambda run: len(run.tasks["a"].turns) == 3)
+        page = client.get(f"{site.url}/1").text
+    assert "Why?</textarea>" in page and '<option value="Second" selected>' in page
+    assert '<option value="Lead">' in page
+
+
+def test_removing_a_grant_reaches_a_narrower_one_of_a_copy(tmp_path: Path) -> None:
+    site = Site(tmp_path, definition(task("a")), [PlannedOutput("x")])
+    with site.client() as client:
+        site.start(client)
+        copy = site.until(lambda run: run.status == "done").tasks["a"].sessions["Lead"]
+        store = ProjectStore(site.store.project)
+        store.update_session_grants(ANN, lambda config: config.code_grants.append("corpus"))
+        store.update_session_grants(copy, lambda config: config.code_grants.extend(["corpus/sub", "corpus2"]))
+        assert client.post(f"/projects/Flow/sessions/{ANN}/code-grants",
+                           data={"kind": "write", "value": "corpus"}).status_code == 200
+        assert ProjectStore(site.store.project).load_session(copy).code_grants == ["corpus2"]
+
+
 def test_a_workflows_copy_is_no_agent_to_edit_name_or_delete(tmp_path: Path) -> None:
     """A chat page of a copy would steer the run around the check for all its agents (R7)."""
 

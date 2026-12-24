@@ -948,6 +948,9 @@ class RunManager:
         store = ProjectStore(project)
         config = store.load_session(session_id)
         auto_record = await self._admit_turn(store, project_id, session_id, config, request)
+        if request.workflow is not None:
+            # Before anything is created: the agent's access may have changed while the turn waited.
+            request.workflow.check(store, config)
         # Re-creates flagged missing roots first (design 2026-11-09).
         writable_roots = store.prepare_session_writable_roots(session_id)
         start_roots = self._effective_roots(store, config)

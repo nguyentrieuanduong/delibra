@@ -10,8 +10,9 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
 from copy import copy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from hashlib import sha256
+import json
 from pathlib import Path
 import re
 from typing import Any, Literal
@@ -38,6 +39,23 @@ TEXT_MAX = 20_000
 MAX_NOTES = 500
 MAX_TOTAL_CYCLES = 200
 RESTORED = "Restored from an archive; start a new run to go on"
+
+
+def _checked(record: Any) -> Any:
+    """A record read from a file, refused when a value has another type than its field."""
+
+    kinds = {"str": str, "int": int, "bool": bool}
+    for item in fields(record):
+        value, (kind, _, optional) = getattr(record, item.name), item.type.partition(" | ")
+        if value is None and optional:
+            continue
+        if kind == "dict[str, str]":
+            wrong = type(value) is not dict or any(type(entry) is not str for entry in value.values())
+        else:
+            wrong = kind in kinds and type(value) is not kinds[kind]
+        if wrong:
+            raise TypeError(f"{item.name} is invalid")
+    return record
 
 
 @dataclass
@@ -84,6 +102,7 @@ class TaskRun:
     message_error: str | None = None
     # That message, kept from sending it until its reply is complete: nothing typed is lost.
     unsent: str | None = None
+    unsent_role: str | None = None
 
     def completed(self, phase: str) -> list[TurnRef]:
         return [item for item in self.turns if item.phase == phase and item.status == "complete"]
@@ -159,18 +178,19 @@ class WorkflowRun:
         try:
             if data.pop("format") != FORMAT:
                 raise StorageError("This workflow run was saved in a format this version cannot read")
+            json.dumps(data, ensure_ascii=False).encode()  # a lone surrogate: no page can hold it
             data["workflow"] = Workflow.from_dict(data["workflow"])
-            data["agents"] = {role: BoundAgent(**item) for role, item in data["agents"].items()}
-            data["notes"] = [WorkflowNote(**item) for item in data["notes"]]
+            data["agents"] = {role: _checked(BoundAgent(**item)) for role, item in data["agents"].items()}
+            data["notes"] = [_checked(WorkflowNote(**item)) for item in data["notes"]]
             tasks = {}
             for key, item in data["tasks"].items():
-                item["turns"] = [TurnRef(**turn) for turn in item["turns"]]
-                item["decisions"] = [Decision(**entry) for entry in item["decisions"]]
-                tasks[key] = TaskRun(**item)
+                item["turns"] = [_checked(TurnRef(**turn)) for turn in item["turns"]]
+                item["decisions"] = [_checked(Decision(**entry)) for entry in item["decisions"]]
+                tasks[key] = _checked(TaskRun(**item))
             data["tasks"] = tasks
-            run = cls(**data)
+            run = _checked(cls(**data))
             validate_id(run.id, "workflow run id")
-        except (WorkflowError, KeyError, TypeError, AttributeError) as exc:
+        except (WorkflowError, KeyError, TypeError, AttributeError, UnicodeEncodeError) as exc:
             raise StorageError(f"This workflow run cannot be read: {exc}") from exc
         if run.status not in RUN_STATUSES or any(item.status not in TASK_STATUSES for item in run.tasks.values()):
             raise StorageError("This workflow run cannot be read: unknown status")
@@ -299,8 +319,8 @@ class WorkflowRunStore:
             created_at=utc_now(), local=local,
         )
         ensure_owned_directory(self._dir(number), self.store.root)
-        ensure_owned_directory(self.contexts(run), self.store.root)
         try:
+            ensure_owned_directory(self.contexts(run), self.store.root)
             self.save(run)
         except BaseException:
             # A run without its record is unreadable: it would spoil the next archive.
@@ -394,10 +414,15 @@ def settle_restored(staged: ProjectStore, live: ProjectStore) -> None:
             run.status, run.reason, run.finished_at = "stopped", RESTORED, utc_now()
         # Its recovery copy too: an older state there could go on.
         atomic_write_json_recovery_pair(files._dir(run.number) / "run.json", run.to_dict())
-    known = {run.id for run in runs}
+    agents = {run.id: {item.session_id for item in run.agents.values()} for run in runs}
     for session in staged.list_workflow_sessions():
-        if session.workflow is None or session.workflow.run_id not in known:
-            raise StorageError("The archive holds a workflow agent without its run")
+        assert session.workflow is not None
+        if session.workflow.run_id not in agents:
+            # Left by a clear that stopped halfway. No page shows it; the archive keeps it.
+            _remove_owned_entry(staged.session_dir(session.id))
+            continue
+        if session.workflow.source_id not in agents[session.workflow.run_id]:
+            raise StorageError("The archive holds a workflow agent copied from another agent than its run's")
         session.cli_session_id = session.cli_session_channel = None
         session.status = "idle"
         # It never runs again, so it needs no access. The archive's lists are not even checked here,

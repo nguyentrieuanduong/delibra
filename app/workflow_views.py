@@ -81,7 +81,7 @@ def _task(run: WorkflowRun, item: PlannedTask, busy: Collection[str], waiting: C
         "inputs": [entry.task.name for entry in upstream(run, task.id)],
         "status": status, "state": task.status, "reason": task.reason, "message_error": task.message_error,
         # Its own field per text: a page keeps what is typed in a field it already shows.
-        "unsent": task.unsent if task.message_error else None,
+        "unsent": task.unsent if task.message_error else None, "unsent_role": task.unsent_role,
         "unsent_key": sha256(task.unsent.encode()).hexdigest()[:8] if task.unsent and task.message_error else None,
         "cycles": f"{min(task.cycle, task.max_cycles)} of {task.max_cycles}" if mode == "debate" else None,
         "turns": turns, "turn_count": len(task.turns), "decision": task.decisions[-1] if task.decisions else None,

@@ -316,15 +316,23 @@ async def remove_agent_grant(
     session_id = validate_id(session_id, "session id")
     # Workflow tasks run as copies of the agent: a removed grant is removed there too. The copies go
     # first, so after an interruption the agent still shows the grant and it can be removed again.
+    # A copy can hold a narrower grant, inside a folder the agent has as a whole: that goes too.
     # The project lock keeps new copies from being made meanwhile.
+    def covered(held: str) -> bool:
+        return held == value or (kind == "write" and held.startswith(f"{value}/"))
+
+    def remove_covered(config: SessionConfig) -> None:
+        listed = config.code_grants if kind == "write" else config.code_hosts
+        listed[:] = [held for held in listed if not covered(held)]
+
     locks = request.app.state.locks
     async with locks.project_lock(project.id):
         copies = [copy.id for copy in store.list_workflow_sessions()
                   if copy.workflow is not None and copy.workflow.source_id == session_id
-                  and value in (copy.code_grants if kind == "write" else copy.code_hosts)]
+                  and any(map(covered, copy.code_grants if kind == "write" else copy.code_hosts))]
         for copy_id in copies:
             async with locks.sessions(project.id, [copy_id]):
-                await asyncio.to_thread(store.update_session_grants, copy_id, remove)
+                await asyncio.to_thread(store.update_session_grants, copy_id, remove_covered)
         async with locks.sessions(project.id, [session_id]):
             config = await asyncio.to_thread(store.update_session_grants, session_id, remove)
     return request.app.state.templates.TemplateResponse(

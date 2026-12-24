@@ -30,13 +30,14 @@
     </div>
   {% endif %}
   {% if task.can_chat or task.can_ask %}
+    {% set again = "-" ~ task.unsent_key if task.unsent_key else "" %}
     <form method="post" hx-post="{{ task_url }}/message" data-refusal-popup hx-swap="none" {{ cleared() }}>
       {% if task.can_ask %}
         <label>Ask one agent (the discussion stays where it is)
-          <select id="role-{{ task.id }}" name="role" hx-preserve="true">{% for role in task.roles %}<option value="{{ role }}">{{ role }}</option>{% endfor %}</select>
+          <select id="role-{{ task.id }}{{ again }}" name="role" hx-preserve="true">{% for role in task.roles %}<option value="{{ role }}"{% if again and role == task.unsent_role %} selected{% endif %}>{{ role }}</option>{% endfor %}</select>
         </label>
       {% endif %}
-      <textarea id="message-{{ task.id }}{% if task.unsent_key %}-{{ task.unsent_key }}{% endif %}" name="text" rows="3" maxlength="20000" aria-label="Message" required hx-preserve="true">
+      <textarea id="message-{{ task.id }}{{ again }}" name="text" rows="3" maxlength="20000" aria-label="Message" required hx-preserve="true">
 {{ task.unsent or "" }}</textarea>
       <button type="submit">Send</button>
     </form>

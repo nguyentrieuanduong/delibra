@@ -634,7 +634,7 @@ class WorkflowManager:
         else:
             raise ConflictError("A single-agent task takes notes, not messages")
         with self._action(live.files, run, live):
-            task.message_error, task.unsent = None, text
+            task.message_error, task.unsent, task.unsent_role = None, text, role
         live.tasks[task_id] = asyncio.create_task(self._answer(live, item, task, role, phase, text))
         return run
 
@@ -643,7 +643,7 @@ class WorkflowManager:
 
         try:
             await self._turn(live, item, role, phase, message=text)
-            task.unsent = None
+            task.unsent = task.unsent_role = None
             if phase == "chat":
                 task.status, task.reason, task.pause = "chat", None, None
         except NoLongerWanted:

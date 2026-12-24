@@ -567,6 +567,29 @@ async def test_missing_folders_are_no_longer_created_once_the_user_says_so(bench
     assert (copy.create_missing_writable_roots, folder.exists()) == (False, False)
 
 
+@pytest.mark.parametrize("change", ["flag", "folder"])
+async def test_a_folder_is_not_created_for_a_turn_that_waited_while_access_changed(bench: Bench, change: str) -> None:
+    folder = bench.store.project_path / "notes"
+    folder.mkdir()
+    config = bench.store.load_session(LEAD)
+    config.writable_roots, config.create_missing_writable_roots = ["notes"], True
+    bench.store.save_session(config)
+    bench.factory.outputs += say("HELLO", "ANSWER")
+    await bench.start(definition(task("a", "chat")))
+    await bench.until_task("a", "chat")
+    async with bench.manager.pool.slot("p2", "z" * 32, "none"), bench.manager.pool.slot("p3", "y" * 32, "none"):
+        await bench.manager.ask(bench.project_id, 1, "a", None, "MSG")
+        await asyncio.sleep(0.1)
+        config = ProjectStore(bench.store.project).load_session(LEAD)
+        config.create_missing_writable_roots = False
+        if change == "folder":
+            config.writable_roots = []
+        bench.store.save_session(config)
+        folder.rmdir()
+    await bench.until(lambda _run: not bench.manager.busy_tasks(bench.project_id, 1))
+    assert not folder.exists()
+
+
 async def test_a_folder_written_another_way_does_not_keep_a_turn_from_starting(bench: Bench) -> None:
     (bench.store.project_path / "notes").mkdir()
     path = bench.store.session_dir(LEAD) / "config.json"

@@ -188,17 +188,42 @@ def test_a_restored_copy_holds_no_access(store: ProjectStore) -> None:
                 copy["create_missing_writable_roots"]) == (False, [], [], [], False)
 
 
-def test_a_copy_without_its_run_is_refused(store: ProjectStore) -> None:
+def test_a_copy_without_its_run_is_left_out(store: ProjectStore) -> None:
+    """A clear that stopped halfway leaves such copies; the next archive must still come back."""
+
     archive = clear_project(store, "history", view_limit=1000)
     _change_copy(archive, workflow={"run_id": "f" * 32, "task_id": "a", "source_id": ANN})
+    bring_back(fresh(store), archive.name)
+    assert fresh(store).list_workflow_sessions() == []
+    assert [item.name for item in fresh(store).list_sessions()] == ["Ann"]
+
+
+def test_a_copy_of_an_agent_its_run_does_not_use_is_refused(store: ProjectStore) -> None:
+    """Access approved for it would go to that agent."""
+
+    archive = clear_project(store, "history", view_limit=1000)
+    _change_copy(archive, workflow={"run_id": "e" * 32, "task_id": "a", "source_id": "2" * 32})
     store = fresh(store)
     shown = restore.preview(store, archive.name)
-    with pytest.raises(StorageError, match="workflow agent without its run"):
+    with pytest.raises(StorageError, match="another agent"):
         restore.prepare(store, archive.name, shown.level, shown.token)
-    assert fresh(store).list_workflow_sessions() == []
 
 
-def test_a_run_that_could_not_be_saved_leaves_nothing_behind(store: ProjectStore, monkeypatch) -> None:
+@pytest.mark.parametrize("change", [
+    {"unsent": 5}, {"unsent": "\ud800"}, {"max_cycles": "x"}, {"cycle": None}, {"sessions": {"Lead": 1}},
+    {"decisions": 1}, {"turns": [{"session_id": COPY, "round_n": "1", "role": "Lead", "phase": "single", "status": "complete"}]},
+])
+def test_a_run_record_with_wrong_values_is_unreadable_not_a_server_error(store: ProjectStore, change: dict) -> None:
+    path = store.root / "workflow-runs" / "run-1" / "run.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["tasks"]["a"].update(change)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(StorageError, match="cannot be read"):
+        WorkflowRunStore(fresh(store)).load(1)
+
+
+@pytest.mark.parametrize("step", ["save", "contexts"])
+def test_a_run_that_could_not_be_saved_leaves_nothing_behind(store: ProjectStore, monkeypatch, step: str) -> None:
     """Its folder without a record would keep the next archive from being restored."""
 
     runs = WorkflowRunStore(store)
@@ -208,7 +233,7 @@ def test_a_run_that_could_not_be_saved_leaves_nothing_behind(store: ProjectStore
         raise StorageError("disk full")
 
     with monkeypatch.context() as patch:
-        patch.setattr(WorkflowRunStore, "save", full)
+        patch.setattr(WorkflowRunStore, step, full)
         with pytest.raises(StorageError, match="disk full"):
             runs.create("d" * 32, old.workflow, "Later", old.agents, local=True)
     assert [run.number for run in runs.list()[0]] == [1] and runs.list()[1] == []
