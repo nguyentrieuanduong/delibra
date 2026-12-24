@@ -22,7 +22,7 @@ def as_form(data: dict, **changes: str) -> FormData:
         fields.extend([("item", f"{kind}:{item['id']}"), (f"{item['id']}.name", item["name"])])
         fields.extend((f"{item['id']}.agents", role) for role in item["agents"] or [""])
         fields.extend((f"{item['id']}.{flag}", "true") for flag in
-                      ("approval", "decision", "prepare", "with_previous") if item.get(flag))
+                      ("approval", "decision", "prepare", "with_previous", "compare") if item.get(flag))
 
     def one(item: dict) -> None:
         head("task", item)
@@ -56,7 +56,7 @@ def nested() -> dict:
     return Workflow.from_dict(workflow(
         stage("s1", task("a"), {"kind": "substage", "id": "u", "name": "u", "tasks": [task("b"), task("c", repeat={"grouping": "adaptive", "limit": None, "source": "b"})],
                       "repeat": {"grouping": "separate", "limit": 4, "source": "a"}},
-              task("d", mode="debate", prepare=True, agents=["Third", "Lead"], agreement="n_agree",
+              task("d", mode="debate", prepare=True, compare=True, agents=["Third", "Lead"], agreement="n_agree",
                    agreement_threshold=1)),
         stage("s2", task("e", decision=True)),
     )).to_dict()
