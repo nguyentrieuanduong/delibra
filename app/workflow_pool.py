@@ -39,7 +39,8 @@ class _Ticket:
 def _parts(root: str) -> tuple[str, ...]:
     """Names that one disk may treat as the same are the same here."""
 
-    return PurePosixPath(unicodedata.normalize("NFC", root).casefold()).parts
+    # Again after the folding, which can take a letter with accents apart.
+    return PurePosixPath(unicodedata.normalize("NFC", unicodedata.normalize("NFC", root).casefold())).parts
 
 
 def overlap(one: tuple[str, ...] | None, other: tuple[str, ...] | None) -> bool:

@@ -35,7 +35,9 @@ def settle_versions(run: WorkflowRun, reason: str = CHANGED) -> list[TaskRun]:
         for item in shape.tasks:  # inputs come before the tasks that use them
             task = run.tasks[item.id]
             if task.status != "pending" and task.inputs != versions(run, item.id):
-                replaced.append(_replace(run, item, reason))
+                # A question it had not answered yet goes to the next attempt (R5).
+                focus = None if task.status in ("approval", "done") else task.focus
+                replaced.append(_replace(run, item, reason, focus))
                 if run.expansion is not shape:
                     break
         else:
@@ -78,7 +80,9 @@ def _chosen(run: WorkflowRun, task_ids: Sequence[str]) -> list[Instance]:
 
 
 def returns_of(run: WorkflowRun, item: Instance) -> int:
-    return run.returns if item.path == 0 else run.path(item.path).returns
+    """The comparison and the reports, also separate ones, have a count of their own."""
+
+    return run.returns if item.shared else run.path(item.path).returns
 
 
 def go_back(run: WorkflowRun, task_ids: Sequence[str], question: str, by: str) -> list[TaskRun]:
@@ -87,7 +91,7 @@ def go_back(run: WorkflowRun, task_ids: Sequence[str], question: str, by: str) -
     items = _chosen(run, task_ids)
     if waiting := [item for item in items if run.tasks[item.id].status != "done"]:
         raise ConflictError(f"“{waiting[0].task.name}” is not finished, so there is nothing to go back to")
-    if items[0].path == 0:
+    if items[0].shared:
         run.returns += 1
     else:
         run.path(items[0].path).returns += 1
@@ -137,7 +141,7 @@ def _split(run: WorkflowRun, task_ids: Sequence[str], name: str, question: str, 
         task.forms, task.decisions, task.blocked_by = [*task.forms], [*task.decisions], [*task.blocked_by]
         # New sessions for new turns: the parent goes on in its own.
         task.id, task.origin, task.attempt, task.sessions = moved(item.id), list(task.version), 1, {}
-        task.focus = task.message_error = None
+        task.focus = task.message_error = task.unsent = task.unsent_role = None
         run.tasks[task.id] = task
     for item in copied:
         run.tasks[moved(item.id)].inputs = versions(run, moved(item.id))

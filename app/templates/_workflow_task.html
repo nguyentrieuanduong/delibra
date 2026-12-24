@@ -29,22 +29,7 @@
     {% if task.review.covered %}<details id="covered-{{ task.id }}-{{ task.attempt }}" hx-preserve="true"><summary>Compares {{ task.review.covered|length }} path{{ "" if task.review.covered|length == 1 else "s" }}</summary><ul>{% for number, names in task.review.covered.items() %}<li>Path {{ number }}: {{ names|join(", ") }}</li>{% endfor %}</ul></details>{% endif %}
     {% if task.review.choice %}<div class="workflow-decision">{{ choice_view(task.review.choice) }}</div>{% endif %}
   {% endif %}
-  {% for question in task.questions %}
-    <div class="workflow-question" id="question-{{ question.id }}">
-      <p><strong>{{ question.id }}</strong> · {{ question.asked_by_name }} asks{% if question.blocking %} <span class="question-badge">blocking</span>{% endif %}{% if question.status == "dismissed" %} · dismissed{% endif %}</p>
-      <p class="workflow-text">{{ question.question }}</p>
-      {% if question.assumption %}<p class="hint workflow-text">Assuming: {{ question.assumption }}</p>{% endif %}
-      {% if question.answer %}<p class="workflow-text">Your answer: {{ question.answer }}</p>{% endif %}
-      {% set waits = question.id in task.blocked_by %}
-      {% if (question.status in ("open", "answered") or waits) and task.open %}
-        <form method="post" hx-post="{{ run_url }}/questions/{{ question.id }}" data-refusal-popup hx-swap="none">
-          {% if question.status != "dismissed" %}<label>{{ "Change your answer" if question.answer else "Your answer" }} <textarea id="answer-{{ question.id }}-{{ question.answers|length }}" name="answer" rows="2" maxlength="20000" hx-preserve="true"></textarea></label>
-          <button type="submit">Save answer</button>{% endif %}
-          {% if question.status == "open" or waits %}<button type="submit" name="dismiss" value="true">Dismiss</button>{% endif %}
-        </form>
-      {% endif %}
-    </div>
-  {% endfor %}
+  {% for question in task.questions %}{{ question_view(question, task.open, question.id in task.blocked_by) }}{% endfor %}
   {% if task.versions %}{{ versions_view(task.versions, task.id) }}{% endif %}
   {% if task.decision %}
     <div class="workflow-decision"><strong>Your decision</strong><p class="workflow-text">{{ task.decision.choice }}</p>

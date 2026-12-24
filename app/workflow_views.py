@@ -16,7 +16,7 @@ from app.workflow_forms import FORMS, OPTION_TEXTS, RECORD_TEXTS
 from app.workflow_paths import MAX_RETURNS, RunPath, prefix
 from app.workflow_prompts import corrected, path_state
 from app.workflow_runs import (
-    TaskRun, TurnRef, WorkflowRun, WorkflowRunStore, attempt_turns, can_review, closed_paths, current_form, doubtful,
+    TaskRun, TurnRef, WorkflowRun, WorkflowRunStore, asked_on_closed_path, attempt_turns, can_review, closed_paths, current_form, doubtful,
     form_settled, interrupted, list_state, needed_forms, place_state, result_turns, upstream, visible_forms,
     waiting_approvals, work_key, work_state, writer_pending,
 )
@@ -157,6 +157,13 @@ def _earlier(run: WorkflowRun, task: TaskRun, item: Instance | None) -> dict[str
             "turns": [_turn(run, turn, results) for turn in _own_turns(task)]}
 
 
+def _asked(questions: Collection[Question], attempts: Collection[TaskRun]) -> list[Question]:
+    """What these attempts asked. Agents still read it after the work was replaced, so the user can still answer."""
+
+    sessions = {session_id for task in attempts for session_id in task.sessions.values()}
+    return [entry for entry in questions if entry.asked_by in sessions]
+
+
 def _copied(run: WorkflowRun, task: TaskRun) -> dict[str, Any] | None:
     """Where the result this one was copied from is shown now: at its task, or among its earlier versions."""
 
@@ -201,7 +208,7 @@ def _task(run: WorkflowRun, item: Instance, busy: Collection[str], waiting: Coll
         "earlier": [_earlier(run, old, item) for old in history.get(work, [])],
         "record": _record(run, item), "items": _items(run, item), "limits": _limits(run, item),
         "versions": [version for kind in needed_forms(run, item) for version in visible_forms(run, task.id, kind)],
-        "questions": [entry for entry in questions if entry.asked_by in task.sessions.values()],
+        "questions": _asked(questions, [*history.get(work, []), task]),
         "review_early": task.status == "paused" and not limit and not form,
         "status": status, "state": task.status, "reason": task.reason, "message_error": task.message_error,
         # Its own field per text and agent: a page keeps what is typed in a field it already shows.
@@ -309,14 +316,17 @@ def run_context(run: WorkflowRun, *, busy: Collection[str], waiting: Collection[
             sections.append({"path": _path(run, run.path(number)) if not shared else None, "report_of": number if shared else 0,
                              "number": number, "shared": shared, "stages": stages})
     shown = {work_key(task.id, task.about) for task in run.tasks.values()}
+    open_run = run.status not in ("done", "stopped")
     done = sum(task.status == "done" for task in run.tasks.values())
     return {"run": run, "progress": f"{done} of {len(run.tasks)} tasks done" + ("; more follow from a list" if repeats else ""),
             "run_status": RUN_LABELS[run.status], "sections": sections, "many_paths": len(run.paths) > 1,
-            "dropped": [_earlier(run, task, None) for work, tasks in history.items() if work not in shown for task in tasks],
+            "dropped": [_earlier(run, task, None) | {"questions": _asked(questions, [task]), "open": open_run and not any(
+                asked_on_closed_path(run, session_id) for session_id in task.sessions.values())}
+                for work, tasks in history.items() if work not in shown for task in tasks],
             "max_returns": MAX_RETURNS, "agent_branches": sum(path.by == "agents" for path in run.paths),
             "proposals": _proposals(run), "record_texts": RECORD_TEXTS, "option_texts": OPTION_TEXTS, "form_titles": {
                 kind: form.title for kind, form in FORMS.items()}, "limits_max": MAX_ITEMS,
-            "active": run.status in ("running", "pausing"), "open": run.status not in ("done", "stopped")}
+            "active": run.status in ("running", "pausing"), "open": open_run}
 
 
 def _path(run: WorkflowRun, path: RunPath) -> dict[str, Any]:
@@ -330,18 +340,21 @@ def change_context(run: WorkflowRun, number: int) -> dict[str, Any]:
     """The page to go back, branch or close: one path, or 0 for the work shared by all of them."""
 
     path = run.path(number) if number else None
-    mine = [item for item in run.expansion.tasks if item.path == number and (number > 0 or item.shared)]
+    mine = [item for item in run.expansion.tasks if (item.shared if number == 0 else item.path == number and not item.shared)]
+
+    def named(item: Instance) -> str:
+        return _named(item) + (f" (report on path {item.path})" if item.shared and item.path else "")
 
     def by_stage(items: list[Instance]) -> list[dict[str, Any]]:
         stages: dict[str, dict[str, Any]] = {}
         for item in items:
             stages.setdefault(item.stage.id, {"name": item.stage.name, "tasks": []})["tasks"].append(
-                {"id": item.id, "shown": work_state(run, item.id), "name": _named(item), "status": TASK_LABELS[run.tasks[item.id].status]})
+                {"id": item.id, "shown": work_state(run, item.id), "name": named(item), "status": TASK_LABELS[run.tasks[item.id].status]})
         return list(stages.values())
 
     return {"run": run, "path": _path(run, path) if path else None, "number": number,
             "back": by_stage([item for item in mine if run.tasks[item.id].status == "done"]),
-            "anew": by_stage([item for item in mine if not item.shared]),
+            "anew": by_stage(mine if path else []),
             "returns": path.returns if path else run.returns, "max_returns": MAX_RETURNS,
             "can_close": path is not None and sum(item.closed_at is None for item in run.paths) > 1}
 

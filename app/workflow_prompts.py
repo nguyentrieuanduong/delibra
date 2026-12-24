@@ -14,7 +14,7 @@ from app.storage import StorageError
 from app.workflow_forms import FORMS
 from app.workflow_paths import RunPath, prefix
 from app.workflow_runs import (
-    FormVersion, TaskRun, TurnRef, WorkflowRun, WorkflowRunStore, attempt_turns, closed_paths, current_form, decision_state,
+    FormVersion, TaskRun, TurnRef, WorkflowRun, WorkflowRunStore, asked_from, attempt_turns, closed_paths, current_form, decision_state,
     needed_forms, refused_form, result_turns, upstream, visible_forms, work_key, BRANCHED,
 )
 from app.workflows import Instance, SubStage, fed_repeat
@@ -354,8 +354,12 @@ def _fairly(results: list[_Entry], own: Instance) -> list[_Entry]:
 
 
 def _earlier(run: WorkflowRun, task_id: str) -> TaskRun | None:
-    wanted = work_key(task_id, run.tasks[task_id].about)
-    return next((task for task in reversed(run.history) if task.turns and work_key(task.id, task.about) == wanted), None)
+    """The newest replaced attempt that was finished; without one, the newest that got a reply."""
+
+    item, wanted = run.planned(task_id), work_key(task_id, run.tasks[task_id].about)
+    found = [task for task in reversed(run.history)
+             if work_key(task.id, task.about) == wanted and attempt_turns(item, task)]
+    return next((task for task in found if task.status in ("approval", "done")), found[0] if found else None)
 
 
 def corrected(run: WorkflowRun, path: RunPath) -> list[str]:
@@ -418,6 +422,8 @@ def other_folders(run: WorkflowRun, files: WorkflowRunStore, item: Instance) -> 
     for entry in run.expansion.tasks:
         for turn in run.tasks[entry.id].turns:
             (mine if entry.path == item.path or entry.shared else others).add(turn.session_id)
+    for path in run.paths:  # replaced work too
+        (mine if path.n == item.path else others).update(asked_from(run, path.n)[0])
     return sorted(files.session_dir(session_id).relative_to(files.store.project_path).as_posix()
                   for session_id in others - mine)
 

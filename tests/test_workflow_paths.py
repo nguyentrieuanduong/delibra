@@ -5,15 +5,15 @@ from __future__ import annotations
 import pytest
 
 from app.storage import ConflictError, ProjectStore
-from app.workflow_branches import accept, asks_user, check_review, close, go_back, settle_versions, split
+from app.workflow_branches import accept, asks_user, check_review, close, go_back, returns_of, settle_versions, split
 from app.workflow_forms import FormError, clean_review
 from app import workflow_branches
 from app.workflow_prompts import corrected, form_states, other_folders, path_state, render_context, turn_prompt
 from app.workflow_runs import (
-    StageApproval, WorkflowNote, WorkflowRun, add_form, apply_change, approve_place, is_current, is_finished, limit_lists,
+    StageApproval, WorkflowNote, WorkflowRun, add_form, apply_change, approve_place, interrupted, is_current, is_finished, limit_lists,
     preview_change, ready_tasks, set_list, upstream, versions, waiting_approvals,
 )
-from app.workflow_views import run_context
+from app.workflow_views import change_context, run_context
 from app.workflows import Workflow
 from tests.test_workflow_runs import (  # noqa: F401  (store is a fixture)
     ADD, definition, finish, lists, make, proposal, reply, store, task,
@@ -32,6 +32,14 @@ def done(store: ProjectStore, run: WorkflowRun, *ids: str) -> None:
     for name in ids:
         reply(store, run, name, "Lead", "single", f"RESULT {name} v{run.tasks[name].attempt}")
         finish(run, name)
+
+
+def begun(store: ProjectStore, run: WorkflowRun, name: str) -> None:
+    """At work, and stopped before it answered."""
+
+    reply(store, run, name, "Lead", "single", "STOPPED")
+    task = run.tasks[name]
+    task.status, task.inputs, task.turns[-1].status = "running", versions(run, name), "cancelled"
 
 
 def ready(run: WorkflowRun) -> list[str]:
@@ -442,6 +450,10 @@ def test_a_path_reads_only_its_own_work_and_is_told_to(compared) -> None:
     assert "you work on path 2" in prompt and all(folder in prompt for folder in others)
     folders = {name: files.store.session_dir(run.tasks[name].turns[0].session_id).name for name in "abc"}
     assert any(folders["b"] in item for item in others) and not any(folders["a"] in item for item in others)
+    old = files.store.session_dir(run.tasks["2__b"].turns[0].session_id).name
+    go_back(run, ["2__b"], "x", "user")  # also what the other path has replaced
+    assert any(old in item for item in other_folders(run, files, run.planned("c")))
+    assert not any(old in item for item in other_folders(run, files, run.planned("2__c")))
 
 
 def test_work_done_again_gets_its_question_and_its_earlier_result(compared) -> None:
@@ -455,6 +467,73 @@ def test_work_done_again_gets_its_question_and_its_earlier_result(compared) -> N
     assert "USER ASKS" in first and "done again: its earlier result, version 1" in first
     assert "AGENTS ASK" not in second and "AGENTS ASK" in material  # agents' words stay in the material
     assert "RESULT b v1" in material
+
+
+def test_only_a_result_that_exists_is_named_as_the_earlier_one(compared) -> None:
+    """The newest replaced attempt may have been stopped before it answered."""
+
+    files, run = compared
+
+    def reads() -> tuple[str, str]:
+        return (turn_prompt(run, run.planned("c"), "Lead", "single", "m.md"),
+                render_context(run, files, "c", "single", limit=100_000).decode())
+
+    go_back(run, ["c"], "x", "user")
+    begun(files.store, run, "c")
+    go_back(run, ["a"], "y", "user")
+    prompt, material = reads()
+    assert run.tasks["c"].attempt == 3 and "its earlier result, version 1" in prompt
+    assert "RESULT c v1" in material and "STOPPED" not in material
+
+    done(files.store, run, "a")  # the next attempt got further, but did not finish either
+    begun(files.store, run, "c")
+    run.tasks["c"].turns[-1].status = "complete"
+    go_back(run, ["a"], "z", "user")
+    assert "its earlier result, version 1" in reads()[0] and "RESULT c v1" in reads()[1]
+
+    run.history = [item for item in run.history if item.id != "c" or item.attempt == 2]
+    prompt, material = reads()
+    assert "earlier result" not in prompt and "earlier result" not in material
+
+
+@pytest.mark.parametrize("by", ["user", "agents"])
+def test_a_question_that_was_not_answered_goes_to_the_next_attempt(compared, by: str) -> None:
+    files, run = compared
+    go_back(run, ["c"], "ON C", by)
+    begun(files.store, run, "c")
+    go_back(run, ["a"], "ON A", "user")
+    assert (run.tasks["c"].attempt, run.tasks["c"].focus.question, run.tasks["c"].focus.by) == (3, "ON C", by)
+    done(files.store, run, "a", "c")
+    go_back(run, ["a"], "AGAIN", "user")
+    assert run.tasks["c"].focus is None  # answered by version 3
+
+
+def test_going_back_on_a_separate_report_is_not_a_return_of_its_path(compared) -> None:
+    files, run = compared
+    split(run, ["b"], "Two", "x", "user")
+    done(files.store, run, "2__b", "2__c", "e")
+    accept(run, [1, 2], "separate", "user")
+    done(files.store, run, "1__d", "2__d")
+    go_back(run, ["1__d"], "x", "user")
+    assert (run.returns, [path.returns for path in run.paths]) == (1, [0, 0])
+    assert returns_of(run, run.planned("2__d")) == 1
+
+    done(files.store, run, "1__d")
+    shared, first = (change_context(run, number) for number in (0, 1))
+    offered = [(entry["id"], entry["name"]) for stage in shared["back"] for entry in stage["tasks"]]
+    assert offered == [("e", "Task e"), ("1__d", "Task d (report on path 1)"), ("2__d", "Task d (report on path 2)")]
+    assert shared["returns"] == 1 and "1__d" not in str(first["back"])
+
+
+def test_a_branch_does_not_take_over_a_message_that_failed(compared) -> None:
+    files, run = compared
+    run.tasks["a"].unsent, run.tasks["a"].unsent_role, run.tasks["a"].message_error = "HELLO", "Lead", "quota"
+    split(run, ["c"], "Two", "x", "user")
+    run.status = "paused"
+    interrupted(run, "Delibra was closed")
+    copied = run.tasks["2__a"]
+    assert (copied.unsent, copied.unsent_role, copied.message_error) == (None, None, None)
+    assert run.tasks["a"].message_error == "quota"
 
 
 def test_an_items_history_and_notes_follow_the_item(store: ProjectStore) -> None:  # noqa: F811

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from app import workflow_runs
 from app.models import SessionConfig
 from app.storage import ConflictError, NotFoundError, ProjectStore, RegistryStore, StorageError
 from app.workflow_forms import FormError, clean_decision, clean_items, clean_review
@@ -14,7 +15,7 @@ from app.workflow_paths import Review, RunPath
 from app.workflow_prompts import form_states, render_context, turn_prompt
 from app.workflow_runs import (
     BoundAgent, Decision, Focus, Proposal, TaskRun, TurnRef, WorkflowNote, WorkflowRun, WorkflowRunStore, add_form,
-    apply_change, current_form, form_settled, held_by_proposal, is_finished, log_approval, next_form_role, preview_change, ready_tasks,
+    apply_change, current_form, form_settled, held_by_proposal, is_finished, list_state, log_approval, next_form_role, preview_change, ready_tasks,
     result_turns, set_list, upstream, versions, waiting_approvals,
 )
 from app.workflow_views import run_context
@@ -392,6 +393,10 @@ def test_a_change_says_what_else_it_does(store: ProjectStore) -> None:
     lambda data: data["paths"][1].update(asked={"Q1": ["open"]}),
     lambda data: data["paths"][1]["workflow"].update(stages=[]),
     lambda data: data["review"].update(accepted=[9]),
+    lambda data: data["review"].update(accepted=[1, 1]),
+    lambda data: data["review"].update(accepted=[]),
+    lambda data: data["review"].update(stopped=[1, 1]),
+    lambda data: data["review"].update(accepted=[1], stopped=[2]),
     lambda data: data["review"].update(report="none"),
     lambda data: data["history"][0].update(focus={"question": 4, "by": "user"}),
     lambda data: data["history"][0].update(review={"accepted": [9], "report": "joint", "by": "user", "at": "now"}),
@@ -421,3 +426,26 @@ def test_a_damaged_path_makes_the_run_unreadable(store: ProjectStore, damage) ->
     damage(data)
     with pytest.raises(StorageError, match="cannot be read"):
         WorkflowRun.from_dict(data)
+
+
+def test_a_run_with_far_more_paths_than_tasks_is_refused_before_it_is_expanded(store: ProjectStore, monkeypatch) -> None:
+    """A crafted archive: a small file must not keep Delibra busy for minutes."""
+
+    _files, run = make(store, definition({"id": "s", "name": "S", "items": [task("a"), task("b"), task("c", compare=True)]}))
+    data = json.loads(json.dumps(run.to_dict()))
+    data["paths"] += [{**data["paths"][0], "n": number, "parent": 1} for number in range(2, 50)]
+    monkeypatch.setattr(workflow_runs, "expand_paths", lambda *_args: pytest.fail("expanded"))
+    with pytest.raises(StorageError, match="tasks do not match"):
+        WorkflowRun.from_dict(data)
+
+
+def test_a_list_saved_before_lists_had_names_gets_one_that_stays(store: ProjectStore) -> None:
+    """The page sends the name back with "Run them" (WF2 saved none)."""
+
+    _files, run = make(store, definition({"id": "s", "name": "S", "items": [
+        task("a"), task("b", repeat={"grouping": "separate", "limit": 1, "source": "a"})]}))
+    set_list(run, "b", lists("X", "Y", allowed=1))
+    data = json.loads(json.dumps(run.to_dict()))
+    del data["lists"]["b"]["made"]
+    first, second = (WorkflowRun.from_dict(json.loads(json.dumps(data))) for _ in range(2))
+    assert list_state(first, "b") and list_state(first, "b") == list_state(second, "b")

@@ -33,6 +33,22 @@
     {% endfor %}
   </details>
 {% endmacro %}
+{# `waits`: a task holds for the answer, so it is still asked for after the question was dismissed. #}
+{% macro question_view(question, open, waits=false) %}
+  <div class="workflow-question" id="question-{{ question.id }}">
+    <p><strong>{{ question.id }}</strong> · {{ question.asked_by_name }} asks{% if question.blocking %} <span class="question-badge">blocking</span>{% endif %}{% if question.status == "dismissed" %} · dismissed{% endif %}</p>
+    <p class="workflow-text">{{ question.question }}</p>
+    {% if question.assumption %}<p class="hint workflow-text">Assuming: {{ question.assumption }}</p>{% endif %}
+    {% if question.answer %}<p class="workflow-text">Your answer: {{ question.answer }}</p>{% endif %}
+    {% if (question.status in ("open", "answered") or waits) and open %}
+      <form method="post" hx-post="{{ run_url }}/questions/{{ question.id }}" data-refusal-popup hx-swap="none">
+        {% if question.status != "dismissed" %}<label>{{ "Change your answer" if question.answer else "Your answer" }} <textarea id="answer-{{ question.id }}-{{ question.answers|length }}" name="answer" rows="2" maxlength="20000" hx-preserve="true"></textarea></label>
+        <button type="submit">Save answer</button>{% endif %}
+        {% if question.status == "open" or waits %}<button type="submit" name="dismiss" value="true">Dismiss</button>{% endif %}
+      </form>
+    {% endif %}
+  </div>
+{% endmacro %}
 {% macro versions_view(versions, task_id) %}
   <details id="versions-{{ task_id }}-{{ versions[-1].at }}" hx-preserve="true"><summary>What the agents submitted ({{ versions|length }})</summary>
     <div class="workflow-versions">

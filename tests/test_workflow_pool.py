@@ -169,7 +169,7 @@ async def test_a_readers_save_passes_waiting_writers_but_not_an_active_one() -> 
 @pytest.mark.parametrize("one, other, together", [
     (("notes",), ("data",), True), (("notes",), ("notes",), False), (("notes",), ("notes/2026",), False),
     (("notes/a.md",), ("notes",), False), (("notes",), ("notes-old",), True), (("Notes",), ("notes/x",), False),
-    (("caf\u00e9",), ("cafe\u0301",), False), (("data", "notes/a"), ("notes/b", "data/x"), False), ((".",), ("data",), False),
+    (("caf\u00e9",), ("cafe\u0301",), False), (("\u0390",), ("\u0399\u0308\u0301",), False), (("data", "notes/a"), ("notes/b", "data/x"), False), ((".",), ("data",), False),
     (None, ("data",), False),
 ])
 async def test_writers_of_separate_folders_run_together(one, other, together: bool) -> None:

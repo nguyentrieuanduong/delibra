@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import replace
 from html.parser import HTMLParser
 import json
-import re
 from pathlib import Path
 import re
 
@@ -446,3 +445,47 @@ def test_a_doubtful_review_says_so_beside_the_button_that_follows_it(tmp_path: P
         page = client.get(f"{site.url}/1/status").text
         warning = page.index("could not match this review")
         assert page.count("could not match") == 1 and warning < page.index("Go back as proposed")
+
+
+def test_a_list_saved_by_wf2_goes_on_from_the_page(tmp_path: Path) -> None:
+    site = Site(tmp_path, definition(task("a"), task("b", repeat={"grouping": "separate", "limit": 1, "source": "a"})), [
+        files("x", items={"items": [{"title": "X"}, {"title": "Y"}]}), *say("ON X", "ON Y")])
+    with site.client() as client:
+        site.start(client)
+        site.until(lambda run: "b_1" in run.tasks and run.tasks["b_1"].status == "done")
+        assert client.post(f"{site.url}/1/pause").status_code == 204
+        site.until(lambda run: run.status == "paused")
+        path = WorkflowRunStore(site.store).root / "run-1/run.json"
+        site.until(lambda _run: not site.app.state.workflow_manager.has_active_project(site.store.project.id))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        del data["lists"]["b"]["made"]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        shown = client.get(f"{site.url}/1").text.split("/1/lists/b/extra", 1)[1].split('name="shown" value="', 1)[1].split('"', 1)[0]
+        assert client.post(f"{site.url}/1/lists/b/extra", data={"shown": shown, "allow": "true"}).status_code == 204
+        assert client.post(f"{site.url}/1/resume").status_code == 204
+        site.until(lambda run: run.status == "done")
+
+
+def test_a_question_of_replaced_work_can_still_be_answered_on_the_page(tmp_path: Path) -> None:
+    def asking(question: str, **forms: dict) -> PlannedOutput:
+        return PlannedOutput("x", outbox=json.dumps({"questions": [
+            {"question": question, "assumption": "yes", "blocking": False}]}), shell=files("", **forms).shell if forms else None)
+
+    lists = [{"items": [{"title": title}]} for title in ("Old", "New")]
+    site = Site(tmp_path, definition(
+        task("a"), task("b", repeat={"grouping": "separate", "limit": 5, "source": "a"}), task("c", approval=True)), [
+        asking("ASKED BY A", items=lists[0]), asking("ASKED ON OLD"), *say("C"), files("x", items=lists[1]), *say("ON NEW", "C2")])
+    with site.client() as client:
+        site.start(client)
+        site.until(lambda run: run.tasks["c"].status == "approval")
+        assert client.post(f"{site.url}/1/return", data={"task": box(client, site, "a"), "question": "x", "returns": "0"}).status_code == 204
+        site.until(lambda run: run.tasks["c"].status == "approval" and run.tasks["c"].attempt == 2)
+        page = client.get(f"{site.url}/1").text
+        article, replaced = page.split('id="task-a"', 1)[1].split("</article>", 1)[0], page.split("Replaced work", 1)[1]
+        assert "ASKED BY A" in article and "/questions/Q1" in article
+        assert "ASKED ON OLD" in replaced and "/questions/Q2" in replaced
+        assert page.count('id="question-Q1"') == page.count('id="question-Q2"') == 1
+        for name in ("Q1", "Q2"):
+            assert client.post(f"{site.url}/1/questions/{name}", data={"answer": f"ANSWER {name}"}).status_code == 204
+        page = client.get(f"{site.url}/1").text
+        assert "Your answer: ANSWER Q1" in page and "Your answer: ANSWER Q2" in page

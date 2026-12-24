@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from app.workflows import Expansion, Instance, ItemList, OpenRepeat, Place, Workflow, comparison, expand
+from app.workflows import Expansion, Instance, ItemList, OpenRepeat, Place, Workflow, comparison, expand, plan
 
 # Branches the user can let the agents create without asking (D10). The user's own have no limit.
 MAX_AUTO_BRANCHES = 19
@@ -102,3 +102,21 @@ def expand_paths(workflow: Workflow, lists: Mapping[str, ItemList], paths: Seque
         accepted = still_open if review is None else tuple(review.accepted)
         take(workflow, 0, True, accepted, found.group + 1, float("inf"))
     return Expansion(tuple(tasks), tuple(places), tuple(waiting), tuple(keys))
+
+
+def fewest_tasks(workflow: Workflow, paths: Sequence[RunPath], review: Review | None) -> int:
+    """How many tasks a run has at least, without its repeats. Quick, also for a run that is damaged."""
+
+    def once(source: Workflow) -> tuple[int, int]:
+        """Those done on every path, and those after the comparison."""
+
+        planned = plan(source)
+        found = comparison(source, planned)
+        single = [item for item in planned
+                  if item.task.repeat is None and (item.substage is None or item.substage.repeat is None)]
+        before = sum(found is None or item.group < found.group for item in single)
+        return before, sum(found is not None and item.group > found.group for item in single)
+
+    before, after = once(workflow)
+    reports = len(review.accepted) - len(review.stopped) if review is not None and review.report == "separate" else 1
+    return after * reports + sum(before if path.workflow is None else once(path.workflow)[0] for path in paths)

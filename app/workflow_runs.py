@@ -25,7 +25,7 @@ from app.storage import (
     validate_id,
 )
 from app.workflow_forms import FormError, changed_workflow, clean_change, clean_decision, clean_items, clean_review, digest
-from app.workflow_paths import REPORTS, Review, RunPath, expand_paths, prefix
+from app.workflow_paths import REPORTS, Review, RunPath, expand_paths, fewest_tasks, prefix
 from app.workflows import (
     Expansion, Instance, ItemList, OpenRepeat, Spot, SubStage, Task, Workflow, WorkflowError, WorkItem,
     comparison, fed_repeat, list_key, plan, repeated_items, used_roles,
@@ -284,7 +284,9 @@ def _saved_list(data: dict[str, Any]) -> ItemList:
         return tuple(_checked(WorkItem(entry["title"], tuple(entry["aspects"]), tuple(entry["sources"])))
                      for entry in data[name])
 
-    return _checked(ItemList(items("items"), data["allowed"], items("left_out"), data.get("made", "")))
+    # Lists saved before they had names (WF2): one that is the same at every load, for the page to send back.
+    made = data.get("made") or digest([data["items"], data["allowed"], data["left_out"]])[:12]
+    return _checked(ItemList(items("items"), data["allowed"], items("left_out"), made))
 
 
 def _saved_review(data: dict[str, Any] | None) -> Review | None:
@@ -293,6 +295,10 @@ def _saved_review(data: dict[str, Any] | None) -> Review | None:
     review = _checked(Review(**data))
     if review.report not in REPORTS:
         raise TypeError("a review's report is invalid")
+    # Each accepted path can have a report of its own, so a path named twice would be worked out twice.
+    accepted, stopped = set(review.accepted), set(review.stopped)
+    if not accepted or len(accepted) < len(review.accepted) or len(stopped) < len(review.stopped) or not stopped <= accepted:
+        raise TypeError("a review's paths are invalid")
     return review
 
 
@@ -404,11 +410,12 @@ class WorkflowRun:
     def match_tasks(self, reason: str = "The plan or the list it belonged to changed") -> None:
         """Give every task of the plan its record. Work no longer in the plan becomes history."""
 
-        before, self.tasks = self.tasks, {}
+        before, tasks = dict(self.tasks), {}
         for item in self.expansion.tasks:
-            self.tasks[item.id] = before.pop(item.id, None) or TaskRun(
+            tasks[item.id] = before.pop(item.id, None) or TaskRun(
                 item.id, item.task.max_cycles, attempt=self.next_attempt(item.id), about=about(item))
-            self.tasks[item.id].name = item.task.name
+            tasks[item.id].name = item.task.name
+        self.tasks = tasks  # at once: a thread may be reading them for a turn's material
         for task in before.values():
             if task.turns:
                 self.retire(task, reason)
@@ -504,7 +511,9 @@ class WorkflowRun:
             raise StorageError(f"This workflow run cannot be read: {exc}") from exc
         if run.status not in RUN_STATUSES or any(item.status not in TASK_STATUSES for item in run.tasks.values()):
             raise StorageError("This workflow run cannot be read: unknown status")
-        if set(run.tasks) != {item.id for item in run.expansion.tasks}:
+        # The count first: a small crafted file must not make Delibra work out a huge plan.
+        if fewest_tasks(run.workflow, run.paths, run.review) > len(run.tasks) or (
+                set(run.tasks) != {item.id for item in run.expansion.tasks}):
             raise StorageError("This workflow run cannot be read: its tasks do not match its plan")
         if any(key != item.id for key, item in run.tasks.items()):
             raise StorageError("This workflow run cannot be read: a task has another id")

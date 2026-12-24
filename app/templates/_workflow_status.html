@@ -4,7 +4,7 @@
 {# After success only this field is emptied; a refusal keeps the text. #}
 {% macro cleared() %}hx-on::after-request="if (event.detail.successful) this.reset()"{% endmacro %}
 {% from "_time_macros.html" import stamp %}
-{% from "_workflow_forms.html" import record_view, items_view, versions_view, record_fields, item_fields, review_view, choice_view, earlier_view with context %}
+{% from "_workflow_forms.html" import record_view, items_view, versions_view, record_fields, item_fields, review_view, choice_view, earlier_view, question_view with context %}
 <div id="workflow-status">
   <h1>Run {{ run.number }} · {{ run.workflow.name }}</h1>
   <p class="workflow-state">{{ run_status }} · {{ progress }}{% if run.reason %} · {{ run.reason }}{% endif %}</p>
@@ -94,5 +94,5 @@
   {% endfor %}
   {% if dropped %}<section class="workflow-stage" aria-label="Replaced work"><h2>Replaced work</h2>
     <p class="hint">Runs of lists or reports that no longer apply. Nothing uses them now.</p>
-    {% for old in dropped %}{{ earlier_view(old) }}{% endfor %}</section>{% endif %}
+    {% for old in dropped %}{{ earlier_view(old) }}{% for question in old.questions %}{{ question_view(question, old.open) }}{% endfor %}{% endfor %}</section>{% endif %}
 </div>
