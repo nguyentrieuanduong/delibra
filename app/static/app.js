@@ -2278,7 +2278,14 @@ if (typeof document !== "undefined") {
       submittingForm = submittedForm(event, submittingForm);
     });
     window.addEventListener("beforeunload", function (event) {
-      if (settingsFormsDirty(settingsForms, settingsSnapshots, submittingForm)) {
+      // An edit button replaced the workflow form: a form that was not on the
+      // page at load holds unsaved changes.
+      const draft = document.querySelector("[data-unsaved-draft]");
+      const forms = Array.from(settingsForms).filter((form) => form.isConnected);
+      if (
+        settingsFormsDirty(forms, settingsSnapshots, submittingForm) ||
+        (draft && !settingsSnapshots.has(draft) && draft !== submittingForm)
+      ) {
         event.preventDefault();
         event.returnValue = "";
       }

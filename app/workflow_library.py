@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 from app.storage import (
     ConflictError, NotFoundError, StorageError, atomic_write_json, ensure_owned_directory, load_owned_json_recover,
 )
-from app.workflows import BUILT_IN_IDS, ITEM_ID, Workflow, WorkflowError, built_in_workflows
+from app.workflows import BUILT_IN_IDS, ITEM_ID, Workflow, WorkflowError, built_in_workflows, copy_workflow
 
 FOLDER = "workflows"
 MAX_WORKFLOWS = 200
@@ -34,7 +35,7 @@ class WorkflowLibrary:
             for path in sorted(self.root.glob("*.json")):
                 try:
                     found.append(self._load(path))
-                except (StorageError, WorkflowError, OSError, ValueError):
+                except (StorageError, OSError, ValueError, RecursionError):
                     broken.append(path.name)
         return sorted(found, key=lambda item: (item.name.casefold(), item.id)), broken
 
@@ -55,7 +56,7 @@ class WorkflowLibrary:
             raise NotFoundError("workflow not found")
         try:
             return self._load(path)
-        except (WorkflowError, json.JSONDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
             raise StorageError(f"This workflow cannot be read: {exc}") from exc
 
     def save(self, workflow: Workflow) -> None:
@@ -69,6 +70,27 @@ class WorkflowLibrary:
             raise ConflictError(f"At most {MAX_WORKFLOWS} workflows can be saved")
         ensure_owned_directory(self.root, self.home)
         atomic_write_json(path, workflow.to_dict())
+
+    def add(self, content: bytes) -> Workflow:
+        """Add a workflow from its file, shared or backed up. Nothing saved is ever replaced."""
+
+        try:
+            data = json.loads(content)
+        except (ValueError, RecursionError) as exc:  # ValueError: also a number of thousands of digits
+            raise WorkflowError("this is not a workflow file (JSON)") from exc
+        workflow = Workflow.from_dict(data)
+        if workflow.id in BUILT_IN_IDS or self._path(workflow.id).exists():
+            try:
+                same = self.get(workflow.id) == workflow
+            except StorageError:
+                same = False  # the saved file cannot be read; it stays for the user to repair
+            if same:
+                raise ConflictError("You already have this workflow, with the same content")
+            workflow = copy_workflow(workflow, self.free_name(workflow.name))
+        elif any(item.name.casefold() == workflow.name.casefold() for item in [*built_in_workflows(), *self.saved()[0]]):
+            workflow = replace(workflow, name=self.free_name(workflow.name))
+        self.save(workflow)
+        return workflow
 
     def delete(self, workflow_id: str) -> None:
         if workflow_id in BUILT_IN_IDS:

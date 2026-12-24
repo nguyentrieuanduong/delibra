@@ -1,0 +1,41 @@
+{% from "_form_macros.html" import takes_effect %}
+{% macro row(item, built_in) %}
+  <li class="workflow-row">
+    <div>
+      <a href="/settings/workflows/{{ item.id }}">{{ item.name }}</a>{% if built_in %} · <span class="hint">built in</span>{% endif %}
+      <p class="hint">{{ item.stages|join(" → ") }} · {{ item.task_count }} task{{ "" if item.task_count == 1 else "s" }} · {{ item.roles|join(", ") }}{% if not built_in %} · <code>{{ item.id }}.json</code>{% endif %}</p>
+    </div>
+    <form method="post" action="/settings/workflows/{{ item.id }}/copy" class="inline-form"><button type="submit">Copy</button></form>
+    {% if not built_in %}
+      <form method="post" action="/settings/workflows/{{ item.id }}/delete" class="inline-form" onsubmit="return confirm({{ ('Delete the workflow ' ~ item.name ~ '? Runs already started keep their own copy.')|tojson|forceescape }})"><button type="submit">Delete</button></form>
+    {% endif %}
+  </li>
+{% endmacro %}
+<section aria-labelledby="workflows-heading" class="global-settings">
+  <h2 id="workflows-heading">Workflows</h2>
+  <p class="hint">Every project can run these from its Workflows page. A run keeps the version it started with, so editing or deleting a workflow never changes a run.</p>
+  <ul class="workflow-list">
+    {% for item in built_in_workflows %}{{ row(item, true) }}{% endfor %}
+    {% for item in saved_workflows %}{{ row(item, false) }}{% endfor %}
+  </ul>
+  {% for name in broken_workflows %}<p class="error">{{ name }} cannot be read. Fix or remove it in <code>$DELIBRA_HOME/workflows/</code>.</p>{% endfor %}
+  <form method="post" action="/settings/workflows" class="workflow-new">
+    <label>New workflow <input name="name" maxlength="120" value="{{ workflow_name_typed }}" placeholder="Name" required></label>
+    <button type="submit">Create</button>
+  </form>
+  <form method="post" action="/settings/workflow-import" enctype="multipart/form-data" class="workflow-new">
+    <label>Import a workflow file <input type="file" name="file" accept=".json,application/json" required></label>
+    <button type="submit">Import</button>
+    <p class="hint">To share or back up a workflow, copy its file, named in the list, from <code>$DELIBRA_HOME/workflows/</code>. Importing never replaces a workflow you have. Read a workflow from someone else before you run it: its instructions go to your agents.</p>
+  </form>
+</section>
+<form method="post" action="/settings/workflow-pools" class="global-settings">
+  <section aria-labelledby="workflow-pools-heading">
+    <h2 id="workflow-pools-heading">Agents working at once</h2>
+    {{ takes_effect("now") }}
+    <p class="hint">How many workflow turns may run at the same time. A turn that has to wait starts as soon as another ends. Agents that can write to shared project folders still take turns, one at a time in each project. Download checks run separately and can overlap.</p>
+    <label>In all projects together <input type="number" name="global" min="1" max="{{ workflow_pool_max }}" value="{{ workflow_pools.global }}" required></label>
+    <label>In one project <input type="number" name="project" min="1" max="{{ workflow_pool_max }}" value="{{ workflow_pools.project }}" required></label>
+    <button type="submit">Save limits</button>
+  </section>
+</form>

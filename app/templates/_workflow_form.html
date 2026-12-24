@@ -1,0 +1,109 @@
+{# One form for the whole workflow. An edit button posts it to /draft and gets it back changed;
+   only Save stores it. Field order carries the structure: see app/workflow_form.py. #}
+{% set url = "/settings/workflows/" ~ draft.id %}
+{% macro op(name, label, title) %}<button type="button" name="operation" value="{{ name }}" title="{{ title }}" hx-post="{{ url }}/draft" hx-target="#workflow-form" hx-swap="outerHTML" hx-include="#workflow-form">{{ label }}</button>{% endmacro %}
+{% macro tools(item, what, first, last) %}
+  <span class="workflow-tools">
+    {% if not first %}{{ op("up:" ~ item.id, "↑", "Move this " ~ what ~ " up") }}{% endif %}
+    {% if not last %}{{ op("down:" ~ item.id, "↓", "Move this " ~ what ~ " down") }}{% endif %}
+    {{ op("remove:" ~ item.id, "Remove", "Remove this " ~ what) }}
+  </span>
+{% endmacro %}
+{% macro speakers(name, chosen, empty, legend) %}
+  <fieldset class="workflow-speakers">
+    <legend>{{ legend }}</legend>
+    {% for place in range(draft.roles|length) %}
+      {% set value = chosen[place] if chosen and place < chosen|length else "" %}
+      <select name="{{ name }}" aria-label="{{ legend }}, place {{ place + 1 }}">
+        <option value="">{{ empty if place == 0 else "nobody else" }}</option>
+        {% for role in draft.roles %}<option value="{{ role }}"{% if role == value %} selected{% endif %}>{{ place + 1 }}. {{ role }}</option>{% endfor %}
+      </select>
+    {% endfor %}
+  </fieldset>
+{% endmacro %}
+{% macro check(item, name, label) %}<label class="auto-choice"><input type="checkbox" name="{{ item.id }}.{{ name }}" value="true"{% if item[name] %} checked{% endif %}> {{ label }}</label>{% endmacro %}
+{% macro inherits(item) %}Same as {{ item.inherited_from }} ({{ item.inherited|join(", ") }}){% endmacro %}
+{% macro task_fields(task, first, last) %}
+  <fieldset class="workflow-task">
+    <legend>Task</legend>
+    <input type="hidden" name="item" value="task:{{ task.id }}">
+    <div class="workflow-item-head">
+      <input name="{{ task.id }}.name" value="{{ task.name }}" maxlength="120" aria-label="Task name">
+      <select name="{{ task.id }}.mode" aria-label="How the task works" hx-post="{{ url }}/draft" hx-trigger="change" hx-target="#workflow-form" hx-swap="outerHTML" hx-include="#workflow-form">
+        {% for value, label in [("chat", "Chat with one agent"), ("single", "Single agent"), ("debate", "Debate")] %}<option value="{{ value }}"{% if task.mode == value %} selected{% endif %}>{{ label }}</option>{% endfor %}
+      </select>
+      {{ tools(task, "task", first, last) }}
+    </div>
+    <label>Instructions <textarea name="{{ task.id }}.instructions" rows="4" maxlength="20000">{{ task.instructions }}</textarea></label>
+    {{ speakers(task.id ~ ".agents", task.agents, inherits(task), "Agents, in speaking order" if task.mode == "debate" else "Agent (the first one works on this task)") }}
+    {% if task.mode == "debate" %}
+      <div class="workflow-item-head">
+        <label>Ends when
+          <select name="{{ task.id }}.agreement" hx-post="{{ url }}/draft" hx-trigger="change" hx-target="#workflow-form" hx-swap="outerHTML" hx-include="#workflow-form">
+            {% for value, label in [("first_agree", "One agrees, after everyone spoke once"), ("n_agree", "N agree"), ("all_agree", "All agree")] %}<option value="{{ value }}"{% if task.agreement == value %} selected{% endif %}>{{ label }}</option>{% endfor %}
+          </select>
+        </label>
+        {% if task.agreement == "n_agree" %}<label>How many agree <input type="number" name="{{ task.id }}.agreement_threshold" value="{{ task.agreement_threshold or 2 }}" min="1" max="8"></label>{% endif %}
+        <label>Cycles at most <input type="number" name="{{ task.id }}.max_cycles" value="{{ task.max_cycles }}" min="1" max="50"></label>
+      </div>
+      {{ check(task, "prepare", "Agents prepare independently first") }}
+    {% else %}
+      <input type="hidden" name="{{ task.id }}.agreement" value="{{ task.agreement }}">
+      <input type="hidden" name="{{ task.id }}.agreement_threshold" value="{{ task.agreement_threshold or '' }}">
+      <input type="hidden" name="{{ task.id }}.max_cycles" value="{{ task.max_cycles }}">
+      {% if task.prepare %}<input type="hidden" name="{{ task.id }}.prepare" value="true">{% endif %}
+    {% endif %}
+    {% if task.mode == "chat" %}<p class="hint">You finish a chat yourself, so it always waits for you.</p>
+    {% else %}{{ check(task, "approval", "Wait for my approval of this task before the next one starts") }}{% endif %}
+    {{ check(task, "decision", "Ask me for a decision when I approve (what I choose, why, and any limits)") }}
+    {% if not first %}{{ check(task, "with_previous", "May run at the same time as the task before it") }}{% endif %}
+  </fieldset>
+{% endmacro %}
+<form id="workflow-form" class="workflow-form" method="post" action="{{ url }}" data-refusal-popup data-unsaved-draft>
+  <fieldset class="workflow-plain"{% if read_only %} disabled{% endif %}>
+    <label>Name <input name="name" value="{{ draft.name }}" maxlength="120"></label>
+    <label>Description <textarea name="description" rows="2" maxlength="2000">{{ draft.description }}</textarea></label>
+    <fieldset class="workflow-speakers">
+      <legend>Agent roles (a project chooses its own agent for each)</legend>
+      {% for role in role_rows %}
+        <input type="hidden" name="role_was" value="{{ role }}">
+        <input name="role" value="{{ role }}" maxlength="40" aria-label="Agent role {{ loop.index }}" placeholder="Add a role" hx-post="{{ url }}/draft" hx-trigger="change" hx-target="#workflow-form" hx-swap="outerHTML" hx-include="#workflow-form">
+      {% endfor %}
+    </fieldset>
+    {{ speakers("workflow.agents", draft.agents, "All roles", "Default agents, in speaking order") }}
+    {% for stage in draft.stages %}
+      <fieldset class="workflow-stage">
+        <legend>Stage {{ loop.index }}</legend>
+        <input type="hidden" name="item" value="stage:{{ stage.id }}">
+        <div class="workflow-item-head">
+          <input name="{{ stage.id }}.name" value="{{ stage.name }}" maxlength="120" aria-label="Stage name">
+          {{ tools(stage, "stage", loop.first, loop.last) }}
+        </div>
+        {{ check(stage, "approval", "Wait for my approval after the whole stage, when all its tasks are done") }}
+        {{ speakers(stage.id ~ ".agents", stage.agents, inherits(stage), "Agents for this stage") }}
+        {% for item in stage['items'] %}
+          {% if item.kind == "substage" %}
+            <fieldset class="workflow-substage">
+              <legend>Sub-stage</legend>
+              <input type="hidden" name="item" value="substage:{{ item.id }}">
+              <div class="workflow-item-head">
+                <input name="{{ item.id }}.name" value="{{ item.name }}" maxlength="120" aria-label="Sub-stage name">
+                {{ tools(item, "sub-stage", loop.first, loop.last) }}
+              </div>
+              {{ check(item, "approval", "Wait for my approval after the whole sub-stage, when all its tasks are done") }}
+              {{ speakers(item.id ~ ".agents", item.agents, inherits(item), "Agents for this sub-stage") }}
+              {% for task in item.tasks %}{{ task_fields(task, loop.first, loop.last) }}{% endfor %}
+              {{ op("add-task:" ~ item.id, "Add task", "Add a task to this sub-stage") }}
+              <input type="hidden" name="item" value="end:{{ item.id }}">
+            </fieldset>
+          {% else %}{{ task_fields(item, loop.first, loop.last) }}{% endif %}
+        {% endfor %}
+        <div class="workflow-item-head">
+          {{ op("add-task:" ~ stage.id, "Add task", "Add a task to this stage") }}
+          {{ op("add-substage:" ~ stage.id, "Add sub-stage", "Add a sub-stage to this stage") }}
+        </div>
+      </fieldset>
+    {% endfor %}
+    <div class="workflow-item-head">{{ op("add-stage", "Add stage", "Add a stage at the end") }} <button type="submit">Save workflow</button></div>
+  </fieldset>
+</form>

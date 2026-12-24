@@ -58,6 +58,7 @@ from app.config import (
     save_request_channels,
     save_converter_device,
     save_longest_conversion_minutes,
+    save_workflow_pools,
     write_config_file,
 )
 from app.doc_convert import PDF_SECONDS_PER_PAGE, PDF_SECONDS_PER_PAGE_LINUX, converter_os
@@ -82,6 +83,7 @@ from app.docker_backend import DockerUnavailable
 from app.restore_gate import ProjectWork
 from app.storage import ConflictError, NotFoundError, ProjectStore, RegistryStore, StorageError
 from app.urls import project_url
+from app.workflow_form import library_context
 
 router = APIRouter()
 LOGGER = logging.getLogger(__name__)
@@ -95,6 +97,7 @@ GLOBAL_TABS = (
     ("prompts", "Prompts", "/settings/prompts"),
     ("agents", "Agents", "/settings/agents"),
     ("converter", "Converter", "/settings/converter"),
+    ("workflows", "Workflows", "/settings/workflows"),
 )
 GLOBAL_TABS_LABELS = tuple((key, label) for key, label, _url in GLOBAL_TABS)
 
@@ -285,6 +288,8 @@ def _settings_page(
     code_roots_typed: str | None = None,
     lan_code_typed: bool | None = None,
     request_channel_typed: dict[str, str] | None = None,
+    workflow_pools_typed: dict[str, str] | None = None,
+    workflow_name_typed: str = "",
 ):
     if rows is None:
         # The Instruction tab carries the presets form: every rendering of it, a refused
@@ -331,6 +336,7 @@ def _settings_page(
             **(_converter_context(request, converter_typed or {},
                                   request.app.state.converter_models_lock.locked()) if tab == "converter" else {}),
             **(prompts_view or {}),
+            **(library_context(request.app.state.settings.home, workflow_pools_typed) if tab == "workflows" else {}),
             **(_code_roots_context(request.app.state.settings.home, code_roots_typed) if tab == "agents" else {}),
             **(_browser_context(request) if tab == "access" else {}),
             "docker_orphans": _docker_orphans(request) if tab == "agents" else [],
@@ -343,6 +349,7 @@ def _settings_page(
                 if lan_code_typed is not None
                 else lan_code_execution_allowed(request.app.state.settings.home)
             ),
+            "workflow_name_typed": workflow_name_typed,
             "tab": tab,
             "tab_label": dict(GLOBAL_TABS_LABELS)[tab],
             "settings_tabs": GLOBAL_TABS,
@@ -862,6 +869,26 @@ async def save_request_channel_settings(request: Request):
                 request_channel_typed=typed,
             )
     return RedirectResponse("/settings/agents", status_code=303)
+
+
+@router.post("/settings/workflow-pools")
+async def save_workflow_pool_settings(request: Request):
+    _require_local(request)
+    form = await request.form()
+    typed = {key: str(form.get(key, "")).strip() for key in ("global", "project")}
+    async with request.app.state.global_settings_lock:
+        settings = request.app.state.settings
+        try:
+            numbers = [int(value) if value.isascii() and value.isdigit() and len(value) < 5 else None
+                       for value in (typed["global"], typed["project"])]
+            await asyncio.to_thread(save_workflow_pools, settings.home, *numbers)
+        except (ValueError, StorageError, OSError) as exc:
+            return _settings_page(
+                request, "workflows", None, settings.allowed_clients, settings.allowed_hosts,
+                error=f"Nothing was saved: {_sentence(str(exc))}", status_code=422, workflow_pools_typed=typed,
+            )
+    request.app.state.workflow_manager.pool.recheck()
+    return RedirectResponse("/settings/workflows", status_code=303)
 
 
 def _request_channel_rows(home: Path, typed: dict[str, str] | None) -> list[dict[str, object]]:
