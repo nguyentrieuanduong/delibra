@@ -262,3 +262,62 @@ def test_a_list_takes_as_many_items_as_a_run_may_have(live_server: LiveServer, p
     expect(add).to_be_hidden()
     page.get_by_role("button", name="Save the list").click()
     expect(page.locator("#task-b_4")).to_contain_text("Company 4", timeout=15_000)
+
+
+def test_going_back_and_branching_from_the_run_page(live_server: LiveServer, page: Any, tmp_path: Path) -> None:
+    app = live_server(["success"], tmp_path)
+    _save(app, _task("a"), _task("b", approval=True))
+    page.goto(f"{app['base_url']}/projects/Verify/workflows?workflow=mine")
+    page.fill("[name='topic']", "T")
+    page.get_by_role("button", name="Start workflow").click()
+    expect(page.locator("#task-b").get_by_role("button", name="Approve and continue")).to_be_visible(timeout=15_000)
+
+    page.get_by_role("link", name="Go back or branch").click()
+    form = page.locator("form.workflow-change").first
+    form.get_by_label("What should they look at?").fill("Check the second source")
+    messages: list[str] = []
+
+    def answer(dialog: Any) -> None:
+        messages.append(dialog.message)
+        dialog.accept()
+
+    page.on("dialog", answer)
+    form.get_by_role("button", name="Go back").click()
+    page.wait_for_function("() => !document.querySelector('.htmx-request')")
+    for _ in range(100):
+        if len(messages) == 2:
+            break
+        page.wait_for_timeout(50)
+    assert "built on them again" in messages[0] and "Choose at least one task" in messages[1]
+    expect(form.get_by_label("What should they look at?")).to_have_value("Check the second source")
+    form.get_by_label("Task a").check()
+    form.get_by_role("button", name="Go back").click()
+    expect(page.locator("#task-a")).to_contain_text("version 2", timeout=15_000)
+    expect(page.locator("#task-a")).to_contain_text("Check the second source")
+    expect(page.locator("#task-b").get_by_role("button", name="Approve and continue")).to_be_visible(timeout=15_000)
+
+    page.get_by_role("link", name="Go back or branch").click()
+    branch = page.locator("form.workflow-change").nth(1)
+    branch.get_by_label("Task b").check()
+    branch.get_by_label("Name").fill("Second view")
+    branch.get_by_label("What does it explore?").fill("What if the source is wrong?")
+    branch.get_by_role("button", name="Create the branch").click()
+    expect(page.locator("#path-2")).to_contain_text("Second view", timeout=15_000)
+    expect(page.locator("#task-2__a")).to_contain_text("Done before this path branched off")
+    expect(page.locator("#task-2__b").get_by_role("button", name="Approve and continue")).to_be_visible(timeout=15_000)
+
+
+@pytest.mark.browser
+def test_the_agents_proposal_to_go_back_is_followed_with_one_button(live_server: LiveServer, page: Any, tmp_path: Path) -> None:
+    app = live_server(["success", "workflow-return", "success"], tmp_path)
+    _save(app, _task("a"), _task("e", compare=True, approval=True))
+    page.goto(f"{app['base_url']}/projects/Verify/workflows?workflow=mine")
+    page.fill("[name='topic']", "T")
+    page.get_by_role("button", name="Start workflow").click()
+    card = page.locator("#task-e")
+    expect(card).to_contain_text("Is the 2024 price still valid?", timeout=15_000)
+    _settled(page)
+    message = _alert_after(page, card.get_by_role("button", name="Go back as proposed").click)
+    assert message.startswith("Do this now?")
+    expect(page.locator("#task-a")).to_contain_text("version 2", timeout=15_000)
+    expect(page.locator("#task-a")).to_contain_text("Is the 2024 price still valid?")

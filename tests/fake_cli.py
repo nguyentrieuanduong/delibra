@@ -110,7 +110,7 @@ def main() -> int:
         (project / ".venv" / "lib.py").write_text("installed\n", encoding="utf-8")
         mode = "success"
     if mode.startswith("workflow-"):
-        # A workflow turn that submits what the mode names, as files: record, list, question, change.
+        # A workflow turn that submits what the mode names, as files: record, list, question, change, return.
         folder = Path("questions")
         forms = {
             "record": ("decision-record.json", {
@@ -126,6 +126,10 @@ def main() -> int:
             "change": ("plan-change.json", {"revision": 1, "reason": "Nobody checks the licence.", "changes": [
                 {"action": "add", "after": "a", "name": "Check the licence", "mode": "single",
                  "instructions": "Read the licence text."}]}),
+            "return": ("path-review.json", {
+                "outcome": "return", "summary": "The price comes from one old page.", "tasks": ["a"],
+                "question": "Is the 2024 price still valid?", "paths": [
+                    {"path": 1, "assessment": "Sound, except for the price."}]}),
         }
         for part in mode.split("-")[1:]:
             name, content = forms[part]

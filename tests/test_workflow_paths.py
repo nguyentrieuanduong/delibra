@@ -13,6 +13,7 @@ from app.workflow_runs import (
     StageApproval, WorkflowNote, WorkflowRun, add_form, apply_change, approve_place, is_current, is_finished, limit_lists,
     preview_change, ready_tasks, set_list, upstream, versions, waiting_approvals,
 )
+from app.workflow_views import run_context
 from app.workflows import Workflow
 from tests.test_workflow_runs import (  # noqa: F401  (store is a fixture)
     ADD, definition, finish, lists, make, proposal, reply, store, task,
@@ -338,6 +339,31 @@ def test_a_new_number_of_runs_reaches_settled_lists_of_its_own_path_only(store: 
     assert run.lists["b"].made == shown and {"2__b_1", "2__b_3"} <= set(run.tasks) and "b_2" not in run.tasks
     limit_lists(run, {"b"}, run.planned("p"))
     assert run.lists["b"].made == shown  # nothing changed, so a page that shows it stays good
+
+
+def test_a_branch_offers_no_number_for_what_all_paths_share(store: ProjectStore) -> None:  # noqa: F811
+    each = {"grouping": "separate", "limit": 1, "source": ""}
+    _files, run = make(store, definition({"id": "s", "name": "S", "items": [
+        task("a", decision=True), task("b", repeat=each), task("e", compare=True), task("d", repeat=each)]}))
+    done(store, run, "a")
+    split(run, ["a"], "Other", "q", "user")
+    first, second = (section["stages"][0]["parts"][0]["tasks"][0]
+                     for section in run_context(run, busy=(), waiting=())["sections"][:2])
+    assert [[limit["id"] for limit in shown["limits"]] for shown in (first, second)] == [["b", "d"], ["b"]]
+
+
+def test_a_change_of_a_branch_counts_the_runs_of_that_branch(store: ProjectStore) -> None:  # noqa: F811
+    _files, run = make(store, definition({"id": "s", "name": "S", "items": [
+        task("a"), {"kind": "substage", "id": "u", "name": "Each", "tasks": [task("b")],
+                    "repeat": {"grouping": "separate", "limit": 9, "source": ""}}]}))
+    done(store, run, "a")
+    set_list(run, "u", lists("A"))
+    split(run, ["a"], "Other", "q", "user")
+    set_list(run, "2__u", lists("A", "B", "C"))
+    proposal(run, {**ADD, "after": "b"})
+    run.proposals[0].path = 2
+    (shown,) = run_context(run, busy=(), waiting=())["proposals"]
+    assert (shown["path"], shown["changes"][0]["note"]) == (2, "Runs once per item of “Each”: 3 runs now.")
 
 
 def test_the_agents_need_the_user_for_a_fourth_return_and_for_branches(compared) -> None:

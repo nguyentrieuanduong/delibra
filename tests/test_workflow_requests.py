@@ -663,7 +663,7 @@ async def test_a_list_approved_with_a_decision_runs_in_full_and_offers_no_number
     bench.factory.outputs += [files("a", decision=RECORD, items=ITEMS), *say("1", "2", "3")]
     await bench.start(definition(task("a", decision=True), task("b", repeat=EACH)))
     run = await bench.until_task("a", "approval")
-    shown = run_context(run, busy=(), waiting=())["stages"][0]["parts"][0]["tasks"][0]
+    shown = run_context(run, busy=(), waiting=())["sections"][0]["stages"][0]["parts"][0]["tasks"][0]
     assert shown["items"] and shown["limits"] == []
 
 
@@ -740,7 +740,7 @@ async def test_a_doubtful_record_says_so_where_the_user_decides(mcp_bench: Bench
     mcp_bench.factory.outputs += [calls("a", sent, mode="mcp-ask-silent")]
     await mcp_bench.start(definition(task("a", decision=True)))
     run = await mcp_bench.until_task("a", "approval")
-    shown = run_context(run, busy=(), waiting=())["stages"][0]["parts"][0]["tasks"][0]
+    shown = run_context(run, busy=(), waiting=())["sections"][0]["stages"][0]["parts"][0]["tasks"][0]
     assert shown["can_approve"] and shown["doubtful"]
 
 

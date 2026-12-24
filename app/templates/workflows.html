@@ -40,6 +40,10 @@
           </label>
           <p class="hint">Each further run adds at most {{ item.more }} turn{{ "" if item.more == 1 else "s" }}. Items beyond the limit wait for you; left empty, you decide during the run.</p>
         {% endfor %}
+        {% if compares %}
+          <label class="workflow-branches"><input type="checkbox" name="branches" value="true"{% if (typed.form|default({})).get("branches") %} checked{% endif %}> Agents may create up to <input type="number" name="auto_branches" min="1" max="19" value="{{ (typed.form|default({})).get("auto_branches", 3) }}" aria-label="Branches without asking"> branches without asking me</label>
+          <p class="hint">A branch explores another conclusion on its own path, and every branch adds turns. Unticked, you decide on each one. Agents may also send each path back to earlier work up to three times. The turns above count neither.</p>
+        {% endif %}
         {% if alone_agents %}<p class="notice">{{ alone_agents|join(", ") }}: Delibra cannot limit what {{ "this agent writes" if alone_agents|length == 1 else "these agents write" }}, so {{ "its" if alone_agents|length == 1 else "their" }} turns run alone in this project.</p>{% endif %}
         <p class="hint">The agents work in their own copies: their chats here are not used or changed. Chat and Auto wait until the workflow is paused or ends.</p>
         <button type="submit">Start workflow</button>
