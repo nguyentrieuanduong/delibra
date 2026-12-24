@@ -1,4 +1,4 @@
-"""Which workflow turns may run now: the two CLI pools and the one-writer rule (R7, R8).
+"""Which workflow turns may run now: the two CLI pools and one writer per folder (R7, R8).
 
 One event loop owns this; every method that changes state runs without awaiting. Tickets are
 granted in arrival order, except that a ticket which cannot run yet does not hold up others
@@ -11,7 +11,9 @@ import asyncio
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 from typing import Literal
+import unicodedata
 
 # none: no shared write access. shared: writes project folders. alone: unsandboxed, so it counts
 # as writing everywhere. save: Delibra saves a requested conversion (not a turn, uses no slot).
@@ -28,8 +30,25 @@ class _Ticket:
     session_id: str
     access: Access
     wanted: Callable[[], bool]
+    # For "shared" and "save": the project folders and files it may write; None: any.
+    roots: tuple[str, ...] | None = None
     granted: asyncio.Event = field(default_factory=asyncio.Event)
     dropped: bool = False
+
+
+def _parts(root: str) -> tuple[str, ...]:
+    """Names that one disk may treat as the same are the same here."""
+
+    return PurePosixPath(unicodedata.normalize("NFC", root).casefold()).parts
+
+
+def overlap(one: tuple[str, ...] | None, other: tuple[str, ...] | None) -> bool:
+    """Whether two sets of folders share anything: the same one, or one inside the other."""
+
+    if one is None or other is None:
+        return True
+    return any(first[:len(second)] == second[:len(first)]
+               for first in map(_parts, one) for second in map(_parts, other))
 
 
 class TurnPool:
@@ -47,9 +66,11 @@ class TurnPool:
             return False
         kinds = {one.access, other.access}
         if "save" in kinds:
-            # A turn's own conversions never wait for that turn (Codex round 3, C3).
-            return bool(kinds & {"shared", "alone"}) and one.session_id != other.session_id
-        return "alone" in kinds or kinds == {"shared"}
+            # A turn's own conversions never wait for that turn (Codex round 3, C3), nor for one that
+            # cannot write their file: two writers could otherwise wait for each other.
+            return one.session_id != other.session_id and (
+                "alone" in kinds or ("shared" in kinds and overlap(one.roots, other.roots)))
+        return "alone" in kinds or (kinds == {"shared"} and overlap(one.roots, other.roots))
 
     def _fits(self, ticket: _Ticket) -> bool:
         if any(self._conflict(ticket, item) for item in self._active):
@@ -84,8 +105,9 @@ class TurnPool:
     @asynccontextmanager
     async def slot(
         self, project_id: str, session_id: str, access: Access, wanted: Callable[[], bool] = lambda: True,
+        roots: tuple[str, ...] | None = None,
     ) -> AsyncIterator[None]:
-        ticket = _Ticket(project_id, session_id, access, wanted)
+        ticket = _Ticket(project_id, session_id, access, wanted, roots)
         self._waiting.append(ticket)
         self.recheck()
         try:
@@ -100,5 +122,5 @@ class TurnPool:
                 self._waiting.remove(ticket)
             self.recheck()
 
-    def saving(self, project_id: str, session_id: str) -> AbstractAsyncContextManager[None]:
-        return self.slot(project_id, session_id, "save")
+    def saving(self, project_id: str, session_id: str, path: str) -> AbstractAsyncContextManager[None]:
+        return self.slot(project_id, session_id, "save", roots=(path,))

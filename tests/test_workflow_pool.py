@@ -24,11 +24,11 @@ class Desk:
         self.tasks: dict[str, asyncio.Task] = {}
 
     async def ask(self, name: str, access: str = "none", project: str = "p", session: str | None = None,
-                  wanted=lambda: True) -> None:
+                  wanted=lambda: True, roots=None) -> None:
         self.release[name] = asyncio.Event()
 
         async def turn() -> None:
-            async with self.pool.slot(project, session or name, access, wanted):
+            async with self.pool.slot(project, session or name, access, wanted, roots):
                 self.running.append(name)
                 await self.release[name].wait()
                 self.running.remove(name)
@@ -111,8 +111,24 @@ async def test_a_cancelled_wait_or_turn_leaves_no_slot_taken() -> None:
         await asyncio.gather(desk.tasks[name], return_exceptions=True)
     await asyncio.sleep(0)
     assert "c" in desk.running
-    async with desk.pool.saving("p", "x"):
+    async with desk.pool.saving("p", "x", "raw/x.md"):
         pass
+
+
+async def test_a_save_waits_only_for_a_turn_that_may_write_its_target() -> None:
+    desk = Desk()
+    await desk.ask("a", "shared", roots=("notes/a",))
+    await desk.ask("b", "shared", roots=("notes/b",))
+    await desk.ask("save a", "save", session="a", roots=("raw/converted/x.md",))
+    await desk.ask("save b", "save", session="b", roots=("raw/converted/y.md",))
+    assert desk.running == ["a", "b", "save a", "save b"]  # neither waits for the other
+    await desk.ask("c", "shared", roots=("raw",))
+    await desk.ask("save into b", "save", session="a", roots=("notes/B/z.md",))
+    assert "c" not in desk.running and "save into b" not in desk.running
+    await desk.end("save a")
+    await desk.end("save b")
+    await desk.end("b")
+    assert desk.running == ["a", "c", "save into b"]
 
 
 async def test_saved_limits_are_read_back_and_a_wrong_pair_is_refused(tmp_path: Path) -> None:
@@ -148,3 +164,16 @@ async def test_a_readers_save_passes_waiting_writers_but_not_an_active_one() -> 
     assert desk.running == ["reader", "a"]
     await desk.end("a")
     assert "save" in desk.running and "b" not in desk.running
+
+
+@pytest.mark.parametrize("one, other, together", [
+    (("notes",), ("data",), True), (("notes",), ("notes",), False), (("notes",), ("notes/2026",), False),
+    (("notes/a.md",), ("notes",), False), (("notes",), ("notes-old",), True), (("Notes",), ("notes/x",), False),
+    (("caf\u00e9",), ("cafe\u0301",), False), (("data", "notes/a"), ("notes/b", "data/x"), False), ((".",), ("data",), False),
+    (None, ("data",), False),
+])
+async def test_writers_of_separate_folders_run_together(one, other, together: bool) -> None:
+    desk = Desk()
+    for name, roots in (("one", one), ("other", other)):
+        await desk.ask(name, "shared", roots=roots)
+    assert desk.running == (["one", "other"] if together else ["one"])
