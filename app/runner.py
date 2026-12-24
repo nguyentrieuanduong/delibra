@@ -99,6 +99,7 @@ from app.code_execution import (
     render_code_execution_note,
 )
 from app.health import probe_build_version
+from app.providers import traits
 from app.platform_support import (
     admission_needed, docker_refusal, private_folders_unguarded, research_admission, turn_download_policy,
 )
@@ -931,7 +932,7 @@ class RunManager:
         except PromptError as exc:
             raise StorageError(str(exc)) from exc
 
-        if auto_request is None and config.agent == "codex":
+        if auto_request is None and traits(config.agent).usage_from_home:
             # One quota check per manual prompt, on the provider about to be
             # spent. Awaited, not scheduled: this is the moment a stale figure
             # would be acted on. Auto keeps its own pre-dispatch check.
@@ -1078,7 +1079,7 @@ class RunManager:
                     },
                     lock=partial(self.locks.project_sessions, project_id, [session_id]),
                     # Claude MCP turns run without --safe-mode: no write before a clean init.
-                    verify_init=config.agent == "claude",
+                    verify_init=traits(config.agent).checks_tools_start,
                 )
                 registered.append(chat_mcp_turn)  # forgotten by _start_locked if setup fails
         mcp_turn = auto_request.mcp_turn if auto_request is not None else chat_mcp_turn
@@ -1913,7 +1914,8 @@ class RunManager:
         tmpdir = workspace / ".tmp"
         ensure_owned_directory(tmpdir, workspace)
         environment["TMPDIR"] = str(tmpdir)
-        if config.agent == "codex":
+        provider = traits(config.agent)
+        if provider.own_home:
             self._prepare_codex_home()
             environment["CODEX_HOME"] = str(self.settings.codex_home)
         if coding is not None:
@@ -1921,12 +1923,10 @@ class RunManager:
             # variables spike S1 showed are needed (amendment A1). PATH stays
             # the server's (R1-S1); shell commands get the environment's bin.
             environment.update(build_command_environment(coding))
-            if config.agent == "claude":
+            if provider.shell_env_file:
                 environment["CLAUDE_ENV_FILE"] = str(self._write_claude_env_file(config.id, coding))
-        if mcp and config.agent == "claude":
-            # Spike 2026-12-09: without --safe-mode, auto memory loads the user's real memory
-            # folder, and --setting-sources "" does not stop it.
-            environment["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+        if mcp:
+            environment.update(provider.tools_environment)
         return environment
 
     @staticmethod
@@ -1998,7 +1998,7 @@ class RunManager:
 
     def _normalize_error(self, agent: str, value: str) -> str:
         lowered = value.casefold()
-        if agent != "codex" or not any(
+        if not traits(agent).own_home or not any(
             marker in lowered for marker in CODEX_AUTH_MARKERS
         ):
             return value
@@ -2285,7 +2285,7 @@ class RunManager:
         provider call, because the rollout is app-owned state.
         """
 
-        if active.config.agent != "codex":
+        if not traits(active.config.agent).usage_from_home:
             return
         state = (
             read_codex_rollout_state(
@@ -2427,7 +2427,7 @@ class RunManager:
         read rather than acting on whatever the monitor happens to hold.
         """
 
-        if provider == "codex":
+        if traits(provider).usage_from_home:
             await self.refresh_codex_quota()
         for window in ("five_hour", "seven_day"):
             observation = self.usage.report(provider, window)

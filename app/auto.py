@@ -51,6 +51,7 @@ from app.live_questions import LIVE_UNAVAILABLE, LiveQuestions, watch_spool
 from app import request_channels
 from app.mcp_endpoint import McpService, McpTurn
 from app.note_tool import NoteTool
+from app.providers import traits
 from app.question_tool import QuestionTool
 from app.agents.errors import is_retryable
 from app.models import (
@@ -2188,7 +2189,7 @@ class AutoManager:
                                 tools=tools,
                                 lock=partial(self.locks.project_sessions, record.project_id, [participant.session_id]),
                                 # Claude MCP turns run without --safe-mode: no write before a clean init (R1 B2).
-                                verify_init=participant.agent == "claude",
+                                verify_init=traits(participant.agent).checks_tools_start,
                             )
                         staged = Path("inputs") / f"round-{round_n:02d}" / "auto-context.md"
                         skills_note = (

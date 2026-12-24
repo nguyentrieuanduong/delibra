@@ -59,6 +59,7 @@ from app.pass_prompts import (
     PassPromptTemplateError,
     validate_pass_prompt_template,
 )
+from app.providers import traits
 
 
 FORMAT = "delibra/1"
@@ -3845,7 +3846,7 @@ class ProjectStore:
         config.status = "error"
         # MCP step 2 (review round 1): an interrupted Claude turn on Delibra tools may never have
         # passed its start-up check; forget its native session in both copies, as a refusal does.
-        unchecked = config.agent == "claude" and config.cli_session_channel == "mcp"
+        unchecked = traits(config.agent).checks_tools_start and config.cli_session_channel == "mcp"
         if unchecked:
             config.cli_session_id = None
             config.cli_session_channel = None
