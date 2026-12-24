@@ -128,6 +128,7 @@ from app.turn_setup import (
 )
 from app.codex_quota import read_codex_account_rate_limits
 from app.usage import UsageMonitor, quota_verdict
+from app.workflow_requests import TurnRequests
 
 if TYPE_CHECKING:
     from app.events import EventHub
@@ -289,6 +290,8 @@ class WorkflowTurn:
     # Called under the launch locks, after the last wait and before the round exists: raises when
     # what the agent or the run may do has changed since the turn got its slot.
     check: Callable[[ProjectStore, SessionConfig], None]
+    # Its questions, forms and plan changes; None when the turn has none to send.
+    requests: TurnRequests | None = None
 
 
 @dataclass(frozen=True)
@@ -314,6 +317,10 @@ class RunRequest:
     @property
     def has_workflow_material(self) -> bool:
         return self.workflow is not None and self.workflow.context is not None
+
+    @property
+    def requests(self) -> TurnRequests | None:
+        return None if self.workflow is None else self.workflow.requests
 
 
 @dataclass(frozen=True)
@@ -904,7 +911,7 @@ class RunManager:
         after the version probe, the last await before the decision (round 3, F15)."""
 
         home = self.settings.home
-        resuming = (bool(config.cli_session_id) and not request.force_stateless
+        resuming = (bool(config.cli_session_id) and not request.force_stateless and not request.has_workflow_material
                     and not self._replays_code_chat(config, code_paths))
         sticky = (config.cli_session_channel or "files") if resuming else None
         wanted = request_channels.wanted_channel(home, config.agent, sticky=sticky)
@@ -971,7 +978,11 @@ class RunManager:
         if plan.spools is not None:
             # Before the round exists, so a failure here orphans nothing.
             prepare_turn_spools(workspace)
+        if request.requests is not None:
+            request.requests.prepare(store.project_path, workspace, plan.channel.channel)
         round_n = store.allocate_round(session_id)
+        if request.requests is not None:
+            request.requests.begin(round_n)
         key = RunKey(project_id, session_id, round_n)
         session = choose_session(
             config, request, round_n, replay_code_chat=self._replays_code_chat(config, plan.code_paths),
@@ -979,7 +990,7 @@ class RunManager:
         )
         if session.forget_native:
             config.cli_session_id = None
-        tools = self._register_chat_tools(store, project_id, session_id, config, round_n, plan)
+        tools = self._register_chat_tools(store, project_id, session_id, config, round_n, plan, request.requests)
         if tools.turn is not None:
             registered.append(tools.turn)  # forgotten by _start_locked if setup fails
         mcp_turn = request.auto.mcp_turn if request.auto is not None else tools.turn
@@ -1190,9 +1201,11 @@ class RunManager:
         spool_notes: tuple[str, ...] = ()
         # MCP step 2: one channel decision per chat turn (R15), before anything reads it.
         turn_policy = turn_download_policy(store.coding_policy().downloads)
-        if self.downloads is not None and (turn_policy.enabled or turn_policy.convert):
-            plan.download_policy = turn_policy
+        transfers = self.downloads is not None and (turn_policy.enabled or turn_policy.convert)
+        if transfers or request.requests is not None:
             plan.channel, plan.fresh_native = await self._chat_channel(store, config, request, plan.code_paths)
+        if transfers:
+            plan.download_policy = turn_policy
             spool_notes = turn_spool_notes(
                 store.workspace_dir(session_id), turn_policy, agent=config.agent,
                 code_execution=plan.code_paths is not None, prompts=prompts, channel=plan.channel.channel,
@@ -1219,13 +1232,11 @@ class RunManager:
 
     def _register_chat_tools(
         self, store: ProjectStore, project_id: str, session_id: str, config: SessionConfig, round_n: int,
-        plan: TurnPlan,
+        plan: TurnPlan, requests: TurnRequests | None,
     ) -> ChatTools:
         """Not async on purpose: nothing may run between the channel decision and this (R15)."""
 
-        if plan.download_policy is None or self.downloads is None:
-            return ChatTools()
-        downloads = DownloadTurn(
+        downloads = None if plan.download_policy is None else DownloadTurn(
             project_id=project_id, project_root=store.project_path, store_root=store.root,
             temp_dir=store.workspace_dir(session_id), auto_run=0, cycle=None, round_n=round_n,
             agent=session_id, agent_name=config.name, session_id=session_id,
@@ -1236,16 +1247,20 @@ class RunManager:
             return ChatTools(downloads)
         assert self.mcp is not None
         notes = NoteTool(chat_note_store(store, session_id).store, CHAT_NOTES_RUN, session_id)
+        tools = {"mark_notes_read": notes.tool(after=partial(self._publish_notes, project_id))}
+        if downloads is not None:
+            assert self.downloads is not None
+            tools = {**DownloadTools(self.downloads, downloads).tools(), **tools}
+        if requests is not None:
+            tools.update(requests.tools())
         turn = self.mcp.register(
             project_name=store.project.name, agent_name=config.name, project_id=project_id,
-            session_id=session_id, round_n=round_n,
-            tools={
-                **DownloadTools(self.downloads, downloads).tools(),
-                "mark_notes_read": notes.tool(after=partial(self._publish_notes, project_id)),
-            },
+            session_id=session_id, round_n=round_n, tools=tools,
             lock=partial(self.locks.project_sessions, project_id, [session_id]),
             verify_init=traits(config.agent).checks_tools_start,
         )
+        if requests is not None:
+            requests.mcp_turn = turn
         return ChatTools(downloads, turn, notes)
 
     def _stage_inputs(
@@ -1271,6 +1286,8 @@ class RunManager:
                 staged.root, staged.history = self._stage_compaction_input(store, config, round_n)
             elif strategy == "stateless":
                 staged.root, staged.history = self._stage_history(store, config, round_n)
+            if request.requests is not None:
+                staged.prompt += request.requests.note(prompts)
             if request.auto is None and request.expected_source_sha256 is not None:
                 self._stage_retry_source(store, session_id, round_n, request, staged)
             elif source is not None:

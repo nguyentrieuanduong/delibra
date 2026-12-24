@@ -96,11 +96,11 @@ class _Fields(HTMLParser):
 
 
 def test_an_update_keeps_every_field_the_user_filled_in(tmp_path: Path) -> None:
-    site = Site(tmp_path, definition(task("a", "debate", max_cycles=1), task("b", decision=True, with_previous=True, agents=["Second"])),
+    site = Site(tmp_path, definition(task("a", "debate", max_cycles=1), task("b", "chat", decision=True, with_previous=True, agents=["Second"])),
                 [PlannedOutput("x", "continue")] * 3)
     with site.client() as client:
         start(client, site)
-        site.until(lambda run: (run.tasks["a"].status, run.tasks["b"].status) == ("paused", "approval"))
+        site.until(lambda run: (run.tasks["a"].status, run.tasks["b"].status) == ("paused", "chat"))
         fields = _Fields(client.get(f"{site.url}/1/status").text)
     assert (fields.lost, fields.open, fields.kept >= 9) == ([], [], True)
 

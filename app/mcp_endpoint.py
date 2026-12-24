@@ -95,6 +95,16 @@ class McpTurn:
     # Offered tools' calls as the CLI's own stream reported them (Task 8); bounded by the tool set.
     cli_reported: Counter[str] = field(default_factory=Counter)
     cli_failed: Counter[str] = field(default_factory=Counter)
+    # Successful answers Delibra gave by tool, also a retry's saved one: a caller other than the
+    # CLI makes this higher than the CLI's own count.
+    answered: Counter[str] = field(default_factory=Counter)
+    # Why the last call of each tool was refused, also before its handler; a later saved one clears
+    # it. The runner reads it with the turn, so a caller cannot make it grow: offered tools only.
+    refused: dict[str, str] = field(default_factory=dict)
+    # The same reasons, kept when a later saved call clears one.
+    last_refusal: dict[str, str] = field(default_factory=dict)
+    # Whether the last call of each tool succeeded, as the CLI's own stream reported it.
+    cli_last_ok: dict[str, bool] = field(default_factory=dict)
     # A saved call whose live page update failed (R1 B5).
     ui_stale: bool = False
     # Mutations wait for this: set at registration, or by the runner after a clean Claude
@@ -123,8 +133,22 @@ class McpTurn:
     def note_cli_call(self, name: str, ok: bool) -> None:
         if name in self.tools:  # only offered tools: bounded state (R1 B10)
             self.cli_reported[name] += 1
+            self.cli_last_ok[name] = ok
             if not ok:
                 self.cli_failed[name] += 1
+
+    def refusal(self, name: str) -> str | None:
+        """Why the agent's last attempt with this tool came to nothing; None: it did not."""
+
+        if name in self.refused:
+            return self.refused[name]
+        if self.cli_last_ok.get(name, True):
+            return None
+        # The CLI itself ended on a failed call. Another program with the turn's URL may have made a
+        # good one since; only the CLI's own report settles it.
+        if self.cli_reported[name] > self.received[name]:
+            return "the call did not reach Delibra"
+        return self.last_refusal.get(name, "the agent got no answer to its last call")
 
     def warnings(self) -> list[str]:
         """Design "Failure detection"; a healthy turn that calls no tool stays quiet."""
@@ -386,16 +410,20 @@ async def call_tool(turn: McpTurn, name: str, arguments: Any) -> tuple[dict[str,
     started call always finishes and is recorded before close() returns.
     """
 
+    def refuse(reason: str) -> tuple[dict[str, Any], bool]:
+        turn.refused[name] = turn.last_refusal[name] = reason
+        return {"error": reason}, True
+
     tool = turn.tools[name]
     if not isinstance(arguments, dict):
-        return {"error": "arguments must be an object"}, True
+        return refuse("arguments must be an object")
     request_id = arguments.get("request_id")
     if not isinstance(request_id, str) or REQUEST_ID.fullmatch(request_id) is None:
-        return {"error": "request_id must be 1 to 64 letters, digits, - or _"}, True
+        return refuse("request_id must be 1 to 64 letters, digits, - or _")
     try:
         canonical = json.dumps(arguments, sort_keys=True, ensure_ascii=False).encode("utf-8")
     except UnicodeEncodeError:  # a lone surrogate (R1 B6)
-        return {"error": "arguments must be valid Unicode text"}, True
+        return refuse("arguments must be valid Unicode text")
     digest = sha256(canonical).hexdigest()
     content = _content_digest(name, arguments)
     if not turn.verified.is_set():
@@ -405,32 +433,36 @@ async def call_tool(turn: McpTurn, name: str, arguments: Any) -> tuple[dict[str,
                 await turn.verified.wait()
         except TimeoutError:
             turn.lost[content] = name  # the turn warns unless a retry saves it (data completeness)
-            return {"error": "Delibra has not verified this turn's CLI; the call was not recorded"}, True
+            return refuse("Delibra has not verified this turn's CLI; the call was not recorded")
     async with turn.lock():
         if not turn.admits():  # closing, closed, or the CLI has exited (R3 B3)
             raise TurnClosing
         previous = turn.results.get(request_id)
         if previous is not None:
             if previous[0] != name:
-                return {"error": "request_id was already used by another tool"}, True
+                return refuse("request_id was already used by another tool")
             if previous[1] != digest:
-                return {"error": "request_id was already used with other arguments"}, True
+                return refuse("request_id was already used with other arguments")
+            turn.answered[name] += 1
+            turn.refused.pop(name, None)
             return previous[2], False
         turn.started += 1
         turn.idle.clear()
         try:
             result = tool.handler(arguments)
         except ToolError as exc:
-            return {"error": str(exc)}, True
+            return refuse(str(exc))
         except Exception:
             LOGGER.exception("Delibra tool %s failed in %s", name, log_label(turn.path))
             turn.failed.setdefault(name, None)
-            return {"error": "Delibra could not record this call"}, True
+            return refuse("Delibra could not record this call")
         finally:
             turn.started -= 1
             if turn.started == 0:
                 turn.idle.set()
         turn.results[request_id] = (name, digest, result)
+        turn.answered[name] += 1
+        turn.refused.pop(name, None)
         turn.lost.pop(content, None)
     if tool.after is not None:
         try:

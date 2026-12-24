@@ -162,21 +162,22 @@ async def test_cycles_added_after_an_early_agreement_are_exact(bench: Bench) -> 
 
 
 async def test_a_decision_is_recorded_and_given_to_later_tasks(bench: Bench) -> None:
-    bench.factory.outputs += say("OPTIONS", "PLAN")
+    bench.factory.outputs += say("OPTIONS", "no form", "no form", "no form", "PLAN")
     await bench.start(definition(task("a", decision=True), task("b")))
-    await bench.until_task("a", "approval")
+    run = await bench.until_task("a", "paused")
+    assert run.tasks["a"].reason == "The agents submitted no decision record"
     with pytest.raises(StorageError, match="Your decision must not be empty"):
-        await bench.manager.approve(bench.project_id, 1, "a", shown=1)
-    await bench.manager.approve(bench.project_id, 1, "a", shown=1, choice="USE THE TOOL", constraints="FREE")
+        await bench.manager.approve(bench.project_id, 1, "a", shown=4)
+    await bench.manager.approve(bench.project_id, 1, "a", shown=4, choice="USE THE TOOL", constraints="FREE")
     await bench.until(lambda run: run.status == "done")
-    assert "USE THE TOOL" in bench.prompts()[1] and "FREE" in bench.prompts()[1]
+    assert "USE THE TOOL" in bench.prompts()[4] and "FREE" in bench.prompts()[4]
 
 
 async def test_a_decision_can_stop_the_workflow(bench: Bench) -> None:
     bench.factory.outputs += say("OPTIONS")
-    await bench.start(definition(task("a", decision=True), task("b")))
-    await bench.until_task("a", "approval")
-    run = await bench.manager.approve(bench.project_id, 1, "a", shown=1, choice="Buy it instead", stop=True)
+    await bench.start(definition(task("a", "chat", decision=True), task("b")))
+    await bench.until_task("a", "chat")
+    run = await bench.manager.approve(bench.project_id, 1, "a", shown=1, choice="Buy it instead", action="stop")
 
     assert (run.status, run.reason, run.tasks["b"].status) == ("stopped", "Stopped by your decision", "pending")
     assert not bench.manager.has_active_project(bench.project_id)
@@ -204,7 +205,7 @@ async def test_a_chat_goes_on_until_the_user_finishes_it(bench: Bench) -> None:
     await bench.manager.ask(bench.project_id, 1, "a", None, "MY MESSAGE")
     await bench.until(lambda run: len(run.tasks["a"].completed("chat")) == 2)
     await bench.until_task("a", "chat")
-    assert bench.prompts()[1].endswith("MY MESSAGE") and "MY NOTE" in bench.prompts()[1]
+    assert "MY MESSAGE\n\nFrom Delibra, about this turn:" in bench.prompts()[1] and "MY NOTE" in bench.prompts()[1]
     await bench.manager.approve(bench.project_id, 1, "a", shown=2)
     await bench.until(lambda run: run.status == "done")
     assert b"ANSWER" in bench.factory.calls[2]["material"]
@@ -427,7 +428,7 @@ async def test_a_reply_and_what_follows_from_it_are_saved_together(bench: Bench,
     def checked(self, run: WorkflowRun) -> None:
         save(self, run)
         single, debate = run.tasks["a"], run.tasks["b"]
-        if single.completed("single") and single.status == "running":
+        if single.completed("single") and single.status == "running" and single.outcome is None:
             early.append("single")
         done = len(debate.completed("discussion"))
         if debate.status == "running" and done != (debate.cycle - 1) * 2 + debate.position:
@@ -545,7 +546,7 @@ async def test_a_chat_starts_a_new_cli_session_when_access_is_taken_away(bench: 
         await bench.until_task("a", "chat")
     calls = bench.factory.calls
     assert b"HELLO" in calls[1]["material"] and "conversation so far" in calls[1]["prompt"]
-    assert calls[2]["prompt"] == "NEXT"  # and that one goes on
+    assert calls[2]["prompt"].startswith("NEXT\n\nFrom Delibra, about this turn:")  # and that one goes on
 
 
 async def test_missing_folders_are_no_longer_created_once_the_user_says_so(bench: Bench) -> None:
@@ -631,8 +632,8 @@ async def test_a_message_that_got_no_answer_is_kept_until_it_has_one(bench: Benc
 @pytest.mark.parametrize("paused", [True, False])
 async def test_a_decision_to_stop_and_the_end_are_one_save(bench: Bench, monkeypatch, paused: bool) -> None:
     bench.factory.outputs += say("ONE", "PLANNING RAN")
-    await bench.start(definition(task("a", decision=True), task("b")))
-    await bench.until_task("a", "approval")
+    await bench.start(definition(task("a", "chat", decision=True), task("b")))
+    await bench.until_task("a", "chat")
     if paused:
         await bench.manager.pause(bench.project_id, 1)
         await bench.until_free()
@@ -643,7 +644,7 @@ async def test_a_decision_to_stop_and_the_end_are_one_save(bench: Bench, monkeyp
         save(self, run)
 
     monkeypatch.setattr(WorkflowRunStore, "save", watched)
-    await bench.manager.approve(bench.project_id, 1, "a", shown=1, choice="no", stop=True)
+    await bench.manager.approve(bench.project_id, 1, "a", shown=1, choice="no", action="stop")
     await bench.until_free()
     run = WorkflowRunStore(bench.store).load(1)
     assert set(seen) == {("done", "stopped")}
@@ -729,10 +730,10 @@ async def test_a_turn_that_cannot_be_recorded_keeps_its_slot_until_its_cli_is_go
 
 ACTIONS = {
     "note": (task("a", approval=True), "approval", lambda manager, project: manager.note(project, 1, "a", "N")),
-    "approve": (task("a", decision=True), "approval",
+    "approve": (task("a", "chat", decision=True), "chat",
                 lambda manager, project: manager.approve(project, 1, "a", shown=1, choice="C")),
-    "stop": (task("a", decision=True), "approval",
-             lambda manager, project: manager.approve(project, 1, "a", shown=1, choice="C", stop=True)),
+    "stop": (task("a", "chat", decision=True), "chat",
+             lambda manager, project: manager.approve(project, 1, "a", shown=1, choice="C", action="stop")),
     "ask": (task("a", "chat"), "chat", lambda manager, project: manager.ask(project, 1, "a", None, "M")),
     "cycles": (task("a", "debate", max_cycles=1), "paused", lambda manager, project: manager.add_cycles(project, 1, "a", 2)),
     "retry": (task("a"), "paused", lambda manager, project: manager.retry(project, 1, "a")),

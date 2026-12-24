@@ -197,5 +197,6 @@ async def approve_task(request: Request, project_id: str, number: int, task_id: 
                        next_step: str = Form("continue")):
     project, _run = _steering(request, project_id, number)
     await _manager(request).approve(project.id, number, task_id, shown=shown, choice=choice, reason=reason,
-                                    constraints=constraints, stop=next_step == "stop")
+                                    constraints=constraints,
+                                    action="stop" if next_step == "stop" else "approve")
     return _done()

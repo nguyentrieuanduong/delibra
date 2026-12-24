@@ -805,9 +805,10 @@ def remove_spool_entry(spool_dir: Path, name: str) -> None:
 
 def questions_prompt(
     view_path: Path, spool_dir: Path | None, *, pause_enabled: bool, prompts: Prompts = BUILT_IN,
-    tool: bool = False,
+    tool: bool = False, pause: str | None = None,
 ) -> str:
-    """Read answers on every turn; ask through the tool, or when a spool is available."""
+    """Read answers on every turn; ask through the tool, or when a spool is available. `pause`
+    replaces the text on what a blocking question does."""
 
     read_view = " " + prompts.render("questions_read", view_path=view_path.as_posix())
     if not tool and spool_dir is None:
@@ -817,7 +818,7 @@ def questions_prompt(
         question_file=QUESTION_TOOL if tool else QUESTION_FILE.format(spool=spool_dir.as_posix()),
         file_rules=QUESTION_TOOL_RULES if tool else question_file_rules(prompts.template("questions_ask")),
         max_questions=str(TURN_MAX_QUESTIONS),
-        pause=PAUSE_ON if pause_enabled else PAUSE_OFF,
+        pause=pause or (PAUSE_ON if pause_enabled else PAUSE_OFF),
     )
 
 

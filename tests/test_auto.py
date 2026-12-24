@@ -580,6 +580,8 @@ class RecordingAutoAdapter:
             return [AgentEvent("text_delta", payload.get("text", ""))]
         if kind == "error":
             return [AgentEvent("error", payload.get("text", "provider failed"))]
+        if kind == "mcp_call":
+            return [AgentEvent("mcp_call", payload["tool"], ok=payload["ok"])]
         if kind == "refuse":
             return [AgentEvent("refuse", "loaded skills")]
         if kind == "result":
