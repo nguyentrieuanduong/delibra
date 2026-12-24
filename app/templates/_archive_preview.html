@@ -4,7 +4,7 @@
   <table>
     <thead><tr><th scope="col"></th><th scope="col">In the archive</th><th scope="col">Now</th></tr></thead>
     <tbody>
-      {% for label, key in [("Auto runs", "runs"), ("Questions", "questions"), ("Auto notes", "notes"), ("Chat notes", "chat_notes"), ("Agents", "agents"), ("Rounds", "rounds")] %}
+      {% for label, key in [("Auto runs", "runs"), ("Workflow runs", "workflows"), ("Questions", "questions"), ("Auto notes", "notes"), ("Chat notes", "chat_notes"), ("Agents", "agents"), ("Rounds", "rounds")] %}
         <tr><th scope="row">{{ label }}</th><td>{{ preview.archived[key] }}</td><td>{{ preview.now[key] }}</td></tr>
       {% endfor %}
     </tbody>
@@ -26,6 +26,7 @@
       <ul>{% for path in preview.contents.skipped_links %}<li><code>{{ path }}</code></li>{% endfor %}</ul>
     </details>
   {% endif %}
+  {% if preview.contents.workflows %}<p class="hint">Workflow runs come back as ended: you can read them, and start a new run to go on.</p>{% endif %}
   {% if preview.conflicts %}
     <p>This level cannot be restored:</p>
     <ul>{% for line in preview.conflicts %}<li>{{ line }}</li>{% endfor %}</ul>

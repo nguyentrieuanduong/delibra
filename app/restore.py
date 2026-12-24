@@ -40,6 +40,7 @@ from app.storage import (
     ConflictError, NotFoundError, ProjectStore, StorageError, _fsync_directory,
     atomic_write_json, atomic_write_json_recovery_pair, normalize_writable_roots,
 )
+from app.workflow_runs import FOLDER, RUN_FOLDER, WorkflowRunStore, settle_restored
 
 LOGGER = logging.getLogger(__name__)
 RESTORE_DIR = ".restore"
@@ -64,14 +65,15 @@ LINK_STEPS = 3_000_000  # path parts followed for all links of an archive, about
 DOWNLOAD_OPTIONS = {"model_check": "model check", "browser_retry": "retry in the hidden browser", "page_capture": "complete web pages"}
 _COPY = 1024 * 1024
 _FILES = ("questions-history.json", "questions.json", "notes-history.json", "notes.json")
-_TOP = frozenset({"auto-runs", "sessions", *_FILES, "questions-history.json.bak", "notes-history.json.bak"})
+_TOP = frozenset({"auto-runs", "sessions", FOLDER, *_FILES, "questions-history.json.bak", "notes-history.json.bak"})
 _MANIFEST = frozenset({"manifest.json", "manifest.json.bak"})
-# What the stores look for by name in an agent's or a run's folder.
-_KNOWN = frozenset({"config.json", "config.json.bak", "notes-history.json", "notes-history.json.bak", "rounds", "workspace"})
+# What the stores look for by name in an agent's, an Auto run's or a workflow run's folder.
+_KNOWN = frozenset({"config.json", "config.json.bak", "notes-history.json", "notes-history.json.bak", "rounds", "workspace",
+                    "run.json", "run.json.bak", "contexts"})
 # HFS+ leaves these out when it compares names.
 _IGNORED = re.compile("[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]")
 _WIDE = re.compile(rb"[\xf0-\xf4]|\\u")  # UTF-8 of such a character, or any JSON escape
-_TOP_FOLDERS = frozenset({"auto-runs", "sessions"})  # everything else at the top is a file
+_TOP_FOLDERS = frozenset({"auto-runs", "sessions", FOLDER})  # everything else at the top is a file
 
 
 class ArchiveRefused(StorageError):
@@ -192,7 +194,8 @@ def _checked_entries(archive: zipfile.ZipFile, level: str) -> list[zipfile.ZipIn
             raise ArchiveRefused("The archive holds a path that does not belong in it")
         key = _folded(parts)
         if (len(parts) > 1 and spelled.setdefault((key[0], _plain(key[1])), parts[1]) != parts[1]) or (
-                len(parts) > 2 and _plain(key[2]) in _KNOWN and parts[2] not in _KNOWN):
+                len(parts) > 2 and _plain(key[2]) in _KNOWN and parts[2] not in _KNOWN) or (
+                len(parts) > 1 and key[0] == FOLDER and parts[1] != _plain(key[1]) and _is_run_name(_plain(key[1]))):
             # A drive that ignores case, or some characters, would give the stores what the preview did not find.
             raise ArchiveRefused("The archive holds another spelling of a name Delibra uses")
         if key in seen:
@@ -218,6 +221,10 @@ def _checked_entries(archive: zipfile.ZipFile, level: str) -> list[zipfile.ZipIn
         if not seen[above] and below[: len(above)] == above:
             raise ArchiveRefused("The archive holds an entry below a file or link")
     return entries
+
+
+def _is_run_name(name: str) -> bool:
+    return RUN_FOLDER.fullmatch(name) is not None or name in ("index.json", "index.json.bak")
 
 
 def _is_record(entry: zipfile.ZipInfo) -> bool:
@@ -360,6 +367,7 @@ def _record(archive: zipfile.ZipFile, names: set[str], name: str) -> Any:
 class Contents:
     sessions: tuple[SessionConfig, ...]
     runs: int
+    workflows: int
     build_runs: int
     questions: int
     notes: int
@@ -421,6 +429,12 @@ def _contents(archive: zipfile.ZipFile, entries: list[zipfile.ZipInfo], store: P
             raise ArchiveRefused("The archive holds an unreadable record")
         known.add(str(run.get("project_id")))
         builds, runs = builds + (run.get("kind") == "build"), runs + 1
+    workflows = [folder for folder in folders(FOLDER) if RUN_FOLDER.fullmatch(folder)]
+    for folder in workflows:
+        run = _record(archive, names, f"{FOLDER}/{folder}/run.json")
+        if not isinstance(run, dict):
+            raise ArchiveRefused("The archive holds an unreadable record")
+        known.add(str(run.get("project_id")))
     manifest = None
     if info.level == "full":
         if not names & _MANIFEST:
@@ -433,10 +447,12 @@ def _contents(archive: zipfile.ZipFile, entries: list[zipfile.ZipInfo], store: P
             _check_settings(manifest)
     if known - {store.project.id}:
         raise ArchiveRefused("The archive belongs to another project")
-    agents = folders("sessions")
     try:
-        sessions = tuple(SessionConfig.from_dict(_record(archive, names, f"sessions/{folder}/config.json"))
-                         for folder in agents)
+        read = {folder: SessionConfig.from_dict(_record(archive, names, f"sessions/{folder}/config.json"))
+                for folder in folders("sessions")}
+        # A workflow's copies of agents belong to its runs, which come back as ended.
+        agents = {folder: session for folder, session in read.items() if session.workflow is None}
+        sessions = tuple(agents.values())
         "".join([session.name + "".join(_agent_permissions(session)) for session in sessions]).encode()  # can be shown
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise ArchiveRefused("The archive holds an unreadable agent") from exc
@@ -451,7 +467,7 @@ def _contents(archive: zipfile.ZipFile, entries: list[zipfile.ZipInfo], store: P
     links = {entry.filename: os.fsdecode(_whole(archive, entry.filename)) for entry in entries if _is_link(entry)}
     kept, skipped = _split_links(links, store.root)
     return Contents(
-        sessions, runs - builds, builds, count("questions-history.json", "questions"),
+        sessions, runs - builds, len(workflows), builds, count("questions-history.json", "questions"),
         count("notes-history.json", "notes"),
         sum(count(f"sessions/{folder}/notes-history.json", "notes") for folder in agents), bool(known), tuple(skipped), kept,
         sum(entry.file_size for entry in entries), manifest,
@@ -591,6 +607,7 @@ def permissions(contents: Contents, level: str, current: tuple[SessionConfig, ..
 @dataclass(frozen=True)
 class Counts:
     runs: int
+    workflows: int
     questions: int
     notes: int
     chat_notes: int
@@ -613,7 +630,7 @@ class Preview:
     @property
     def archived(self) -> Counts:
         held = self.contents
-        return Counts(held.runs, held.questions, held.notes, held.chat_notes, len(held.sessions),
+        return Counts(held.runs, held.workflows, held.questions, held.notes, held.chat_notes, len(held.sessions),
                       sum(len(session.rounds) for session in held.sessions))
 
     def _only(self, these: tuple[SessionConfig, ...], those: tuple[SessionConfig, ...]) -> list[str]:
@@ -720,7 +737,8 @@ def preview(store: ProjectStore, name: str, level: str | None = None) -> Preview
         except ValueError as exc:
             raise ArchiveRefused("The archive holds unreadable project settings") from exc
         now = Counts(
-            len(store.auto_migration_status().readable_records), len(QuestionStore(store.root, 1).load().questions),
+            len(store.auto_migration_status().readable_records), len(WorkflowRunStore(store).list()[0]),
+            len(QuestionStore(store.root, 1).load().questions),
             len(NoteStore(store.root).load().notes),
             sum(_chat_notes(store, session) for session in current),
             len(current), sum(len(session.rounds) for session in current),
@@ -796,6 +814,7 @@ def _merge(store: ProjectStore, staged: ProjectStore, level: str) -> None:
     book = questions.load()
     book.next_id = max(book.next_id, live_questions.next_id)
     questions._save(book, replace_recovery=True)
+    settle_restored(staged, store)
     index = staged._load_or_rebuild_auto_index()
     index["next_number"] = max(index["next_number"], store._load_or_rebuild_auto_index()["next_number"])
     atomic_write_json_recovery_pair(staged.auto_index_path, index)
@@ -819,7 +838,7 @@ def _merged_manifest(store: ProjectStore, archived: dict[str, Any]) -> dict[str,
     """The archived settings under today's identity, environment and Docker records."""
 
     live = store._load_manifest()
-    result = {key: value for key, value in archived.items() if key != "active_auto_run_id"}
+    result = {key: value for key, value in archived.items() if key not in ("active_auto_run_id", "active_workflow_run_id")}
     result.update({key: live[key] for key in ("format", "id", "created_at", "name") if key in live})
     result["coding"] = _merged_policy(live, archived).to_dict()
     return result
@@ -837,7 +856,7 @@ def _staged(store: ProjectStore, folder: Path, archive: zipfile.ZipFile, entries
     # The copy only: with this mark gone the staged runs get the start-up checks.
     atomic_write_json_recovery_pair(root / "manifest.json", {
         key: value for key, value in manifest.items()
-        if key not in ("active_auto_run_id", "build_runs_removed", "build_removal_issues")})
+        if key not in ("active_auto_run_id", "active_workflow_run_id", "build_runs_removed", "build_removal_issues")})
     staged = ProjectStore(Project(id=store.project.id, name=store.project.name, path=str(folder),
                                   created_at=store.project.created_at))
     staged.coding_policy()
@@ -907,7 +926,7 @@ def prepare(store: ProjectStore, name: str, level: str, token: str, *, accept_un
             found = conflicts(store, contents, level)
             if found:
                 raise ConflictError("; ".join(found))
-            listed = {path.name for path in (store.session_dir(s.id) for s in store.list_sessions())}
+            listed = {path.name for path in (store.session_dir(s.id) for s in store.list_all_sessions())}
             strays = sorted(child.name for child in store.sessions_root.iterdir() if child.name not in listed)
             if strays:
                 raise ConflictError(f".delibra/sessions/{strays[0]} is not an agent; move it away first")

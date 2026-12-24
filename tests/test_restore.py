@@ -670,24 +670,24 @@ def tree(root: Path) -> dict[str, tuple[int, bytes]]:
 
 def _bad_journals() -> dict[str, object]:
     moves = [{"path": path, "had": path == "sessions", "new": path == "sessions"} for path in restore._paths("history")]
-    move, others = moves[-1], moves[:-1]
-    assert move["path"] == "sessions"
+    at = next(index for index, move in enumerate(moves) if move["path"] == "sessions")
+    before, move, after = moves[:at], moves[at], moves[at + 1:]
     good = {"version": 1, "level": "history", "committed": False, "moves": moves}
     return {
         "empty": b"", "not json": b"{", "a list": [], "no version": {"committed": True, "moves": []},
         "another version": good | {"version": 2}, "a true version": good | {"version": True},
         "a number as committed": good | {"committed": 1}, "moves not a list": good | {"moves": {}},
-        "a path outside": good | {"moves": [*others, move | {"path": "../project"}]},
-        "an absolute path": good | {"moves": [*others, move | {"path": "/etc"}]},
-        "a path never restored": good | {"moves": [*others, move | {"path": "archive"}]},
-        "a list as path": good | {"moves": [*others, move | {"path": ["sessions"]}]},
+        "a path outside": good | {"moves": [*before, move | {"path": "../project"}, *after]},
+        "an absolute path": good | {"moves": [*before, move | {"path": "/etc"}, *after]},
+        "a path never restored": good | {"moves": [*before, move | {"path": "archive"}, *after]},
+        "a list as path": good | {"moves": [*before, move | {"path": ["sessions"]}, *after]},
         "the same path twice": good | {"moves": [*moves, move]},
-        "a text flag": good | {"moves": [*others, move | {"had": "yes"}]},
-        "an extra field": good | {"moves": [*others, move | {"to": "/tmp"}]},
+        "a text flag": good | {"moves": [*before, move | {"had": "yes"}, *after]},
+        "an extra field": good | {"moves": [*before, move | {"to": "/tmp"}, *after]},
         "no level": {key: value for key, value in good.items() if key != "level"},
         "an unknown level": good | {"level": "some"},
         "another level's list": good | {"level": "full"},
-        "a missing move": good | {"moves": others},
+        "a missing move": good | {"moves": [*before, *after]},
         "an oversized one": b" " * (restore.JOURNAL_MAX_BYTES + 1),
     }
 

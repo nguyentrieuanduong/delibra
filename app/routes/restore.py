@@ -35,7 +35,8 @@ async def preview_archive(request: Request, project_id: str, name: str, level: s
 
 
 def _refuse_active(app, project: Project) -> None:
-    if app.state.manager.has_active_project(project.id) or app.state.auto_manager.has_active_project(project.id):
+    if any(manager.has_active_project(project.id) for manager in
+           (app.state.manager, app.state.auto_manager, app.state.workflow_manager)):
         raise ConflictError("the project has active agent work")
 
 
@@ -57,7 +58,7 @@ async def _restore(app, project: Project, name: str, level: str, token: str, acc
 
 
 async def _restore_closed(app, project: Project, name: str, level: str, token: str, accept_unknown: bool) -> str:
-    session_ids = [session.id for session in await asyncio.to_thread(ProjectStore(project).list_sessions)]
+    session_ids = [session.id for session in await asyncio.to_thread(ProjectStore(project).list_all_sessions)]
     async with app.state.locks.registry_project_sessions(project.id, session_ids):
         _refuse_active(app, project)
         project = app.state.registry.get(project.id)

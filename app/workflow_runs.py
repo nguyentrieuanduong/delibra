@@ -37,6 +37,7 @@ TOPIC_MAX = 100_000
 TEXT_MAX = 20_000
 MAX_NOTES = 500
 MAX_TOTAL_CYCLES = 200
+RESTORED = "Restored from an archive; start a new run to go on"
 
 
 @dataclass
@@ -367,6 +368,32 @@ class WorkflowRunStore:
                 _remove_owned_entry(child)
         atomic_write_json_recovery_pair(
             self.root / "index.json", {"format": INDEX_FORMAT, "next_number": number})
+
+
+def settle_restored(staged: ProjectStore, live: ProjectStore) -> None:
+    """Runs from an archive come back as ended history. Their agents' copies hold the access of
+    their own time, so going on would bring that back unseen. Numbers continue from both."""
+
+    files, current = WorkflowRunStore(staged), WorkflowRunStore(live)
+    runs, broken = files.list()
+    if broken:
+        raise StorageError("The archive holds a workflow run Delibra cannot read")
+    for run in runs:
+        for task in run.tasks.values():
+            for turn in task.active():
+                turn.status = "error"
+        if run.status not in ("done", "stopped"):
+            run.status, run.reason, run.finished_at = "stopped", RESTORED, utc_now()
+        # Its recovery copy too: an older state there could go on.
+        atomic_write_json_recovery_pair(files._dir(run.number) / "run.json", run.to_dict())
+    for session in staged.list_workflow_sessions():
+        session.cli_session_id = session.cli_session_channel = None
+        session.status = "idle"
+        staged.save_session(session, replace_recovery=True)
+    if files.root.is_dir() or current.root.is_dir():
+        ensure_owned_directory(files.root, staged.root)
+        atomic_write_json_recovery_pair(files.root / "index.json", {
+            "format": INDEX_FORMAT, "next_number": max(files._next_number(), current._next_number())})
 
 
 def paused_runs(store: ProjectStore) -> list[int]:
