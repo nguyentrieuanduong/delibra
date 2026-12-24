@@ -44,7 +44,7 @@ from app.global_instruction import read_global_instruction
 from app.config import Settings
 from app.pass_prompts import PassPromptTemplateError, render_pass_prompt
 from app.prompts import MARKING_WITHOUT_TOOL, PromptError, Prompts, load_prompts
-from app.coding import CodingPolicyError, DownloadPolicy, build_capable, docker_capable, read_guidance_files
+from app.coding import CodingPolicyError, build_capable, docker_capable, read_guidance_files
 from app.access_requests import (
     CLEARED_CONTEXT,
     AccessTurn,
@@ -65,7 +65,6 @@ from app.download_rules import CONVERT_DIR, CONVERT_SPOOL, DOWNLOAD_SPOOL, DOWNL
 from app.questions import QUESTIONS_DIR, SPOOL_NAME, discard_entry, discard_spool
 from app.models import (
     AutoQuotaOverride,
-    AutoRoundDescriptor,
     AutoRunRecord,
     ContextReading,
     ContextSummaryArtifact,
@@ -124,6 +123,9 @@ from app.storage import (
     utc_now,
     validate_id,
 )
+from app.turn_setup import (
+    ChatTools, RoundFiles, SessionChoice, StagedInputs, TurnPlan, WriteWatch, choose_session, new_round,
+)
 from app.codex_quota import read_codex_account_rate_limits
 from app.usage import UsageMonitor, quota_verdict
 
@@ -139,10 +141,6 @@ def _utc_now() -> datetime:
 LOGGER = logging.getLogger(__name__)
 TERMINATE_GRACE_SECONDS = 5.0  # SIGTERM, then SIGKILL to the group
 DEVELOPER_TOOLS_TTL_SECONDS = 300.0
-STATELESS_CONTINUATION_WARNING = (
-    "Native context was reset or unavailable; bounded staged history supplied "
-    "a stateless continuation."
-)
 # MCP step 2 (R11): a Claude turn without --safe-mode whose start-up check did not pass.
 ISOLATION_REFUSED = "file requests were not processed: Claude's startup was refused"
 # Review round 1: a Cancel or timeout before Claude's start-up report leaves isolation unknown.
@@ -850,8 +848,8 @@ class RunManager:
         after the version probe, the last await before the decision (round 3, F15)."""
 
         home = self.settings.home
-        resuming = bool(config.cli_session_id) and not request.force_stateless and not (
-            code_paths is not None and config.agent == "codex" and not CODEX_RESUME_WITH_PROFILE)
+        resuming = (bool(config.cli_session_id) and not request.force_stateless
+                    and not self._replays_code_chat(config, code_paths))
         sticky = (config.cli_session_channel or "files") if resuming else None
         wanted = request_channels.wanted_channel(home, config.agent, sticky=sticky)
         version = await self.cli_version(config.agent) if wanted == "mcp" else None
@@ -888,19 +886,149 @@ class RunManager:
         request: RunRequest,
         registered: list[McpTurn],
     ) -> RunKey:
-        input_root: Path | None = None
+        """Admit, prepare, choose the session, register tools, stage, watch, record, launch."""
+
         project = self.registry.get(project_id)
         store = ProjectStore(project)
         config = store.load_session(session_id)
+        auto_record = await self._admit_turn(store, project_id, session_id, config, request)
+        # Re-creates flagged missing roots first (design 2026-11-09).
+        writable_roots = store.prepare_session_writable_roots(session_id)
+        start_roots = self._effective_roots(store, config)
+        global_instruction, prompts = await self._turn_texts(store)
+        if request.auto is None and traits(config.agent).usage_from_home:
+            # One quota check per manual prompt, on the provider about to be
+            # spent. Awaited, not scheduled: this is the moment a stale figure
+            # would be acted on. Auto keeps its own pre-dispatch check.
+            await self.refresh_codex_quota()
+        plan = await self._prepare_code(store, session_id, config, request)
+        if request.auto is None and not request.compact:
+            await self._prepare_chat(store, project_id, session_id, config, request, prompts, plan)
+        # Nothing may suspend from here to the registration: the listener state and the
+        # setting that chose the channel are the ones registered (R15).
+        workspace = store.workspace_dir(session_id)
+        if plan.spools is not None:
+            # Before the round exists, so a failure here orphans nothing.
+            prepare_turn_spools(workspace)
+        round_n = store.allocate_round(session_id)
+        key = RunKey(project_id, session_id, round_n)
+        session = choose_session(
+            config, request, round_n, replay_code_chat=self._replays_code_chat(config, plan.code_paths),
+            fresh_native=plan.fresh_native,
+        )
+        if session.forget_native:
+            config.cli_session_id = None
+        tools = self._register_chat_tools(store, project_id, session_id, config, round_n, plan)
+        if tools.turn is not None:
+            registered.append(tools.turn)  # forgotten by _start_locked if setup fails
+        mcp_turn = request.auto.mcp_turn if request.auto is not None else tools.turn
+        staged = self._stage_inputs(store, session_id, config, request, round_n, session.strategy, prompts)
+        coding_context = None
+        if plan.code_paths is not None:
+            coding_context = await self._build_coding_context(
+                store, session_id,
+                plan.docker_lease.access if plan.docker_lease is not None else None,
+                scope_paths=plan.code_paths, config=config,
+            )
+        watch = await self._watch_writes(store, config, coding_context, writable_roots, workspace)
+        context = RunContext(
+            # Only the CLI gets the marking sentence: the saved prompt stays the user's own.
+            user_prompt=staged.prompt + self._marking_note(store, session_id, config, plan, session, tools),
+            resume_id=session.resume_id,
+            resume_strategy=session.strategy,
+            staged_history=staged.history,
+            staged_source=staged.source,
+            workspace=workspace,
+            writable_roots=writable_roots,
+            project_root=(
+                store.project_path
+                if first_unsafe_writable_root_character(str(store.project_path)) is None
+                else None
+            ),
+            coding=coding_context,
+            system_note=plan.system_note,
+            global_instruction=global_instruction,
+            prompts=prompts,
+            mcp=McpLaunch(mcp_turn.url, tuple(mcp_turn.tools)) if mcp_turn is not None else None,
+        )
+        try:
+            adapter = self.adapter_factory(config)
+            command = self._resolved(adapter.build_command(config, context))
+        except Exception:
+            self._cleanup_input_root(staged.root)
+            raise
+        # Looked up once, before the save: a lookup checks the folders and may fail, and a
+        # saved round without an active turn would leave its agent busy.
+        files = RoundFiles.of(store.rounds_dir(session_id), round_n)
+        timeout = self._turn_timeout(store, request)  # before the start time, which it may delay
+        record = new_round(
+            config, request, round_n, started_at=utc_now(), strategy=session.strategy, plan=plan, staged=staged,
+            coding_warnings=coding_context.warnings if coding_context is not None else (),
+            timeout=timeout,
+        )
+        self._save_new_round(store, config, record, key, files, staged, auto_record)
+
+        loop = asyncio.get_running_loop()
+        started_monotonic = loop.time()
+        active = ActiveRun(
+            key=key,
+            project=project,
+            store=store,
+            config=config,
+            record=record,
+            adapter=adapter,
+            process=None,
+            partial_path=files.partial,
+            output_path=files.output,
+            completion=loop.create_future(),
+            started_monotonic=started_monotonic,
+            deadline_monotonic=started_monotonic + record.timeout.initial_seconds,
+            hard_deadline_monotonic=started_monotonic + self.settings.max_run_timeout,
+            deadline_changed=asyncio.Event(),
+            auto_request=request.auto,
+            compact=request.compact,
+            chat_notes_seen=plan.notes_seen,
+            note_tool=tools.notes,
+            resumed=session.resume_id is not None,
+            warnings=list(record.warnings),
+            start_roots=start_roots,
+            shell=coding_context is not None,
+            private_watch=watch.private,
+            change_scope=watch.scope,
+            changes_before=watch.before,
+            download_turn=tools.downloads,
+            mcp_turn=mcp_turn,
+            request_channel="mcp" if mcp_turn is not None else "files",
+            isolation="pending" if mcp_turn is not None and not mcp_turn.verified.is_set() else "none",
+        )
+        self._active[key] = active
+        if plan.docker_lease is not None:
+            # From here the turn's finalize releases the lease (P4, Codex #4).
+            active.docker_lease = plan.docker_lease
+            plan.docker_lease.transferred = True
+        try:
+            await self._spawn_and_supervise(
+                active, command, config, workspace, context,
+                spools=plan.spools, code_paths=plan.code_paths, auto_record=auto_record,
+            )
+        except BaseException:
+            # The setup owns the turn until its supervisor task exists: no
+            # process, watch or lease may outlive a failure or a cancel here.
+            await self._abort_setup(active)
+            raise
+        return key
+
+    async def _admit_turn(
+        self, store: ProjectStore, project_id: str, session_id: str, config: SessionConfig, request: RunRequest,
+    ) -> AutoRunRecord | None:
+        """Refuse a turn that may not start now; an Auto turn's run record otherwise."""
+
         if not request.local and config.code_execution:
             raise CodeExecutionLocalOnly(CODE_EXECUTION_HERE)
-        auto_request = request.auto
-        auto_record = (
-            self._validate_auto_request(store, config, auto_request)
-            if auto_request is not None
-            else None
-        )
-        if auto_request is None:
+        auto_record = None
+        if request.auto is not None:
+            auto_record = self._validate_auto_request(store, config, request.auto)
+        else:
             store.require_auto_inactive()
         if config.status == "running" or any(
             key.project_id == project_id and key.session_id == session_id
@@ -914,437 +1042,317 @@ class RunManager:
             refusal = await research_admission(config.agent, await self.cli_version(config.agent))
             if refusal is not None:
                 raise StorageError(f"{config.name}: {refusal}")
+        return auto_record
 
-        # Re-creates flagged missing roots first (design 2026-11-09).
-        writable_roots = store.prepare_session_writable_roots(session_id)
-        start_roots = self._effective_roots(store, config)
-        # Read per turn, so a Settings edit reaches the next turn, running
-        # Auto runs included (design 2026-11-03). Before allocate_round: an
-        # unreadable file refuses the turn without leaving a round behind.
+    async def _turn_texts(self, store: ProjectStore) -> tuple[str, Prompts]:
+        """The global instruction and the prompt templates, read per turn, so a Settings edit
+        reaches the next turn, running Auto runs included (design 2026-11-03). An unreadable
+        file refuses the turn without leaving a round behind."""
+
         global_instruction = (
             await asyncio.to_thread(read_global_instruction, self.settings.home)
             if store.use_global_instruction()
             else ""
         )
-        # The same rule for the prompt templates (design 2026-11-15, editable prompts).
         try:
             prompts = await asyncio.to_thread(load_prompts, self.settings.home, store)
         except PromptError as exc:
             raise StorageError(str(exc)) from exc
+        return global_instruction, prompts
 
-        if auto_request is None and traits(config.agent).usage_from_home:
-            # One quota check per manual prompt, on the provider about to be
-            # spent. Awaited, not scheduled: this is the moment a stale figure
-            # would be acted on. Auto keeps its own pre-dispatch check.
-            await self.refresh_codex_quota()
+    async def _prepare_code(
+        self, store: ProjectStore, session_id: str, config: SessionConfig, request: RunRequest,
+    ) -> TurnPlan:
+        """The code-execution scope of a chat reply or an Auto discussion turn, and its Docker lease."""
 
-        chat_turn = auto_request is None and not request.compact
-        chat_notes_seen: tuple[str, ...] | None = None
-        system_note = ""
-        download_policy: DownloadPolicy | None = None
-        # MCP step 2: one channel decision per chat turn (R15), before anything reads it.
-        channel = request_channels.ChannelChoice("files")
-        fresh_native = False
-        # Before allocate_round: an unverified CLI refuses without leaving a round.
-        code_paths = (
-            await self._code_execution_scope(store, config)
-            if chat_turn and config.code_execution
-            else None
-        )
-        if auto_request is not None and auto_request.code_execution:
-            # AutoManager checked the CLI before the turn.
-            code_paths = (
-                auto_request.code_scope
-                if auto_request.code_scope is not None
-                else code_scope(
+        plan = TurnPlan()
+        auto = request.auto
+        if auto is not None:
+            if auto.code_execution:
+                # AutoManager checked the CLI before the turn.
+                plan.code_paths = auto.code_scope if auto.code_scope is not None else code_scope(
                     store, config, global_code_roots(self.settings.home),
                     reserved=await asyncio.to_thread(git_reserved, store.project_path),
                 )
-            )
-        spools = turn_spool_paths(store.workspace_dir(session_id)) if code_paths is not None else None
+        elif config.code_execution and not request.compact:
+            # An unverified CLI refuses here, before a round exists.
+            plan.code_paths = await self._code_execution_scope(store, config)
+        if plan.code_paths is None:
+            return plan
+        plan.spools = turn_spool_paths(store.workspace_dir(session_id))
         # P4: the lease the setup took; used only by a turn whose code execution
         # is still in effect under the lock (otherwise the setup releases it).
-        lease = auto_request.docker_lease if auto_request is not None else request.docker_lease
-        docker_lease = lease if code_paths is not None else None
-        docker_warnings = [request.docker_warning] if request.docker_warning and code_paths is not None else []
-        if docker_lease is not None and docker_lease.project_root != store.project_path:
+        plan.docker_lease = auto.docker_lease if auto is not None else request.docker_lease
+        if request.docker_warning:
+            plan.docker_warnings.append(request.docker_warning)
+        if plan.docker_lease is not None and plan.docker_lease.project_root != store.project_path:
             # Rebound during the setup: that VM shares the old path. The
             # setup releases the lease; the next turn's lease re-shares.
-            docker_lease = None
-            docker_warnings.append("Docker unavailable: the project moved while its Docker VM was starting")
-        if chat_turn:
-            if code_paths is None:
-                skills_note = await self._chat_skills_note(store, project_id, session_id, prompts)
-            else:
-                assert spools is not None
-                policy = store.coding_policy()
-                skills_note = " ".join(part for part in (
-                    await self._code_skills_note(store, project_id, session_id, prompts),
-                    render_code_execution_note(
-                        prompts, project=store.project_path,
-                        env=store.project_path / policy.env.dir, scope=code_paths,
-                        hosts=effective_hosts(policy, config),
-                        request_spool=spools.requests, requests_view=RequestStore(store).view_path,
-                        commit_spool=spools.commits, commit_results=spools.commit_results,
-                    ) + (docker_note(docker_lease.state.backend, prompts=prompts) if docker_lease else ""),
-                ) if part)
-            notes = chat_note_store(store, session_id)
-            # Settles an earlier reply's credit before building this view.
-            chat_notes_seen = notes.turn_start(
-                session_id, {item.n: item.status for item in config.rounds}.get
-            ).seen
-            spool_notes: tuple[str, ...] = ()
-            turn_policy = turn_download_policy(store.coding_policy().downloads)
-            if self.downloads is not None and (turn_policy.enabled or turn_policy.convert):
-                download_policy = turn_policy
-                channel, fresh_native = await self._chat_channel(store, config, request, code_paths)
-                spool_notes = turn_spool_notes(
-                    store.workspace_dir(session_id), turn_policy, agent=config.agent, code_execution=code_paths is not None,
-                    prompts=prompts, channel=channel.channel,
-                )
-            notes_note = notes_prompt(
-                notes.view_path,
-                live=True,
-                marks_path=notes.marks_path,
-                sent="to you in this conversation",
-                overrides="the message",
-                prompts=prompts,
-                tool=channel.channel == "mcp",
-            ).strip()
-            system_note = "\n\n".join(
-                part.strip() for part in (skills_note, notes_note, *spool_notes) if part.strip()
-            )
+            plan.docker_lease = None
+            plan.docker_warnings.append("Docker unavailable: the project moved while its Docker VM was starting")
+        return plan
 
-        if spools is not None:
-            # Before the round exists, so a failure here orphans nothing.
-            prepare_turn_spools(store.workspace_dir(session_id))
-        round_n = store.allocate_round(session_id)
-        key = RunKey(project_id, session_id, round_n)
-        workspace = store.workspace_dir(session_id)
-        if auto_request is not None:
-            strategy = "stateless"
-            resume_id = None
-            if not auto_request.preserve_native_session:
-                config.cli_session_id = None
-        elif request.compact:
-            # Never a native resume: a successful provider call advances
-            # external session state that cannot be rolled back if the commit
-            # below then fails. The native id is surrendered on commit, not here.
-            strategy = "stateless"
-            resume_id = None
-        elif request.force_stateless:
-            strategy = "stateless"
-            resume_id = None
-            config.cli_session_id = None
-        elif code_paths is not None and config.agent == "codex" and not CODEX_RESUME_WITH_PROFILE:
-            # Spike gate: Codex refused `exec resume` with the profile, so
-            # these replies always run from staged history.
-            strategy = "stateless"
-            resume_id = None
-            config.cli_session_id = None
-        elif fresh_native:
-            # R16: the native session started on Delibra tools that this turn cannot offer;
-            # its snapshot names them, so this turn starts again from the saved history.
-            strategy = "stateless"
-            resume_id = None
-            config.cli_session_id = None
+    async def _prepare_chat(
+        self, store: ProjectStore, project_id: str, session_id: str, config: SessionConfig, request: RunRequest,
+        prompts: Prompts, plan: TurnPlan,
+    ) -> None:
+        """What a chat reply is told: skills or code execution, its notes, and downloads.
+        The channel decision is the last thing awaited (R15)."""
+
+        if plan.code_paths is None:
+            skills_note = await self._chat_skills_note(store, project_id, session_id, prompts)
         else:
-            strategy = (
-                "native" if round_n == 1 or config.cli_session_id else "stateless"
+            assert plan.spools is not None
+            policy = store.coding_policy()
+            skills_note = " ".join(part for part in (
+                await self._code_skills_note(store, project_id, session_id, prompts),
+                render_code_execution_note(
+                    prompts, project=store.project_path,
+                    env=store.project_path / policy.env.dir, scope=plan.code_paths,
+                    hosts=effective_hosts(policy, config),
+                    request_spool=plan.spools.requests, requests_view=RequestStore(store).view_path,
+                    commit_spool=plan.spools.commits, commit_results=plan.spools.commit_results,
+                ) + (docker_note(plan.docker_lease.state.backend, prompts=prompts) if plan.docker_lease else ""),
+            ) if part)
+        notes = chat_note_store(store, session_id)
+        # Settles an earlier reply's credit before building this view.
+        plan.notes_seen = notes.turn_start(
+            session_id, {item.n: item.status for item in config.rounds}.get
+        ).seen
+        spool_notes: tuple[str, ...] = ()
+        # MCP step 2: one channel decision per chat turn (R15), before anything reads it.
+        turn_policy = turn_download_policy(store.coding_policy().downloads)
+        if self.downloads is not None and (turn_policy.enabled or turn_policy.convert):
+            plan.download_policy = turn_policy
+            plan.channel, plan.fresh_native = await self._chat_channel(store, config, request, plan.code_paths)
+            spool_notes = turn_spool_notes(
+                store.workspace_dir(session_id), turn_policy, agent=config.agent,
+                code_execution=plan.code_paths is not None, prompts=prompts, channel=plan.channel.channel,
             )
-            resume_id = config.cli_session_id
-        chat_download_turn: DownloadTurn | None = None
-        chat_mcp_turn: McpTurn | None = None
-        note_tool: NoteTool | None = None
-        if download_policy is not None and self.downloads is not None:
-            chat_download_turn = DownloadTurn(
-                project_id=project_id, project_root=store.project_path, store_root=store.root,
-                temp_dir=workspace, auto_run=0, cycle=None, round_n=round_n,
-                agent=session_id, agent_name=config.name, session_id=session_id,
-                policy=download_policy, convert=download_policy.convert, channel=channel.channel,
-                prompts_loader=partial(load_prompts, self.settings.home, store),
-            )
-            if channel.channel == "mcp":
-                # No await since the channel decision: the listener state and the setting it
-                # read are the ones registered here (R15).
-                assert self.mcp is not None
-                note_tool = NoteTool(chat_note_store(store, session_id).store, CHAT_NOTES_RUN, session_id)
-                chat_mcp_turn = self.mcp.register(
-                    project_name=store.project.name, agent_name=config.name, project_id=project_id,
-                    session_id=session_id, round_n=round_n,
-                    tools={
-                        **DownloadTools(self.downloads, chat_download_turn).tools(),
-                        "mark_notes_read": note_tool.tool(
-                            after=partial(self._publish_notes, project_id)),
-                    },
-                    lock=partial(self.locks.project_sessions, project_id, [session_id]),
-                    # Claude MCP turns run without --safe-mode: no write before a clean init.
-                    verify_init=traits(config.agent).checks_tools_start,
-                )
-                registered.append(chat_mcp_turn)  # forgotten by _start_locked if setup fails
-        mcp_turn = auto_request.mcp_turn if auto_request is not None else chat_mcp_turn
-        staged_history: list[Path] = []
-        staged_source: Path | None = None
-        execution_prompt = prompts.render("compact") if request.compact else request.prompt
-        record_source = SourceDescriptor(
-            type="compact" if request.compact else "user"
+        notes_note = notes_prompt(
+            notes.view_path,
+            live=True,
+            marks_path=notes.marks_path,
+            sent="to you in this conversation",
+            overrides="the message",
+            prompts=prompts,
+            tool=plan.channel.channel == "mcp",
+        ).strip()
+        plan.system_note = "\n\n".join(
+            part.strip() for part in (skills_note, notes_note, *spool_notes) if part.strip()
         )
-        pass_source: tuple[SessionConfig, Path] | None = None
-        if (
-            auto_request is None
-            and request.source is not None
-            and request.expected_source_sha256 is None
-        ):
-            source_config, source_path = self._pass_source(store, request.source)
-            staged_source = Path("inputs") / f"round-{round_n:02d}" / "source.md"
-            try:
-                execution_prompt = render_pass_prompt(
-                    request.prompt,
-                    source_path=staged_source.as_posix(),
-                    source_session=source_config.name,
-                    source_round=request.source.from_round,
-                )
-            except PassPromptTemplateError as exc:
-                raise StorageError(str(exc)) from exc
-            pass_source = (source_config, source_path)
+
+    @staticmethod
+    def _replays_code_chat(config: SessionConfig, code_paths: CodeScope | None) -> bool:
+        """Spike gate: where Codex refuses `exec resume` with the profile, its
+        code-execution replies always run from staged history."""
+
+        return code_paths is not None and config.agent == "codex" and not CODEX_RESUME_WITH_PROFILE
+
+    def _register_chat_tools(
+        self, store: ProjectStore, project_id: str, session_id: str, config: SessionConfig, round_n: int,
+        plan: TurnPlan,
+    ) -> ChatTools:
+        """Not async on purpose: nothing may run between the channel decision and this (R15)."""
+
+        if plan.download_policy is None or self.downloads is None:
+            return ChatTools()
+        downloads = DownloadTurn(
+            project_id=project_id, project_root=store.project_path, store_root=store.root,
+            temp_dir=store.workspace_dir(session_id), auto_run=0, cycle=None, round_n=round_n,
+            agent=session_id, agent_name=config.name, session_id=session_id,
+            policy=plan.download_policy, convert=plan.download_policy.convert, channel=plan.channel.channel,
+            prompts_loader=partial(load_prompts, self.settings.home, store),
+        )
+        if plan.channel.channel != "mcp":
+            return ChatTools(downloads)
+        assert self.mcp is not None
+        notes = NoteTool(chat_note_store(store, session_id).store, CHAT_NOTES_RUN, session_id)
+        turn = self.mcp.register(
+            project_name=store.project.name, agent_name=config.name, project_id=project_id,
+            session_id=session_id, round_n=round_n,
+            tools={
+                **DownloadTools(self.downloads, downloads).tools(),
+                "mark_notes_read": notes.tool(after=partial(self._publish_notes, project_id)),
+            },
+            lock=partial(self.locks.project_sessions, project_id, [session_id]),
+            verify_init=traits(config.agent).checks_tools_start,
+        )
+        return ChatTools(downloads, turn, notes)
+
+    def _stage_inputs(
+        self, store: ProjectStore, session_id: str, config: SessionConfig, request: RunRequest, round_n: int,
+        strategy: str, prompts: Prompts,
+    ) -> StagedInputs:
+        """Copy what the turn reads into its own folder; a failure removes the folder again."""
+
+        staged = StagedInputs(
+            prompt=prompts.render("compact") if request.compact else request.prompt,
+            record_source=SourceDescriptor(type="compact" if request.compact else "user"),
+        )
+        passes = request.auto is None and request.source is not None and request.expected_source_sha256 is None
+        # The pass prompt is checked before any content is copied.
+        source = self._render_pass(store, request, round_n, staged) if passes else None
         try:
-            if auto_request is not None:
-                input_root = self._create_input_root(store, session_id, round_n)
-                staged_source = (
-                    Path("inputs") / f"round-{round_n:02d}" / "auto-context.md"
-                )
-                digest = safe_copy_file(
-                    auto_request.context_source,
-                    auto_request.context_root,
-                    workspace / staged_source,
-                    input_root,
-                )
-                if digest != auto_request.context_sha256:
-                    raise ConflictError("Auto context digest changed")
-                record_source = SourceDescriptor(
-                    type="auto",
-                    staged_file=staged_source.as_posix(),
-                    source_sha256=digest,
-                )
-                execution_prompt = auto_request.execution_prompt
+            if request.auto is not None:
+                self._stage_auto_context(store, session_id, round_n, request.auto, staged)
             elif request.compact:
-                input_root, staged_history = self._stage_compaction_input(
-                    store,
-                    config,
-                    round_n,
-                )
+                staged.root, staged.history = self._stage_compaction_input(store, config, round_n)
             elif strategy == "stateless":
-                input_root, staged_history = self._stage_history(
-                    store,
-                    config,
-                    round_n,
-                )
-            if auto_request is None and request.expected_source_sha256 is not None:
-                retry_source = request.source
-                if (
-                    retry_source is None
-                    or retry_source.type != "pass"
-                    or retry_source.source_sha256
-                    != request.expected_source_sha256
-                ):
-                    raise StorageError("retry source provenance is incomplete")
-                old_staged = retry_source.staged_file
-                if not old_staged:
-                    raise StorageError("retry source provenance is incomplete")
-                try:
-                    source_config, source_path = self._pass_source(
-                        store,
-                        retry_source,
-                        retry=True,
-                    )
-                except NotFoundError:
-                    source_path = workspace / old_staged
-                    source_root = workspace
-                else:
-                    source_root = store.rounds_dir(source_config.id)
-                if execution_prompt.count(old_staged) != 1:
-                    raise ConflictError(
-                        "retry source prompt has ambiguous staging provenance"
-                    )
-                if input_root is None:
-                    input_root = self._create_input_root(
-                        store,
-                        session_id,
-                        round_n,
-                    )
-                staged_source = (
-                    Path("inputs") / f"round-{round_n:02d}" / "source.md"
-                )
-                try:
-                    digest = safe_copy_file(
-                        source_path,
-                        source_root,
-                        workspace / staged_source,
-                        input_root,
-                    )
-                except OwnershipError as exc:
-                    raise StorageError("retry source is unavailable") from exc
-                if digest != request.expected_source_sha256:
-                    raise ConflictError(
-                        "retry source no longer matches its recorded digest"
-                    )
-                execution_prompt = execution_prompt.replace(
-                    old_staged,
-                    staged_source.as_posix(),
-                    1,
-                )
-                record_source = SourceDescriptor(
-                    type="pass",
-                    from_session=retry_source.from_session,
-                    from_round=retry_source.from_round,
-                    staged_file=staged_source.as_posix(),
-                    source_sha256=digest,
-                )
-            elif auto_request is None and request.source is not None:
-                assert pass_source is not None
-                assert staged_source is not None
-                source_config, source_path = pass_source
-                if input_root is None:
-                    input_root = self._create_input_root(store, session_id, round_n)
-                digest = safe_copy_file(
-                    source_path,
-                    store.rounds_dir(source_config.id),
-                    workspace / staged_source,
-                    input_root,
-                )
-                record_source = SourceDescriptor(
-                    type="pass",
-                    from_session=source_config.id,
-                    from_round=request.source.from_round,
-                    staged_file=staged_source.as_posix(),
-                    source_sha256=digest,
-                )
+                staged.root, staged.history = self._stage_history(store, config, round_n)
+            if request.auto is None and request.expected_source_sha256 is not None:
+                self._stage_retry_source(store, session_id, round_n, request, staged)
+            elif source is not None:
+                self._stage_pass_source(store, session_id, round_n, source, staged)
         except Exception:
-            self._cleanup_input_root(input_root)
+            self._cleanup_input_root(staged.root)
             raise
-        coding_context = None
-        if code_paths is not None:
-            coding_context = await self._build_coding_context(
-                store, session_id,
-                docker_lease.access if docker_lease is not None else None,
-                scope_paths=code_paths, config=config,
+        return staged
+
+    def _render_pass(
+        self, store: ProjectStore, request: RunRequest, round_n: int, staged: StagedInputs,
+    ) -> tuple[SessionConfig, int, Path]:
+        assert request.source is not None
+        source_config, source_path = self._pass_source(store, request.source)
+        staged.source = Path("inputs") / f"round-{round_n:02d}" / "source.md"
+        try:
+            staged.prompt = render_pass_prompt(
+                request.prompt,
+                source_path=staged.source.as_posix(),
+                source_session=source_config.name,
+                source_round=request.source.from_round,
             )
-        private_watch = None
-        if coding_context is not None:
-            private_watch = await asyncio.to_thread(PrivateWatch.start, coding_context, workspace)
-        elif private_folders_unguarded(config.agent):
-            private_watch = await asyncio.to_thread(
-                PrivateWatch.for_research, writable_roots, workspace, store.project_path)
+        except PassPromptTemplateError as exc:
+            raise StorageError(str(exc)) from exc
+        return source_config, request.source.from_round, source_path
+
+    def _stage_auto_context(
+        self, store: ProjectStore, session_id: str, round_n: int, auto: AutoRunRequest, staged: StagedInputs,
+    ) -> None:
+        staged.root = self._create_input_root(store, session_id, round_n)
+        staged.source = Path("inputs") / f"round-{round_n:02d}" / "auto-context.md"
+        digest = safe_copy_file(
+            auto.context_source, auto.context_root, store.workspace_dir(session_id) / staged.source, staged.root)
+        if digest != auto.context_sha256:
+            raise ConflictError("Auto context digest changed")
+        staged.record_source = SourceDescriptor(
+            type="auto", staged_file=staged.source.as_posix(), source_sha256=digest)
+        staged.prompt = auto.execution_prompt
+
+    def _stage_pass_source(
+        self, store: ProjectStore, session_id: str, round_n: int, source: tuple[SessionConfig, int, Path],
+        staged: StagedInputs,
+    ) -> None:
+        source_config, from_round, source_path = source
+        assert staged.source is not None
+        if staged.root is None:
+            staged.root = self._create_input_root(store, session_id, round_n)
+        digest = safe_copy_file(
+            source_path, store.rounds_dir(source_config.id),
+            store.workspace_dir(session_id) / staged.source, staged.root,
+        )
+        staged.record_source = SourceDescriptor(
+            type="pass", from_session=source_config.id, from_round=from_round,
+            staged_file=staged.source.as_posix(), source_sha256=digest,
+        )
+
+    def _stage_retry_source(
+        self, store: ProjectStore, session_id: str, round_n: int, request: RunRequest, staged: StagedInputs,
+    ) -> None:
+        """A retried pass reads the same bytes: from the source round, or from the copy the
+        failed round staged when the source agent is gone."""
+
+        source = request.source
+        if (
+            source is None
+            or source.type != "pass"
+            or source.source_sha256 != request.expected_source_sha256
+            or not source.staged_file
+        ):
+            raise StorageError("retry source provenance is incomplete")
+        workspace = store.workspace_dir(session_id)
+        try:
+            source_config, source_path = self._pass_source(store, source, retry=True)
+        except NotFoundError:
+            source_path, source_root = workspace / source.staged_file, workspace
+        else:
+            source_root = store.rounds_dir(source_config.id)
+        if staged.prompt.count(source.staged_file) != 1:
+            raise ConflictError("retry source prompt has ambiguous staging provenance")
+        if staged.root is None:
+            staged.root = self._create_input_root(store, session_id, round_n)
+        staged.source = Path("inputs") / f"round-{round_n:02d}" / "source.md"
+        try:
+            digest = safe_copy_file(source_path, source_root, workspace / staged.source, staged.root)
+        except OwnershipError as exc:
+            raise StorageError("retry source is unavailable") from exc
+        if digest != request.expected_source_sha256:
+            raise ConflictError("retry source no longer matches its recorded digest")
+        staged.prompt = staged.prompt.replace(source.staged_file, staged.source.as_posix(), 1)
+        staged.record_source = SourceDescriptor(
+            type="pass", from_session=source.from_session, from_round=source.from_round,
+            staged_file=staged.source.as_posix(), source_sha256=digest,
+        )
+
+    @staticmethod
+    async def _watch_writes(
+        store: ProjectStore, config: SessionConfig, coding: CodingContext | None, writable_roots, workspace: Path,
+    ) -> WriteWatch:
+        if coding is None:
+            if not private_folders_unguarded(config.agent):
+                return WriteWatch()
+            return WriteWatch(await asyncio.to_thread(
+                PrivateWatch.for_research, writable_roots, workspace, store.project_path))
+        private = await asyncio.to_thread(PrivateWatch.start, coding, workspace)
         # The change report's "before" (P2); the environment folder is left out:
         # an install there is not the turn's work and would flood the report.
-        change_scope = (
-            (coding_context.write_dirs, coding_context.write_files, (coding_context.env_dir,))
-            if coding_context is not None
-            else None
-        )
-        changes_before = (
-            await asyncio.to_thread(snapshot, change_scope[0], change_scope[1], skip=change_scope[2])
-            if change_scope is not None
-            else None
-        )
-        # Only what the CLI gets: the saved prompt stays the user's own.
-        marking = ""
-        if chat_turn and strategy == "native" and resume_id and config.cli_session_channel == "mcp" and note_tool is None:
-            marking = MARKING_WITHOUT_TOOL.format(marks=chat_note_store(store, session_id).marks_path.as_posix())
-        context = RunContext(
-            user_prompt=execution_prompt + marking,
-            resume_id=resume_id,
-            resume_strategy=strategy,
-            staged_history=staged_history,
-            staged_source=staged_source,
-            workspace=workspace,
-            writable_roots=writable_roots,
-            project_root=(
-                store.project_path
-                if first_unsafe_writable_root_character(str(store.project_path))
-                is None
-                else None
-            ),
-            coding=coding_context,
-            system_note=system_note,
-            global_instruction=global_instruction,
-            prompts=prompts,
-            mcp=McpLaunch(mcp_turn.url, tuple(mcp_turn.tools)) if mcp_turn is not None else None,
-        )
-        try:
-            adapter = self.adapter_factory(config)
-            command = self._resolved(adapter.build_command(config, context))
-        except Exception:
-            self._cleanup_input_root(input_root)
-            raise
-        rounds = store.rounds_dir(session_id)
-        prompt_path = rounds / f"round-{round_n:02d}.prompt.md"
-        partial_path = rounds / f"round-{round_n:02d}.partial.md"
-        output_path = rounds / f"round-{round_n:02d}.md"
-        initial_timeout = (
-            auto_request.initial_timeout_seconds
-            if auto_request is not None
+        scope = (coding.write_dirs, coding.write_files, (coding.env_dir,))
+        return WriteWatch(private, scope, await asyncio.to_thread(snapshot, scope[0], scope[1], skip=scope[2]))
+
+    @staticmethod
+    def _marking_note(
+        store: ProjectStore, session_id: str, config: SessionConfig, plan: TurnPlan, session: SessionChoice,
+        tools: ChatTools,
+    ) -> str:
+        """A resumed chat whose session started on Delibra's tools, without them now, is told the
+        marks file: its system instructions are a snapshot that names the tool."""
+
+        if (
+            plan.notes_seen is None or session.strategy != "native" or not session.resume_id
+            or config.cli_session_channel != "mcp" or tools.notes is not None
+        ):
+            return ""
+        return MARKING_WITHOUT_TOOL.format(marks=chat_note_store(store, session_id).marks_path.as_posix())
+
+    def _turn_timeout(self, store: ProjectStore, request: RunRequest) -> TimeoutRecord:
+        seconds = (
+            request.auto.initial_timeout_seconds
+            if request.auto is not None
             else store.effective_turn_timeout_seconds(
                 self.settings.run_timeout,
                 maximum=self.settings.max_run_timeout,
             )
         )
-        timeout = TimeoutRecord(
-            initial_seconds=initial_timeout,
-            effective_seconds=initial_timeout,
+        return TimeoutRecord(
+            initial_seconds=seconds,
+            effective_seconds=seconds,
             hard_cap_seconds=self.settings.max_run_timeout,
-            deadline_at=self._display_deadline_after(initial_timeout),
+            deadline_at=self._display_deadline_after(seconds),
         )
-        if auto_request is not None:
-            assert staged_source is not None
-        record = RoundRecord(
-            n=round_n,
-            status="running",
-            error=None,
-            warnings=(
-                [STATELESS_CONTINUATION_WARNING]
-                if (
-                    auto_request is None
-                    and round_n > 1
-                    and strategy == "stateless"
-                )
-                else []
-            ) + (
-                [f"Default root for code execution skipped: {item}" for item in code_paths.skipped]
-                + list(code_paths.warnings)
-                if code_paths is not None
-                else []
-            ) + (list(coding_context.warnings) if coding_context is not None else [])
-            + docker_warnings + ([channel.warning] if channel.warning else []),
-            agent=config.agent,
-            model=config.model,
-            effort=config.effort,
-            started_at=utc_now(),
-            finished_at=None,
-            source=record_source,
-            retry_of=request.retry_of,
-            auto=(
-                AutoRoundDescriptor(
-                    auto_id=auto_request.auto_id,
-                    phase=auto_request.phase,
-                    cycle=auto_request.cycle,
-                    position=auto_request.position,
-                    context_file=staged_source.as_posix(),
-                    context_sha256=auto_request.context_sha256,
-                )
-                if auto_request is not None
-                else None
-            ),
-            timeout=timeout,
-        )
+
+    def _save_new_round(
+        self, store: ProjectStore, config: SessionConfig, record: RoundRecord, key: RunKey, files: RoundFiles,
+        staged: StagedInputs, auto_record: AutoRunRecord | None,
+    ) -> None:
+        """Save the round, and the Auto run that waits for it; a failure takes both back."""
 
         auto_state_persisted = False
         try:
-            atomic_write_text(prompt_path, execution_prompt)
-            atomic_write_text(partial_path, "")
-            if auto_record is not None and auto_request is not None:
+            atomic_write_text(files.prompt, staged.prompt)
+            atomic_write_text(files.partial, "")
+            if auto_record is not None:
                 auto_record.active_key = key
-                auto_record.active_timeout = deepcopy(timeout)
+                auto_record.active_timeout = deepcopy(record.timeout)
                 store.save_auto_run(auto_record)
                 auto_state_persisted = True
             config.rounds.append(record)
@@ -1360,63 +1368,10 @@ class RunManager:
                     store.save_auto_run(auto_record)
                 except Exception:
                     LOGGER.exception("Failed to roll back Auto state for %s", key)
-            prompt_path.unlink(missing_ok=True)
-            partial_path.unlink(missing_ok=True)
-            self._cleanup_input_root(input_root)
+            files.prompt.unlink(missing_ok=True)
+            files.partial.unlink(missing_ok=True)
+            self._cleanup_input_root(staged.root)
             raise
-
-        loop = asyncio.get_running_loop()
-        completion = loop.create_future()
-        started_monotonic = loop.time()
-        active = ActiveRun(
-            key=key,
-            project=project,
-            store=store,
-            config=config,
-            record=record,
-            adapter=adapter,
-            process=None,
-            partial_path=partial_path,
-            output_path=output_path,
-            completion=completion,
-            started_monotonic=started_monotonic,
-            deadline_monotonic=started_monotonic + initial_timeout,
-            hard_deadline_monotonic=(
-                started_monotonic + self.settings.max_run_timeout
-            ),
-            deadline_changed=asyncio.Event(),
-            auto_request=auto_request,
-            compact=request.compact,
-            chat_notes_seen=chat_notes_seen,
-            note_tool=note_tool,
-            resumed=resume_id is not None,
-            warnings=list(record.warnings),
-            start_roots=start_roots,
-            shell=context.coding is not None,
-            private_watch=private_watch,
-            change_scope=change_scope,
-            changes_before=changes_before,
-            download_turn=chat_download_turn,
-            mcp_turn=mcp_turn,
-            request_channel="mcp" if mcp_turn is not None else "files",
-            isolation="pending" if mcp_turn is not None and not mcp_turn.verified.is_set() else "none",
-        )
-        self._active[key] = active
-        if docker_lease is not None:
-            # From here the turn's finalize releases the lease (P4, Codex #4).
-            active.docker_lease = docker_lease
-            docker_lease.transferred = True
-        try:
-            await self._spawn_and_supervise(
-                active, command, config, workspace, context,
-                spools=spools, code_paths=code_paths, auto_record=auto_record,
-            )
-        except BaseException:
-            # The setup owns the turn until its supervisor task exists: no
-            # process, watch or lease may outlive a failure or a cancel here.
-            await self._abort_setup(active)
-            raise
-        return key
 
     async def _spawn_and_supervise(
         self,
