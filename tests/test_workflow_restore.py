@@ -253,7 +253,7 @@ def test_a_clear_that_stops_halfway_leaves_no_run_without_its_record(store: Proj
     assert WorkflowRunStore(fresh(store)).list() == ([], [])
 
 
-@pytest.mark.parametrize("step", ["save", "contexts"])
+@pytest.mark.parametrize("step", ["save", "contexts", "keep_plan"])
 def test_a_run_that_could_not_be_saved_leaves_nothing_behind(store: ProjectStore, monkeypatch, step: str) -> None:
     """Its folder without a record would keep the next archive from being restored."""
 
