@@ -21,22 +21,25 @@ from fastapi.testclient import TestClient
 
 from app.agents.base import AgentEvent, Command, DockerAccess, RunContext
 from app.auto_agreement import parse_auto_verdict
+from app.auto_context import (
+    AUTO_SUMMARY_LABEL,
+    AutoContext,
+    ContextEntry,
+    render_compaction_context,
+    render_discussion_context,
+    render_preparation_context,
+)
 from app.auto import (
     AUTO_MAX_INITIAL_CYCLES,
-    AUTO_SUMMARY_LABEL,
     compaction_boundary_due,
     compaction_cooldown_target,
     AUTO_MAX_LIFETIME_CYCLES,
     AutoManager,
     AutoStatusEvent,
-    ContextEntry,
     ResumeCursor,
     disagreement_note,
     guidance_gate_note,
     reconstruct_resume_cursor,
-    render_compaction_context,
-    render_discussion_context,
-    render_preparation_context,
     validate_turn_timeout_seconds,
 )
 from app.coding import (
@@ -1354,7 +1357,7 @@ def test_discussion_context_drops_retired_entries_and_carries_one_summary(
     _seed_auto_summary(store, record, session_ids[0], "Summary of the retired half")
     store.save_auto_run(record)
 
-    context = manager._discussion_context(store, store.load_auto_run(record.id))
+    context = manager.context.discussion(store, store.load_auto_run(record.id))
 
     assert b"Retired baseline" not in context
     assert b"Retired discussion" not in context
@@ -1372,7 +1375,7 @@ def test_discussion_context_renders_only_the_newest_summary(tmp_path: Path) -> N
     _seed_auto_summary(store, record, session_ids[0], "Second summary", round_n=91)
     store.save_auto_run(record)
 
-    context = manager._discussion_context(store, store.load_auto_run(record.id))
+    context = manager.context.discussion(store, store.load_auto_run(record.id))
 
     assert b"First summary" not in context
     assert b"Second summary" in context
@@ -1388,7 +1391,7 @@ def test_a_tampered_summary_fails_the_turn_closed(tmp_path: Path) -> None:
     (store.auto_run_dir(record.id) / "summaries" / "01.md").write_bytes(b"Rewritten")
 
     with pytest.raises(OwnershipError, match="summary"):
-        manager._discussion_context(store, store.load_auto_run(record.id))
+        manager.context.discussion(store, store.load_auto_run(record.id))
 
 
 def test_a_summary_is_mandatory_rather_than_dropped_for_budget(tmp_path: Path) -> None:
@@ -1413,7 +1416,7 @@ def test_a_summary_is_mandatory_rather_than_dropped_for_budget(tmp_path: Path) -
     store.save_auto_run(record)
     manager.settings = replace(manager.settings, stateless_history_limit=700)
 
-    context = manager._discussion_context(store, store.load_auto_run(record.id))
+    context = manager.context.discussion(store, store.load_auto_run(record.id))
 
     assert b"S" * 200 in context
     assert b"D" * 100 in context
@@ -1421,7 +1424,7 @@ def test_a_summary_is_mandatory_rather_than_dropped_for_budget(tmp_path: Path) -
 
 
 def _compaction_material(manager, store, record):
-    return manager._context_material(store, store.load_auto_run(record.id))
+    return manager.context.material(store, store.load_auto_run(record.id))
 
 
 def test_headroom_is_computed_through_the_production_renderer(
@@ -1438,7 +1441,7 @@ def test_headroom_is_computed_through_the_production_renderer(
     )
 
     material = _compaction_material(manager, store, record)
-    plan = manager._plan_compaction(material)
+    plan = manager.context.plan_compaction(material)
 
     fixed = len(
         render_discussion_context(
@@ -1467,7 +1470,7 @@ def test_no_headroom_skips_the_provider_call_entirely(tmp_path: Path) -> None:
         auto_compact_min_output=4 * 1024,
     )
 
-    plan = manager._plan_compaction(_compaction_material(manager, store, record))
+    plan = manager.context.plan_compaction(_compaction_material(manager, store, record))
 
     assert plan.outcome == "skipped_no_headroom"
     assert plan.rendered is None
@@ -1485,7 +1488,7 @@ def test_mandatory_input_over_the_limit_is_a_structural_overflow(
     store.save_auto_run(record)
     manager.settings = replace(manager.settings, auto_compact_input_limit=1_000)
 
-    plan = manager._plan_compaction(_compaction_material(manager, store, record))
+    plan = manager.context.plan_compaction(_compaction_material(manager, store, record))
 
     assert plan.outcome == "skipped_overflow"
     assert plan.rendered is None
@@ -1526,7 +1529,7 @@ def test_pending_entry_overflow_drops_the_oldest_and_records_them(
         ),
     )
 
-    plan = manager._plan_compaction(_compaction_material(manager, store, record))
+    plan = manager.context.plan_compaction(_compaction_material(manager, store, record))
 
     assert plan.outcome == "ready"
     assert plan.rendered is not None
@@ -1616,8 +1619,8 @@ def test_the_post_compaction_prompt_is_validated_at_the_exact_byte(
         stateless_history_limit=fixed + 100,
     )
 
-    assert manager._post_compaction_fits(material, b"X" * 100)
-    assert not manager._post_compaction_fits(material, b"X" * 101)
+    assert manager.context.post_compaction_fits(material, b"X" * 100)
+    assert not manager.context.post_compaction_fits(material, b"X" * 101)
 
 
 def _policy_record(
@@ -1974,6 +1977,7 @@ async def test_a_boundary_is_never_cleared_twice(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_the_frozen_candidate_prompt_is_reused_for_the_turn(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The boundary check is a relocation of the render the turn already does,
     # not a second one -- and reusing it is what closes the check/use gap.
@@ -1982,14 +1986,14 @@ async def test_the_frozen_candidate_prompt_is_reused_for_the_turn(
         [PlannedOutput(f"Answer {index}", "continue") for index in range(2)],
     )
     renders = 0
-    original = manager._discussion_context
+    original = AutoContext.discussion
 
-    def counting(store, record, **kwargs):
+    def counting(self, store, record, **kwargs):
         nonlocal renders
         renders += 1
-        return original(store, record, **kwargs)
+        return original(self, store, record, **kwargs)
 
-    manager._discussion_context = counting
+    monkeypatch.setattr(AutoContext, "discussion", counting)
 
     created = await manager.create(
         project_id,
@@ -2090,7 +2094,7 @@ async def test_a_compaction_round_never_re_enters_history_or_a_later_baseline(
 
     assert compaction_round.status == "complete"
     assert compaction_round.auto.verdict is None
-    assert AutoManager._baseline_eligible(compaction_round) is False
+    assert AutoContext._baseline_eligible(compaction_round) is False
 
 
 @pytest.mark.asyncio
@@ -3042,7 +3046,7 @@ def test_auto_context_rejects_negative_baseline_ranges_even_with_matching_digest
     store.save_auto_run(record)
 
     with pytest.raises(OwnershipError, match="range"):
-        manager._discussion_context(store, record)
+        manager.context.discussion(store, record)
 
 
 @pytest.mark.asyncio
@@ -4696,9 +4700,9 @@ async def test_discussion_context_reserve_defaults_to_identical_output(tmp_path)
     )
     record = await wait_for_auto_terminal(manager, project_id, created.id)
 
-    assert manager._discussion_context(store, record, reserve=0) == manager._discussion_context(store, record)
+    assert manager.context.discussion(store, record, reserve=0) == manager.context.discussion(store, record)
     with pytest.raises(StorageError):
-        manager._discussion_context(store, record, reserve=manager.settings.stateless_history_limit)
+        manager.context.discussion(store, record, reserve=manager.settings.stateless_history_limit)
 
 
 GATE_PHRASE = "the other agents stand in for the user"

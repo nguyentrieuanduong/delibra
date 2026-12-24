@@ -16,9 +16,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.agents.claude import ClaudeAdapter  # noqa: E402
 from app.agents.codex import CodexAdapter  # noqa: E402
 from app.auto import (  # noqa: E402
-    _untrusted_section, compaction_prompt, disagreement_note, discussion_prompt, docker_note,
+    compaction_prompt, disagreement_note, discussion_prompt, docker_note,
     guidance_gate_note, preparation_prompt, skills_turn_note,
 )
+from app.auto_context import untrusted_section  # noqa: E402
 from app.coding import DownloadPolicy  # noqa: E402
 from app.doc_convert import HEADER  # noqa: E402
 from app.download_manager import turn_spool_notes  # noqa: E402
@@ -73,7 +74,7 @@ def cases() -> dict[str, str]:
         "model_check": check_prompt([("D1", "https://example.org/a.pdf")]),
         "global_header": BUILT_IN.render("global_header"),
         # Framing that stays non-editable (design non-goal); guarded so the refactor cannot change it.
-        "framing/untrusted_section": _untrusted_section("Topic", b"Body.").decode(),
+        "framing/untrusted_section": untrusted_section("Topic", b"Body.").decode(),
         "framing/converted_header": HEADER,
         "framing/downloads_index": render_index([]).decode(),
     }
