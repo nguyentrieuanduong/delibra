@@ -12,10 +12,12 @@ import zipfile
 from fastapi.testclient import TestClient
 import pytest
 
+from app.access_requests import Classified, Item, RequestStore
 from app.config import Settings
 from app.main import create_app
 from app.models import SessionConfig
 from app.project_reset import clear_project
+from app.routes.requests import continue_refusal
 from app.storage import ProjectStore, RegistryStore
 from app.workflow_library import WorkflowLibrary
 from app.workflow_runs import WorkflowRun, WorkflowRunStore
@@ -229,6 +231,70 @@ def test_a_removed_grant_does_not_come_back_from_a_recovery_copy(tmp_path: Path,
     for session_id in (ANN, copy):
         (ProjectStore(site.store.project).session_dir(session_id) / "config.json").write_text("{", encoding="utf-8")
         assert held(ProjectStore(site.store.project).load_session(session_id)) == []
+
+
+@pytest.mark.parametrize("kind, target", [("write", "corpus"), ("host", "example.org")])
+def test_access_approved_during_a_workflow_is_the_agents_to_show_and_remove(
+        tmp_path: Path, kind: str, target: str) -> None:
+    def held(session_id: str) -> list[str]:
+        config = ProjectStore(site.store.project).load_session(session_id)
+        return config.code_grants if kind == "write" else config.code_hosts
+
+    site = Site(tmp_path, definition(task("a")), [PlannedOutput("x")])
+    (site.store.project_path / "corpus").mkdir()
+    with site.client() as client:
+        site.start(client)
+        copy = site.until(lambda run: run.status == "done").tasks["a"].sessions["Lead"]
+        store = ProjectStore(site.store.project)
+        RequestStore(store).add(store.load_session(copy), auto_run=None, cycle=None, round_n=1, blocking=False,
+                                classified=[Classified(Item(kind, target, "needed"), "pending")])
+        assert client.post("/projects/Flow/requests/R1/items/1", data={"decision": "approved_agent"}).status_code == 204
+        assert (held(ANN), held(copy), held(BOB)) == ([target], [target], [])
+        assert client.post(f"/projects/Flow/sessions/{ANN}/code-grants",
+                           data={"kind": kind, "value": target}).status_code == 200
+        assert (held(ANN), held(copy)) == ([], [])
+
+
+def test_a_project_with_a_running_workflow_cannot_be_unregistered(tmp_path: Path) -> None:
+    site = Site(tmp_path, definition(task("a")), [PlannedOutput("x", sleep=True)])
+    with site.client() as client:
+        site.start(client)
+        for _ in range(500):
+            if site.app.state.manager.has_active_project(site.store.project.id):
+                break
+            time.sleep(0.01)
+        refused = client.post("/projects/Flow/unregister")
+        assert refused.status_code == 409 and "pause it first" in refused.text
+        assert client.get(f"{site.url}/1").status_code == 200
+        assert client.post(f"{site.url}/1/end").status_code < 400
+        assert client.post("/projects/Flow/unregister").status_code == 303
+
+
+def test_a_workflow_agents_request_does_not_offer_continue(tmp_path: Path) -> None:
+    site = Site(tmp_path, definition(task("a")), [PlannedOutput("x")])
+    with site.client() as client:
+        site.start(client)
+        copy = site.until(lambda run: run.status == "done").tasks["a"].sessions["Lead"]
+        store = ProjectStore(site.store.project)
+        request = RequestStore(store).add(
+            store.load_session(copy), auto_run=None, cycle=None, round_n=1, blocking=True,
+            classified=[Classified(Item("host", "example.org", "needed"), "denied")])
+        assert "workflow" in (continue_refusal(store, request) or "")
+        answer = client.post("/projects/Flow/requests/R1/continue")
+        assert answer.status_code == 409 and "workflow" in answer.text
+
+
+def test_a_message_without_an_answer_is_offered_again(tmp_path: Path) -> None:
+    site = Site(tmp_path, definition(task("a", "chat")),
+                [PlannedOutput("HELLO"), PlannedOutput("x", provider_error=True), PlannedOutput("ANSWER")])
+    with site.client() as client:
+        site.start(client)
+        site.until(lambda run: run.tasks["a"].status == "chat")
+        for text, count in (("<b>my words</b>", 2), ("again", 3)):
+            assert client.post(f"{site.url}/1/tasks/a/message", data={"text": text}).status_code == 204
+            site.until(lambda run: len(run.tasks["a"].turns) == count)
+            offered = "&lt;b&gt;my words&lt;/b&gt;</textarea>" in client.get(f"{site.url}/1").text
+            assert offered is (count == 2)
 
 
 def test_a_workflows_copy_is_no_agent_to_edit_name_or_delete(tmp_path: Path) -> None:

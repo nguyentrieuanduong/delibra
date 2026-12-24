@@ -24,7 +24,8 @@ def new_task(agents: list[str]) -> dict[str, Any]:
 
     return {"kind": "task", "id": new_item_id(), "name": "New task", "mode": "debate" if len(agents) > 1 else "single",
             "instructions": "", "agents": None, "approval": False, "decision": False, "prepare": True,
-            "agreement": "first_agree", "agreement_threshold": None, "max_cycles": DEFAULT_CYCLES, "with_previous": False}
+            "agreement": "first_agree", "agreement_threshold": None, "max_cycles": DEFAULT_CYCLES,
+             "with_previous": False}
 
 
 def new_stage(agents: list[str], name: str = "New stage") -> dict[str, Any]:
@@ -141,7 +142,8 @@ def edit(data: dict[str, Any], operation: str) -> None:
                 children.append(new_task(item["agents"] or _agents_above(data, item_id)))
             elif action == "add-substage" and "items" in item:
                 children.append({"kind": "substage", "id": new_item_id(), "name": "New sub-stage",
-                                 "approval": False, "agents": None, "tasks": [new_task(item["agents"] or data["agents"])]})
+                                 "approval": False, "agents": None,
+                                  "tasks": [new_task(item["agents"] or data["agents"])]})
             return
     raise WorkflowError("that item is no longer in the workflow; reload the page")
 

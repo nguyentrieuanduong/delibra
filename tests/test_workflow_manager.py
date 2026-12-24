@@ -20,7 +20,7 @@ import app.runner as runner_module
 from app.runner import RunManager
 from app.storage import ConflictError, LockCoordinator, ProjectStore, RegistryStore, StorageError
 from app.workflow_manager import WorkflowManager
-from app.workflow_runs import WorkflowRun, WorkflowRunStore, waiting_approvals
+from app.workflow_runs import WorkflowRun, WorkflowRunStore, interrupted, waiting_approvals
 from app.workflows import FORMAT, Workflow
 from tests.test_auto import PlannedOutput, RecordingAutoFactory
 
@@ -520,6 +520,134 @@ async def test_access_taken_away_is_not_in_the_recovery_copy(bench: Bench) -> No
     copy = ProjectStore(bench.store.project).session_dir(run.tasks["a"].sessions["Lead"]) / "config.json"
     assert json.loads(copy.read_text())["writable_roots"] == []
     assert json.loads(copy.with_name("config.json.bak").read_text())["writable_roots"] == []
+
+
+@pytest.mark.parametrize("access", ["code", "folders"])
+async def test_a_chat_starts_a_new_cli_session_when_access_is_taken_away(bench: Bench, access: str) -> None:
+    """The old one was opened with what the agent may no longer do."""
+
+    (bench.store.project_path / "notes").mkdir()
+
+    def allow(allowed: bool) -> None:
+        config = ProjectStore(bench.store.project).load_session(LEAD)
+        config.code_execution = allowed and access == "code"
+        config.writable_roots = ["notes"] if allowed and access == "folders" else []
+        bench.store.save_session(config)
+
+    allow(True)
+    bench.factory.outputs += say("HELLO", "ANSWER", "MORE")
+    await bench.start(definition(task("a", "chat")))
+    await bench.until_task("a", "chat")
+    allow(False)
+    for count, message in ((2, "MSG"), (3, "NEXT")):
+        await bench.manager.ask(bench.project_id, 1, "a", None, message)
+        await bench.until(lambda run: len(run.tasks["a"].completed("chat")) == count)
+        await bench.until_task("a", "chat")
+    calls = bench.factory.calls
+    assert b"HELLO" in calls[1]["material"] and "conversation so far" in calls[1]["prompt"]
+    assert calls[2]["prompt"] == "NEXT"  # and that one goes on
+
+
+async def test_missing_folders_are_no_longer_created_once_the_user_says_so(bench: Bench) -> None:
+    folder = bench.store.project_path / "notes"
+    folder.mkdir()
+    config = bench.store.load_session(LEAD)
+    config.writable_roots, config.create_missing_writable_roots = ["notes"], True
+    bench.store.save_session(config)
+    bench.factory.outputs += say("HELLO", "ANSWER")
+    await bench.start(definition(task("a", "chat")))
+    run = await bench.until_task("a", "chat")
+    config = ProjectStore(bench.store.project).load_session(LEAD)
+    config.create_missing_writable_roots = False
+    bench.store.save_session(config)
+    folder.rmdir()
+    await bench.manager.ask(bench.project_id, 1, "a", None, "MSG")
+    await bench.until(lambda _run: not bench.manager.busy_tasks(bench.project_id, 1))
+    copy = ProjectStore(bench.store.project).load_session(run.tasks["a"].sessions["Lead"])
+    assert (copy.create_missing_writable_roots, folder.exists()) == (False, False)
+
+
+async def test_a_folder_written_another_way_does_not_keep_a_turn_from_starting(bench: Bench) -> None:
+    (bench.store.project_path / "notes").mkdir()
+    path = bench.store.session_dir(LEAD) / "config.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "writable_roots": ["notes/"]}))
+    bench.factory.outputs += say("x")
+    await bench.start(definition(task("a")))
+    try:
+        await bench.until(lambda run: run.status == "done")
+    finally:
+        await asyncio.wait_for(bench.manager.shutdown(), 10)
+
+
+async def test_a_message_that_got_no_answer_is_kept_until_it_has_one(bench: Bench) -> None:
+    bench.factory.outputs += [*say("HELLO"), PlannedOutput("x", provider_error=True), *say("ANSWER")]
+    await bench.start(definition(task("a", "chat")))
+    await bench.until_task("a", "chat")
+    async with bench.manager.pool.slot("p2", "z" * 32, "none"), bench.manager.pool.slot("p3", "y" * 32, "none"):
+        await bench.manager.ask(bench.project_id, 1, "a", None, "LONG TYPED TEXT")
+        saved = WorkflowRunStore(bench.store).load(1)
+        assert saved.tasks["a"].unsent == "LONG TYPED TEXT"  # also while it waits: Delibra may be killed
+        assert interrupted(saved, "Delibra restarted") and "Send your message again" in saved.tasks["a"].message_error
+        await bench.manager.pause(bench.project_id, 1)
+        await bench.until_free()
+    kept = WorkflowRunStore(bench.store).load(1).tasks["a"]
+    assert (kept.unsent, kept.message_error) == ("LONG TYPED TEXT", "Your message was not sent; send it again")
+
+    await bench.manager.resume(bench.project_id, 1, local=True)
+    await bench.manager.ask(bench.project_id, 1, "a", None, "SECOND")
+    run = await bench.until(lambda run: run.tasks["a"].message_error)
+    assert run.tasks["a"].unsent == "SECOND"
+    await bench.until(lambda _run: not bench.manager.busy_tasks(bench.project_id, 1))
+    await bench.manager.ask(bench.project_id, 1, "a", None, "THIRD")
+    await bench.until(lambda run: len(run.tasks["a"].completed("chat")) == 2)
+    await bench.until(lambda _run: not bench.manager.busy_tasks(bench.project_id, 1))
+    done = WorkflowRunStore(bench.store).load(1).tasks["a"]
+    assert (done.unsent, done.message_error) == (None, None)
+
+
+@pytest.mark.parametrize("paused", [True, False])
+async def test_a_decision_to_stop_and_the_end_are_one_save(bench: Bench, monkeypatch, paused: bool) -> None:
+    bench.factory.outputs += say("ONE", "PLANNING RAN")
+    await bench.start(definition(task("a", decision=True), task("b")))
+    await bench.until_task("a", "approval")
+    if paused:
+        await bench.manager.pause(bench.project_id, 1)
+        await bench.until_free()
+    save, seen = WorkflowRunStore.save, []
+
+    def watched(self, run: WorkflowRun) -> None:
+        seen.append((run.tasks["a"].status, run.status))
+        save(self, run)
+
+    monkeypatch.setattr(WorkflowRunStore, "save", watched)
+    await bench.manager.approve(bench.project_id, 1, "a", shown=1, choice="no", stop=True)
+    await bench.until_free()
+    run = WorkflowRunStore(bench.store).load(1)
+    assert set(seen) == {("done", "stopped")}
+    assert (run.reason, run.tasks["b"].status, bool(run.finished_at)) == ("Stopped by your decision", "pending", True)
+    assert bench.store.active_workflow_run_id() is None and bench.factory.created == 1
+
+
+async def test_a_project_that_could_not_be_freed_is_freed_later(bench: Bench, monkeypatch) -> None:
+    clear, left = ProjectStore.clear_active_workflow_run, [3]
+
+    def failing(self, run_id: str) -> None:
+        if left[0]:
+            left[0] -= 1
+            raise StorageError("disk full")
+        clear(self, run_id)
+
+    monkeypatch.setattr(ProjectStore, "clear_active_workflow_run", failing)
+    bench.factory.outputs += say("x")
+    await bench.start(definition(task("a")))
+    await bench.until(lambda run: run.status == "done")
+    await bench.until_free()
+    for _ in range(300):
+        if bench.store.active_workflow_run_id() is None:
+            break
+        await asyncio.sleep(0.01)
+    assert left == [0]
+    bench.store.require_auto_inactive()
 
 
 def _full_disk(monkeypatch, method: str = "save", *, when: Callable[[WorkflowRun], object] = lambda run: True,

@@ -24,6 +24,13 @@ MAX_TASKS = 100
 MAX_CYCLES = 50
 DEFAULT_CYCLES = 3
 ITEM_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+# Characters a reader is not shown but an agent reads: C1 controls, zero-width spaces, direction
+# overrides, invisible operators, tags, and variation selectors or joiners in a row, which can spell
+# out hidden text. Single joiners and selectors stay: emoji and several scripts need them.
+_VARIATION = "\ufe00-\ufe0f\U000e0100-\U000e01ef"
+INVISIBLE = re.compile(
+    "[\x80-\x9f\u180e\u200b\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb\U000e0000-\U000e007f]"
+    f"|[{_VARIATION}]{{2}}|[\u200c\u200d]{{2}}")
 
 
 class WorkflowError(ValueError):
@@ -44,9 +51,18 @@ def _text(value: object, label: str, maximum: int, *, required: bool = True, lin
         raise WorkflowError(f"{label} must be at most {maximum} characters")
     allowed = "\n\t" if lines else ""
     # A lone surrogate is legal in JSON, but no page or prompt can hold it.
-    if any((ord(char) < 32 and char not in allowed) or ord(char) == 127 or 0xD800 <= ord(char) < 0xE000 for char in text):
+    if any((ord(char) < 32 and char not in allowed) or ord(char) == 127 or 0xD800 <= ord(char) < 0xE000
+           for char in text):
         raise WorkflowError(f"{label} must not contain control characters")
+    if hidden := INVISIBLE.search(text):
+        raise WorkflowError(f"{label} must not contain invisible characters (U+{ord(hidden.group()[0]):04X})")
     return text
+
+
+def _shown(name: str) -> str:
+    """A name from the file inside a message: whatever a page cannot hold is spelled out."""
+
+    return (name if name.isprintable() else ascii(name))[:60]
 
 
 def _flag(data: dict[str, Any], key: str) -> bool:
@@ -60,7 +76,7 @@ def _keys(data: object, allowed: set[str], label: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise WorkflowError(f"{label} must be an object")
     if unknown := sorted(set(data) - allowed):
-        raise WorkflowError(f"{label} has unknown fields: {', '.join(unknown)}")
+        raise WorkflowError(f"{label} has unknown fields: {', '.join(_shown(item) for item in unknown)}")
     return data
 
 
@@ -77,9 +93,10 @@ def _agents(value: object, label: str) -> tuple[str, ...] | None:
         return None
     if not isinstance(value, list) or not value or any(not isinstance(item, str) for item in value):
         raise WorkflowError(f"{label}: choose at least one agent role, or inherit")
-    if len(set(value)) != len(value):
+    roles = tuple(_text(item, f"{label}: agent role", 40) for item in value)
+    if len(set(roles)) != len(roles):
         raise WorkflowError(f"{label}: each agent role can be chosen once")
-    return tuple(value)
+    return roles
 
 
 @dataclass(frozen=True)
@@ -131,7 +148,8 @@ class Task:
             agents=_agents(data.get("agents"), name),
             approval=_flag(data, "approval") or decision or mode == "chat",
             decision=decision, prepare=_flag(data, "prepare") and mode == "debate",
-            agreement=agreement, agreement_threshold=threshold, max_cycles=cycles, with_previous=_flag(data, "with_previous"),
+            agreement=agreement, agreement_threshold=threshold, max_cycles=cycles,
+            with_previous=_flag(data, "with_previous"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -139,7 +157,8 @@ class Task:
             "kind": "task", "id": self.id, "name": self.name, "mode": self.mode,
             "instructions": self.instructions, "agents": None if self.agents is None else list(self.agents),
             "approval": self.approval, "decision": self.decision, "prepare": self.prepare,
-            "agreement": self.agreement, "agreement_threshold": self.agreement_threshold, "max_cycles": self.max_cycles, "with_previous": self.with_previous,
+            "agreement": self.agreement, "agreement_threshold": self.agreement_threshold, "max_cycles": self.max_cycles,
+            "with_previous": self.with_previous,
         }
 
 
@@ -230,7 +249,16 @@ class Workflow:
         planned = plan(workflow)  # checks every task's team
         if len(planned) > MAX_TASKS:
             raise WorkflowError(f"a workflow can have at most {MAX_TASKS} tasks")
+        # Also the teams every task overrides: the editor shows them.
+        levels = [("The workflow", workflow.agents)]
+        for stage in workflow.stages:
+            levels += [(item.name, item.agents) for item in (stage, *stage.items)]
+        for label, chosen in levels:
+            if missing := [role for role in chosen or () if role not in names]:
+                raise WorkflowError(f"{label}: unknown agent role {missing[0]}")
         ids = [workflow_item for stage in workflow.stages for workflow_item in _ids(stage)]
+        if "workflow" in ids:  # the editor's name for the whole workflow
+            raise WorkflowError("an item id is invalid")
         if len(set(ids)) != len(ids):
             raise WorkflowError("two items have the same id")
         return workflow

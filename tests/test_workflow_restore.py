@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 from pathlib import Path
 import zipfile
 
@@ -157,3 +158,59 @@ def test_the_page_restores_a_project_that_has_workflow_runs(tmp_path: Path) -> N
                            data={"name": archive.name, "level": "history", "token": token})
     assert done.status_code == 200 and "before-restore-history" in done.text
     assert WorkflowRunStore(fresh(store)).load(1).status == "stopped"
+
+
+def _change_copy(archive: Path, **fields: object) -> None:
+    def change(entries: list) -> None:
+        for index, (item, data) in enumerate(entries):
+            if item.filename.endswith("/config.json") and (config := json.loads(data)).get("id") == COPY:
+                entries[index] = item, json.dumps({**config, **fields}).encode()
+                return
+        raise AssertionError("the archive has no agent copy")
+
+    rewrite(archive, change)
+
+
+def test_a_restored_copy_holds_no_access(store: ProjectStore) -> None:
+    """It never runs again, and a grant that cannot be read would stop the user from removing the
+    agent's own."""
+
+    archive = clear_project(store, "history", view_limit=1000)
+    _change_copy(archive, code_execution=True, code_grants=["corpus", "../outside"], code_hosts=["not a host"],
+                 writable_roots=["../elsewhere"], create_missing_writable_roots=True)
+
+    bring_back(fresh(store), archive.name)
+
+    path = fresh(store).session_dir(COPY) / "config.json"
+    for saved in (path, path.with_name("config.json.bak")):
+        copy = json.loads(saved.read_text(encoding="utf-8"))
+        assert (copy["code_execution"], copy["code_grants"], copy["code_hosts"], copy["writable_roots"],
+                copy["create_missing_writable_roots"]) == (False, [], [], [], False)
+
+
+def test_a_copy_without_its_run_is_refused(store: ProjectStore) -> None:
+    archive = clear_project(store, "history", view_limit=1000)
+    _change_copy(archive, workflow={"run_id": "f" * 32, "task_id": "a", "source_id": ANN})
+    store = fresh(store)
+    shown = restore.preview(store, archive.name)
+    with pytest.raises(StorageError, match="workflow agent without its run"):
+        restore.prepare(store, archive.name, shown.level, shown.token)
+    assert fresh(store).list_workflow_sessions() == []
+
+
+def test_a_run_that_could_not_be_saved_leaves_nothing_behind(store: ProjectStore, monkeypatch) -> None:
+    """Its folder without a record would keep the next archive from being restored."""
+
+    runs = WorkflowRunStore(store)
+    old = runs.load(1)
+
+    def full(_self, _run) -> None:
+        raise StorageError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WorkflowRunStore, "save", full)
+        with pytest.raises(StorageError, match="disk full"):
+            runs.create("d" * 32, old.workflow, "Later", old.agents, local=True)
+    assert [run.number for run in runs.list()[0]] == [1] and runs.list()[1] == []
+    archive = clear_project(fresh(store), "history", view_limit=1000)
+    assert bring_back(fresh(store), archive.name).archived.workflows == 1

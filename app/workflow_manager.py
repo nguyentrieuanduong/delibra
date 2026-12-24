@@ -30,7 +30,8 @@ from app.platform_support import provider_sandbox_off
 from app.prompts import load_prompts
 from app.runner import RunManager, WorkflowTurn
 from app.storage import (
-    ConflictError, LockCoordinator, NotFoundError, ProjectStore, RegistryStore, StorageError, utc_now,
+    ConflictError, LockCoordinator, NotFoundError, ProjectStore, RegistryStore, StorageError,
+    normalize_writable_roots, utc_now,
 )
 from app.workflow_pool import Access, NoLongerWanted, TurnPool
 from app.workflow_prompts import render_context, turn_prompt, user_words
@@ -72,6 +73,17 @@ class _Live:
     stopping: set[str] = field(default_factory=set)
 
 
+def _held_access(copy: SessionConfig) -> tuple[bool, list[str], bool]:
+    return copy.code_execution, normalize_writable_roots(copy.writable_roots), copy.create_missing_writable_roots
+
+
+def _allowed_access(source: SessionConfig, copy: SessionConfig) -> tuple[bool, list[str], bool]:
+    """What a copy may hold now: the agent's own access, but code execution is never switched on."""
+
+    held = _held_access(source)
+    return copy.code_execution and held[0], held[1], held[2]
+
+
 def checked_text(value: str, label: str, maximum: int = TEXT_MAX, *, required: bool = True) -> str:
     text = value.replace("\r\n", "\n").strip()
     if required and not text:
@@ -94,6 +106,7 @@ class WorkflowManager:
         self._backoff = backoff or (lambda attempt: min(
             settings.auto_retry_backoff_seconds * 2 ** (attempt - 1), 4 * settings.auto_retry_backoff_seconds))
         self._closing = False
+        self._releasing: set[asyncio.Task[None]] = set()
 
     # --- Reading -----------------------------------------------------------------------------
 
@@ -225,18 +238,23 @@ class WorkflowManager:
             async with self.locks.project_lock(project_id):
                 files = self.files(project_id)
                 run = self._load(files, number)
-                open_for_input(run)
                 self.release_stale(files.store)
+                open_for_input(run)
                 run.status, run.reason, run.finished_at = "stopped", reason, utc_now()
                 self._save(files, run)
             return run
         live.run.status, live.run.reason = "stopped", reason
         self._change(live)
+        await self._halt(live)
+        return live.run
+
+    async def _halt(self, live: _Live) -> None:
+        """Stop the turns of a run that has just ended, and wait until its project is free."""
+
         self.pool.recheck()
         await self._cancel_turns(live, live.run.tasks.values())
         if live.driver is not None:
             await asyncio.shield(live.driver)
-        return live.run
 
     async def _cancel_turns(self, live: _Live, tasks) -> None:
         keys = [RunKey(live.run.project_id, turn.session_id, turn.round_n)
@@ -285,7 +303,28 @@ class WorkflowManager:
             try:
                 live.files.store.clear_active_workflow_run(run.id)
             except StorageError:
-                LOGGER.exception("Workflow run %s could not release its project", run.id)
+                LOGGER.exception("Workflow run %s could not release its project; trying again", run.id)
+                later = asyncio.create_task(self._release_later(run.project_id))
+                self._releasing.add(later)
+                later.add_done_callback(self._releasing.discard)
+
+    async def _release_later(self, project_id: str) -> None:
+        """Nothing runs, but Chat, Auto and reset would be refused until the project is freed."""
+
+        attempt = 0
+        while True:
+            attempt += 1
+            await asyncio.sleep(self._backoff(attempt))
+            async with self.locks.project_lock(project_id):
+                try:
+                    self.release_stale(ProjectStore(self.registry.get(project_id)))
+                except NotFoundError:
+                    return  # unregistered meanwhile
+                except StorageError:
+                    continue
+            if self.events is not None:
+                self.events.publish("workflow", project_id)
+            return
 
     def release_stale(self, store: ProjectStore) -> None:
         """Free a project whose last run could not do it. The caller holds the project lock."""
@@ -343,15 +382,16 @@ class WorkflowManager:
         role = item.roles[task.position]
         await self._turn(live, item, role, "discussion", cycle=task.cycle)
         outcome = discussion_outcome(
-            item.task.agreement, item.task.agreement_threshold, cycle=task.cycle, max_cycles=task.max_cycles, participants=len(item.roles),
-            verdicts=cycle_verdicts(task))
+            item.task.agreement, item.task.agreement_threshold, cycle=task.cycle, max_cycles=task.max_cycles,
+            participants=len(item.roles), verdicts=cycle_verdicts(task))
         self._advance(item, task)
         if outcome == "converged":
             task.outcome = "converged"
             self._finish(live, item, task)
         elif outcome == "limit":
             task.outcome = "limit"
-            raise _TaskPaused(f"No agreement after {task.max_cycles} cycle{'' if task.max_cycles == 1 else 's'}", "limit")
+            cycles = "1 cycle" if task.max_cycles == 1 else f"{task.max_cycles} cycles"
+            raise _TaskPaused(f"No agreement after {cycles}", "limit")
 
     @staticmethod
     def _advance(item: PlannedTask, task: TaskRun) -> None:
@@ -492,8 +532,7 @@ class WorkflowManager:
             source = store.load_session(copy.workflow.source_id)
         except NotFoundError:
             return True
-        return ((copy.code_execution and not source.code_execution)
-                or copy.writable_roots != source.writable_roots)
+        return _held_access(copy) != _allowed_access(source, copy)
 
     async def _session(self, store: ProjectStore, live: _Live, item: PlannedTask, role: str) -> SessionConfig:
         """This agent's private session for this task, copied from the project agent."""
@@ -510,8 +549,14 @@ class WorkflowManager:
                 config = store.load_session(session_id)
                 # Code execution switched off for the agent stops here too. It is never switched on.
                 if self._outdated(store, config):
-                    config.code_execution = config.code_execution and source.code_execution
-                    config.writable_roots = list(source.writable_roots)
+                    before = _held_access(config)
+                    code, roots, create = _allowed_access(source, config)
+                    config.code_execution, config.writable_roots = code, roots
+                    config.create_missing_writable_roots = create
+                    if (code, roots) != before[:2]:
+                        # As when the agent itself is edited: its CLI session was opened with the
+                        # old access, so the next turn starts a new one from the saved conversation.
+                        config.cli_session_id = config.context_observation = None
                     store.save_session(config, replace_recovery=True)
                 return config
             number = len(store.list_workflow_sessions()) + 1
@@ -589,7 +634,7 @@ class WorkflowManager:
         else:
             raise ConflictError("A single-agent task takes notes, not messages")
         with self._action(live.files, run, live):
-            task.message_error = None
+            task.message_error, task.unsent = None, text
         live.tasks[task_id] = asyncio.create_task(self._answer(live, item, task, role, phase, text))
         return run
 
@@ -598,6 +643,7 @@ class WorkflowManager:
 
         try:
             await self._turn(live, item, role, phase, message=text)
+            task.unsent = None
             if phase == "chat":
                 task.status, task.reason, task.pause = "chat", None, None
         except NoLongerWanted:
@@ -700,7 +746,11 @@ class WorkflowManager:
             if decision is not None:
                 task.decisions.append(decision)
             task.status, task.approved_at, task.reason, task.pause = "done", utc_now(), None, None
-        return await self.end(project_id, number, reason="Stopped by your decision") if stop else run
+            if stop:  # with the decision, or a failure between the two would let the run go on
+                run.status, run.reason, run.finished_at = "stopped", "Stopped by your decision", utc_now()
+        if stop and live is not None:
+            await self._halt(live)
+        return run
 
     async def approve_stage(self, project_id: str, number: int, item_id: str) -> WorkflowRun:
         files, run, live = self._input(project_id, number)
@@ -723,8 +773,11 @@ class WorkflowManager:
 
     async def shutdown(self) -> None:
         self._closing = True
+        for later in list(self._releasing):
+            later.cancel()  # the next start frees every project
         for live in list(self._live.values()):
-            live.run.reason = RESTARTED
+            if live.run.status != "stopped":
+                live.run.reason = RESTARTED
             if live.run.status == "running":
                 live.run.status = "pausing"
             self.pool.recheck()

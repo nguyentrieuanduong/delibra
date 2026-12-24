@@ -36,7 +36,8 @@
           <select id="role-{{ task.id }}" name="role" hx-preserve="true">{% for role in task.roles %}<option value="{{ role }}">{{ role }}</option>{% endfor %}</select>
         </label>
       {% endif %}
-      <textarea id="message-{{ task.id }}" name="text" rows="3" maxlength="20000" aria-label="Message" required hx-preserve="true"></textarea>
+      <textarea id="message-{{ task.id }}{% if task.unsent_key %}-{{ task.unsent_key }}{% endif %}" name="text" rows="3" maxlength="20000" aria-label="Message" required hx-preserve="true">
+{{ task.unsent or "" }}</textarea>
       <button type="submit">Send</button>
     </form>
   {% endif %}

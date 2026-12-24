@@ -447,8 +447,8 @@ async def _unregister_project(request: Request, project_id: str):
                 if active_id is not None:
                     raise ConflictError("project has an active Auto run")
                 _reject_running_sessions(store)
-        if store is None:
-            reject_in_memory_work(request, resolved_project_id)
+        # Always: the saved agents do not show a workflow's, which work as copies.
+        reject_in_memory_work(request, resolved_project_id)
         require_no_docker_preparation(request.app, resolved_project_id, docker)
         # The canonical disk decides, not the manifest: it may be unreadable.
         vm = controller.existing_instance(resolved_project_id)

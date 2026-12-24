@@ -87,7 +87,8 @@ class WorkflowLibrary:
             if same:
                 raise ConflictError("You already have this workflow, with the same content")
             workflow = copy_workflow(workflow, self.free_name(workflow.name))
-        elif any(item.name.casefold() == workflow.name.casefold() for item in [*built_in_workflows(), *self.saved()[0]]):
+        elif any(item.name.casefold() == workflow.name.casefold()
+                 for item in [*built_in_workflows(), *self.saved()[0]]):
             workflow = replace(workflow, name=self.free_name(workflow.name))
         self.save(workflow)
         return workflow

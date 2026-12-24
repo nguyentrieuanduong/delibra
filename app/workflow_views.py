@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -79,6 +80,9 @@ def _task(run: WorkflowRun, item: PlannedTask, busy: Collection[str], waiting: C
         "agents": [{"role": role, "agent": run.agents[role]} for role in item.roles],
         "inputs": [entry.task.name for entry in upstream(run, task.id)],
         "status": status, "state": task.status, "reason": task.reason, "message_error": task.message_error,
+        # Its own field per text: a page keeps what is typed in a field it already shows.
+        "unsent": task.unsent if task.message_error else None,
+        "unsent_key": sha256(task.unsent.encode()).hexdigest()[:8] if task.unsent and task.message_error else None,
         "cycles": f"{min(task.cycle, task.max_cycles)} of {task.max_cycles}" if mode == "debate" else None,
         "turns": turns, "turn_count": len(task.turns), "decision": task.decisions[-1] if task.decisions else None,
         "notes": [note for note in run.notes if note.task_id == task.id],
@@ -109,7 +113,8 @@ def run_context(run: WorkflowRun, *, busy: Collection[str], waiting: Collection[
             parts[-1]["tasks"].append(_task(run, item, busy, waiting))
         stages.append({"id": stage.id, "name": stage.name, "waiting": stage.id in approvals, "parts": parts})
     done = sum(task.status == "done" for task in run.tasks.values())
-    return {"run": run, "progress": f"{done} of {len(run.tasks)} tasks done", "run_status": RUN_LABELS[run.status], "stages": stages,
+    return {"run": run, "progress": f"{done} of {len(run.tasks)} tasks done", "run_status": RUN_LABELS[run.status],
+            "stages": stages,
             "active": run.status in ("running", "pausing"), "open": run.status not in ("done", "stopped")}
 
 

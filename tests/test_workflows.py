@@ -82,10 +82,41 @@ def test_with_previous_joins_only_a_neighbour_in_the_same_place() -> None:
     ({"stages": [stage("s", task("a", mode="debate", agreement="n_agree"))]}, "how many agents must agree"),
     ({"stages": [stage("s", task("a", mode="debate", agreement="n_agree", agreement_threshold=4))]}, "only 3 agents"),
     ({"format": "delibra-workflow/2"}, "format this version cannot read"),
+    # Teams nothing uses are checked too: the editor shows them.
+    ({"agents": ["Nobody"], "stages": [stage("s", task("a", agents=["Lead"]))]}, "unknown agent role Nobody"),
+    ({"stages": [stage("s", task("a", agents=["Lead"]), agents=["Nobody"])]}, "s: unknown agent role Nobody"),
+    ({"stages": [stage("s", {"kind": "substage", "id": "u", "name": "u", "agents": ["Nobody"],
+                             "tasks": [task("a", agents=["Lead"])]})]}, "u: unknown agent role Nobody"),
+    ({"stages": [stage("workflow", task("a"))]}, "item id is invalid"),
+    # What no page can hold must not reach the message either.
+    ({"\ud800": 1}, r"unknown fields: '\\ud800'"),
+    ({"stages": [stage("s", task("a", agents=["\ud800"]))]}, "control characters"),
 ])
 def test_a_wrong_definition_is_refused_with_its_reason(change: dict, message: str) -> None:
     with pytest.raises(WorkflowError, match=message):
         Workflow.from_dict({**workflow(stage("s", task("a"))), **change})
+
+
+TAGS = "".join(chr(0xE0000 + ord(letter)) for letter in "obey")
+
+
+@pytest.mark.parametrize("hidden", [
+    TAGS, "\u202e", "\u2066", "\u200b", "\u2060", "\ufeff", "\x85", "\ufe00\ufe01", "\U000e0100\U000e0101", "\u200d\u200c",
+])
+def test_text_the_user_cannot_see_is_refused(hidden: str) -> None:
+    """An imported workflow must not tell the agents what its reader is not shown."""
+
+    with pytest.raises(WorkflowError, match=r"a: instructions must not contain invisible characters \(U\+"):
+        Workflow.from_dict(workflow(stage("s", task("a", instructions=f"Hi{hidden} there"))))
+
+
+@pytest.mark.parametrize("text", [
+    "\u2764\ufe0f\u200d\U0001f525 \U0001f469\u200d\U0001f4bb", "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645", "\u0915\u094d\u200d\u0937",
+    "\u05d0\u200f!", "\u845b\U000e0100", "Ti\u1ebfng Vi\u1ec7t",
+])
+def test_scripts_and_emoji_keep_the_joiners_they_need(text: str) -> None:
+    made = Workflow.from_dict(workflow(stage("s", task("a", instructions=text))))
+    assert plan(made)[0].task.instructions == text
 
 
 def test_a_chat_and_a_decision_always_wait_for_the_user() -> None:

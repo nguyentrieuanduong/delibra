@@ -8,7 +8,7 @@ callers on the event loop change a record and save it without awaiting in betwee
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import copy
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
@@ -82,6 +82,8 @@ class TaskRun:
     approved_at: str | None = None
     # Why the last message to the agent got no answer; the task itself is unchanged.
     message_error: str | None = None
+    # That message, kept from sending it until its reply is complete: nothing typed is lost.
+    unsent: str | None = None
 
     def completed(self, phase: str) -> list[TurnRef]:
         return [item for item in self.turns if item.phase == phase and item.status == "complete"]
@@ -297,8 +299,14 @@ class WorkflowRunStore:
             created_at=utc_now(), local=local,
         )
         ensure_owned_directory(self._dir(number), self.store.root)
-        ensure_owned_directory(self._dir(number) / "contexts", self.store.root)
-        self.save(run)
+        ensure_owned_directory(self.contexts(run), self.store.root)
+        try:
+            self.save(run)
+        except BaseException:
+            # A run without its record is unreadable: it would spoil the next archive.
+            with suppress(OSError, StorageError):
+                _remove_owned_entry(self._dir(number))
+            raise
         return run
 
     def save(self, run: WorkflowRun) -> None:
@@ -386,10 +394,17 @@ def settle_restored(staged: ProjectStore, live: ProjectStore) -> None:
             run.status, run.reason, run.finished_at = "stopped", RESTORED, utc_now()
         # Its recovery copy too: an older state there could go on.
         atomic_write_json_recovery_pair(files._dir(run.number) / "run.json", run.to_dict())
+    known = {run.id for run in runs}
     for session in staged.list_workflow_sessions():
+        if session.workflow is None or session.workflow.run_id not in known:
+            raise StorageError("The archive holds a workflow agent without its run")
         session.cli_session_id = session.cli_session_channel = None
         session.status = "idle"
-        staged.save_session(session, replace_recovery=True)
+        # It never runs again, so it needs no access. The archive's lists are not even checked here,
+        # and one that cannot be read would stop the user from removing the agent's own grants.
+        session.code_execution = session.create_missing_writable_roots = False
+        session.code_grants, session.code_hosts, session.writable_roots = [], [], []
+        staged.save_session(session, replace_recovery=True, grants=True)
     if files.root.is_dir() or current.root.is_dir():
         ensure_owned_directory(files.root, staged.root)
         atomic_write_json_recovery_pair(files.root / "index.json", {
@@ -439,4 +454,6 @@ def interrupted(run: WorkflowRun, reason: str) -> bool:
                 task.status, task.reason, task.pause = "paused", reason, "interrupted"
             else:
                 task.message_error = f"{reason}. Send your message again"
+        if task.unsent is not None and task.message_error is None:  # it still waited for a free turn
+            task.message_error, touched = f"{reason}. Send your message again", True
     return touched

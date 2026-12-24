@@ -22,6 +22,7 @@ from app.access_requests import (
     RequestStore,
     CLEARED_CONTEXT,
     chat_continuation_prompt,
+    grant_owners,
     sensitive_reason,
 )
 from app.auto import reconstruct_resume_cursor
@@ -42,6 +43,7 @@ APPROVE_HERE = "Only this machine can approve access."
 DECIDE_FIRST = "Decide every item first."
 NOT_PAUSED = "Auto is not paused for this request."
 NOT_LATEST = "Only the agent's latest reply continues."
+IN_WORKFLOW = "This agent works in a workflow; go on from its run page."
 NOT_BLOCKING = "Only a blocking request continues a turn."
 REPLYING = "The agent is replying; wait for it to finish."
 SHOWN = 20
@@ -76,6 +78,8 @@ def continue_refusal(store: ProjectStore, access: AccessRequest) -> str | None:
         config = store.load_session(access.agent)
     except NotFoundError:
         return NOT_LATEST
+    if config.workflow is not None:
+        return IN_WORKFLOW
     if access.round <= config.context_baseline_round:
         return CLEARED_CONTEXT
     if max((item.n for item in config.rounds), default=0) != access.round:
@@ -229,7 +233,8 @@ async def decide_item(
         agent = requests.load().find(request_id).agent  # never changes once filed
     # An approval for the agent rewrites its config, which the runner saves at turn end
     # under the session lock only: hold both (project, then session, as elsewhere).
-    async with locks.project_sessions(project.id, [agent]):
+    owners = await asyncio.to_thread(grant_owners, requests.store, agent)
+    async with locks.project_sessions(project.id, owners):
         await asyncio.to_thread(requests.decide, request_id, number - 1, decision)
     _publish(request, project.id)
     return Response(status_code=204, headers={"HX-Trigger": CHANGED})

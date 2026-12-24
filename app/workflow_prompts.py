@@ -48,7 +48,8 @@ def _opening(run: WorkflowRun, item: PlannedTask, role: str) -> str:
     team = "" if len(item.roles) == 1 else f" The participants are {', '.join(item.roles)}."
     task = item.task.instructions or f"Complete the task “{item.task.name}” for the topic."
     return (f"You are {role} in the task “{item.task.name}” ({place}) of the workflow "
-            f"“{run.workflow.name}”.{team}\n\nTask instructions from the user:\n\n{task}\n\n{SAVES}\n\n{user_words(run, item.task.id)}")
+            f"“{run.workflow.name}”.{team}\n\nTask instructions from the user:\n\n{task}\n\n{SAVES}\n\n"
+            f"{user_words(run, item.task.id)}")
 
 
 def turn_prompt(run: WorkflowRun, item: PlannedTask, role: str, phase: str, staged: str,
