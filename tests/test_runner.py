@@ -42,7 +42,6 @@ from app.models import (
     TurnUsage,
 )
 from app.runner import (
-    STATELESS_CONTINUATION_WARNING,
     AutoRunRequest,
     RunManager,
     SessionBusy,
@@ -59,6 +58,7 @@ from app.storage import (
     atomic_write_text,
     read_codex_rollout_state,
 )
+from app.turn_setup import STATELESS_CONTINUATION_WARNING
 from tests.platform_marks import converter_not_qualified
 
 

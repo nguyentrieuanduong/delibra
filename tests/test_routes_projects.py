@@ -25,7 +25,7 @@ from app.config import GuidancePreset, Settings
 from app.main import create_app
 from app.docker_backend import VmState, instance_name
 from app.models import DockerBackendState, RoundRecord, SessionConfig, SourceDescriptor
-from app.routes.projects import record_docker_backend
+from app.project_docker import record_docker_backend
 from app.notes import NoteStore
 from app.pass_prompts import BUILT_IN_PASS_PROMPT_TEMPLATE
 from app.security import CODING_ONLY_HERE
@@ -4691,7 +4691,7 @@ def test_a_saved_idle_time_reaches_the_controller(tmp_path, monkeypatch) -> None
 def test_recording_the_backend_of_an_unregistered_project_is_quiet(tmp_path, monkeypatch, caplog) -> None:
     # L8: a cold-start report may land after the project went.
     from app.models import DockerBackendState
-    from app.routes.projects import record_docker_backend
+    from app.project_docker import record_docker_backend
 
     app, controller, project, _dir, prefix, instance = vm_project(tmp_path, monkeypatch)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:

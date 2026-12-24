@@ -12,6 +12,7 @@ from app import platform_support
 from app.coding import cli_version_compatible
 from app.config import read_request_channels
 from app.platform_support import Host
+from app.providers import traits
 
 # Spike-verified CLI versions (spike/FINDINGS.md "MCP spike results"); a newer release of
 # the same major qualifies too. Filled only from PASS groups (plan Task 0.8).
@@ -71,7 +72,7 @@ def wanted_channel(home: Path, provider: str, *, sticky: str | None) -> str:
     switch that drops --safe-mode, and only this machine's setting may turn it on."""
 
     setting = read_request_channels(home).get(provider, "files")
-    if sticky == "mcp" and provider == "claude" and setting != "mcp":
+    if sticky == "mcp" and traits(provider).checks_tools_start and setting != "mcp":
         return "files"  # the caller runs this turn stateless
     return sticky if sticky in ("files", "mcp") else setting
 

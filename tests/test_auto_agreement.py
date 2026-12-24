@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.auto_agreement import choice_label, choice_problem, end_reason
+from app.auto_agreement import agreed, choice_label, choice_problem, end_reason
 
 
 def turn(agent: int, cycle: int, verdict: str, round_n: int = 1, continues: int | None = None):
@@ -74,3 +74,18 @@ def test_choices(policy, n, ok) -> None:
 def test_labels() -> None:
     assert [choice_label(*c, 3) for c in (("all_agree", None), ("first_agree", None), ("n_agree", 2))] == [
         "All agree", "One agrees", "2 of 3 agree"]
+
+
+@pytest.mark.parametrize(("policy", "threshold", "votes", "complete", "first_cycle", "latest_agrees", "ends"), [
+    ("all_agree", None, 3, True, True, True, True), ("all_agree", None, 3, True, False, True, True),
+    ("all_agree", None, 2, True, False, True, False), ("all_agree", None, 3, False, False, True, False),
+    ("first_agree", None, 1, False, True, True, False), ("first_agree", None, 1, True, True, False, True),
+    ("first_agree", None, 1, False, False, True, True), ("first_agree", None, 1, False, False, False, False),
+    ("n_agree", 2, 1, True, False, True, False), ("n_agree", 2, 2, False, False, True, True),
+    ("n_agree", 2, 3, False, False, True, True), ("n_agree", 2, 2, False, True, True, False),
+])
+def test_the_rule_needs_no_run_record(policy, threshold, votes, complete, first_cycle, latest_agrees, ends) -> None:
+    """Workflows use the same rule without an Auto run (RS-D2)."""
+
+    assert agreed(policy, threshold, participants=3, votes=votes, complete=complete, first_cycle=first_cycle,
+                  latest_agrees=latest_agrees) is ends

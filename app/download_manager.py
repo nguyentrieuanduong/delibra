@@ -55,6 +55,7 @@ from app.download_store import (
     write_project_file, write_turn_status,
 )
 from app.prompts import BUILT_IN, PromptError, Prompts
+from app.providers import traits
 from app.questions import (
     OutboxError, clear_spool, open_spool, prepare_spool, read_spool_file, remove_spool_entry, scan_spool,
 )
@@ -148,7 +149,7 @@ def turn_spool_notes(
     enabled (R14), and the notes name Delibra's tools instead of the request files.
     """
 
-    shell = code_execution or agent == "codex"
+    shell = code_execution or traits(agent).research_shell
     tool = channel == "mcp"
     if tool:
         clear_request_spools(temp_root)
