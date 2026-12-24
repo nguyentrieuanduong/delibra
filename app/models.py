@@ -1346,6 +1346,21 @@ def _round_commits(value: Any) -> list[dict[str, Any]] | None:
     return [dict(entry) for entry in value]
 
 
+@dataclass(frozen=True)
+class WorkflowSession:
+    """Marks a session as one agent's private copy for one workflow task (design R1): hidden
+    from the chat page, and run only by the workflow."""
+
+    run_id: str
+    task_id: str
+    # The project agent this session was copied from.
+    source_id: str
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "WorkflowSession":
+        return cls(*(_strict_str(data, key) for key in ("run_id", "task_id", "source_id")))
+
+
 @dataclass
 class SessionConfig:
     id: str
@@ -1386,6 +1401,8 @@ class SessionConfig:
     # (MCP step 2, R16): its system part is a snapshot, so a resumed chat keeps that channel.
     # Read only while cli_session_id is set; None (absent on older records) means files.
     cli_session_channel: str | None = None
+    # Set only on a workflow task's session; absent (None) on every project agent.
+    workflow: WorkflowSession | None = None
 
     def __post_init__(self) -> None:
         if type(self.round_floor) is not int or self.round_floor < 0:
@@ -1434,6 +1451,9 @@ class SessionConfig:
                 if data.get("cli_session_channel") in ("files", "mcp")
                 else None
             ),
+            workflow=(
+                WorkflowSession.from_dict(data["workflow"]) if data.get("workflow") is not None else None
+            ),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1449,6 +1469,8 @@ class SessionConfig:
             if self.context_summary is not None
             else None
         )
+        if self.workflow is None:
+            del result["workflow"]  # agents' files stay as they were
         return result
 
 

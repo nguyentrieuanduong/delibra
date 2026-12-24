@@ -1914,6 +1914,11 @@ class ProjectStore:
             not isinstance(active_auto, str) or not ID_PATTERN.fullmatch(active_auto)
         ):
             raise OwnershipError("project active Auto run id is invalid")
+        active_workflow = manifest.get("active_workflow_run_id")
+        if active_workflow is not None and (
+            not isinstance(active_workflow, str) or not ID_PATTERN.fullmatch(active_workflow)
+        ):
+            raise OwnershipError("project active workflow run id is invalid")
         if "pass_prompt_template" in manifest:
             try:
                 validate_pass_prompt_template(manifest["pass_prompt_template"])
@@ -2188,7 +2193,7 @@ class ProjectStore:
         policy.env = CodingEnvState(status="absent", dir=policy.env.dir, updated_at=utc_now())
         policy.code_grants = []
         self._save_coding(policy)
-        for session in self.list_sessions():
+        for session in self.list_all_sessions():
             if session.code_execution:
                 config = self.load_session(session.id)
                 config.code_execution = False
@@ -3315,8 +3320,37 @@ class ProjectStore:
         return str(active) if active is not None else None
 
     def require_auto_inactive(self) -> None:
+        """No Auto run is active and no workflow is executing: the one check in front of every
+        chat, Auto, reset and settings action that needs the project to itself."""
+
         if self.require_active_auto_readable() is not None:
             raise ConflictError("project has an active Auto run")
+        if self.active_workflow_run_id() is not None:
+            raise ConflictError("A workflow is running in this project; pause it first")
+
+    def active_workflow_run_id(self) -> str | None:
+        active = self._load_manifest().get("active_workflow_run_id")
+        return str(active) if active is not None else None
+
+    def require_workflow_owner(self, run_id: str) -> None:
+        if self.active_workflow_run_id() != validate_id(run_id, "workflow run id"):
+            raise ConflictError("The workflow is not running")
+
+    def set_active_workflow_run(self, run_id: str) -> None:
+        """Reserve the project. The caller holds the project lock and has checked it is free."""
+
+        self.require_auto_inactive()
+        manifest = self._load_manifest()
+        manifest["active_workflow_run_id"] = validate_id(run_id, "workflow run id")
+        atomic_write_json(self.manifest_path, manifest)
+
+    def clear_active_workflow_run(self, run_id: str) -> None:
+        """Release the project if this run holds it. The caller holds the project lock."""
+
+        manifest = self._load_manifest()
+        if manifest.get("active_workflow_run_id") == run_id:
+            manifest.pop("active_workflow_run_id")
+            atomic_write_json(self.manifest_path, manifest)
 
     def require_active_auto_readable(self) -> str | None:
         """The active Auto run id (None when no run is active); refuses with
@@ -3467,17 +3501,20 @@ class ProjectStore:
         )
         if destination.exists():
             raise ConflictError("agent directory already exists")
+        # Complete before it gets its name: another thread may be reading every agent now.
+        staged = self.sessions_root / f".new-{config.id}"
         try:
-            destination.mkdir(mode=0o700)
-            (destination / "rounds").mkdir(mode=0o700)
-            workspace = destination / "workspace"
+            staged.mkdir(mode=0o700)
+            (staged / "rounds").mkdir(mode=0o700)
+            workspace = staged / "workspace"
             workspace.mkdir(mode=0o700)
             (workspace / ".tmp").mkdir(mode=0o700)
             (workspace / "inputs").mkdir(mode=0o700)
-            atomic_write_json(destination / "config.json", config.to_dict())
+            atomic_write_json(staged / "config.json", config.to_dict())
+            os.rename(staged, destination)
         except Exception:
-            if destination.exists():
-                shutil.rmtree(destination)
+            if staged.exists():
+                shutil.rmtree(staged)
             raise
         self._invalidate_session_directory_cache()
         return config
@@ -3567,6 +3604,14 @@ class ProjectStore:
         return config
 
     def list_sessions(self) -> list[SessionConfig]:
+        """The project's agents. Workflow task sessions are not agents: see list_workflow_sessions."""
+
+        return [item for item in self.list_all_sessions() if item.workflow is None]
+
+    def list_workflow_sessions(self) -> list[SessionConfig]:
+        return [item for item in self.list_all_sessions() if item.workflow is not None]
+
+    def list_all_sessions(self) -> list[SessionConfig]:
         entries = self._scan_session_directories()
         return [
             SessionConfig.from_dict(entry.config.to_dict())
