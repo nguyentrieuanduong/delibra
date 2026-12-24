@@ -15,7 +15,7 @@ from app.workflow_forms import FORMS
 from app.workflow_paths import RunPath, prefix
 from app.workflow_runs import (
     FormVersion, TaskRun, TurnRef, WorkflowRun, WorkflowRunStore, asked_from, attempt_turns, closed_paths, current_form, decision_state,
-    needed_forms, refused_form, result_turns, upstream, visible_forms, work_key, BRANCHED,
+    has_result, needed_forms, refused_form, result_turns, upstream, visible_forms, work_key, BRANCHED,
 )
 from app.workflows import Instance, SubStage, fed_repeat
 
@@ -354,12 +354,12 @@ def _fairly(results: list[_Entry], own: Instance) -> list[_Entry]:
 
 
 def _earlier(run: WorkflowRun, task_id: str) -> TaskRun | None:
-    """The newest replaced attempt that was finished; without one, the newest that got a reply."""
+    """The newest replaced attempt that has a result; without one, the newest that got a reply."""
 
     item, wanted = run.planned(task_id), work_key(task_id, run.tasks[task_id].about)
     found = [task for task in reversed(run.history)
              if work_key(task.id, task.about) == wanted and attempt_turns(item, task)]
-    return next((task for task in found if task.status in ("approval", "done")), found[0] if found else None)
+    return next((task for task in found if has_result(task)), found[0] if found else None)
 
 
 def corrected(run: WorkflowRun, path: RunPath) -> list[str]:

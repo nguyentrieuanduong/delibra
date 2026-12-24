@@ -16,7 +16,7 @@ from app.workflow_forms import FORMS, OPTION_TEXTS, RECORD_TEXTS
 from app.workflow_paths import MAX_RETURNS, RunPath, prefix
 from app.workflow_prompts import corrected, path_state
 from app.workflow_runs import (
-    TaskRun, TurnRef, WorkflowRun, WorkflowRunStore, asked_on_closed_path, attempt_turns, can_review, closed_paths, current_form, doubtful,
+    TaskRun, TurnRef, WorkflowRun, WorkflowRunStore, attempt_turns, can_review, closed_paths, closed_sessions, current_form, doubtful,
     form_settled, interrupted, list_state, needed_forms, place_state, result_turns, upstream, visible_forms,
     waiting_approvals, work_key, work_state, writer_pending,
 )
@@ -300,7 +300,7 @@ def run_context(run: WorkflowRun, *, busy: Collection[str], waiting: Collection[
 
     approvals, repeats = waiting_approvals(run), _open_repeats(run)
     history: dict[tuple[str, ...], list[TaskRun]] = {}
-    for old in run.history:
+    for old in (task for task in run.history if task.turns):  # others are kept for their question only
         history.setdefault(work_key(old.id, old.about), []).append(old)
 
     def tasks_of(item: Instance) -> dict[str, Any]:
@@ -316,12 +316,12 @@ def run_context(run: WorkflowRun, *, busy: Collection[str], waiting: Collection[
             sections.append({"path": _path(run, run.path(number)) if not shared else None, "report_of": number if shared else 0,
                              "number": number, "shared": shared, "stages": stages})
     shown = {work_key(task.id, task.about) for task in run.tasks.values()}
-    open_run = run.status not in ("done", "stopped")
+    open_run, shut = run.status not in ("done", "stopped"), closed_sessions(run)
     done = sum(task.status == "done" for task in run.tasks.values())
     return {"run": run, "progress": f"{done} of {len(run.tasks)} tasks done" + ("; more follow from a list" if repeats else ""),
             "run_status": RUN_LABELS[run.status], "sections": sections, "many_paths": len(run.paths) > 1,
-            "dropped": [_earlier(run, task, None) | {"questions": _asked(questions, [task]), "open": open_run and not any(
-                asked_on_closed_path(run, session_id) for session_id in task.sessions.values())}
+            "dropped": [_earlier(run, task, None) | {"questions": _asked(questions, [task]),
+                                                      "open": open_run and shut.isdisjoint(task.sessions.values())}
                 for work, tasks in history.items() if work not in shown for task in tasks],
             "max_returns": MAX_RETURNS, "agent_branches": sum(path.by == "agents" for path in run.paths),
             "proposals": _proposals(run), "record_texts": RECORD_TEXTS, "option_texts": OPTION_TEXTS, "form_titles": {

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+import math
 import re
 from typing import Any, NamedTuple
 from uuid import uuid4
@@ -591,8 +592,11 @@ def _check_comparison(workflow: Workflow, planned: list[PlannedTask]) -> None:
             raise WorkflowError(f"{item.name}: the task that writes its list must come after “{name}”")
 
 
-def expand(workflow: Workflow, lists: Mapping[str, ItemList]) -> Expansion:
-    """The plan as it runs, with every repeat whose list is known turned into its tasks."""
+def expand(workflow: Workflow, lists: Mapping[str, ItemList], *, first: float = 0, last: float = math.inf,
+           most_tasks: float = math.inf, most_open: float = math.inf) -> Expansion:
+    """The plan as it runs, with every repeat whose list is known turned into its tasks. Only tasks of
+    the groups `first` to `last`. More than `most_tasks`, or repeats that wait, are an error: a small
+    damaged file could ask for millions."""
 
     template = {item.task.id: item for item in plan(workflow)}
     tasks: list[Instance] = []
@@ -618,11 +622,15 @@ def expand(workflow: Workflow, lists: Mapping[str, ItemList]) -> Expansion:
     def add(task: Task, stage: Stage, substage: SubStage | None, outer: Part | None) -> None:
         lane = outer.number if outer is not None else None
         base = template[task.id]
+        if not first <= base.group <= last:
+            return
         for part in parts(task, substage, lane, stage):
             both = tuple(entry for entry in (outer, part) if entry is not None)
             tasks.append(Instance(
                 base.task, base.stage, base.substage, base.roles, base.roles_from, base.group,
                 id="_".join([task.id, *(str(entry.number) for entry in both)]), lane=lane, parts=both))
+        if len(tasks) > most_tasks or len(waiting) > most_open:
+            raise WorkflowError("it has more work than its plan and lists allow")
 
     for stage in workflow.stages:
         stage_tasks, stage_open = len(tasks), len(waiting)

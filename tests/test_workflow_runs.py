@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from app import workflow_runs
+from app import workflow_paths, workflows
 from app.models import SessionConfig
 from app.storage import ConflictError, NotFoundError, ProjectStore, RegistryStore, StorageError
 from app.workflow_forms import FormError, clean_decision, clean_items, clean_review
@@ -19,7 +19,7 @@ from app.workflow_runs import (
     result_turns, set_list, upstream, versions, waiting_approvals,
 )
 from app.workflow_views import run_context
-from app.workflows import FORMAT, ItemList, Workflow, WorkItem
+from app.workflows import FORMAT, Instance, ItemList, Workflow, WorkItem
 from tests.test_workflows import nested_repeats
 
 AGENTS = {"Lead": BoundAgent("1" * 32, "Ann", "claude", "", "low"),
@@ -428,14 +428,39 @@ def test_a_damaged_path_makes_the_run_unreadable(store: ProjectStore, damage) ->
         WorkflowRun.from_dict(data)
 
 
-def test_a_run_with_far_more_paths_than_tasks_is_refused_before_it_is_expanded(store: ProjectStore, monkeypatch) -> None:
-    """A crafted archive: a small file must not keep Delibra busy for minutes."""
+REPEATED = {"grouping": "separate", "limit": 1, "source": ""}
 
-    _files, run = make(store, definition({"id": "s", "name": "S", "items": [task("a"), task("b"), task("c", compare=True)]}))
+
+@pytest.mark.parametrize("items, lists_", [
+    ([task("a"), task("b"), task("c", compare=True)], {}),
+    ([task("a", repeat=REPEATED), task("b", repeat=REPEATED)], {}),
+    ([task("a", repeat=REPEATED), task("c", compare=True), *(task(f"d{n}") for n in range(20))], {}),
+    ([task("a")], {f"zz{n}": {"items": [], "allowed": 0, "left_out": []} for n in range(500)}),
+])
+def test_a_crafted_run_with_many_paths_is_refused_early(store: ProjectStore, monkeypatch, items, lists_) -> None:
+    """A small archive must not keep Delibra busy for minutes: neither tasks, nor repeats without a list, nor lists."""
+
+    _files, run = make(store, definition({"id": "s", "name": "S", "items": items}))
     data = json.loads(json.dumps(run.to_dict()))
-    data["paths"] += [{**data["paths"][0], "n": number, "parent": 1} for number in range(2, 50)]
-    monkeypatch.setattr(workflow_runs, "expand_paths", lambda *_args: pytest.fail("expanded"))
-    with pytest.raises(StorageError, match="tasks do not match"):
+    data["paths"] += [{**data["paths"][0], "n": number, "parent": 1} for number in range(2, 400)]
+    data["lists"] = lists_
+    made = []
+    monkeypatch.setattr(workflow_paths, "MAX_OPEN", 100)
+    monkeypatch.setattr(workflows, "Instance", lambda *a, **k: made.append(1) or Instance(*a, **k))
+    with pytest.raises(StorageError, match="more work than|tasks do not match"):
+        WorkflowRun.from_dict(data)
+    assert len(made) <= 200
+
+
+def test_a_crafted_list_of_a_repeat_inside_a_repeat_is_refused_early(store: ProjectStore, monkeypatch) -> None:
+    _files, run = make(store, nested_repeats())
+    data = json.loads(json.dumps(run.to_dict()))
+    entry = {"title": "x", "aspects": [], "sources": []}
+    data["lists"] = {"u": {"items": [entry] * 51, "allowed": 51, "left_out": []}}
+    with pytest.raises(StorageError, match="too many items"):
+        WorkflowRun.from_dict(json.loads(json.dumps(data)))
+    data["lists"] = {"u": {"items": [entry] * 50, "allowed": 50, "left_out": []}}
+    with pytest.raises(StorageError, match="more work than"):
         WorkflowRun.from_dict(data)
 
 

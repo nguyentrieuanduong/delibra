@@ -16,8 +16,8 @@ from app.storage import ConflictError, StorageError, utc_now
 from app.workflow_forms import FormError
 from app.workflow_paths import MAX_RETURNS, REPORTS, Review, RunPath, prefix
 from app.workflow_runs import (
-    BRANCHED, CHANGED, Focus, TaskRun, WorkflowRun, about, closed_paths, drop_approvals, key_fed_by, log_approval,
-    unchanged_on_failure, versions,
+    BRANCHED, CHANGED, Focus, TaskRun, WorkflowRun, about, closed_paths, drop_approvals, has_result, key_fed_by,
+    log_approval, unchanged_on_failure, versions,
 )
 from app.workflows import Instance, comparison, plan, repeated_items
 
@@ -36,7 +36,7 @@ def settle_versions(run: WorkflowRun, reason: str = CHANGED) -> list[TaskRun]:
             task = run.tasks[item.id]
             if task.status != "pending" and task.inputs != versions(run, item.id):
                 # A question it had not answered yet goes to the next attempt (R5).
-                focus = None if task.status in ("approval", "done") else task.focus
+                focus = None if has_result(task) else task.focus
                 replaced.append(_replace(run, item, reason, focus))
                 if run.expansion is not shape:
                     break

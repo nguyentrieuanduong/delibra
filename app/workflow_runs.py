@@ -18,6 +18,7 @@ import re
 from typing import Any, Literal
 from uuid import uuid4
 
+from app import workflow_paths
 from app.auto_agreement import agreed
 from app.storage import (
     ConflictError, NotFoundError, ProjectStore, StorageError, _remove_owned_entry, atomic_write_bytes,
@@ -25,9 +26,9 @@ from app.storage import (
     validate_id,
 )
 from app.workflow_forms import FormError, changed_workflow, clean_change, clean_decision, clean_items, clean_review, digest
-from app.workflow_paths import REPORTS, Review, RunPath, expand_paths, fewest_tasks, prefix
+from app.workflow_paths import REPORTS, Review, RunPath, expand_paths, prefix
 from app.workflows import (
-    Expansion, Instance, ItemList, OpenRepeat, Spot, SubStage, Task, Workflow, WorkflowError, WorkItem,
+    MAX_ITEMS, Expansion, Instance, ItemList, OpenRepeat, Spot, SubStage, Task, Workflow, WorkflowError, WorkItem,
     comparison, fed_repeat, list_key, plan, repeated_items, used_roles,
 )
 
@@ -284,6 +285,8 @@ def _saved_list(data: dict[str, Any]) -> ItemList:
         return tuple(_checked(WorkItem(entry["title"], tuple(entry["aspects"]), tuple(entry["sources"])))
                      for entry in data[name])
 
+    if len(data["items"]) > MAX_ITEMS:
+        raise TypeError("a list has too many items")
     # Lists saved before they had names (WF2): one that is the same at every load, for the page to send back.
     made = data.get("made") or digest([data["items"], data["allowed"], data["left_out"]])[:12]
     return _checked(ItemList(items("items"), data["allowed"], items("left_out"), made))
@@ -399,10 +402,13 @@ class WorkflowRun:
     def expansion(self) -> Expansion:
         """Every path's plan with its repeats filled in; kept until something in it changes."""
 
+        return self._expand()
+
+    def _expand(self, **limits: float) -> Expansion:
         key = (self.workflow, self.lists, [(path.n, path.workflow, path.closed_at) for path in self.paths], self.review)
         kept = self.__dict__.get("_expansion")
         if kept is None or kept[0] != key:
-            made = expand_paths(self.workflow, self.lists, self.paths, self.review)
+            made = expand_paths(self.workflow, self.lists, self.paths, self.review, **limits)
             kept = ((self.workflow, dict(self.lists), key[2], replace(self.review) if self.review else None), made)
             self.__dict__["_expansion"] = kept
         return kept[1]
@@ -413,12 +419,20 @@ class WorkflowRun:
         before, tasks = dict(self.tasks), {}
         for item in self.expansion.tasks:
             tasks[item.id] = before.pop(item.id, None) or TaskRun(
-                item.id, item.task.max_cycles, attempt=self.next_attempt(item.id), about=about(item))
+                item.id, item.task.max_cycles, attempt=self.next_attempt(item.id), about=about(item),
+                focus=self._unanswered(item))
             tasks[item.id].name = item.task.name
         self.tasks = tasks  # at once: a thread may be reading them for a turn's material
         for task in before.values():
-            if task.turns:
+            if task.turns or task.focus:
                 self.retire(task, reason)
+
+    def _unanswered(self, item: Instance) -> Focus | None:
+        """What this work was to look at when its list went away, for when the item is in a list again (R5)."""
+
+        wanted = work_key(item.id, about(item))
+        last = next((task for task in reversed(self.history) if work_key(task.id, task.about) == wanted), None)
+        return None if last is None or has_result(last) else last.focus
 
     def next_attempt(self, task_id: str) -> int:
         return 1 + max((task.attempt for task in self.history if task.id == task_id), default=0)
@@ -506,14 +520,14 @@ class WorkflowRun:
                 data["review"] = _saved_review(data["review"])
             run = _checked(cls(**data))
             _check_paths(run)
+            # Kept for later, and never more than the file has tasks: a small crafted one could ask for millions.
+            run._expand(most_tasks=len(run.tasks), most_open=workflow_paths.MAX_OPEN)
             validate_id(run.id, "workflow run id")
         except (WorkflowError, FormError, KeyError, TypeError, AttributeError, UnicodeEncodeError) as exc:
             raise StorageError(f"This workflow run cannot be read: {exc}") from exc
         if run.status not in RUN_STATUSES or any(item.status not in TASK_STATUSES for item in run.tasks.values()):
             raise StorageError("This workflow run cannot be read: unknown status")
-        # The count first: a small crafted file must not make Delibra work out a huge plan.
-        if fewest_tasks(run.workflow, run.paths, run.review) > len(run.tasks) or (
-                set(run.tasks) != {item.id for item in run.expansion.tasks}):
+        if set(run.tasks) != {item.id for item in run.expansion.tasks}:
             raise StorageError("This workflow run cannot be read: its tasks do not match its plan")
         if any(key != item.id for key, item in run.tasks.items()):
             raise StorageError("This workflow run cannot be read: a task has another id")
@@ -634,13 +648,25 @@ def asked_from(run: WorkflowRun, path: int) -> tuple[set[str], set[tuple[str, in
     return sessions, turns
 
 
-def asked_on_closed_path(run: WorkflowRun, session_id: str) -> bool:
-    """Whether the agent that asked works on a path, or its separate report, that is closed. A branch
-    has its own copy of what its parent was told, so nothing else needs the answer."""
+def closed_sessions(run: WorkflowRun) -> set[str]:
+    """The agents that worked on a closed path, or on its separate report. A branch has its own copy of
+    what its parent was told, so nothing else needs an answer to what they asked."""
 
-    return any(session_id in asked_from(run, path)[0]
-               or any(session_id in task.sessions.values() and task.id.startswith(prefix(path, True))
-                      for task in [*run.tasks.values(), *run.history]) for path in closed_paths(run))
+    closed = {str(number) for number in closed_paths(run)}
+    if not closed:
+        return set()
+    found = comparison(run.workflow)
+    shared = set() if found is None else {item.task.id for item in plan(run.workflow) if item.group >= found.group}
+    sessions: set[str] = set()
+    for task in [*run.tasks.values(), *run.history]:
+        start, _mark, name = task.id.rpartition("__")
+        if (start or ("" if name.partition("_")[0] in shared else "1")) in closed:
+            sessions.update(task.sessions.values())
+    return sessions
+
+
+def asked_on_closed_path(run: WorkflowRun, session_id: str) -> bool:
+    return session_id in closed_sessions(run)
 
 
 def closed_paths(run: WorkflowRun) -> set[int]:
@@ -943,6 +969,12 @@ def result_turns(run: WorkflowRun, task_id: str) -> list[TurnRef]:
     disagreement is never dropped; or the single agent's or chat's last reply."""
 
     return attempt_turns(run.planned(task_id), run.task(task_id))
+
+
+def has_result(task: TaskRun) -> bool:
+    """Whether this attempt came to a result, also one that waits for the user at its last cycle or form."""
+
+    return task.status in ("approval", "done") or (task.status == "paused" and task.pause in ("limit", "form"))
 
 
 def attempt_turns(item: Instance, task: TaskRun) -> list[TurnRef]:

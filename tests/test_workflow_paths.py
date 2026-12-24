@@ -7,10 +7,10 @@ import pytest
 from app.storage import ConflictError, ProjectStore
 from app.workflow_branches import accept, asks_user, check_review, close, go_back, returns_of, settle_versions, split
 from app.workflow_forms import FormError, clean_review
-from app import workflow_branches
+from app import workflow_branches, workflow_views
 from app.workflow_prompts import corrected, form_states, other_folders, path_state, render_context, turn_prompt
 from app.workflow_runs import (
-    StageApproval, WorkflowNote, WorkflowRun, add_form, apply_change, approve_place, interrupted, is_current, is_finished, limit_lists,
+    StageApproval, TaskRun, WorkflowNote, WorkflowRun, add_form, apply_change, approve_place, asked_on_closed_path, closed_sessions, interrupted, is_current, is_finished, limit_lists,
     preview_change, ready_tasks, set_list, upstream, versions, waiting_approvals,
 )
 from app.workflow_views import change_context, run_context
@@ -91,7 +91,10 @@ def test_a_redone_writer_drops_its_list_and_the_runs_made_from_it(store: Project
     go_back(run, ["a", "b_2"], "x", "user")
 
     assert (run.lists, list(run.tasks), run.approvals) == ({}, ["a", "c"], {})
-    assert [(item.id, item.name) for item in run.history] == [("a", "Task a"), ("b_2", "Task b"), ("b_1", "Task b")]
+    assert [(item.id, item.name) for item in run.history] == [
+        ("a", "Task a"), ("b_2", "Task b"), ("b_1", "Task b"), ("b_2", "Task b")]
+    assert run.history[-1].focus.question == "x" and not run.history[-1].turns  # kept for its question only
+    assert [old["attempt"] for old in run_context(run, busy=(), waiting=())["dropped"] if old["id"].startswith("b_2")] == [1]
     done(store, run, "a")
     set_list(run, "b", lists("Z"))
     assert run.tasks["b_1"].attempt == 2  # never the number of an earlier result
@@ -508,6 +511,41 @@ def test_a_question_that_was_not_answered_goes_to_the_next_attempt(compared, by:
     assert run.tasks["c"].focus is None  # answered by version 3
 
 
+@pytest.mark.parametrize("started", [True, False])
+def test_the_question_for_an_item_follows_the_item_when_its_list_is_written_again(store, started: bool) -> None:  # noqa: F811
+    files, run = listed(store, ("Acme", "Bolt"))
+    go_back(run, ["b_1"], "ON ACME", "user")
+    if started:
+        begun(store, run, "b_1")
+    go_back(run, ["a"], "x", "user")
+    files.save(run)
+    run = files.load(1)
+    done(store, run, "a")
+    set_list(run, "b", lists("New", "acme"))
+    assert run.tasks["b_1"].focus is None and run.tasks["b_2"].focus.question == "ON ACME"
+    prompt = turn_prompt(run, run.planned("b_2"), "Lead", "single", "m.md")
+    assert "ON ACME" in prompt and "its earlier result, version 1" in prompt
+    done(store, run, "b_1", "b_2")
+    go_back(run, ["a"], "y", "user")
+    done(store, run, "a")
+    set_list(run, "b", lists("Acme"))
+    assert run.tasks["b_1"].focus is None  # answered
+
+
+@pytest.mark.parametrize("pause, kept", [("limit", 2), ("form", 2), ("failed", 1)])
+def test_a_task_that_waits_at_its_limit_has_a_result(compared, pause: str, kept: int) -> None:
+    """The page shows it as one, and its review can be followed."""
+
+    files, run = compared
+    go_back(run, ["c"], "ON C", "user")
+    begun(files.store, run, "c")
+    task = run.tasks["c"]
+    task.status, task.pause, task.turns[-1].status = "paused", pause, "complete"
+    go_back(run, ["a"], "x", "user")
+    assert f"its earlier result, version {kept}" in turn_prompt(run, run.planned("c"), "Lead", "single", "m.md")
+    assert (run.tasks["c"].focus is None) == (kept == 2)
+
+
 def test_going_back_on_a_separate_report_is_not_a_return_of_its_path(compared) -> None:
     files, run = compared
     split(run, ["b"], "Two", "x", "user")
@@ -619,3 +657,19 @@ def test_a_run_saved_before_paths_existed_is_read(compared) -> None:
     old = WorkflowRun.from_dict(data)
     old.paths[0].created_at = run.paths[0].created_at
     assert old == run and versions(old, "c") == {"a": 1, "b": 1}
+
+
+def test_the_page_looks_for_closed_paths_once(compared, monkeypatch) -> None:
+    """Not again for every replaced task: with many of both, the page would hold up all of Delibra."""
+
+    files, run = compared
+    split(run, ["b"], "Two", "x", "user")
+    done(files.store, run, "2__b")
+    asked = run.tasks["2__b"].sessions["Lead"] = run.tasks["2__b"].turns[0].session_id
+    close(run, 2, "")
+    assert asked_on_closed_path(run, asked) and not asked_on_closed_path(run, "f" * 32)
+    for number in range(9):
+        run.history.append(TaskRun(f"zz_{number}", 1, turns=list(run.tasks["a"].turns), about=[str(number)]))
+    calls = []
+    monkeypatch.setattr(workflow_views, "closed_sessions", lambda found: calls.append(1) or closed_sessions(found))
+    assert len(run_context(run, busy=(), waiting=())["dropped"]) == 9 and len(calls) == 1

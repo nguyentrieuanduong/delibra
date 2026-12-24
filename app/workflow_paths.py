@@ -9,15 +9,18 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+import math
 from typing import Any
 
-from app.workflows import Expansion, Instance, ItemList, OpenRepeat, Place, Workflow, comparison, expand, plan
+from app.workflows import Expansion, Instance, ItemList, OpenRepeat, Place, Workflow, comparison, expand
 
 # Branches the user can let the agents create without asking (D10). The user's own have no limit.
 MAX_AUTO_BRANCHES = 19
 # Automatic returns of one path to earlier work before the user is asked (D6, R9).
 MAX_RETURNS = 3
 REPORTS = ("joint", "separate")
+# Repeats without a list in all paths together, in a saved run. Far more than anyone could write lists for.
+MAX_OPEN = 20_000
 
 
 @dataclass
@@ -60,19 +63,24 @@ def prefix(path: int, shared: bool) -> str:
 
 
 def expand_paths(workflow: Workflow, lists: Mapping[str, ItemList], paths: Sequence[RunPath],
-                 review: Review | None) -> Expansion:
+                 review: Review | None, *, most_tasks: float = math.inf, most_open: float = math.inf) -> Expansion:
+    """`most_tasks` and `most_open` limit all paths together, for a file that may be damaged."""
+
     tasks: list[Instance] = []
     places: list[Place] = []
     waiting: list[OpenRepeat] = []
     keys: list[tuple[str, int]] = []
+    by_start: dict[str, dict[str, ItemList]] = {}  # each path's own lists; looked through once, not once per path
+    for key, value in lists.items():
+        head, mark, name = key.rpartition("__")
+        by_start.setdefault(head + mark, {})[name] = value
 
     def take(source: Workflow, path: int, shared: bool, sources: tuple[int, ...], first: int, last: float) -> None:
         """Groups `first` to `last` of one plan, as one path's or the shared part of the run."""
 
         start = prefix(path, shared)
-        own = {key.removeprefix(start): value for key, value in lists.items()
-               if (key.startswith(start) if start else "__" not in key)}
-        part = expand(source, own)
+        part = expand(source, by_start.get(start, {}), first=first, last=last,
+                      most_tasks=most_tasks - len(tasks), most_open=most_open - len(waiting))
         made = {item.id: replace(item, id=start + item.id, path=path, shared=shared, sources=sources)
                 for item in part.tasks if first <= item.group <= last}
         gaps = {id(item): replace(item, key=start + item.key, path=path, shared=shared)
@@ -102,21 +110,3 @@ def expand_paths(workflow: Workflow, lists: Mapping[str, ItemList], paths: Seque
         accepted = still_open if review is None else tuple(review.accepted)
         take(workflow, 0, True, accepted, found.group + 1, float("inf"))
     return Expansion(tuple(tasks), tuple(places), tuple(waiting), tuple(keys))
-
-
-def fewest_tasks(workflow: Workflow, paths: Sequence[RunPath], review: Review | None) -> int:
-    """How many tasks a run has at least, without its repeats. Quick, also for a run that is damaged."""
-
-    def once(source: Workflow) -> tuple[int, int]:
-        """Those done on every path, and those after the comparison."""
-
-        planned = plan(source)
-        found = comparison(source, planned)
-        single = [item for item in planned
-                  if item.task.repeat is None and (item.substage is None or item.substage.repeat is None)]
-        before = sum(found is None or item.group < found.group for item in single)
-        return before, sum(found is not None and item.group > found.group for item in single)
-
-    before, after = once(workflow)
-    reports = len(review.accepted) - len(review.stopped) if review is not None and review.report == "separate" else 1
-    return after * reports + sum(before if path.workflow is None else once(path.workflow)[0] for path in paths)
