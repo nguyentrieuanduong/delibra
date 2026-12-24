@@ -9,7 +9,8 @@ import pytest
 from app.storage import ConflictError, NotFoundError
 from app.workflow_library import WorkflowLibrary
 from app.workflows import (
-    CLARIFY, FORMAT, Workflow, WorkflowError, built_in_workflows, copy_workflow, most_turns, plan, research_template,
+    CLARIFY, FORMAT, ItemList, Workflow, WorkflowError, WorkItem, built_in_workflows, copy_workflow, expand,
+    most_turns, plan, research_template,
 )
 
 
@@ -24,6 +25,14 @@ def workflow(*stages: dict, **more) -> dict:
 
 def stage(item_id: str, *items: dict, **more) -> dict:
     return {"id": item_id, "name": item_id, "items": list(items), **more}
+
+
+def each(**more) -> dict:
+    return {"grouping": "separate", "limit": None, "source": "", **more}
+
+
+def items(*titles: str, allowed: int = 9) -> ItemList:
+    return ItemList(tuple(WorkItem(title, (title,)) for title in titles), allowed)
 
 
 def test_built_in_workflows_round_trip_and_keep_the_approved_guidance() -> None:
@@ -42,8 +51,10 @@ def test_built_in_workflows_round_trip_and_keep_the_approved_guidance() -> None:
 def test_the_workload_preview_counts_every_cycle_and_preparation() -> None:
     template, single = built_in_workflows()
 
-    assert most_turns(template) == 7 * 2 * 3 + 6 * 2  # seven debates, two agents, three cycles, six with preparation
-    assert most_turns(single) == 7
+    # Seven debates, two agents, three cycles, six with preparation; two forms with three extra turns each.
+    assert most_turns(template) == 7 * 2 * 3 + 6 * 2 + 2 * 3
+    assert most_turns(single) == 7 + 3  # in a chat the user finishes the form
+    assert most_turns(template, {"analyze": 3}) == most_turns(template) + 2 * (2 * 3 + 2)
 
 
 def test_the_nearest_level_that_chooses_agents_wins() -> None:
@@ -78,9 +89,15 @@ def test_with_previous_joins_only_a_neighbour_in_the_same_place() -> None:
     ({"stages": [stage("s", task("a", agents=["Nobody"]))]}, "unknown agent role Nobody"),
     ({"stages": [stage("s", task("a"), task("a"))]}, "same id"),
     ({"stages": [stage("s", task("a", max_cycles=0))]}, "cycles must be a whole number"),
-    ({"stages": [stage("s", task("a", repeat=3))]}, "unknown fields: repeat"),
+    ({"stages": [stage("s", task("a", rounds=3))]}, "unknown fields: rounds"),
     ({"stages": [stage("s", task("a", mode="debate", agreement="n_agree"))]}, "how many agents must agree"),
     ({"stages": [stage("s", task("a", mode="debate", agreement="n_agree", agreement_threshold=4))]}, "only 3 agents"),
+    ({"stages": [stage("s", task("a", repeat=each(limit=0)))]}, "from 1 to 50"),
+    ({"stages": [stage("s", task("a", repeat=each(source="b")), task("b"))]}, "must come before it"),
+    ({"stages": [stage("s", task("a"), task("b", with_previous=True, repeat=each(source="a")))]}, "must come before it"),
+    ({"stages": [stage("s", task("a", repeat=each()), task("b", repeat=each(source="a")))]}, "must run only once"),
+    ({"stages": [stage("s", task("a"), task("b", repeat=each(source="a")), task("c", repeat=each(source="a")))]},
+     "only one repeat"),
     ({"format": "delibra-workflow/2"}, "format this version cannot read"),
     # Teams nothing uses are checked too: the editor shows them.
     ({"agents": ["Nobody"], "stages": [stage("s", task("a", agents=["Lead"]))]}, "unknown agent role Nobody"),
@@ -167,3 +184,37 @@ def test_a_broken_file_is_named_and_does_not_hide_the_others(tmp_path: Path) -> 
     (tmp_path / "workflows" / "broken.json").write_text("{", encoding="utf-8")
 
     assert library.saved() == ([made], ["broken.json"])
+
+
+def nested_repeats() -> Workflow:
+    """Per company: collect, list its risks, study each risk; then one comparison."""
+
+    return Workflow.from_dict(workflow(stage(
+        "s", {"kind": "substage", "id": "u", "name": "u", "repeat": each(), "approval": True,
+              "tasks": [task("list"), task("risk", repeat=each(source="list"))]}, task("compare"))))
+
+
+def test_a_repeat_becomes_one_task_per_allowed_item() -> None:
+    definition = Workflow.from_dict(workflow(stage("s", task("a"), task("b", repeat=each()), task("c"))))
+
+    assert [item.id for item in expand(definition, {}).tasks] == ["a", "c"]
+    assert [item.key for item in expand(definition, {}).open] == ["b"]
+    some = expand(definition, {"b": items("x", "y", "z", allowed=2)})
+    assert [item.id for item in some.tasks] == ["a", "b_1", "b_2", "c"] and len(some.open) == 1
+    assert (some.tasks[2].parts[0].item.title, some.tasks[2].parts[0].number) == ("y", 2)
+    assert expand(definition, {"b": items("x")}).open == ()
+
+
+def test_each_run_of_a_repeated_substage_has_its_own_lists_and_sees_only_itself() -> None:
+    plan_ = expand(nested_repeats(), {"u": items("Acme", "Beta"), "risk_1": items("debt", "fraud")})
+
+    assert [item.id for item in plan_.tasks] == ["list_1", "risk_1_1", "risk_1_2", "list_2", "compare"]
+    assert [item.key for item in plan_.open] == ["risk_2"]
+    assert [place.id for place in plan_.places] == ["u_1", "u_2", "s"]
+    by_id = {item.id: item for item in plan_.tasks}
+
+    def before(name: str) -> list[str]:
+        return [item.id for item in plan_.tasks if by_id[name].after(item.group, item.substage, item.lane)]
+
+    assert before("risk_1_2") == ["list_1"]
+    assert before("compare") == ["list_1", "risk_1_1", "risk_1_2", "list_2"]
