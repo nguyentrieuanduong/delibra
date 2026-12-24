@@ -81,6 +81,8 @@ def quota_notice(record: RoundRecord | None) -> str | None:
             f"Auto paused: {provider} quota limit reached."
             " Continue Auto when you are ready."
         )
+    if record.source.type == "workflow":
+        return f"{provider} quota limit reached: this task is paused. Retry it when you are ready."
     # Nothing was paused on a hand-sent prompt; claiming otherwise would be a
     # fabricated explanation.
     return (
@@ -362,10 +364,10 @@ def chat_reply_running(session: SessionConfig) -> bool:
 
 
 def project_idle(store: ProjectStore) -> bool:
-    """Nothing runs, as stored: no Auto run and no agent mid-turn. The note
+    """Nothing runs, as stored: no Auto run, no workflow and no agent mid-turn. The note
     edit routes also check the in-memory runners, under the lock."""
 
-    return store.active_auto_run_id() is None and not any(
+    return store.active_auto_run_id() is None and store.active_workflow_run_id() is None and not any(
         session.status == "running" for session in store.list_sessions()
     )
 

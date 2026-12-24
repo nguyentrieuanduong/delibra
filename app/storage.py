@@ -3599,8 +3599,11 @@ class ProjectStore:
         the project lock alone could lose the round's end, or the turn's save the grant."""
 
         config = self.load_session(session_id)
+        before = {*config.code_grants}, {*config.code_hosts}
         change(config)
-        self.save_session(config, grants=True)
+        # Access that was taken away must not come back from the recovery copy either.
+        removed = not (before[0] <= {*config.code_grants} and before[1] <= {*config.code_hosts})
+        self.save_session(config, grants=True, replace_recovery=removed)
         return config
 
     def list_sessions(self) -> list[SessionConfig]:

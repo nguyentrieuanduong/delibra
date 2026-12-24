@@ -309,8 +309,19 @@ async def remove_agent_grant(
         listed.remove(value)
 
     session_id = validate_id(session_id, "session id")
-    async with request.app.state.locks.project_sessions(project.id, [session_id]):
-        config = await asyncio.to_thread(store.update_session_grants, session_id, remove)
+    # Workflow tasks run as copies of the agent: a removed grant is removed there too. The copies go
+    # first, so after an interruption the agent still shows the grant and it can be removed again.
+    # The project lock keeps new copies from being made meanwhile.
+    locks = request.app.state.locks
+    async with locks.project_lock(project.id):
+        copies = [copy.id for copy in store.list_workflow_sessions()
+                  if copy.workflow is not None and copy.workflow.source_id == session_id
+                  and value in (copy.code_grants if kind == "write" else copy.code_hosts)]
+        for copy_id in copies:
+            async with locks.sessions(project.id, [copy_id]):
+                await asyncio.to_thread(store.update_session_grants, copy_id, remove)
+        async with locks.sessions(project.id, [session_id]):
+            config = await asyncio.to_thread(store.update_session_grants, session_id, remove)
     return request.app.state.templates.TemplateResponse(
         request=request, name="_code_grants.html", context={"grants": agent_grants_view(project, config, True)}
     )

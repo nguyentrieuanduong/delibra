@@ -60,6 +60,7 @@ from app.routes.runs import router as runs_router
 from app.routes.sessions import router as sessions_router
 from app.routes.usage import router as usage_router
 from app.routes.guards import code_local_only
+from app.workflow_manager import WorkflowManager
 from app.runner import AdapterFactory, CodeExecutionLocalOnly, RunManager
 from app.security import (
     AccessHolder,
@@ -306,6 +307,10 @@ def create_app(
                 downloads=download_manager,
                 mcp=mcp,
             )
+            workflow_manager = WorkflowManager(
+                registry=registry, locks=locks, settings=app_settings, runner=manager, events=events)
+            download_manager.saving = workflow_manager.pool.saving
+            app.state.workflow_manager = workflow_manager
             app.state.registry = registry
             app.state.locks = locks
             app.state.manager = manager
@@ -362,8 +367,9 @@ def create_app(
                             project.id,
                             ", ".join(issue.session_id for issue in migration.issues),
                         )
-                    for session in store.list_sessions():
+                    for session in store.list_all_sessions():
                         store.reconcile_session(session.id)
+                    workflow_manager.recover(store)
                     auto_migration = await auto_manager.reconcile_project(project.id)
                     session_ids = [session.id for session in store.list_sessions()]
                     async with locks.project_sessions(project.id, session_ids):
@@ -432,6 +438,7 @@ def create_app(
                 # call stops whatever that started.
                 try:
                     await download_manager.shutdown()
+                    await workflow_manager.shutdown()
                     await auto_manager.shutdown()
                     await download_manager.shutdown()
                     await manager.shutdown()
@@ -473,10 +480,11 @@ def create_app(
     app.state.restore_tasks = set()
 
     def restore_ended(project_id: str) -> None:
-        for kind in ("transfers", "notes"):  # what the project's open pages skipped meanwhile
+        for kind in ("transfers", "notes", "workflow"):  # what the project's open pages skipped meanwhile
             app.state.events.publish(kind, project_id)
 
     app.state.restore_gate = RestoreGate(restore_ended)
+    app.state.workflow_manager = None
     app.state.download_manager = None
     app.state.converter_pack_job = app.state.converter_pack_task = None
     app.state.converter_models_task = None
