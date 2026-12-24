@@ -18,6 +18,7 @@ from app.workflow_runs import BoundAgent, TurnRef, WorkflowRunStore
 from tests.test_auto import PlannedOutput
 from tests.test_restore import rewrite
 from tests.test_routes_projects import project_app
+from tests.test_workflow_branching import back
 from tests.test_workflow_requests import files
 from tests.test_workflow_wiring import Site, definition, task
 
@@ -300,3 +301,21 @@ def test_questions_forms_and_proposals_come_back_as_history(tmp_path: Path) -> N
     run = WorkflowRunStore(fresh(project)).load(1)
     assert (run.status, run.tasks["a"].forms[0].content["recommendation"]) == ("stopped", "BUY IT")
     assert run.proposals[0].status == "outdated"
+
+
+def test_paths_and_earlier_results_come_back_as_history(tmp_path: Path) -> None:
+    site = Site(tmp_path, definition(task("a"), task("e", compare=True, approval=True)),
+                [PlannedOutput("ONE"), files("x", review=back("a")), PlannedOutput("TWO"), files("y", review=back("a"))])
+    with site.client() as client:
+        site.start(client)
+        site.until(lambda run: run.tasks["e"].status == "approval")
+        assert client.post(f"{site.url}/1/tasks/e/follow", data={"shown": "1", "attempt": "1"}).status_code == 204
+        site.until(lambda run: run.tasks["e"].status == "approval" and run.tasks["e"].attempt == 2)
+        assert client.post(f"{site.url}/1/pause").status_code == 204
+        site.until(lambda run: run.status == "paused")
+    archive = clear_project(fresh(site.store), "history", view_limit=1000)
+    bring_back(fresh(site.store), archive.name)
+    runs = WorkflowRunStore(fresh(site.store))
+    (run,) = runs.list()[0]
+    assert (run.status, run.paths[0].returns) == ("stopped", 1)
+    assert [runs.reply(turn) for turn in run.history[0].turns] == ["ONE"]

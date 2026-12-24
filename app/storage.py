@@ -773,7 +773,7 @@ def _valid_json(path: Path) -> bool:
     return True
 
 
-def atomic_write_json(path: Path, data: Any) -> None:
+def atomic_write_json(path: Path, data: Any, *, indent: int | None = 2) -> None:
     """Atomically replace JSON while preserving the last valid current as `.bak`.
 
     Backup rotation is itself atomic: current -> `.bak.tmp` -> `.bak`, then the new
@@ -781,7 +781,7 @@ def atomic_write_json(path: Path, data: Any) -> None:
     """
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    encoded = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    encoded = (json.dumps(data, indent=indent, sort_keys=True) + "\n").encode("utf-8")
     temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
     backup = path.with_name(f"{path.name}.bak")
     backup_temporary = path.with_name(f".{path.name}.bak.tmp")

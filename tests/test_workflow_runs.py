@@ -7,17 +7,19 @@ from pathlib import Path
 
 import pytest
 
+from app import workflow_paths, workflows
 from app.models import SessionConfig
 from app.storage import ConflictError, NotFoundError, ProjectStore, RegistryStore, StorageError
-from app.workflow_forms import FormError, clean_decision, clean_items
+from app.workflow_forms import FormError, clean_decision, clean_items, clean_review
+from app.workflow_paths import Review, RunPath
 from app.workflow_prompts import form_states, render_context, turn_prompt
 from app.workflow_runs import (
-    BoundAgent, Decision, Proposal, TurnRef, WorkflowNote, WorkflowRun, WorkflowRunStore, add_form, apply_change,
-    current_form, form_settled, held_by_proposal, is_finished, next_form_role, preview_change, ready_tasks,
-    result_turns, set_list, upstream, waiting_approvals,
+    BoundAgent, Decision, Focus, Proposal, TaskRun, TurnRef, WorkflowNote, WorkflowRun, WorkflowRunStore, add_form,
+    apply_change, current_form, form_settled, held_by_proposal, is_finished, list_state, log_approval, next_form_role, preview_change, ready_tasks,
+    result_turns, set_list, upstream, versions, waiting_approvals,
 )
 from app.workflow_views import run_context
-from app.workflows import FORMAT, ItemList, Workflow, WorkItem
+from app.workflows import FORMAT, Instance, ItemList, Workflow, WorkItem
 from tests.test_workflows import nested_repeats
 
 AGENTS = {"Lead": BoundAgent("1" * 32, "Ann", "claude", "", "low"),
@@ -52,7 +54,7 @@ def reply(store: ProjectStore, run: WorkflowRun, task_id: str, role: str, phase:
     session_id = entry.sessions.setdefault(role, f"{len(store.list_all_sessions()) + 10:032x}")
     if not any(item.id == session_id for item in store.list_all_sessions()):
         store.create_session(SessionConfig(
-            id=session_id, name=f"{role} {task_id}", agent="claude", model="", effort="low", role_instructions="",
+            id=session_id, name=f"{role} {task_id} {session_id[-4:]}", agent="claude", model="", effort="low", role_instructions="",
             cli_session_id=None, status="idle", created_at="2026-12-22T00:00:00Z"))
     turn = TurnRef(session_id, len(entry.turns) + 1, role, phase, "complete", **more)
     path = WorkflowRunStore(store).reply_path(turn)
@@ -178,7 +180,7 @@ def lists(*titles: str, allowed: int = 9) -> ItemList:
 
 def finish(run: WorkflowRun, *ids: str) -> None:
     for item in ids:
-        run.tasks[item].status = "done"
+        run.tasks[item].status, run.tasks[item].inputs = "done", versions(run, item)
 
 
 def ready(run: WorkflowRun) -> list[str]:
@@ -382,3 +384,94 @@ def test_a_change_says_what_else_it_does(store: ProjectStore) -> None:
     notes = [change["note"] for change in run_context(run, busy=(), waiting=())["proposals"][0]["changes"]]
     assert notes == ["Runs once per item of “Each”: 2 runs now.", "Your approval of its result goes with it.",
                      "Your decision in it goes with it.", ""]
+
+
+@pytest.mark.parametrize("damage", [
+    lambda data: data.update(paths=[]),
+    lambda data: data["paths"][0].update(n="1"),
+    lambda data: data["paths"][1].update(parent=7),
+    lambda data: data["paths"][1].update(asked={"Q1": ["open"]}),
+    lambda data: data["paths"][1]["workflow"].update(stages=[]),
+    lambda data: data["review"].update(accepted=[9]),
+    lambda data: data["review"].update(accepted=[1, 1]),
+    lambda data: data["review"].update(accepted=[]),
+    lambda data: data["review"].update(stopped=[1, 1]),
+    lambda data: data["review"].update(accepted=[1], stopped=[2]),
+    lambda data: data["review"].update(report="none"),
+    lambda data: data["history"][0].update(focus={"question": 4, "by": "user"}),
+    lambda data: data["history"][0].update(review={"accepted": [9], "report": "joint", "by": "user", "at": "now"}),
+    lambda data: data["tasks"]["a"].update(origin=["a"]),
+    lambda data: data["approval_log"][0].update(tasks={"a": "1"}),
+    lambda data: data["lists"]["b"].update(made=1),
+    lambda data: data["tasks"]["c"]["forms"][0]["content"].update(outcome="maybe"),
+])
+def test_a_damaged_path_makes_the_run_unreadable(store: ProjectStore, damage) -> None:
+    files, run = make(store, definition({"id": "s", "name": "S", "items": [
+        task("a"), task("b", repeat={"grouping": "separate", "limit": 1, "source": "a"}), task("c", compare=True)]}))
+    run.paths.append(RunPath(2, "Second", "now", parent=1, workflow=run.workflow, asked={"Q1": ["open", 0]}))
+    run.match_tasks()
+    set_list(run, "b", ItemList((WorkItem("Debt", ("Debt",)),), 1))
+    finish(run, "a", "b_1")
+    run.review = Review([1, 2], "joint", "user", "now")
+    log_approval(run, "s", "now")
+    run.history.append(TaskRun("a", 3, focus=Focus("why", "user"), review=Review([1], "joint", "user", "now")))
+    run.tasks["a"].origin = ["a", 1]
+    add_form(run.tasks["c"], "review", reply(store, run, "c", "Lead", "single", "x"), clean_review({
+        "outcome": "return", "summary": "s", "paths": [{"path": 1, "assessment": "x"}], "tasks": ["a"],
+        "question": "q"}), confirmed=True)
+    run.tasks["c"].inputs = versions(run, "c")
+    files.save(run)
+    assert files.load(1) == run
+    data = json.loads(json.dumps(run.to_dict()))
+    damage(data)
+    with pytest.raises(StorageError, match="cannot be read"):
+        WorkflowRun.from_dict(data)
+
+
+REPEATED = {"grouping": "separate", "limit": 1, "source": ""}
+
+
+@pytest.mark.parametrize("items, lists_", [
+    ([task("a"), task("b"), task("c", compare=True)], {}),
+    ([task("a", repeat=REPEATED), task("b", repeat=REPEATED)], {}),
+    ([{"kind": "substage", "id": name, "name": name, "repeat": REPEATED, "tasks": [task(f"{name}1")]} for name in "uv"], {}),
+    ([task("a", repeat=REPEATED), task("c", compare=True), *(task(f"d{n}") for n in range(20))], {}),
+    ([task("a")], {f"zz{n}": {"items": [], "allowed": 0, "left_out": []} for n in range(500)}),
+])
+def test_a_crafted_run_with_many_paths_is_refused_early(store: ProjectStore, monkeypatch, items, lists_) -> None:
+    """A small archive must not keep Delibra busy for minutes: neither tasks, nor repeats without a list, nor lists."""
+
+    _files, run = make(store, definition({"id": "s", "name": "S", "items": items}))
+    data = json.loads(json.dumps(run.to_dict()))
+    data["paths"] += [{**data["paths"][0], "n": number, "parent": 1} for number in range(2, 400)]
+    data["lists"] = lists_
+    made = []
+    monkeypatch.setattr(workflow_paths, "MAX_OPEN", 100)
+    monkeypatch.setattr(workflows, "Instance", lambda *a, **k: made.append(1) or Instance(*a, **k))
+    with pytest.raises(StorageError, match="more work than|tasks do not match"):
+        WorkflowRun.from_dict(data)
+    assert len(made) <= 200
+
+
+def test_a_crafted_list_of_a_repeat_inside_a_repeat_is_refused_early(store: ProjectStore, monkeypatch) -> None:
+    _files, run = make(store, nested_repeats())
+    data = json.loads(json.dumps(run.to_dict()))
+    entry = {"title": "x", "aspects": [], "sources": []}
+    data["lists"] = {"u": {"items": [entry] * 51, "allowed": 51, "left_out": []}}
+    with pytest.raises(StorageError, match="too many items"):
+        WorkflowRun.from_dict(json.loads(json.dumps(data)))
+    data["lists"] = {"u": {"items": [entry] * 50, "allowed": 50, "left_out": []}}
+    with pytest.raises(StorageError, match="more work than"):
+        WorkflowRun.from_dict(data)
+
+
+def test_a_list_saved_before_lists_had_names_gets_one_that_stays(store: ProjectStore) -> None:
+    """The page sends the name back with "Run them" (WF2 saved none)."""
+
+    _files, run = make(store, definition({"id": "s", "name": "S", "items": [
+        task("a"), task("b", repeat={"grouping": "separate", "limit": 1, "source": "a"})]}))
+    set_list(run, "b", lists("X", "Y", allowed=1))
+    data = json.loads(json.dumps(run.to_dict()))
+    del data["lists"]["b"]["made"]
+    first, second = (WorkflowRun.from_dict(json.loads(json.dumps(data))) for _ in range(2))
+    assert list_state(first, "b") and list_state(first, "b") == list_state(second, "b")

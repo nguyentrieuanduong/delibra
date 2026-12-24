@@ -8,6 +8,7 @@ from app.download_fetch import FetchError, FetchResult
 from app.download_manager import DownloadManager, DownloadTurn
 from app.download_model_check import CheckError
 from app.doc_convert import ConvertResult
+from app.download_rules import converted_output
 from app.download_store import DownloadStore
 from app.questions import prepare_spool
 from app.storage import StorageError
@@ -1554,15 +1555,16 @@ async def test_converted_markdown_is_saved_only_inside_the_saving_gate(tmp_path)
         return ConvertResult("converted", None, b"Sample report", "pdf")
 
     @asynccontextmanager
-    async def gate(project_id, session_id):
-        asked.append((project_id, session_id))
+    async def gate(project_id, session_id, path):
+        asked.append((project_id, session_id, path))
         await opened.wait()
         yield
 
     manager.converter, manager.saving = fake, gate
+    saved_as = converted_output("raw", source.name)
     row = manager.convert_manual(turn.project_root, turn.store_root, turn.project_id, "raw", source.name)
     await until(lambda: bool(asked))
-    assert asked == [("p1", "")]
+    assert asked == [("p1", "", saved_as)]
     assert not list(turn.project_root.rglob("*.md"))
     opened.set()
     await drain(manager)

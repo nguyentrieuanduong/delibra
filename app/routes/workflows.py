@@ -20,7 +20,7 @@ from app.workflow_forms import OPTION_TEXTS, RECORD_TEXTS
 from app.workflow_library import WorkflowLibrary
 from app.workflow_manager import WorkflowManager
 from app.workflow_runs import WorkflowRun
-from app.workflow_views import alone_agents, run_context, start_context, turn_of
+from app.workflow_views import alone_agents, change_context, run_context, start_context, turn_of
 from app.workflows import used_roles
 
 router = APIRouter()
@@ -56,7 +56,7 @@ async def start_workflow(request: Request, project_id: str):
     require_local_for_agents(request, ProjectStore(project), chosen.values())
     try:
         run = await _manager(request).start(project.id, workflow, topic, chosen, local=is_loopback_client(request),
-                                           limits=_limits(form))
+                                           limits=_limits(form), auto_branches=_auto_branches(form))
     except StorageError as exc:
         return await _start_page(request, project, workflow_id, error=_sentence(str(exc)),
                                  typed={"topic": topic, "agents": chosen, "form": dict(form)}, status_code=422)
@@ -133,6 +133,52 @@ RUN = "/projects/{project_id}/workflows/{number}"
 TASK = RUN + "/tasks/{task_id}"
 
 
+@router.get(RUN + "/paths/{path}", response_class=HTMLResponse)
+async def change_path(request: Request, project_id: str, number: int, path: int):
+    """Go back, branch or close: a page of its own, so the run's updates never touch what is typed."""
+
+    project = request_project(request, project_id)
+    run = _manager(request).get(project.id, number)
+    if run.status in ("done", "stopped"):
+        return RedirectResponse(_run_url(project, number), status_code=303)
+    return request.app.state.templates.TemplateResponse(
+        request=request, name="workflow_path.html",
+        context={"project": project, "run_url": _run_url(project, number), **change_context(run, path)})
+
+
+def _changed(project: Project, number: int) -> Response:
+    return Response(status_code=204, headers={"HX-Redirect": _run_url(project, number)})
+
+
+def _chosen(boxes: list[str]) -> dict[str, str]:
+    """The ticked tasks, each with the state in which the page showed it."""
+
+    return {name: shown for name, _colon, shown in (box.partition(":") for box in boxes)}
+
+
+@router.post(RUN + "/return")
+async def go_back(request: Request, project_id: str, number: int, task: list[str] = Form([]),
+                  question: str = Form(""), returns: int = Form(0)):
+    project, _run = _steering(request, project_id, number)
+    await _manager(request).go_back(project.id, number, _chosen(task), question, returns=returns)
+    return _changed(project, number)
+
+
+@router.post(RUN + "/branch")
+async def branch(request: Request, project_id: str, number: int, task: list[str] = Form([]),
+                 name: str = Form(""), question: str = Form("")):
+    project, _run = _steering(request, project_id, number)
+    await _manager(request).branch(project.id, number, _chosen(task), name, question)
+    return _changed(project, number)
+
+
+@router.post(RUN + "/paths/{path}/close")
+async def close_path(request: Request, project_id: str, number: int, path: int, reason: str = Form("")):
+    project, _run = _steering(request, project_id, number)  # closing can start the comparison
+    await _manager(request).close_path(project.id, number, path, reason)
+    return _changed(project, number)
+
+
 @router.post(RUN + "/pause")
 async def pause_run(request: Request, project_id: str, number: int):
     await _manager(request).pause(request_project(request, project_id).id, number)
@@ -153,9 +199,9 @@ async def resume_run(request: Request, project_id: str, number: int):
 
 
 @router.post(RUN + "/approve/{item_id}")
-async def approve_stage(request: Request, project_id: str, number: int, item_id: str):
+async def approve_stage(request: Request, project_id: str, number: int, item_id: str, shown: str = Form("")):
     project, _run = _steering(request, project_id, number)
-    await _manager(request).approve_stage(project.id, number, item_id)
+    await _manager(request).approve_stage(project.id, number, item_id, shown=shown)
     return _done()
 
 
@@ -248,18 +294,37 @@ def _typed_items(form: Any) -> dict[str, Any]:
                       if title.strip() or lines.strip() or places.strip()]}
 
 
+def _auto_branches(form: Any) -> int:
+    if form.get("branches") != "true":
+        return 0
+    allowed = _whole(form.get("auto_branches"), "The number of branches")
+    if not allowed:
+        raise StorageError("Say how many branches the agents may create, or untick the box")
+    return allowed
+
+
+@router.post(TASK + "/follow")
+async def follow_review(request: Request, project_id: str, number: int, task_id: str, shown: int = Form(...),
+                        attempt: int = Form(...)):
+    project, _run = _steering(request, project_id, number)
+    await _manager(request).follow_review(project.id, number, task_id, shown=shown, attempt=attempt)
+    return _done()
+
+
 @router.post(TASK + "/approve")
 async def approve_task(request: Request, project_id: str, number: int, task_id: str):
     form = await request.form()  # it can take long to arrive: who may act is checked after it
     project, _run = _steering(request, project_id, number)
-    shown = _whole(form.get("shown"), "shown")
-    if shown is None:
+    shown, attempt = _whole(form.get("shown"), "shown"), _whole(form.get("attempt"), "attempt")
+    if shown is None or attempt is None:
         raise StorageError("The form is incomplete; reload the page")
     await _manager(request).approve(
-        project.id, number, task_id, shown=shown, choice=str(form.get("choice", "")),
+        project.id, number, task_id, shown=shown, attempt=attempt, choice=str(form.get("choice", "")),
         reason=str(form.get("reason", "")), constraints=str(form.get("constraints", "")),
         action=str(form.get("next_step", "approve")), record=_typed_record(form), items=_typed_items(form),
-        limits=_limits(form))
+        limits=_limits(form), accepted=[number for value in _typed(form, "accept")
+                                        if (number := _whole(value, "A path")) is not None],
+        report=str(form.get("report", "joint")))
     return _done()
 
 
@@ -281,7 +346,7 @@ async def write_list(request: Request, project_id: str, number: int, key: str):
 
 @router.post(RUN + "/lists/{key}/extra")
 async def settle_extra(request: Request, project_id: str, number: int, key: str,
-                       shown: int = Form(...), allow: str = Form("")):
+                       shown: str = Form(...), allow: str = Form("")):
     project, _run = _steering(request, project_id, number)
     await _manager(request).settle_extra(project.id, number, key, shown=shown, allow=allow == "true")
     return _done()

@@ -1,10 +1,14 @@
 {% set task_url = run_url ~ "/tasks/" ~ task.id %}
+{# Names what the user fills in: it stays through updates, and starts afresh when the task is done again. #}
+{% set work = task.id ~ "-" ~ task.attempt %}
 <article class="workflow-task" id="task-{{ task.id }}" data-state="{{ task.state }}">
-  <h3>{{ task.name }}{% if task.parts %}: {{ task.parts[-1].item.title }}{% endif %} <span class="workflow-state">{{ task.status }}{% if task.cycles and task.turns %} · cycle {{ task.cycles }}{% endif %}</span></h3>
+  <h3>{{ task.name }}{% if task.parts %}: {{ task.parts[-1].item.title }}{% endif %} <span class="workflow-state">{{ task.status }}{% if task.cycles and task.turns %} · cycle {{ task.cycles }}{% endif %}{% if task.attempt > 1 %} · version {{ task.attempt }}{% endif %}</span></h3>
   <p class="hint">{{ task.mode }} · {% for item in task.agents %}{{ item.role }}: {{ item.agent.name }} ({{ item.agent.agent }}, {{ item.agent.model|model_label }}, {{ item.agent.effort }}){% if not loop.last %} · {% endif %}{% endfor %}</p>
   {% if task.reason %}<p class="notice" role="status">{{ task.reason }}</p>{% endif %}
+  {% if task.focus %}<p class="workflow-text"><strong>To look at now:</strong> {{ task.focus.question }}</p>{% endif %}
+  {% if task.copied %}<p class="hint">Done before this path branched off: <a href="#{{ task.copied.anchor }}">see the result there</a>{% if task.copied.attempt > 1 %} (version {{ task.copied.attempt }}){% endif %}.</p>{% endif %}
   {% if task.message_error %}<p class="notice" role="status">Your last message got no answer: {{ task.message_error }}</p>{% endif %}
-  <details id="about-{{ task.id }}-{{ run.revision }}" hx-preserve="true"><summary>Instructions and inputs</summary>
+  <details id="about-{{ task.id }}-{{ task.revision }}" hx-preserve="true"><summary>Instructions and inputs</summary>
     <p class="workflow-text">{{ task.instructions or "No instructions." }}</p>
     {% if task.parts %}{% for part in task.parts %}<p class="hint">Item {{ part.number }} of {{ part["items"]|length }}: {{ part.item.title }}{% if part.item.aspects|list != [part.item.title] %} ({{ part.item.aspects|join("; ") }}){% endif %}</p>{% endfor %}{% endif %}
     <p class="hint">Receives the topic{% if task.inputs %} and the results of: {{ task.inputs|join(", ") }}{% endif %}.</p>
@@ -20,28 +24,18 @@
       </details>
     {% endif %}
   {% endfor %}
-  {% for question in task.questions %}
-    <div class="workflow-question" id="question-{{ question.id }}">
-      <p><strong>{{ question.id }}</strong> · {{ question.asked_by_name }} asks{% if question.blocking %} <span class="question-badge">blocking</span>{% endif %}{% if question.status == "dismissed" %} · dismissed{% endif %}</p>
-      <p class="workflow-text">{{ question.question }}</p>
-      {% if question.assumption %}<p class="hint workflow-text">Assuming: {{ question.assumption }}</p>{% endif %}
-      {% if question.answer %}<p class="workflow-text">Your answer: {{ question.answer }}</p>{% endif %}
-      {% set waits = question.id in task.blocked_by %}
-      {% if (question.status in ("open", "answered") or waits) and open %}
-        <form method="post" hx-post="{{ run_url }}/questions/{{ question.id }}" data-refusal-popup hx-swap="none">
-          {% if question.status != "dismissed" %}<label>{{ "Change your answer" if question.answer else "Your answer" }} <textarea id="answer-{{ question.id }}-{{ question.answers|length }}" name="answer" rows="2" maxlength="20000" hx-preserve="true"></textarea></label>
-          <button type="submit">Save answer</button>{% endif %}
-          {% if question.status == "open" or waits %}<button type="submit" name="dismiss" value="true">Dismiss</button>{% endif %}
-        </form>
-      {% endif %}
-    </div>
-  {% endfor %}
+  {% for old in task.earlier %}{{ earlier_view(old) }}{% endfor %}
+  {% if task.review %}
+    {% if task.review.covered %}<details id="covered-{{ task.id }}-{{ task.attempt }}" hx-preserve="true"><summary>Compares {{ task.review.covered|length }} path{{ "" if task.review.covered|length == 1 else "s" }}</summary><ul>{% for number, names in task.review.covered.items() %}<li>Path {{ number }}: {{ names|join(", ") }}</li>{% endfor %}</ul></details>{% endif %}
+    {% if task.review.choice %}<div class="workflow-decision">{{ choice_view(task.review.choice) }}</div>{% endif %}
+  {% endif %}
+  {% for question in task.questions %}{{ question_view(question, task.open, question.id in task.blocked_by) }}{% endfor %}
   {% if task.versions %}{{ versions_view(task.versions, task.id) }}{% endif %}
   {% if task.decision %}
     <div class="workflow-decision"><strong>Your decision</strong><p class="workflow-text">{{ task.decision.choice }}</p>
       {% if task.decision.reason %}<p class="workflow-text">Reason: {{ task.decision.reason }}</p>{% endif %}
       {% if task.decision.constraints %}<p class="workflow-text">Limits: {{ task.decision.constraints }}</p>{% endif %}
-      {% if task.decision.record %}<details id="saved-record-{{ task.id }}" hx-preserve="true"><summary>Decision record{% if task.record and task.record.edited %} (you changed the agents' version){% endif %}{% if not task.decision.agreed %} · the agents had not agreed{% endif %}</summary>{{ record_view(task.decision.record) }}</details>{% endif %}</div>
+      {% if task.decision.record %}<details id="saved-record-{{ work }}" hx-preserve="true"><summary>Decision record{% if task.record and task.record.edited %} (you changed the agents' version){% endif %}{% if not task.decision.agreed %} · the agents had not agreed{% endif %}</summary>{{ record_view(task.decision.record) }}</details>{% endif %}</div>
   {% endif %}
   {% if task.can_stop or task.can_retry %}
     <div class="workflow-item-head">
@@ -68,28 +62,46 @@
       <button type="submit">Add cycles</button>
     </form>
   {% endif %}
+  {% if task.can_follow %}
+    <div class="notice"><strong>The agents ask for more work{% if not task.review.settled %} (not agreed){% endif %}</strong>
+      <p>{% if task.review.content.outcome == "return" %}Path {{ task.review.path }} goes back and does again{% else %}A new branch “{{ task.review.content.name }}” from path {{ task.review.path }} does anew{% endif %}: {{ task.review.tasks|join(", ") }}</p>
+      <p class="workflow-text">{{ task.review.content.question }}</p>
+      {% if task.doubtful %}<p>Delibra could not match this review with the agent's own report. Another program may have sent it: check it before you follow it.</p>{% endif %}
+      <form method="post" class="inline-form" hx-post="{{ task_url }}/follow" data-refusal-popup hx-swap="none" hx-confirm="Do this now? The comparison starts again when the work is done."><input type="hidden" name="attempt" value="{{ task.attempt }}"><input type="hidden" name="shown" value="{{ task.turn_count }}"><button type="submit">{{ "Go back as proposed" if task.review.content.outcome == "return" else "Create this branch" }}</button></form>
+    </div>
+  {% endif %}
   {% if task.can_approve %}
     {% if task.review_early %}<p class="hint">You can also finish this task now, without the agents' agreement{% if task.blocked_by %}, once you have answered or dismissed {{ task.blocked_by|join(", ") }}{% endif %}:</p>{% endif %}
     <form method="post" class="workflow-approve" hx-post="{{ task_url }}/approve" data-refusal-popup hx-swap="none">
+      <input type="hidden" name="attempt" value="{{ task.attempt }}">
       <input type="hidden" name="shown" value="{{ task.turn_count }}">
-      {% if task.doubtful %}<p class="notice">Delibra could not match {{ "this record" if task.asks_decision else "this list" }} with the agent's own report. Another program may have sent it: check it before you save.</p>{% endif %}
+      {% if task.doubtful and not task.can_follow %}<p class="notice">Delibra could not match {{ "this record" if task.asks_decision else "this review" if task.review else "this list" }} with the agent's own report. Another program may have sent it: check it before you save.</p>{% endif %}
       {% if task.asks_decision %}
-        {{ record_fields(task.record, task.id, task.review_early) }}
+        {{ record_fields(task.record, work, task.review_early) }}
         {# In full: a field shows only its first lines, and an empty choice accepts all of it. #}
         {% if task.record.version %}<p class="hint workflow-text">The agents recommend: {{ task.record.content.recommendation }}</p>{% endif %}
-        <label class="auto-choice"><input type="radio" id="next-{{ task.id }}-approve" name="next_step" value="approve" checked hx-preserve="true"> Go on with the recommendation above</label>
-        <label class="auto-choice"><input type="radio" id="next-{{ task.id }}-other" name="next_step" value="other" hx-preserve="true"> Go on with another direction</label>
-        <label class="auto-choice"><input type="radio" id="next-{{ task.id }}-stop" name="next_step" value="stop" hx-preserve="true"> Stop the workflow here</label>
-        <label>What do you choose? {% if task.record.version %}(empty: the recommendation, as it stands above) {% endif %}<textarea id="choice-{{ task.id }}" name="choice" rows="3" maxlength="20000" hx-preserve="true"></textarea></label>
-        <label>Why? (optional) <textarea id="reason-{{ task.id }}" name="reason" rows="2" maxlength="20000" hx-preserve="true"></textarea></label>
-        <label>Limits the next tasks must respect (optional) <textarea id="constraints-{{ task.id }}" name="constraints" rows="2" maxlength="20000" hx-preserve="true"></textarea></label>
+        <label class="auto-choice"><input type="radio" id="next-{{ work }}-approve" name="next_step" value="approve" checked hx-preserve="true"> Go on with the recommendation above</label>
+        <label class="auto-choice"><input type="radio" id="next-{{ work }}-other" name="next_step" value="other" hx-preserve="true"> Go on with another direction</label>
+        <label class="auto-choice"><input type="radio" id="next-{{ work }}-stop" name="next_step" value="stop" hx-preserve="true"> Stop {{ task.stops }} here</label>
+        <label>What do you choose? {% if task.record.version %}(empty: the recommendation, as it stands above) {% endif %}<textarea id="choice-{{ work }}" name="choice" rows="3" maxlength="20000" hx-preserve="true"></textarea></label>
+        <label>Why? (optional) <textarea id="reason-{{ work }}" name="reason" rows="2" maxlength="20000" hx-preserve="true"></textarea></label>
+        <label>Limits the next tasks must respect (optional) <textarea id="constraints-{{ work }}" name="constraints" rows="2" maxlength="20000" hx-preserve="true"></textarea></label>
         {% for limit in task.limits %}
-          <label>At most this many runs of “{{ limit.name }}” <input type="number" id="limit-{{ task.id }}-{{ limit.id }}-{{ limit.value or 0 }}" name="limit.{{ limit.id }}" min="1" max="{{ limits_max }}" value="{{ limit.value or "" }}" placeholder="ask me" hx-preserve="true"></label><input type="hidden" name="limit_was.{{ limit.id }}" value="{{ limit.value or "" }}">
+          <label>At most this many runs of “{{ limit.name }}” <input type="number" id="limit-{{ work }}-{{ limit.id }}-{{ limit.value or 0 }}" name="limit.{{ limit.id }}" min="1" max="{{ limits_max }}" value="{{ limit.value or "" }}" placeholder="ask me" hx-preserve="true"></label><input type="hidden" name="limit_was.{{ limit.id }}" value="{{ limit.value or "" }}">
         {% endfor %}
+      {% endif %}
+      {% if task.review %}
+        {% set given = task.review.version.n if task.review.version else 0 %}
+        <fieldset><legend>{{ "Or go on to the report with" if task.can_follow else "Go on to the report with" }}</legend>
+          {% for choice in task.review.choices %}<label class="auto-choice"><input type="checkbox" id="accept-{{ work }}-{{ given }}-{{ choice.n }}" name="accept" value="{{ choice.n }}"{% if choice.accept %} checked{% endif %} hx-preserve="true"> Path {{ choice.n }}: {{ choice.name }}</label>{% endfor %}
+          {% if task.review.choices|length > 1 %}
+            {% for value, label in [("joint", "One report that keeps their disagreements"), ("separate", "A separate report for each")] %}<label class="auto-choice"><input type="radio" id="report-{{ work }}-{{ given }}-{{ value }}" name="report" value="{{ value }}"{% if (task.review.content.report or "joint") == value %} checked{% endif %} hx-preserve="true"> {{ label }}</label>{% endfor %}
+          {% endif %}
+        </fieldset>
       {% endif %}
       {% if task["items"] %}
         <p class="hint">“{{ task["items"].repeat }}” runs once for each of these{% if not task["items"].settled %} (the agents had not agreed on this list){% endif %}. What you save here is what runs.</p>
-        {{ item_fields(task["items"].rows, task["items"].grouping, "items-" ~ task.id ~ "-" ~ (task["items"].version.n if task["items"].version else 0)) }}
+        {{ item_fields(task["items"].rows, task["items"].grouping, "items-" ~ work ~ "-" ~ (task["items"].version.n if task["items"].version else 0)) }}
       {% endif %}
       <button type="submit">{{ "Save my decision" if task.asks_decision else "Approve and continue" }}</button>
     </form>

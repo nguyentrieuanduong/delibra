@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}Run {{ run.number }} · Change the paths · Delibra{% endblock %}
+{% block body_class %}workflow-page{% endblock %}
+{% macro choose(stages, empty) %}
+  {% for stage in stages %}
+    <fieldset><legend>{{ stage.name }}</legend>
+      {% for task in stage.tasks %}<label class="auto-choice"><input type="checkbox" name="task" value="{{ task.id }}:{{ task.shown }}"> {{ task.name }} <span class="hint">{{ task.status }}</span></label>{% endfor %}
+    </fieldset>
+  {% else %}<p class="hint">{{ empty }}</p>{% endfor %}
+{% endmacro %}
+{% block content %}
+  <p><a href="{{ run_url }}">Run {{ run.number }} · {{ run.workflow.name }}</a></p>
+  <h1>{% if path %}Path {{ path.n }}: {{ path.name }}{% else %}Comparison and report{% endif %}</h1>
+  {% if path and path.closed %}<p class="notice">This path is closed. It can only be read.</p>{% else %}
+  <section class="workflow-stage" aria-labelledby="back-heading">
+    <h2 id="back-heading">Go back</h2>
+    <p>Do finished tasks again{% if path %} on this path{% endif %} with a new question. Everything built on them is done again too, and stops now if it is working. Other work stays, and earlier results can still be read.</p>
+    <form method="post" class="workflow-change" hx-post="{{ run_url }}/return" data-refusal-popup hx-swap="none" hx-confirm="{% if returns >= max_returns %}This work has already gone back {{ returns }} times. {% endif %}Do the chosen tasks and everything built on them again?">
+      <input type="hidden" name="returns" value="{{ returns }}">
+      {{ choose(back, "Nothing is finished yet.") }}
+      {% if back %}
+        <label>What should they look at? <textarea name="question" rows="3" maxlength="20000" required></textarea></label>
+        <p class="hint">Choose tasks of one stage; that counts as one return. So far: {{ returns }}. After {{ max_returns }} the agents must ask you.</p>
+        <button type="submit">Go back</button>
+      {% endif %}
+    </form>
+  </section>
+  {% if path %}
+    <section class="workflow-stage" aria-labelledby="branch-heading">
+      <h2 id="branch-heading">Branch</h2>
+      <p>Explore an alternative on a new path. It starts with everything finished here and does the chosen tasks, and what is built on them, in its own way. This path goes on unchanged.</p>
+      <form method="post" class="workflow-change" hx-post="{{ run_url }}/branch" data-refusal-popup hx-swap="none" hx-confirm="Create this branch? If the paths are being compared by then, the comparison and any report work stop, are kept as history, and start again when the branch is done.">
+        {{ choose(anew, "There is no work to do differently.") }}
+        <label>Name <input name="name" maxlength="120" required></label>
+        <label>What does it explore? <textarea name="question" rows="3" maxlength="20000" required></textarea></label>
+        <button type="submit">Create the branch</button>
+      </form>
+    </section>
+  {% endif %}
+  {% if can_close %}
+    <section class="workflow-stage" aria-labelledby="close-heading">
+      <h2 id="close-heading">Close this path</h2>
+      <p>Its work stops now and can only be read. The comparison lists it as closed. A closed path cannot be opened again.</p>
+      <form method="post" class="workflow-change" hx-post="{{ run_url }}/paths/{{ path.n }}/close" data-refusal-popup hx-swap="none" hx-confirm="Close this path for good? If the paths are being compared by then, the comparison and any report work start again without it.">
+        <label>Why? (optional) <textarea name="reason" rows="2" maxlength="20000"></textarea></label>
+        <button type="submit">Close the path</button>
+      </form>
+    </section>
+  {% endif %}
+  {% endif %}
+{% endblock %}

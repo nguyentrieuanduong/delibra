@@ -43,7 +43,7 @@ def test_built_in_workflows_round_trip_and_keep_the_approved_guidance() -> None:
     # Independent preparation before every debate, except for writing the draft (user, 2026-12-22).
     assert [item.task.id for item in plan(template) if not item.task.prepare] == ["draft"]
     for built_in in (template, single):  # the user sees the plan before the research starts
-        assert [item.task.id for item in plan(built_in) if item.task.approval] == ["clarify", "plan", "evaluate"]
+        assert [item.task.id for item in plan(built_in) if item.task.approval] == ["clarify", "plan"]
     assert plan(template)[0].task.instructions == CLARIFY
     assert [item.task.mode for item in plan(single)] == ["chat"] + ["single"] * 6
 
@@ -52,8 +52,8 @@ def test_the_workload_preview_counts_every_cycle_and_preparation() -> None:
     template, single = built_in_workflows()
 
     # Seven debates, two agents, three cycles, six with preparation; two forms with three extra turns each.
-    assert most_turns(template) == 7 * 2 * 3 + 6 * 2 + 2 * 3
-    assert most_turns(single) == 7 + 3  # in a chat the user finishes the form
+    assert most_turns(template) == 7 * 2 * 3 + 6 * 2 + 3 * 3
+    assert most_turns(single) == 7 + 2 * 3  # in a chat the user finishes the form
     limited = Workflow.from_dict(workflow(stage("s", task("a", repeat={"grouping": "adaptive", "limit": 4, "source": ""}))))
     assert (most_turns(limited), most_turns(limited, {"a": None})) == (4, 1)
     assert most_turns(template, {"analyze": 3}) == most_turns(template) + 2 * (2 * 3 + 2)
@@ -100,6 +100,14 @@ def test_with_previous_joins_only_a_neighbour_in_the_same_place() -> None:
     ({"stages": [stage("s", task("a", repeat=each()), task("b", repeat=each(source="a")))]}, "must run only once"),
     ({"stages": [stage("s", task("a"), task("b", repeat=each(source="a")), task("c", repeat=each(source="a")))]},
      "only one repeat"),
+    ({"stages": [stage("s", task("a", compare=True))]}, "needs earlier work"),
+    ({"stages": [stage("s", task("a"), task("b", compare=True), task("c", compare=True))]}, "only one task can compare"),
+    ({"stages": [stage("s", task("a"), task("b", compare=True), task("c", with_previous=True))]}, "at the same time"),
+    ({"stages": [stage("s", task("a"), task("b", compare=True, decision=True))]}, "runs once"),
+    ({"stages": [stage("s", task("a"), {"kind": "substage", "id": "u", "name": "u", "repeat": each(),
+                                        "tasks": [task("b", compare=True)]})]}, "sub-stage cannot repeat"),
+    ({"stages": [stage("s", task("a"), task("b", compare=True), task("c", repeat=each(source="a")))]},
+     "must come after “b”|must come after “Task b”"),
     ({"format": "delibra-workflow/2"}, "format this version cannot read"),
     # Teams nothing uses are checked too: the editor shows them.
     ({"agents": ["Nobody"], "stages": [stage("s", task("a", agents=["Lead"]))]}, "unknown agent role Nobody"),
@@ -216,7 +224,7 @@ def test_each_run_of_a_repeated_substage_has_its_own_lists_and_sees_only_itself(
     by_id = {item.id: item for item in plan_.tasks}
 
     def before(name: str) -> list[str]:
-        return [item.id for item in plan_.tasks if by_id[name].after(item.group, item.substage, item.lane)]
+        return [item.id for item in plan_.tasks if by_id[name].after(item.spot)]
 
     assert before("risk_1_2") == ["list_1"]
     assert before("compare") == ["list_1", "risk_1_1", "risk_1_2", "list_2"]

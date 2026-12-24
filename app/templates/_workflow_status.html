@@ -1,7 +1,10 @@
 {% macro action(url, label, confirm=none) %}<form method="post" class="inline-form" hx-post="{{ url }}" data-refusal-popup hx-swap="none"{% if confirm %} hx-confirm="{{ confirm }}"{% endif %}><button type="submit">{{ label }}</button></form>{% endmacro %}
+{# `shown` names the results the user sees, so that no others are approved. #}
+{% macro approve_place(place) %}{% if place.earlier_approval %}You approved an earlier version on {{ stamp(place.earlier_approval) }}. {% endif %}<form method="post" class="inline-form" hx-post="{{ run_url }}/approve/{{ place.id }}" data-refusal-popup hx-swap="none"><input type="hidden" name="shown" value="{{ place.shown }}"><button type="submit">Approve and continue</button></form>{% endmacro %}
 {# After success only this field is emptied; a refusal keeps the text. #}
 {% macro cleared() %}hx-on::after-request="if (event.detail.successful) this.reset()"{% endmacro %}
-{% from "_workflow_forms.html" import record_view, items_view, versions_view, record_fields, item_fields with context %}
+{% from "_time_macros.html" import stamp %}
+{% from "_workflow_forms.html" import record_view, items_view, versions_view, record_fields, item_fields, review_view, choice_view, earlier_view, question_view with context %}
 <div id="workflow-status">
   <h1>Run {{ run.number }} · {{ run.workflow.name }}</h1>
   <p class="workflow-state">{{ run_status }} · {{ progress }}{% if run.reason %} · {{ run.reason }}{% endif %}</p>
@@ -15,7 +18,7 @@
   <details id="workflow-topic" hx-preserve="true"><summary>Topic</summary><p class="workflow-text">{{ run.topic }}</p></details>
   {% for proposal in proposals %}
     <section class="notice workflow-proposal" aria-label="Proposed change {{ proposal.id }}">
-      <h2>{{ proposal.role }} proposes a change to the plan</h2>
+      <h2>{{ proposal.role }} proposes a change to the plan{% if proposal.path %} of path {{ proposal.path }}{% endif %}</h2>
       <p class="workflow-text">{{ proposal.reason }}</p>
       <ul>
         {% for change in proposal.changes %}<li>
@@ -32,13 +35,37 @@
       </div>{% endif %}
     </section>
   {% endfor %}
-  {% for stage in stages %}
-    <section class="workflow-stage" aria-label="Stage {{ loop.index }}: {{ stage.name }}">
-      <h2>{{ loop.index }}. {{ stage.name }}</h2>
+  {% if many_paths %}
+    <section class="workflow-paths" aria-label="Paths">
+      <h2>Paths</h2>
+      <ul>
+        {% for section in sections if section.path %}<li><a href="#path-{{ section.path.n }}">{{ section.path.n }}. {{ section.path.name }}</a> · {{ section.path.state }} · {{ section.path.returns }} return{{ "" if section.path.returns == 1 else "s" }}{% if section.path.parent %} · from path {{ section.path.parent }}, {{ "created by the agents" if section.path.by == "agents" else "created by you" }}{% endif %}</li>{% endfor %}
+      </ul>
+      {% if run.auto_branches %}<p class="hint">The agents have created {{ agent_branches }} of the {{ run.auto_branches }} branches you allowed without asking.</p>{% endif %}
+    </section>
+  {% endif %}
+  {% for section in sections %}
+  {% set path = section.path %}
+  <div class="workflow-path" id="path-{{ (path.n if path else "shared-" ~ section.report_of) }}">
+  {% if path %}
+    {% if many_paths %}
+      <h2>Path {{ path.n }}: {{ path.name }} <span class="workflow-state">{{ path.state }}</span></h2>
+      {% if path.question %}<p class="workflow-text">{{ path.question }}</p>{% endif %}
+      {% if path.closed %}<p class="notice">This path is closed{% if path.closed_reason %}: {{ path.closed_reason }}{% endif %}. It can only be read.</p>{% endif %}
+      {% if path.corrected %}<p class="notice">Another path has corrected something this path still uses: {{ path.corrected|join(", ") }}.</p>{% endif %}
+    {% endif %}
+    {% if open and not path.closed %}<p><a href="{{ run_url }}/paths/{{ path.n }}">{{ "Go back, branch or close this path" if many_paths else "Go back or branch" }}</a></p>{% endif %}
+  {% else %}
+    {% if many_paths %}<h2>{{ "Report on path " ~ section.report_of if section.report_of else "All paths together" }}</h2>{% endif %}
+    {% if open and not section.report_of %}<p><a href="{{ run_url }}/paths/0">Go back within the comparison and report</a></p>{% endif %}
+  {% endif %}
+  {% for stage in section.stages %}
+    <section class="workflow-stage" aria-label="Stage {{ stage.number }}: {{ stage.name }}{% if path and many_paths %}, path {{ path.n }}{% endif %}">
+      <h2>{{ stage.number }}. {{ stage.name }}</h2>
       {% for part in stage.parts %}
         {% if part.name %}<h3>{{ part.name }}{% if part.item %}: {{ part.item.title }}{% endif %}</h3>{% endif %}
         {% for task in part.tasks %}{% include "_workflow_task.html" %}{% endfor %}
-        {% if part.waiting %}<div class="notice">Sub-stage finished. {{ action(run_url ~ "/approve/" ~ part.id, "Approve and continue") }}</div>{% endif %}
+        {% if part.waiting %}<div class="notice">Sub-stage finished. {{ approve_place(part) }}</div>{% endif %}
       {% endfor %}
       {% for repeat in stage.repeats %}
         <div class="workflow-task" id="list-{{ repeat.key }}">
@@ -47,8 +74,8 @@
             {% if repeat.list.allowed %}<p>{{ repeat.list.allowed }} of {{ repeat.list["items"]|length }} may run. These wait for you:</p>{% else %}<p>You have not said how many may run. These wait for you:</p>{% endif %}
             {{ items_view(repeat.waiting) }}
             {% if open %}<div class="workflow-item-head">
-              <form method="post" class="inline-form" hx-post="{{ run_url }}/lists/{{ repeat.key }}/extra" data-refusal-popup hx-swap="none"><input type="hidden" name="shown" value="{{ repeat.list["items"]|length }}"><input type="hidden" name="allow" value="true"><button type="submit">Run them</button></form>
-              {% if repeat.list.allowed %}<form method="post" class="inline-form" hx-post="{{ run_url }}/lists/{{ repeat.key }}/extra" data-refusal-popup hx-swap="none"><input type="hidden" name="shown" value="{{ repeat.list["items"]|length }}"><button type="submit">Leave them out</button></form>{% endif %}
+              <form method="post" class="inline-form" hx-post="{{ run_url }}/lists/{{ repeat.key }}/extra" data-refusal-popup hx-swap="none"><input type="hidden" name="shown" value="{{ repeat.shown }}"><input type="hidden" name="allow" value="true"><button type="submit">Run them</button></form>
+              {% if repeat.list.allowed %}<form method="post" class="inline-form" hx-post="{{ run_url }}/lists/{{ repeat.key }}/extra" data-refusal-popup hx-swap="none"><input type="hidden" name="shown" value="{{ repeat.shown }}"><button type="submit">Leave them out</button></form>{% endif %}
             </div>{% endif %}
           {% elif repeat.agents_write %}<p class="hint">Runs once per item. The agents write the list in an earlier task.</p>
           {% elif open %}
@@ -60,7 +87,12 @@
           {% endif %}
         </div>
       {% endfor %}
-      {% if stage.waiting %}<div class="notice">Stage finished. {{ action(run_url ~ "/approve/" ~ stage.id, "Approve and continue") }}</div>{% endif %}
+      {% if stage.waiting %}<div class="notice">Stage finished. {{ approve_place(stage) }}</div>{% endif %}
     </section>
   {% endfor %}
+  </div>
+  {% endfor %}
+  {% if dropped %}<section class="workflow-stage" aria-label="Replaced work"><h2>Replaced work</h2>
+    <p class="hint">Runs of lists or reports that no longer apply. Nothing uses them now.</p>
+    {% for old in dropped %}{{ earlier_view(old) }}{% for question in old.questions %}{{ question_view(question, old.open) }}{% endfor %}{% endfor %}</section>{% endif %}
 </div>

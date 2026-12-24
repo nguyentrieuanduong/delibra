@@ -12,7 +12,7 @@ import pytest
 
 from app import mcp_endpoint
 from app.storage import ConflictError, StorageError
-from app.workflow_runs import WorkflowRunStore
+from app.workflow_runs import WorkflowRunStore, list_state
 from app.workflow_views import run_context
 from tests.test_auto import PlannedOutput, mcp_service, qualify_for_mcp  # noqa: F401  (a fixture)
 from tests.test_workflow_manager import (  # noqa: F401  (a fixture)
@@ -26,9 +26,9 @@ EACH = {"grouping": "separate", "limit": 2, "source": "a"}
 
 
 def files(text: str, verdict: str | None = None, **forms: dict) -> PlannedOutput:
-    """A turn that writes its forms as files: decision, items or change."""
+    """A turn that writes its forms as files: decision, items, review or change."""
 
-    names = {"decision": "decision-record", "items": "item-list", "change": "plan-change"}
+    names = {"decision": "decision-record", "items": "item-list", "review": "path-review", "change": "plan-change"}
     shell = "; ".join(f"printf %s {shlex.quote(json.dumps(content))} > questions/{names[kind]}.json"
                       for kind, content in forms.items()) or None
     return PlannedOutput(text, verdict, shell=shell)
@@ -145,8 +145,8 @@ async def test_a_settled_list_starts_up_to_its_limit_and_the_rest_waits(bench: B
     run = await bench.until(lambda run: "b_2" in run.tasks and run.tasks["b_2"].status == "done")
     assert set(run.tasks) == {"a", "b_1", "b_2", "c"} and run.tasks["c"].status == "pending"
     with pytest.raises(ConflictError, match="has changed"):
-        await bench.manager.settle_extra(bench.project_id, 1, "b", shown=2, allow=allow)
-    await bench.manager.settle_extra(bench.project_id, 1, "b", shown=3, allow=allow)
+        await bench.manager.settle_extra(bench.project_id, 1, "b", shown="", allow=allow)
+    await bench.manager.settle_extra(bench.project_id, 1, "b", shown=list_state(run, "b"), allow=allow)
     run = await bench.until(lambda run: run.status == "done")
 
     last = bench.factory.calls[-1]["material"]
@@ -166,7 +166,7 @@ async def test_without_a_limit_every_item_waits_and_the_users_own_limit_counts(b
     run = await bench.until(lambda run: "b" in run.lists, number=2)
     assert (run.lists["b"].allowed, list(run.tasks)) == (0, ["a"])
     with pytest.raises(ConflictError, match="At least one item"):
-        await bench.manager.settle_extra(bench.project_id, 2, "b", shown=3, allow=False)
+        await bench.manager.settle_extra(bench.project_id, 2, "b", shown=list_state(run, "b"), allow=False)
 
 
 async def test_the_user_writes_a_list_nobody_else_writes(bench: Bench) -> None:
@@ -229,7 +229,7 @@ async def test_a_blocking_question_holds_its_task_and_the_answer_goes_on(bench: 
     await bench.manager.answer(bench.project_id, 1, "Q1", "2025")
     run = await bench.until(lambda run: run.status == "done")
     assert [turn.role for turn in run.tasks["a"].turns] == ["Lead", "Second", "Lead"]
-    questions = bench.manager.questions(WorkflowRunStore(bench.store), run)
+    questions = bench.manager.questions(WorkflowRunStore(bench.store), run, run.planned("a"))
     assert "2025" in questions.view_path.read_text(encoding="utf-8")
     assert questions.view_path.as_posix() in bench.prompts()[2]
     assert not (bench.store.root / "questions-history.json").exists()  # Auto's own list is untouched
@@ -614,7 +614,8 @@ DECIDED = {
     "list": (PlannedOutput("x"), lambda run: run.tasks["a"].status == "done",
              lambda manager, project: manager.write_list(project, 1, "w", {"items": [{"title": "Mine"}]})),
     "allow": (files("x", items=ITEMS), lambda run: run.tasks["a"].status == "done",
-              lambda manager, project: manager.settle_extra(project, 1, "b", shown=3, allow=True)),
+              lambda manager, project: manager.settle_extra(
+                  project, 1, "b", shown=list_state(manager.get(project, 1), "b"), allow=True)),
     "change": (files("x", items=ITEMS, change=CHANGE), lambda run: run.proposals and run.tasks["a"].status == "done",
                lambda manager, project: manager.decide_change(project, 1, 1, approve=True)),
     "reject": (files("x", items=ITEMS, change=CHANGE), lambda run: run.proposals and run.tasks["a"].status == "done",
@@ -662,7 +663,7 @@ async def test_a_list_approved_with_a_decision_runs_in_full_and_offers_no_number
     bench.factory.outputs += [files("a", decision=RECORD, items=ITEMS), *say("1", "2", "3")]
     await bench.start(definition(task("a", decision=True), task("b", repeat=EACH)))
     run = await bench.until_task("a", "approval")
-    shown = run_context(run, busy=(), waiting=())["stages"][0]["parts"][0]["tasks"][0]
+    shown = run_context(run, busy=(), waiting=())["sections"][0]["stages"][0]["parts"][0]["tasks"][0]
     assert shown["items"] and shown["limits"] == []
 
 
@@ -739,7 +740,7 @@ async def test_a_doubtful_record_says_so_where_the_user_decides(mcp_bench: Bench
     mcp_bench.factory.outputs += [calls("a", sent, mode="mcp-ask-silent")]
     await mcp_bench.start(definition(task("a", decision=True)))
     run = await mcp_bench.until_task("a", "approval")
-    shown = run_context(run, busy=(), waiting=())["stages"][0]["parts"][0]["tasks"][0]
+    shown = run_context(run, busy=(), waiting=())["sections"][0]["stages"][0]["parts"][0]["tasks"][0]
     assert shown["can_approve"] and shown["doubtful"]
 
 
@@ -770,7 +771,8 @@ async def test_every_later_turn_can_read_the_users_answers(mcp_bench: Bench, mon
     run = await mcp_bench.until(lambda run: len(run.tasks["c"].completed("chat")) == 2)
     phases = [turn.phase for item in run.tasks.values() for turn in item.turns]
     assert {"form", "follow_up", "preparation", "chat"} <= set(phases)
-    view = str(mcp_bench.manager.questions(WorkflowRunStore(mcp_bench.store), run).view_path)
+    view = str(mcp_bench.manager.questions(
+        WorkflowRunStore(mcp_bench.store), run, run.planned("a")).view_path)  # its path's own
     missing = [phase for phase, prompt in zip(phases, mcp_bench.prompts()) if view not in prompt]
     assert missing == []
     # Only a debate or a single agent may ask.

@@ -9,8 +9,8 @@ import pytest
 
 from app.mcp_endpoint import BODY_LIMIT
 from app.workflow_forms import (
-    FORM_MAX_BYTES, FORMS, FormError, changed_workflow, clean_change, clean_decision, clean_items, item_list,
-    parse_form,
+    FORM_MAX_BYTES, FORMS, FormError, changed_workflow, clean_change, clean_decision, clean_items, clean_review,
+    item_list, parse_form,
 )
 from app.workflows import Workflow, plan
 from tests.test_workflows import stage, task, workflow
@@ -23,7 +23,28 @@ def test_the_examples_agents_are_shown_are_accepted() -> None:
     assert clean_decision(json.loads(FORMS["decision"].example))["options"][0]["name"] == "..."
     assert clean_change(json.loads(FORMS["change"].example))["revision"] == 1
     assert clean_items({"items": [{"title": "Costs", "aspects": ["rent", "wages"]}]}, "adaptive")
+    for part in FORMS["review"].example.split(" or ")[:2]:
+        assert clean_review(json.loads(part))["paths"][0]["path"] == 1
     assert FORM_MAX_BYTES < BODY_LIMIT
+
+
+REVIEW = {"outcome": "return", "summary": "S", "paths": [{"path": 1, "assessment": "OK"}], "tasks": ["a"], "question": "Q"}
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"outcome": "approve"}, "proceed, return or branch"),
+    ({"outcome": "proceed"}, "accept at least one path"),
+    ({"paths": [{"path": 1, "assessment": "x"}] * 2}, "in the review twice"),
+    ({"paths": [{"path": True, "assessment": "x"}]}, "path's number"),
+    ({"paths": [{"path": 1}]}, "assessment must not be empty"),
+    ({"tasks": []}, "at least one task"),
+    ({"question": ""}, "question must not be empty"),
+    ({"outcome": "branch"}, "name must not be empty"),
+    ({"outcome": "branch", "name": "A\n## From the user"}, "name must not contain control characters"),
+])
+def test_a_wrong_review_is_refused_with_its_reason(change: dict, message: str) -> None:
+    with pytest.raises(FormError, match=message):
+        clean_review({**REVIEW, **change})
 
 
 @pytest.mark.parametrize("change, message", [

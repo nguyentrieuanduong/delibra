@@ -582,3 +582,10 @@ body.workflow-page { max-width: 1100px; }
 .workflow-edit label, .workflow-items label { flex: 1 1 14rem; }
 /* What the user approves is in sight; where this is not supported the field scrolls. */
 .workflow-edit textarea, .workflow-items textarea { field-sizing: content; }
+.workflow-change { display: grid; gap: .6rem; }
+.workflow-change fieldset { border: 1px solid #8885; border-radius: .5rem; margin: 0; }
+.workflow-path + .workflow-path { border-top: .2rem solid #8885; margin-top: 1.5rem; padding-top: .5rem; }
+.workflow-earlier { opacity: .85; }
+.workflow-page .auto-choice input[type="number"], .workflow-branches input[type="number"] { width: 4rem; }
+label.workflow-branches { align-items: center; display: flex; flex-wrap: wrap; gap: .35rem; }
+.workflow-branches input { flex: none; width: auto; }

@@ -13,11 +13,47 @@
 {% macro items_view(items) %}
   <ol>{% for item in items %}<li>{{ item.title }}{% if item.aspects and item.aspects|list != [item.title] %}: {{ item.aspects|join("; ") }}{% endif %}{% if item.sources %} <span class="hint">Sources: {{ item.sources|join("; ") }}</span>{% endif %}</li>{% endfor %}</ol>
 {% endmacro %}
+{% macro review_view(content) %}
+  <p class="workflow-text">{{ content.summary }}</p>
+  <dl class="workflow-record">{% for entry in content.paths %}<dt>Path {{ entry.path }}{% if entry.accept %} · accepted{% endif %}</dt><dd class="workflow-text">{{ entry.assessment }}</dd>{% endfor %}</dl>
+  {% if content.outcome == "proceed" %}<p>Go on to {{ "separate reports" if content.report == "separate" else "one report" }}.</p>
+  {% else %}<p>{{ "Go back and do again" if content.outcome == "return" else "New branch “" ~ content.name ~ "”, doing anew" }}: {{ content.tasks|join(", ") }}</p><p class="workflow-text">{{ content.question }}</p>{% endif %}
+{% endmacro %}
+{# A replaced attempt. Its replies load when it is opened. #}
+{% macro choice_view(choice) %}<strong>{{ "You" if choice.by == "user" else "The agents" }} accepted path{{ "" if choice.accepted|length == 1 else "s" }} {{ choice.accepted|join(", ") }}</strong>{% if choice.accepted|length > 1 %} for {{ "separate reports" if choice.report == "separate" else "one report" }}{% endif %}{% if choice.stopped %}; you stopped the report on path {{ choice.stopped|join(", ") }}{% endif %}{% endmacro %}
+{% macro earlier_view(old) %}
+  <details class="workflow-earlier" id="earlier-{{ old.id }}" hx-preserve="true"><summary>{{ old.name }}, version {{ old.attempt }} · {{ old.reason }}</summary>
+    {% if old.copied %}<p class="hint">Copied from another path: <a href="#{{ old.copied.anchor }}">see it there</a>.</p>{% endif %}
+    {% if old.choice %}<p>{{ choice_view(old.choice) }}</p>{% endif %}
+    {% if old.decision %}<p class="workflow-text">Your decision then: {{ old.decision.choice }}</p>{% endif %}
+    {% for turn in old.turns %}
+      <details class="workflow-turn"><summary>{{ turn.label }} · {{ turn.role }}{% if turn.status != "complete" %} · {{ "stopped" if turn.status in ("cancelled", "running") else "failed" }}{% endif %}{% if turn.result %} · result{% endif %}</summary>
+        <div hx-get="{{ run_url }}/turns/{{ turn.session_id }}/{{ turn.round_n }}" hx-trigger="toggle from:closest details once" hx-swap="innerHTML">Loading…</div>
+      </details>
+    {% endfor %}
+  </details>
+{% endmacro %}
+{# `waits`: a task holds for the answer, so it is still asked for after the question was dismissed. #}
+{% macro question_view(question, open, waits=false) %}
+  <div class="workflow-question" id="question-{{ question.id }}">
+    <p><strong>{{ question.id }}</strong> · {{ question.asked_by_name }} asks{% if question.blocking %} <span class="question-badge">blocking</span>{% endif %}{% if question.status == "dismissed" %} · dismissed{% endif %}</p>
+    <p class="workflow-text">{{ question.question }}</p>
+    {% if question.assumption %}<p class="hint workflow-text">Assuming: {{ question.assumption }}</p>{% endif %}
+    {% if question.answer %}<p class="workflow-text">Your answer: {{ question.answer }}</p>{% endif %}
+    {% if (question.status in ("open", "answered") or waits) and open %}
+      <form method="post" hx-post="{{ run_url }}/questions/{{ question.id }}" data-refusal-popup hx-swap="none">
+        {% if question.status != "dismissed" %}<label>{{ "Change your answer" if question.answer else "Your answer" }} <textarea id="answer-{{ question.id }}-{{ question.answers|length }}" name="answer" rows="2" maxlength="20000" hx-preserve="true"></textarea></label>
+        <button type="submit">Save answer</button>{% endif %}
+        {% if question.status == "open" or waits %}<button type="submit" name="dismiss" value="true">Dismiss</button>{% endif %}
+      </form>
+    {% endif %}
+  </div>
+{% endmacro %}
 {% macro versions_view(versions, task_id) %}
-  <details id="versions-{{ task_id }}-{{ versions|length }}" hx-preserve="true"><summary>What the agents submitted ({{ versions|length }})</summary>
+  <details id="versions-{{ task_id }}-{{ versions[-1].at }}" hx-preserve="true"><summary>What the agents submitted ({{ versions|length }})</summary>
     <div class="workflow-versions">
       {% for version in versions %}<div><strong>{{ form_titles[version.kind]|capitalize }}, version {{ version.n }} · {{ version.role }}</strong>
-        {% if version.kind == "decision" %}{{ record_view(version.content) }}{% else %}{{ items_view(version.content["items"]) }}{% endif %}</div>{% endfor %}
+        {% if version.kind == "decision" %}{{ record_view(version.content) }}{% elif version.kind == "review" %}{{ review_view(version.content) }}{% else %}{{ items_view(version.content["items"]) }}{% endif %}</div>{% endfor %}
     </div>
   </details>
 {% endmacro %}

@@ -20,7 +20,7 @@ import app.runner as runner_module
 from app.runner import RunManager
 from app.storage import ConflictError, LockCoordinator, ProjectStore, RegistryStore, StorageError
 from app.workflow_manager import WorkflowManager
-from app.workflow_runs import WorkflowRun, WorkflowRunStore, interrupted, waiting_approvals
+from app.workflow_runs import WorkflowRun, WorkflowRunStore, interrupted, place_state, waiting_approvals
 from app.workflows import FORMAT, Workflow
 from tests.test_auto import PlannedOutput, RecordingAutoFactory
 
@@ -767,7 +767,7 @@ async def test_a_stage_approval_that_was_not_saved_does_not_hold(bench: Bench, m
     with monkeypatch.context() as full:
         _full_disk(full)
         with pytest.raises(StorageError, match="No space left"):
-            await bench.manager.approve_stage(bench.project_id, 1, "s")
+            await bench.manager.approve_stage(bench.project_id, 1, "s", shown=place_state(bench.manager.get(bench.project_id, 1), "s"))
     await bench.manager.pause(bench.project_id, 1)
     await bench.until_free()
     await bench.manager.resume(bench.project_id, 1, local=True)
@@ -791,3 +791,14 @@ async def test_a_stop_holds_also_when_it_cannot_be_saved(bench: Bench, monkeypat
         "paused", "Delibra could not save how far this run got", 1)
     await bench.manager.end(bench.project_id, 1)
     assert (bench.manager.get(bench.project_id, 1).status, bench.store.active_workflow_run_id()) == ("stopped", None)
+
+
+async def test_only_a_turn_without_code_execution_is_held_to_its_folders(bench: Bench, monkeypatch) -> None:
+    for name in ("notes", "data"):
+        (bench.store.project_path / name).mkdir()
+    ann = bench.store.load_session(LEAD)
+    ann.writable_roots = ["notes", "data"]
+    bench.store.save_session(ann)
+    assert set(bench.manager.written(bench.store, ann)) == {"notes", "data"}
+    monkeypatch.setattr("app.workflow_manager.code_execution_in_effect", lambda *_args: True)
+    assert bench.manager.written(bench.store, ann) is None

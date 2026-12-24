@@ -8,7 +8,7 @@ and counts only once its turn has completed; of several in one turn the last one
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -18,13 +18,68 @@ from app.mcp_endpoint import McpTurn, Tool, ToolError
 from app.prompts import PAUSE_TASK, Prompts
 from app.question_tool import QuestionTool
 from app.questions import (
-    LEGACY_OUTBOX_NAME, QUESTIONS_DIR, SPOOL_NAME, VIEW_COPY_NAME, OutboxError, Question, QuestionStore,
-    prepare_spool, questions_prompt, take_outbox,
+    LEGACY_OUTBOX_NAME, QUESTIONS_DIR, SPOOL_NAME, VIEW_COPY_NAME, OutboxError, Question, QuestionBook,
+    QuestionStore, QuestionView, prepare_spool, questions_prompt, render_view, take_outbox,
 )
 from app.storage import atomic_write_bytes, first_unsafe_writable_root_character
 from app.workflow_forms import FORM_MAX_BYTES, FORMS, FormError, digest, parse_form
+from app.workflow_paths import RunPath
+from app.workflow_runs import WorkflowRun, asked_from
+from app.workflows import Instance
 
 UNCHECKED = "Delibra could not match this turn's {title} with the agent's own report, so it waits for you"
+
+
+class RunQuestions(QuestionStore):
+    """A run's questions. A turn on a path reads a file with only that path's own (R3); the work that
+    all paths share reads `questions.json`, with every one. All these files change together, because
+    turns may be reading any of them, and keep their names when a branch is added meanwhile."""
+
+    def __init__(self, folder: Path, view_limit: int, run: WorkflowRun, item: Instance | None = None) -> None:
+        super().__init__(folder, view_limit)
+        self.run, self.item, self.every_path = run, item, self.view_path
+        if item is not None and not item.shared:
+            self.view_path = self._path_file(item.path)
+
+    def shown(self) -> list[Question]:
+        """What the turn's own file holds."""
+
+        book = self.load()
+        return book.questions if self.item is None or self.item.shared else self._of_path(
+            book, self.run.path(self.item.path))
+
+    def _path_file(self, path: int) -> Path:
+        return self.every_path.with_name(f"questions-path-{path}.json")
+
+    def _of_path(self, book: QuestionBook, path: RunPath) -> list[Question]:
+        """Its own questions as they are now, and those of the work it was given as they were then."""
+
+        sessions, turns = asked_from(self.run, path.n)
+        found = []
+        for item in book.questions:
+            if item.asked_by in sessions:
+                found.append(item)
+            elif (item.asked_by, item.round) in turns and item.id in path.asked:
+                status, answers = path.asked[item.id]
+                found.append(replace(item, status=status, answers=item.answers[:answers]))
+        return found
+
+    def keep_for(self, child: RunPath) -> None:
+        """Fix, for a new branch, what the work it was given has asked and been told so far."""
+
+        assert child.parent is not None
+        child.asked = {item.id: [item.status, len(item.answers)]
+                       for item in self._of_path(self.load(), self.run.path(child.parent))}
+
+    def _write_views(self, book: QuestionBook) -> QuestionView:
+        views = {self.every_path: book}
+        for path in self.run.paths:
+            views[self._path_file(path.n)] = book if len(self.run.paths) == 1 else replace(
+                book, questions=self._of_path(book, path))
+        shown = {file: render_view(part, self.view_limit) for file, part in views.items()}
+        for file, view in shown.items():
+            atomic_write_bytes(file, view.data)
+        return shown[self.view_path]
 
 
 @dataclass(frozen=True)

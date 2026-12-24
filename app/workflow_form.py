@@ -16,7 +16,7 @@ from app.workflows import (
     DEFAULT_CYCLES, FORMAT, MAX_ITEMS, MAX_ROLES, Workflow, WorkflowError, built_in_workflows, new_item_id, plan,
 )
 
-FLAGS = ("approval", "decision", "prepare", "with_previous")
+FLAGS = ("approval", "decision", "prepare", "with_previous", "compare")
 
 
 def new_task(agents: list[str]) -> dict[str, Any]:
@@ -25,7 +25,7 @@ def new_task(agents: list[str]) -> dict[str, Any]:
     return {"kind": "task", "id": new_item_id(), "name": "New task", "mode": "debate" if len(agents) > 1 else "single",
             "instructions": "", "agents": None, "approval": False, "decision": False, "prepare": True,
             "agreement": "first_agree", "agreement_threshold": None, "max_cycles": DEFAULT_CYCLES,
-            "with_previous": False, "repeat": None}
+            "with_previous": False, "repeat": None, "compare": False}
 
 
 def new_stage(agents: list[str], name: str = "New stage") -> dict[str, Any]:
@@ -128,7 +128,12 @@ def _agents_above(data: dict[str, Any], item_id: str) -> list[str]:
 
 
 def _writers(data: dict[str, Any]) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
-    """Each item with the earlier tasks that could write its list: those that run once."""
+    """Each item with the earlier tasks that could write its list: those that run once, and on the
+    same side of a comparison."""
+
+    def after(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        last = max((place for place, task in enumerate(tasks) if task.get("compare")), default=-1)
+        return tasks[last + 1:]
 
     found, earlier = [], []
     for stage in data["stages"]:
@@ -136,9 +141,9 @@ def _writers(data: dict[str, Any]) -> list[tuple[dict[str, Any], list[dict[str, 
             found.append((item, list(earlier)))
             inside = item["tasks"] if item["kind"] == "substage" else []
             for place, task in enumerate(inside):
-                found.append((task, [*earlier, *(other for other in inside[:place] if not other.get("repeat"))]))
+                found.append((task, [other for other in after([*earlier, *inside[:place]]) if not other.get("repeat")]))
             if not item.get("repeat"):
-                earlier += [task for task in inside or [item] if not task.get("repeat")]
+                earlier = [task for task in after([*earlier, *(inside or [item])]) if not task.get("repeat")]
     return found
 
 
