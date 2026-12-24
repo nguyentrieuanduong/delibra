@@ -741,3 +741,46 @@ async def test_a_doubtful_record_says_so_where_the_user_decides(mcp_bench: Bench
     run = await mcp_bench.until_task("a", "approval")
     shown = run_context(run, busy=(), waiting=())["stages"][0]["parts"][0]["tasks"][0]
     assert shown["can_approve"] and shown["doubtful"]
+
+
+@pytest.mark.parametrize("over", ["files", "mcp"])
+async def test_every_later_turn_can_read_the_users_answers(mcp_bench: Bench, monkeypatch, over: str) -> None:
+    """A real agent undid a correct record in its form turn: it had not heard that the user answered."""
+
+    if over == "files":
+        mcp_bench.manager.runner.mcp = None
+    mcp_bench.factory.outputs += [
+        asks("a", "Which year?", blocking=True, verdict="agree") if over == "files" else PlannedOutput(
+            "a", "agree", mcp_calls=({"request_id": "q", "question": "Which year?", "assumption": "", "blocking": True},)),
+        PlannedOutput("a", "agree"), PlannedOutput("b", "agree"),
+        *[PlannedOutput("x", "agree", shell=files("", decision=RECORD).shell) if over == "files" else PlannedOutput(
+            "x", mcp_calls=({"__tool": "submit_decision_record", "request_id": f"r{n}", **RECORD},)) for n in range(2)],
+        *say("direct", "prepared", "prepared"), PlannedOutput("b", "agree"), PlannedOutput("b", "agree"), *say("chat", "again")]
+    await mcp_bench.start(definition(task("a", "debate", decision=True), task("b", "debate", prepare=True), task("c", "chat")))
+    await mcp_bench.until_task("a", "paused")
+    await mcp_bench.manager.answer(mcp_bench.project_id, 1, "Q1", "2025")
+    await mcp_bench.until_task("a", "approval")
+    await mcp_bench.manager.ask(mcp_bench.project_id, 1, "a", "Lead", "Why?")
+    run = await mcp_bench.until(lambda run: run.tasks["a"].turns[-1].phase == "follow_up"
+                                and run.tasks["a"].turns[-1].status == "complete")
+    run = await mcp_bench.until_task("a", "approval")
+    await mcp_bench.manager.approve(mcp_bench.project_id, 1, "a", shown=len(run.tasks["a"].turns), record=RECORD)
+    await mcp_bench.until_task("c", "chat")
+    await mcp_bench.manager.ask(mcp_bench.project_id, 1, "c", None, "More")
+    run = await mcp_bench.until(lambda run: len(run.tasks["c"].completed("chat")) == 2)
+    phases = [turn.phase for item in run.tasks.values() for turn in item.turns]
+    assert {"form", "follow_up", "preparation", "chat"} <= set(phases)
+    view = str(mcp_bench.manager.questions(WorkflowRunStore(mcp_bench.store), run).view_path)
+    missing = [phase for phase, prompt in zip(phases, mcp_bench.prompts()) if view not in prompt]
+    assert missing == []
+    # Only a debate or a single agent may ask.
+    may_ask = {phase for phase, call in zip(phases, mcp_bench.factory.calls)
+               if ("ask_user" in call["mcp"].tools if over == "mcp" else "questions/outbox" in str(call["prompt"]))}
+    assert may_ask <= {"discussion"}
+
+
+async def test_a_run_without_questions_does_not_mention_them_where_nobody_may_ask(bench: Bench) -> None:
+    bench.factory.outputs += [*say("p", "p"), PlannedOutput("a", "agree"), PlannedOutput("b", "agree")]
+    await bench.start(definition(task("a", "debate", prepare=True)))
+    await bench.until(lambda run: run.status == "done")
+    assert not any("questions.json" in prompt for prompt in bench.prompts()[:2])

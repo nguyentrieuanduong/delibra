@@ -45,8 +45,10 @@ class TurnRequests:
     forms: dict[str, Callable[[object], dict[str, Any]]]
     # The state of each form, in words, for the prompt.
     state: dict[str, str]
-    # The run's questions; None when this turn has no use for them (a preparation, a form turn).
+    # The run's questions, with the user's answers; None when nobody asked and this turn may not either.
     questions: QuestionStore | None
+    # Whether this turn may ask; if not, it only reads the answers.
+    asks: bool
     changed: Callable[[], object]
     channel: str = "files"
     live: LiveQuestions | QuestionTool | None = None
@@ -77,7 +79,7 @@ class TurnRequests:
             atomic_write_bytes(self._view, view.data)
 
     def begin(self, round_n: int) -> None:
-        if self.questions is None:
+        if self.questions is None or not self.asks:
             return
         who: dict[str, Any] = {"asked_by": self.session_id, "asked_by_name": self.role, "auto_run": None,
                                "cycle": self.cycle, "round_n": round_n}
@@ -117,7 +119,7 @@ class TurnRequests:
             assert self._view is not None
             spool = self.live.spool_dir if isinstance(self.live, LiveQuestions) else None
             parts.append(questions_prompt(self._view, spool, pause_enabled=True, prompts=prompts,
-                                          tool=self.channel == "mcp", pause=PAUSE_TASK).strip())
+                                          tool=self.asks and self.channel == "mcp", pause=PAUSE_TASK).strip())
         return "\n\n".join(["\n\nFrom Delibra, about this turn:", *parts])
 
     def finish(self, status: str) -> tuple[dict[str, Submission], list[Question]]:
