@@ -434,6 +434,7 @@ REPEATED = {"grouping": "separate", "limit": 1, "source": ""}
 @pytest.mark.parametrize("items, lists_", [
     ([task("a"), task("b"), task("c", compare=True)], {}),
     ([task("a", repeat=REPEATED), task("b", repeat=REPEATED)], {}),
+    ([{"kind": "substage", "id": name, "name": name, "repeat": REPEATED, "tasks": [task(f"{name}1")]} for name in "uv"], {}),
     ([task("a", repeat=REPEATED), task("c", compare=True), *(task(f"d{n}") for n in range(20))], {}),
     ([task("a")], {f"zz{n}": {"items": [], "allowed": 0, "left_out": []} for n in range(500)}),
 ])

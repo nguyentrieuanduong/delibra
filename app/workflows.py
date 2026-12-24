@@ -607,6 +607,12 @@ def expand(workflow: Workflow, lists: Mapping[str, ItemList], *, first: float = 
     def last_group(item: Task | SubStage) -> int:
         return template[(item if isinstance(item, Task) else item.tasks[-1]).id].group
 
+    def check() -> None:
+        """Wherever one of the two grows."""
+
+        if len(tasks) > most_tasks or len(waiting) > most_open:
+            raise WorkflowError("it has more work than its plan and lists allow")
+
     def parts(item: Task | SubStage, substage: SubStage | None, lane: int | None, stage: Stage) -> list[Part | None]:
         if item.repeat is None:
             return [None]
@@ -615,6 +621,7 @@ def expand(workflow: Workflow, lists: Mapping[str, ItemList], *, first: float = 
         keys.append((key, last_group(item)))
         if found is None or len(found.items) > found.allowed:
             waiting.append(OpenRepeat(key, item, stage, substage, lane, last_group(item)))
+            check()
         if found is None:
             return []
         return [Part(item.id, number, found.items) for number in range(1, min(found.allowed, len(found.items)) + 1)]
@@ -629,8 +636,7 @@ def expand(workflow: Workflow, lists: Mapping[str, ItemList], *, first: float = 
             tasks.append(Instance(
                 base.task, base.stage, base.substage, base.roles, base.roles_from, base.group,
                 id="_".join([task.id, *(str(entry.number) for entry in both)]), lane=lane, parts=both))
-        if len(tasks) > most_tasks or len(waiting) > most_open:
-            raise WorkflowError("it has more work than its plan and lists allow")
+        check()
 
     for stage in workflow.stages:
         stage_tasks, stage_open = len(tasks), len(waiting)
