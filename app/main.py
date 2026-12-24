@@ -60,6 +60,7 @@ from app.routes.runs import router as runs_router
 from app.routes.sessions import router as sessions_router
 from app.routes.usage import router as usage_router
 from app.routes.workflow_library import router as workflow_library_router
+from app.routes.workflows import router as workflows_router
 from app.routes.guards import code_local_only
 from app.workflow_manager import WorkflowManager
 from app.runner import AdapterFactory, CodeExecutionLocalOnly, RunManager
@@ -512,6 +513,7 @@ def create_app(
     app.include_router(restore_router)
     app.include_router(auto_router)
     app.include_router(workflow_library_router)
+    app.include_router(workflows_router)
     app.include_router(chat_router)
     app.include_router(files_router)
     app.include_router(sessions_router)

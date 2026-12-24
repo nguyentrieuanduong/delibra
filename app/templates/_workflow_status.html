@@ -1,0 +1,26 @@
+{% macro action(url, label, confirm=none) %}<form method="post" class="inline-form" hx-post="{{ url }}" data-refusal-popup hx-swap="none"{% if confirm %} hx-confirm="{{ confirm }}"{% endif %}><button type="submit">{{ label }}</button></form>{% endmacro %}
+{# After success only this field is emptied; a refusal keeps the text. #}
+{% macro cleared() %}hx-on::after-request="if (event.detail.successful) this.reset()"{% endmacro %}
+<div id="workflow-status">
+  <h1>Run {{ run.number }} · {{ run.workflow.name }}</h1>
+  <p class="workflow-state">{{ run_status }} · {{ progress }}{% if run.reason %} · {{ run.reason }}{% endif %}</p>
+  <div class="workflow-item-head">
+    {% if run.status == "running" %}{{ action(run_url ~ "/pause", "Pause") }}{% endif %}
+    {% if open and run.status != "running" %}{{ action(run_url ~ "/resume", "Resume") }}{% endif %}
+    {% if open %}{{ action(run_url ~ "/end", "End run", "End this run? Working agents stop now and it cannot be resumed. Everything written so far stays.") }}{% endif %}
+  </div>
+  {% if active %}<p class="hint">Pause lets the current turns finish; then you can use Chat and Auto, and resume later.</p>{% endif %}
+  {% if open and alone_agents %}<p class="notice">{{ alone_agents|join(", ") }}: Delibra cannot limit what {{ "this agent writes" if alone_agents|length == 1 else "these agents write" }}, so {{ "its" if alone_agents|length == 1 else "their" }} turns run alone in this project.</p>{% endif %}
+  <details id="workflow-topic" hx-preserve="true"><summary>Topic</summary><p class="workflow-text">{{ run.topic }}</p></details>
+  {% for stage in stages %}
+    <section class="workflow-stage" aria-label="Stage {{ loop.index }}: {{ stage.name }}">
+      <h2>{{ loop.index }}. {{ stage.name }}</h2>
+      {% for part in stage.parts %}
+        {% if part.name %}<h3>{{ part.name }}</h3>{% endif %}
+        {% for task in part.tasks %}{% include "_workflow_task.html" %}{% endfor %}
+        {% if part.waiting %}<div class="notice">Sub-stage finished. {{ action(run_url ~ "/approve/" ~ part.id, "Approve and continue") }}</div>{% endif %}
+      {% endfor %}
+      {% if stage.waiting %}<div class="notice">Stage finished. {{ action(run_url ~ "/approve/" ~ stage.id, "Approve and continue") }}</div>{% endif %}
+    </section>
+  {% endfor %}
+</div>

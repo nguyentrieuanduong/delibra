@@ -1,0 +1,197 @@
+"""The workflow editor and a run's page in a real browser."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+from playwright.sync_api import expect
+
+from app.workflow_library import WorkflowLibrary
+from app.workflows import FORMAT, Workflow
+from tests.browser.conftest import LiveServer
+
+
+def _save(app: dict[str, Any], *tasks: dict[str, Any]) -> None:
+    WorkflowLibrary(app["app"].state.settings.home).save(Workflow.from_dict({
+        "format": FORMAT, "id": "mine", "name": "Mine", "roles": ["Lead", "Second"],
+        "stages": [{"id": "s", "name": "First stage", "items": list(tasks)}]}))
+
+
+def _alert_after(page: Any, click: Any) -> str:
+    """The pop-up a click leads to, however late the answer comes."""
+
+    alerts: list[str] = []
+    page.once("dialog", lambda dialog: (alerts.append(dialog.message), dialog.accept()))
+    click()
+    for _ in range(100):
+        if alerts:
+            break
+        page.wait_for_timeout(50)
+    assert alerts, "no pop-up"
+    return alerts[0]
+
+
+def _settled(page: Any) -> None:
+    """htmx wires new buttons a moment after it inserts them; a script can click before that."""
+
+    page.wait_for_function("!document.querySelector('.htmx-request, .htmx-swapping, .htmx-settling, .htmx-added')")
+
+
+def _task(item_id: str, mode: str = "single", **more: Any) -> dict[str, Any]:
+    return {"kind": "task", "id": item_id, "name": f"Task {item_id}", "mode": mode, **more}
+
+
+@pytest.mark.browser
+def test_editing_keeps_unsaved_text_and_a_refused_save_pops_up(live_server: LiveServer, page: Any, tmp_path: Path) -> None:
+    app = live_server(["success"], tmp_path)
+    _save(app, _task("a"), _task("b"))
+    page.goto(f"{app['base_url']}/settings/workflows/mine")
+    page.fill("[name='a.instructions']", "Look at two sources")
+    page.select_option("[name='a.mode']", "debate")
+    expect(page.locator("[name='a.agreement']")).to_be_visible()
+    _settled(page)
+    expect(page.locator("[name='a.instructions']")).to_have_value("Look at two sources")
+    page.get_by_role("button", name="Remove").nth(2).click()
+    expect(page.locator("[name='b.name']")).to_have_count(0)
+    _settled(page)
+
+    page.fill("[name='a.name']", "")
+    message = _alert_after(page, page.get_by_role("button", name="Save workflow").click)
+    assert message == "Nothing was saved: Task name must not be empty"
+    expect(page.locator("[name='a.instructions']")).to_have_value("Look at two sources")
+    page.fill("[name='a.name']", "Compare")
+    page.get_by_role("button", name="Save workflow").click()
+    expect(page.locator("[name='a.name']")).to_have_value("Compare")
+    saved = WorkflowLibrary(app["app"].state.settings.home).get("mine")
+    assert [(item.name, item.mode) for item in saved.stages[0].items] == [("Compare", "debate")]
+
+
+@pytest.mark.browser
+def test_a_run_updates_by_itself_and_keeps_text_being_typed(live_server: LiveServer, page: Any, tmp_path: Path) -> None:
+    app = live_server(["success"], tmp_path, delay=0.3)
+    _save(app, _task("a", "chat"), _task("b", decision=True), _task("c"))
+    page.goto(f"{app['base_url']}/projects/Verify/workflows?workflow=mine")
+    page.fill("[name='topic']", "Which tool?")
+    page.get_by_role("button", name="Start workflow").click()
+    first = page.locator("#task-a")
+    expect(first).to_contain_text("Waiting for you", timeout=15_000)
+    expect(first.locator(".workflow-turn[open] .output")).to_be_visible(timeout=10_000)
+
+    first.get_by_label("Message").fill("half a mess")
+    app["run"](app["app"].state.workflow_manager.note(app["project_id"], 1, "a", "Another tab's note"))
+    expect(first).to_contain_text("Another tab's note", timeout=10_000)
+    expect(first.get_by_label("Message")).to_have_value("half a mess")
+    first.get_by_label("Message").fill("What about cost?")
+    first.get_by_role("button", name="Send").click()
+    expect(first.locator(".workflow-turn")).to_have_count(2, timeout=15_000)
+    expect(first.get_by_label("Message")).to_have_value("")
+    first.get_by_role("button", name="Approve and continue").click()
+
+    second = page.locator("#task-b")
+    choice = second.get_by_label("What do you choose?")
+    expect(choice).to_be_visible(timeout=15_000)
+    choice.fill("The small tool")
+    second.get_by_role("button", name="Save my decision").click()
+    expect(page.locator("#workflow-status")).to_contain_text("Finished", timeout=15_000)
+    expect(second).to_contain_text("The small tool")
+
+
+@pytest.mark.browser
+def test_stopping_a_working_agent_and_a_refusal_pops_up(live_server: LiveServer, page: Any, tmp_path: Path) -> None:
+    app = live_server(["sleep", "success"], tmp_path)
+    _save(app, _task("a", approval=True))
+    page.goto(f"{app['base_url']}/projects/Verify/workflows?workflow=mine")
+    page.fill("[name='topic']", "T")
+    page.get_by_role("button", name="Start workflow").click()
+    card = page.locator("#task-a")
+    expect(card.locator(".live-round")).to_be_visible(timeout=10_000)
+    expect(card.locator(".live-round").get_by_role("button", name="Cancel")).to_have_count(0)
+    card.get_by_role("button", name="Stop").click()
+    expect(card).to_contain_text("Stopped by you", timeout=10_000)
+    card.get_by_role("button", name="Retry").click()
+    approve = card.get_by_role("button", name="Approve and continue")
+    expect(approve).to_be_visible(timeout=15_000)
+
+    card.locator("[name='shown']").evaluate("field => { field.value = '1'; }")
+    assert "newer reply" in _alert_after(page, approve.click)
+
+
+@pytest.mark.browser
+def test_leaving_the_editor_warns_about_a_changed_draft(live_server: LiveServer, page: Any, tmp_path: Path) -> None:
+    app = live_server(["success"], tmp_path)
+    _save(app, _task("a"))
+    page.goto(f"{app['base_url']}/settings/workflows/mine")
+    page.get_by_role("button", name="Add stage").click()
+    expect(page.locator(".workflow-stage")).to_have_count(2)
+    _settled(page)
+    kinds: list[str] = []
+    page.once("dialog", lambda dialog: (kinds.append(dialog.type), dialog.accept()))
+    page.get_by_role("link", name="All workflows").click()
+    expect(page).to_have_url(f"{app['base_url']}/settings/workflows")
+    assert kinds == ["beforeunload"]
+
+
+@pytest.mark.browser
+def test_a_button_clicked_before_htmx_wired_it_still_works(live_server: LiveServer, page: Any, tmp_path: Path) -> None:
+    app = live_server(["sleep"], tmp_path)
+    _save(app, _task("a"))
+    page.goto(f"{app['base_url']}/projects/Verify/workflows?workflow=mine")
+    page.fill("[name='topic']", "T")
+    page.get_by_role("button", name="Start workflow").click()
+    expect(page.locator("#task-a .live-round")).to_be_visible(timeout=10_000)
+    _settled(page)
+    # A copy has no listeners: the state of every form for a moment after a status update.
+    page.locator("form[hx-confirm]").first.evaluate("form => form.replaceWith(form.cloneNode(true))")
+    asked = _alert_after(page, page.get_by_role("button", name="End run").click)
+    assert asked.startswith("End this run")
+    expect(page.locator("#workflow-status")).to_contain_text("Ended by you", timeout=10_000)
+
+
+@pytest.mark.browser
+def test_an_update_does_not_interrupt_typing(live_server: LiveServer, page: Any, tmp_path: Path) -> None:
+    app = live_server(["sleep"], tmp_path)
+    _save(app, _task("a"), _task("b", "chat"))
+    page.goto(f"{app['base_url']}/projects/Verify/workflows?workflow=mine")
+    page.fill("[name='topic']", "T")
+    page.get_by_role("button", name="Start workflow").click()
+    expect(page.locator("#task-a .live-round")).to_be_visible(timeout=10_000)
+    _settled(page)
+    page.locator("#task-b summary", has_text="Add a note").click()
+    note = page.locator("#task-b [name='text']")
+    note.click()
+    page.keyboard.type("Look 2025")
+    for _ in range(4):
+        page.keyboard.press("ArrowLeft")
+    with page.expect_response(lambda response: response.url.endswith("/1/status")):
+        page.evaluate("fetch(location.pathname + '/tasks/b/note', {method: 'POST', body: new URLSearchParams({text: 'other tab'})})")
+    _settled(page)
+    page.keyboard.type("at ")
+    expect(note).to_have_value("Look at 2025")
+
+
+@pytest.mark.browser
+def test_a_choice_survives_an_update_from_another_tab(live_server: LiveServer, page: Any, tmp_path: Path) -> None:
+    app = live_server(["success"], tmp_path)
+    _save(app, _task("a", decision=True), _task("b"))
+    page.goto(f"{app['base_url']}/projects/Verify/workflows?workflow=mine")
+    page.fill("[name='topic']", "Which tool?")
+    page.get_by_role("button", name="Start workflow").click()
+    card = page.locator("#task-a")
+    stop = card.locator("[name='next_step'][value='stop']")
+    expect(stop).to_be_visible(timeout=15_000)
+    _settled(page)
+    card.locator("[name='choice']").fill("Do not continue")
+    stop.check()
+    manager = app["app"].state.workflow_manager
+    for text in ("One", "Two"):
+        app["run"](manager.note(app["project_id"], 1, "a", f"{text} from another tab"))
+        expect(card).to_contain_text(f"{text} from another tab", timeout=10_000)
+        _settled(page)
+        expect(stop).to_be_checked()
+        assert card.locator("[name='next_step']:checked").count() == 1
+    card.get_by_role("button", name="Save my decision").click()
+    expect(page.locator("#workflow-status")).to_contain_text("Stopped by your decision", timeout=10_000)
+    run = manager.get(app["project_id"], 1)
+    assert (run.tasks["a"].decisions[-1].action, run.tasks["b"].status) == ("stop", "pending")

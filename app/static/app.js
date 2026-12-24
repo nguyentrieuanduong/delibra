@@ -532,6 +532,31 @@ const AGENT_DISCLOSURE_KEY = "delibra.agentDisclosure";
 const MESSAGE_DISCLOSURE_KEY = "delibra.messageDisclosure";
 const DISCLOSURE_LIMIT = 200;
 
+// htmx keeps a field marked hx-preserve through an update, but takes the cursor out of it. Without
+// these two, what the user types next is lost.
+function captureTyping(target, field) {
+  if (!field || !target.contains(field) || !field.closest("[hx-preserve]")) {
+    return null;
+  }
+  let selection = null;
+  try {
+    selection = [field.selectionStart, field.selectionEnd];
+  } catch (_error) {
+    // Some kinds of field have no selection.
+  }
+  return { field: field, selection: selection };
+}
+
+function resumeTyping(typing) {
+  if (!typing || !typing.field.isConnected) {
+    return;
+  }
+  typing.field.focus({ preventScroll: true });
+  if (typing.selection && typeof typing.selection[0] === "number") {
+    typing.field.setSelectionRange(typing.selection[0], typing.selection[1]);
+  }
+}
+
 // Reading window.localStorage itself throws when storage is blocked.
 function browserStorage(win) {
   try {
@@ -2241,6 +2266,7 @@ if (typeof document !== "undefined") {
   const conversationScrollSnapshots = new WeakMap();
   const fileViewPaths = new WeakMap();
   const autoStopDisclosureSnapshots = new WeakMap();
+  const typingSnapshots = new WeakMap();
   const autoExtendSnapshots = new WeakMap();
   // Refused reconnects per stream element. Never an attribute: htmx sets an
   // element up again whenever its attributes change, which would reopen the
@@ -2265,6 +2291,20 @@ if (typeof document !== "undefined") {
     },
     true
   );
+
+  if (document.body && document.body.classList.contains("workflow-page")) {
+    document.addEventListener("submit", function (event) {
+      // A run's page redraws itself, and htmx wires the new forms a moment later. A click in
+      // between would leave the page: wire that form now and submit it again.
+      const form = event.target;
+      if (event.defaultPrevented || !window.htmx || !form.matches("form[hx-post]") || form.dataset.replayed) return;
+      event.preventDefault();
+      form.dataset.replayed = "true";
+      window.htmx.process(form);
+      const button = event.submitter;
+      setTimeout(() => form.requestSubmit(button)); // ignored while this submit is still being handled
+    });
+  }
 
   if (document.body && document.body.classList.contains("settings-page")) {
     bindConverter(document);
@@ -2657,6 +2697,10 @@ if (typeof document !== "undefined") {
     if (timeline) {
       conversationScrollSnapshots.set(xhr, captureConversationScroll(timeline));
     }
+    const typing = captureTyping(target, document.activeElement);
+    if (typing) {
+      typingSnapshots.set(xhr, typing);
+    }
     const autoStop = captureAutoStopDisclosure(target);
     if (autoStop) {
       autoStopDisclosureSnapshots.set(xhr, autoStop);
@@ -2678,6 +2722,10 @@ if (typeof document !== "undefined") {
     const target = detail && detail.target;
     if (!target) {
       return;
+    }
+    if (detail.xhr) {
+      resumeTyping(typingSnapshots.get(detail.xhr));
+      typingSnapshots.delete(detail.xhr);
     }
     initializeDynamicPresentation(event.target);
     // Here as well as after settle: settling comes ~20ms later, long enough

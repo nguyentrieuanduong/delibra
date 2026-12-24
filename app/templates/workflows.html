@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}{{ project.name }} · Workflows · Delibra{% endblock %}
+{% block content %}
+  <p><a href="{{ project_url(project.name, '/chat') }}">{{ project.name }}</a></p>
+  <h1>Workflows</h1>
+  {% if error %}<div hidden data-page-alert>{{ error }}</div>{% endif %}
+  <section aria-labelledby="start-heading">
+    <h2 id="start-heading">Start a workflow</h2>
+    <form method="get" class="workflow-choose">
+      <label>Workflow
+        <select name="workflow" onchange="this.form.submit()">
+          {% for item in choices %}<option value="{{ item.id }}"{% if item.id == chosen.id %} selected{% endif %}>{{ item.name }}</option>{% endfor %}
+        </select>
+      </label>
+      <noscript><button type="submit">Show</button></noscript>
+    </form>
+    {% if chosen.description %}<p>{{ chosen.description }}</p>{% endif %}
+    <ol class="workflow-outline">
+      {% for task in tasks %}<li>{{ task.name }} <span class="hint">· {{ task.stage }} · {{ task.mode }} · {{ task.roles|join(", ") }}</span></li>{% endfor %}
+    </ol>
+    <p class="hint">At most {{ most_turns }} agent turn{{ "" if most_turns == 1 else "s" }} if every debate uses all its cycles, without retries, added cycles or chat messages.</p>
+    {% if not agents %}
+      <p class="notice">This project has no agents yet. <a href="{{ project_url(project.name, '/chat') }}">Create one first.</a></p>
+    {% else %}
+      <form method="post">
+        <input type="hidden" name="workflow" value="{{ chosen.id }}">
+        <label>Topic <textarea name="topic" rows="6" maxlength="100000" required>{{ typed.topic|default("") }}</textarea></label>
+        {% for role in roles %}
+          {% set selected = (typed.agents|default({})).get(role) or (agents[loop.index0].id if loop.index0 < agents|length else "") %}
+          <label>{{ role }}
+            <select name="agent_{{ loop.index0 }}" required>
+              <option value="">Choose an agent</option>
+              {% for agent in agents %}<option value="{{ agent.id }}"{% if agent.id == selected %} selected{% endif %}>{{ agent.name }} · {{ agent.agent }} · {{ agent.model|model_label }} · {{ agent.effort }}{% if agent.code_execution %} · code execution{% endif %}</option>{% endfor %}
+            </select>
+          </label>
+        {% endfor %}
+        {% if alone_agents %}<p class="notice">{{ alone_agents|join(", ") }}: Delibra cannot limit what {{ "this agent writes" if alone_agents|length == 1 else "these agents write" }}, so {{ "its" if alone_agents|length == 1 else "their" }} turns run alone in this project.</p>{% endif %}
+        <p class="hint">The agents work in their own copies: their chats here are not used or changed. Chat and Auto wait until the workflow is paused or ends.</p>
+        <button type="submit">Start workflow</button>
+      </form>
+    {% endif %}
+  </section>
+  <section aria-labelledby="runs-heading">
+    <h2 id="runs-heading">Runs</h2>
+    {% if not runs and not broken_runs %}<p>No runs yet.</p>{% endif %}
+    <ul class="workflow-list">
+      {% for item in runs %}
+        <li><a href="{{ project_url(project.name, '/workflows/' ~ item.number) }}">Run {{ item.number }} · {{ item.name }}</a> · {{ item.status }}<p class="hint">{{ item.topic|truncate(160) }}</p></li>
+      {% endfor %}
+      {% for number in broken_runs %}<li class="error">Run {{ number }} cannot be read.</li>{% endfor %}
+    </ul>
+  </section>
+{% endblock %}
