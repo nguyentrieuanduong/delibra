@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from copy import copy
-from dataclasses import asdict, dataclass, field, fields, replace
+from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -25,9 +25,10 @@ from app.storage import (
     validate_id,
 )
 from app.workflow_forms import FormError, changed_workflow, clean_change, clean_decision, clean_items, digest
+from app.workflow_paths import REPORTS, Review, RunPath, expand_paths, prefix
 from app.workflows import (
-    Expansion, Instance, ItemList, OpenRepeat, SubStage, Task, Workflow, WorkflowError, WorkItem,
-    expand, fed_repeat, list_key, repeated_items, used_roles,
+    Expansion, Instance, ItemList, OpenRepeat, Spot, SubStage, Task, Workflow, WorkflowError, WorkItem,
+    comparison, fed_repeat, list_key, plan, repeated_items, used_roles,
 )
 
 FORMAT = "delibra-workflow-run/1"
@@ -43,6 +44,9 @@ TOPIC_MAX = 100_000
 TEXT_MAX = 20_000
 MAX_NOTES = 500
 MAX_TOTAL_CYCLES = 200
+# Why a copied result was replaced when its branch began: the original stands, so it is no correction.
+BRANCHED = "Done anew on this branch"
+CHANGED = "Something it was based on changed"
 RESTORED = "Restored from an archive; start a new run to go on"
 
 
@@ -104,7 +108,7 @@ class FormVersion:
     """What one completed turn submitted. Versions are never changed or removed."""
 
     n: int
-    kind: str  # decision | items
+    kind: str  # decision | items | review
     role: str
     session_id: str
     round_n: int
@@ -129,6 +133,14 @@ class Decision:
     from_version: int | None = None
     # Whether the agents had agreed and settled that version.
     agreed: bool = False
+
+
+@dataclass
+class Focus:
+    """Why a task is done again, or done on a branch: what to look at."""
+
+    question: str
+    by: str  # user | agents: whose words these are
 
 
 @dataclass
@@ -158,6 +170,27 @@ class TaskRun:
     form_turns: int = 0
     # Blocking questions of the last turn that still have no answer.
     blocked_by: list[str] = field(default_factory=list)
+    # A result never changes: doing a task again starts the next attempt, and this record moves to
+    # the run's history (R5). `inputs` are the attempts of the earlier tasks this one received.
+    attempt: int = 1
+    inputs: dict[str, int] | None = None
+    focus: Focus | None = None
+    # On a branch: the task and attempt this finished result was copied from.
+    origin: list[Any] | None = None
+    name: str = ""  # the task's, kept for the history
+    # In the history only: when and why it was replaced, and a comparison's settled choice.
+    replaced_at: str | None = None
+    replaced: str = ""
+    review: Review | None = None
+    # The titles of the items it works on. A new list can give its id to another item, whose
+    # history this is not.
+    about: list[str] = field(default_factory=list)
+
+    @property
+    def version(self) -> tuple[str, int]:
+        """The same for every path that uses this very result."""
+
+        return (self.origin[0], self.origin[1]) if self.origin else (self.id, self.attempt)
 
     def completed(self, phase: str) -> list[TurnRef]:
         return [item for item in self.turns if item.phase == phase and item.status == "complete"]
@@ -185,6 +218,7 @@ class WorkflowNote:
     task_id: str
     text: str
     created_at: str
+    about: list[str] = field(default_factory=list)  # as in TaskRun
 
 
 @dataclass
@@ -204,6 +238,18 @@ class Proposal:
     at: str
     status: str = "pending"  # pending | approved | rejected | outdated
     decided_at: str | None = None
+    # Whose plan it changes: a branch has its own.
+    path: int = 1
+
+
+@dataclass
+class StageApproval:
+    """One approval of a stage or a sub-stage's run, with the versions the user approved."""
+
+    id: str
+    at: str
+    tasks: dict[str, int]
+    outdated_at: str | None = None
 
 
 # Saved forms pass the rules of new ones, so that no page or prompt meets another shape.
@@ -237,7 +283,74 @@ def _saved_list(data: dict[str, Any]) -> ItemList:
         return tuple(_checked(WorkItem(entry["title"], tuple(entry["aspects"]), tuple(entry["sources"])))
                      for entry in data[name])
 
-    return _checked(ItemList(items("items"), data["allowed"], items("left_out")))
+    return _checked(ItemList(items("items"), data["allowed"], items("left_out"), data.get("made", "")))
+
+
+def _saved_review(data: dict[str, Any] | None) -> Review | None:
+    if data is None:
+        return None
+    review = _checked(Review(**data))
+    if review.report not in REPORTS:
+        raise TypeError("a review's report is invalid")
+    return review
+
+
+def _saved_path(data: dict[str, Any]) -> RunPath:
+    workflow = data["workflow"]
+    path = _checked(RunPath(**{**data, "workflow": None if workflow is None else Workflow.from_dict(workflow)}))
+    if any(len(kept) != 2 or not _fits(kept[0], "str") or not _fits(kept[1], "int") for kept in path.asked.values()):
+        raise TypeError("a branch's questions are invalid")
+    return path
+
+
+def _saved_task(data: dict[str, Any]) -> TaskRun:
+    data["turns"] = [_checked(TurnRef(**turn)) for turn in data["turns"]]
+    data["decisions"] = [_saved_decision(entry) for entry in data["decisions"]]
+    data["forms"] = [_saved_form(entry) for entry in data.get("forms", [])]
+    if data.get("focus") is not None:
+        data["focus"] = _checked(Focus(**data["focus"]))
+    data["review"] = _saved_review(data.get("review"))
+    task = _checked(TaskRun(**data))
+    if task.origin is not None and not (
+            len(task.origin) == 2 and _fits(task.origin[0], "str") and _fits(task.origin[1], "int")):
+        raise TypeError("a copied result's origin is invalid")
+    return task
+
+
+def _check_paths(run: WorkflowRun) -> None:
+    """Every path a page or a rule looks up by its number exists."""
+
+    numbers = [path.n for path in run.paths]
+    if not numbers or numbers != list(range(1, len(numbers) + 1)) or run.paths[0].workflow is not None or any(
+            path.parent not in range(1, path.n) for path in run.paths[1:]):
+        raise TypeError("the paths are invalid")
+    reviews = [run.review, *(task.review for task in (*run.tasks.values(), *run.history))]
+    named = [number for review in reviews if review is not None for number in (*review.accepted, *review.stopped)]
+    if not {*named, *(proposal.path for proposal in run.proposals)} <= set(numbers):
+        raise TypeError("a path is missing")
+
+
+class _Order:
+    """A plan's tasks by id, and what each comes after. In a run of a thousand tasks, asking every
+    task about every other one for each change would take seconds."""
+
+    def __init__(self, plan: Expansion) -> None:
+        self.plan = plan
+        self.by_id = {item.id: item for item in plan.tasks}
+        # Tasks come after work of their own path, or shared work after its sources.
+        self._by_path: dict[tuple[int, bool], list[tuple[Instance, Spot]]] = {}
+        for item in plan.tasks:
+            self._by_path.setdefault((item.path, item.shared), []).append((item, item.spot))
+        self._found: dict[str, tuple[Instance, ...]] = {}
+
+    def upstream(self, item: Instance) -> list[Instance]:
+        found = self._found.get(item.id)
+        if found is None:
+            shared = [*((path, False) for path in item.sources), (0, True)] if item.shared else []
+            near = dict.fromkeys([*shared, (item.path, item.shared)])  # in the plan's own order
+            found = self._found[item.id] = tuple(
+                entry for key in near for entry, spot in self._by_path.get(key, ()) if item.after(spot))
+        return list(found)
 
 
 @dataclass
@@ -252,46 +365,91 @@ class WorkflowRun:
     created_at: str
     status: str = "running"
     reason: str | None = None
-    # Stages and sub-stages the user approved: item id -> time.
+    # Stages and sub-stages the user approved: item id -> time. The log keeps every approval ever given.
     approvals: dict[str, str] = field(default_factory=dict)
+    approval_log: list[StageApproval] = field(default_factory=list)
     notes: list[WorkflowNote] = field(default_factory=list)
     # Who started or last resumed it: False rechecks the LAN opt-in before every turn (C4).
     local: bool = True
     finished_at: str | None = None
     # Goes up with every approved change of the plan; `plans/plan-<revision>.json` keeps each one.
     revision: int = 1
-    # Repeat id -> runs allowed without asking; the settled lists by `list_key`.
+    # Repeat id -> runs allowed without asking, None: every run asks; the settled lists by `list_key`.
     limits: dict[str, int | None] = field(default_factory=dict)
     lists: dict[str, ItemList] = field(default_factory=dict)
     proposals: list[Proposal] = field(default_factory=list)
+    paths: list[RunPath] = field(default_factory=lambda: [RunPath(1, "Original path", "")])
+    # The choice made after the comparison; None until then, and again when it is reopened.
+    review: Review | None = None
+    # Replaced attempts, oldest first. Nothing in here changes any more.
+    history: list[TaskRun] = field(default_factory=list)
+    # Branches the agents may create without asking, for the whole run (D10).
+    auto_branches: int = 0
+    # How often the user sent the work shared by all paths back.
+    returns: int = 0
 
     @property
     def expansion(self) -> Expansion:
-        """The plan with its repeats filled in; kept until the plan or a list changes."""
+        """Every path's plan with its repeats filled in; kept until something in it changes."""
 
+        key = (self.workflow, self.lists, [(path.n, path.workflow, path.closed_at) for path in self.paths], self.review)
         kept = self.__dict__.get("_expansion")
-        if kept is None or kept[0] is not self.workflow or kept[1] != self.lists:
-            kept = (self.workflow, dict(self.lists), expand(self.workflow, self.lists))
+        if kept is None or kept[0] != key:
+            made = expand_paths(self.workflow, self.lists, self.paths, self.review)
+            kept = ((self.workflow, dict(self.lists), key[2], replace(self.review) if self.review else None), made)
             self.__dict__["_expansion"] = kept
-        return kept[2]
+        return kept[1]
 
-    def match_tasks(self) -> None:
-        """Give every task of the plan its record, and drop records of removed tasks."""
+    def match_tasks(self, reason: str = "The plan or the list it belonged to changed") -> None:
+        """Give every task of the plan its record. Work no longer in the plan becomes history."""
 
-        self.tasks = {item.id: self.tasks.get(item.id) or TaskRun(item.id, item.task.max_cycles)
-                      for item in self.expansion.tasks}
+        before, self.tasks = self.tasks, {}
+        for item in self.expansion.tasks:
+            self.tasks[item.id] = before.pop(item.id, None) or TaskRun(
+                item.id, item.task.max_cycles, attempt=self.next_attempt(item.id), about=about(item))
+            self.tasks[item.id].name = item.task.name
+        for task in before.values():
+            if task.turns:
+                self.retire(task, reason)
 
-    def limit(self, item: Task | SubStage) -> int | None:
-        """How many runs a repeat may take: as set for this run, also when it was cleared, or else
-        as in the workflow."""
+    def next_attempt(self, task_id: str) -> int:
+        return 1 + max((task.attempt for task in self.history if task.id == task_id), default=0)
+
+    def retire(self, task: TaskRun, reason: str) -> None:
+        task.replaced, task.replaced_at = reason, utc_now()
+        self.history.append(task)
+        for proposal in self.proposals:  # what this attempt found may no longer hold
+            if proposal.status == "pending" and proposal.task_id == task.id:
+                proposal.status, proposal.decided_at = "outdated", utc_now()
+
+    def path(self, number: int) -> RunPath:
+        found = next((path for path in self.paths if path.n == number), None)
+        if found is None:
+            raise NotFoundError("path not found")
+        return found
+
+    def is_closed(self, item: Instance | OpenRepeat) -> bool:
+        return item.path != 0 and self.path(item.path).closed_at is not None
+
+    def plan_of(self, item: Instance | OpenRepeat) -> Workflow:
+        """The plan a task follows: its branch's own, or the run's."""
+
+        return self.workflow if item.shared else self.path(item.path).workflow or self.workflow
+
+    def revision_of(self, item: Instance) -> int:
+        return self.revision if item.shared or item.path == 1 else self.path(item.path).revision
+
+    def limit(self, item: Task | SubStage, start: str = "") -> int | None:
+        """How many runs a repeat may take: as set on its path (`start`: its prefix), for the run,
+        or in the workflow."""
 
         assert item.repeat is not None
-        return self.limits[item.id] if item.id in self.limits else item.repeat.limit
+        return next((self.limits[key] for key in (start + item.id, item.id) if key in self.limits), item.repeat.limit)
 
     def parts(self) -> list[Any]:
         """The run and every record in it that changes in place."""
 
-        return [self, *self.tasks.values(), *self.proposals]
+        return [self, *self.tasks.values(), *self.history, *self.paths, *self.proposals, *self.approval_log]
 
     def task(self, task_id: str) -> TaskRun:
         found = self.tasks.get(task_id)
@@ -299,15 +457,25 @@ class WorkflowRun:
             raise NotFoundError("task not found")
         return found
 
+    def places(self) -> _Order:
+        """Look-ups in the plan as it now is, made once per change of the plan."""
+
+        plan, kept = self.expansion, self.__dict__.get("_order")
+        if kept is None or kept.plan is not plan:
+            kept = self.__dict__["_order"] = _Order(plan)
+        return kept
+
     def planned(self, task_id: str) -> Instance:
-        found = next((item for item in self.expansion.tasks if item.id == task_id), None)
+        found = self.places().by_id.get(task_id)
         if found is None:
             raise NotFoundError("task not found")
         return found
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
+        data = _plain({name: value for name, value in vars(self).items() if not name.startswith("_")})
         data["workflow"] = self.workflow.to_dict()
+        for path, saved in zip(self.paths, data["paths"]):
+            saved["workflow"] = path.workflow.to_dict() if path.workflow is not None else None
         return {"format": FORMAT, **data}
 
     @classmethod
@@ -320,15 +488,16 @@ class WorkflowRun:
             data["agents"] = {role: _checked(BoundAgent(**item)) for role, item in data["agents"].items()}
             data["notes"] = [_checked(WorkflowNote(**item)) for item in data["notes"]]
             data["lists"] = {key: _saved_list(item) for key, item in data.get("lists", {}).items()}
+            data["approval_log"] = [_checked(StageApproval(**item)) for item in data.get("approval_log", [])]
             data["proposals"] = [_saved_proposal(item) for item in data.get("proposals", [])]
-            tasks = {}
-            for key, item in data["tasks"].items():
-                item["turns"] = [_checked(TurnRef(**turn)) for turn in item["turns"]]
-                item["decisions"] = [_saved_decision(entry) for entry in item["decisions"]]
-                item["forms"] = [_saved_form(entry) for entry in item.get("forms", [])]
-                tasks[key] = _checked(TaskRun(**item))
-            data["tasks"] = tasks
+            data["tasks"] = {key: _saved_task(item) for key, item in data["tasks"].items()}
+            data["history"] = [_saved_task(item) for item in data.get("history", [])]
+            if "paths" in data:
+                data["paths"] = [_saved_path(item) for item in data["paths"]]
+            if data.get("review") is not None:
+                data["review"] = _saved_review(data["review"])
             run = _checked(cls(**data))
+            _check_paths(run)
             validate_id(run.id, "workflow run id")
         except (WorkflowError, FormError, KeyError, TypeError, AttributeError, UnicodeEncodeError) as exc:
             raise StorageError(f"This workflow run cannot be read: {exc}") from exc
@@ -338,9 +507,32 @@ class WorkflowRun:
             raise StorageError("This workflow run cannot be read: its tasks do not match its plan")
         if any(key != item.id for key, item in run.tasks.items()):
             raise StorageError("This workflow run cannot be read: a task has another id")
-        if not set(used_roles(run.workflow)) <= set(run.agents):
+        plans = [run.workflow, *(path.workflow for path in run.paths if path.workflow is not None)]
+        if not {role for item in plans for role in used_roles(item)} <= set(run.agents):
             raise StorageError("This workflow run cannot be read: a role has no agent")
+        for item in run.expansion.tasks:  # saved before results had versions: what it used is still current
+            task = run.tasks[item.id]
+            task.name, task.about = item.task.name, about(item)
+            if task.status != "pending" and task.inputs is None:
+                task.inputs = versions(run, task.id)
+        for note in run.notes:
+            if not note.about and note.task_id in run.tasks:
+                note.about = list(run.tasks[note.task_id].about)
         return run
+
+
+def _plain(value: Any) -> Any:
+    """As `asdict`, without copying one by one the thousands of entries of plain dictionaries."""
+
+    if is_dataclass(value):
+        return {name: _plain(entry) for name, entry in vars(value).items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(entry) for entry in value]
+    if isinstance(value, dict):
+        if all(entry is None or type(entry) in (str, int) for entry in value.values()):
+            return dict(value)
+        return {name: _plain(entry) for name, entry in value.items()}
+    return value
 
 
 # --- Rules -----------------------------------------------------------------------------------
@@ -349,9 +541,91 @@ class WorkflowRun:
 def waiting_approvals(run: WorkflowRun) -> list[str]:
     """Stages and sub-stage runs whose tasks are all done and which wait for the user."""
 
+    closed = closed_paths(run)
     return [place.id for place in run.expansion.places
-            if place.item.approval and place.id not in run.approvals and not place.open
+            if place.path not in closed and place.item.approval and place.id not in run.approvals and not place.open
             and all(run.tasks[entry.id].status == "done" for entry in place.tasks)]
+
+
+def _place(run: WorkflowRun, place_id: str) -> dict[str, int]:
+    place = next(entry for entry in run.expansion.places if entry.id == place_id)
+    return {item.id: run.tasks[item.id].attempt for item in place.tasks}
+
+
+def place_state(run: WorkflowRun, place_id: str) -> str:
+    """Which results a stage holds now, for the page to send back with an approval."""
+
+    return digest(_place(run, place_id))
+
+
+def list_state(run: WorkflowRun, key: str) -> str:
+    """The same for a list: this very one, with how much of it may run."""
+
+    return run.lists[key].made
+
+
+def work_state(run: WorkflowRun, task_id: str) -> str:
+    """The same for one task: its attempt and all the items it works on."""
+
+    item, task = run.planned(task_id), run.task(task_id)
+    return digest([task.version, task.attempt, [asdict(part.item) for part in item.parts]])[:16]
+
+
+def decision_state(task: TaskRun) -> str:
+    """The same for the user's last decision: paths that branched off after it share it, and one
+    made on each path is each path's own."""
+
+    return digest([task.version, asdict(task.decisions[-1])])
+
+
+def approve_place(run: WorkflowRun, place_id: str) -> None:
+    run.approvals[place_id] = utc_now()
+    log_approval(run, place_id, run.approvals[place_id])
+
+
+def log_approval(run: WorkflowRun, place_id: str, at: str) -> None:
+    run.approval_log.append(StageApproval(place_id, at, _place(run, place_id)))
+
+
+def drop_approvals(run: WorkflowRun, place_ids: Collection[str]) -> None:
+    """The stage has changed since. The log still tells what was approved, and until when."""
+
+    for place_id in place_ids:
+        if run.approvals.pop(place_id, None) is not None:
+            for entry in run.approval_log:
+                if entry.id == place_id and entry.outdated_at is None:
+                    entry.outdated_at = utc_now()
+
+
+def about(item: Instance) -> list[str]:
+    return [part.item.title for part in item.parts]
+
+
+def work_key(task_id: str, titles: Sequence[str]) -> tuple[str, ...]:
+    """The same for whatever belongs together: one task of the plan on one path, for one item,
+    wherever that item now is in its list."""
+
+    start, mark, rest = task_id.rpartition("__")
+    return (start + mark + rest.partition("_")[0], *(title.casefold() for title in titles))
+
+
+def asked_from(run: WorkflowRun, path: int) -> tuple[set[str], set[tuple[str, int]]]:
+    """Where one path's questions came from: the sessions of its own tasks, also replaced ones, and
+    the turns whose results it was given when it branched off."""
+
+    found = comparison(run.workflow)
+    shared = set() if found is None else {item.task.id for item in plan(run.workflow) if item.group >= found.group}
+    sessions, turns = set(), set()
+    for task in [*run.tasks.values(), *run.history]:
+        start, mark, name = task.id.rpartition("__")
+        if start + mark == prefix(path, False) and name.partition("_")[0] not in shared:
+            sessions.update(task.sessions.values())
+            turns.update((turn.session_id, turn.round_n) for turn in task.turns)
+    return sessions, turns
+
+
+def closed_paths(run: WorkflowRun) -> set[int]:
+    return {path.n for path in run.paths if path.closed_at is not None}
 
 
 def held_by_proposal(run: WorkflowRun) -> bool:
@@ -363,36 +637,52 @@ def held_by_proposal(run: WorkflowRun) -> bool:
 def ready_tasks(run: WorkflowRun) -> list[Instance]:
     """Pending tasks whose every earlier task is done and approved."""
 
-    plan = run.expansion
-    # What must finish first, as (last group, sub-stage, its run): each open task, repeat and approval.
-    blockers = [(item.group, item.substage, item.lane) for item in plan.tasks if run.tasks[item.id].status != "done"]
-    blockers += [(item.group, item.substage, item.lane) for item in plan.open]
+    plan, closed = run.expansion, closed_paths(run)
+    # What must finish first: each open task, repeat and approval.
+    blockers = [item.spot for item in plan.tasks if run.tasks[item.id].status != "done"]
+    blockers += [item.spot for item in plan.open]
     approvals = set(waiting_approvals(run))
-    blockers += [(max(entry.group for entry in place.tasks), place.tasks[0].substage if place.lane else None, place.lane)
+    blockers += [Spot(place.path, place.shared, max(entry.group for entry in place.tasks),
+                      place.tasks[0].substage if place.lane else None, place.lane)
                  for place in plan.places if place.id in approvals]
-    return [item for item in plan.tasks
-            if run.tasks[item.id].status == "pending" and not any(item.after(*blocker) for blocker in blockers)]
+    return [item for item in plan.tasks if item.path not in closed
+            and run.tasks[item.id].status == "pending" and not any(item.after(blocker) for blocker in blockers)]
 
 
 def is_finished(run: WorkflowRun) -> bool:
-    return (all(item.status == "done" for item in run.tasks.values()) and not run.expansion.open
+    closed = closed_paths(run)
+    return (all(run.tasks[item.id].status == "done" for item in run.expansion.tasks if item.path not in closed)
+            and all(item.path in closed for item in run.expansion.open)
             and not waiting_approvals(run) and not held_by_proposal(run))
 
 
 def upstream(run: WorkflowRun, task_id: str) -> list[Instance]:
     """The tasks whose results this one receives: everything before it, without the other runs
-    of its own sub-stage (its declared inputs)."""
+    of its own sub-stage (its declared inputs). Shared work receives every path it builds on."""
 
-    item = run.planned(task_id)
-    return [entry for entry in run.expansion.tasks if item.after(entry.group, entry.substage, entry.lane)]
+    return run.places().upstream(run.planned(task_id))
+
+
+def versions(run: WorkflowRun, task_id: str) -> dict[str, int]:
+    """The attempts of its inputs that are current now."""
+
+    return {entry.id: run.tasks[entry.id].attempt for entry in upstream(run, task_id)}
+
+
+def is_current(run: WorkflowRun, task: TaskRun) -> bool:
+    """Whether this record is still the task's own, on an open path, and built on current results.
+    Anything else is history: it is kept and never moves the run on (R5, C9)."""
+
+    return (run.tasks.get(task.id) is task and not run.is_closed(run.planned(task.id))
+            and task.inputs == versions(run, task.id))
 
 
 # --- Forms (R2) --------------------------------------------------------------------------------
 
 
 def needed_forms(run: WorkflowRun, item: Instance) -> list[str]:
-    return [*(["decision"] if item.task.decision else []),
-            *(["items"] if fed_repeat(run.workflow, item.task.id) is not None else [])]
+    return [*(["review"] if item.task.compare else []), *(["decision"] if item.task.decision else []),
+            *(["items"] if fed_repeat(run.plan_of(item), item.task.id) is not None else [])]
 
 
 def visible_forms(run: WorkflowRun, task_id: str, kind: str) -> list[FormVersion]:
@@ -492,37 +782,44 @@ def can_review(run: WorkflowRun, task_id: str) -> bool:
 def set_list(run: WorkflowRun, key: str, items: ItemList) -> None:
     """Fill one repeat in; its tasks join the plan."""
 
-    run.lists[key] = items
+    run.lists[key] = replace(items, made=uuid4().hex[:12])
     run.match_tasks()
 
 
-def limit_lists(run: WorkflowRun, repeats: Collection[str]) -> None:
-    """Apply a new number of runs to lists that are settled already. Runs that have started stay."""
+def limit_lists(run: WorkflowRun, repeats: Collection[str], near: Instance) -> None:
+    """Apply a new number of runs to lists that are settled already, on the path of the task `near`
+    that it was set with. Runs that have started stay."""
 
-    for item, substage in repeated_items(run.workflow):
+    start = prefix(near.path, near.shared)
+    for item, substage in repeated_items(run.plan_of(near)):
         if item.id not in repeats:
             continue
         started: dict[str, int] = {}
         for entry in run.expansion.tasks:
             for part in entry.parts:
-                if part.repeat_id == item.id:
+                if part.repeat_id == item.id and prefix(entry.path, entry.shared) == start:
                     # Inside a repeated sub-stage the run of the sub-stage may have its own list.
-                    key = list_key(item, substage, entry.lane if substage is not None else None)
+                    key = start + list_key(item, substage, entry.lane if substage is not None else None)
                     begun = part.number if run.tasks[entry.id].status != "pending" else 0
                     started[key] = max(started.get(key, 0), begun)
-        lanes = {place.lane for place in run.expansion.places if substage is not None and place.item == substage}
-        for key in {list_key(item, substage, lane) for lane in (None, *lanes)}:
+        lanes = {place.lane for place in run.expansion.places
+                 if substage is not None and place.item == substage and prefix(place.path, place.shared) == start}
+        for key in {start + list_key(item, substage, lane) for lane in (None, *lanes)}:
             if (known := run.lists.get(key)) is not None:
-                most = max(run.limit(item) or 0, started.get(key, 0))
-                set_list(run, key, ItemList(known.items, min(most, len(known.items)), known.left_out))
+                most = min(max(run.limit(item, start) or 0, started.get(key, 0)), len(known.items))
+                if most != known.allowed:  # set again, it would be another list than the page showed
+                    set_list(run, key, ItemList(known.items, most, known.left_out))
 
 
 def fed_key(run: WorkflowRun, task_id: str) -> str | None:
     """The list this task's agents write."""
 
-    item = run.planned(task_id)
-    found = fed_repeat(run.workflow, item.task.id)
-    return None if found is None else list_key(found[0], found[1], item.lane)
+    return key_fed_by(run, run.planned(task_id))
+
+
+def key_fed_by(run: WorkflowRun, item: Instance) -> str | None:
+    found = fed_repeat(run.plan_of(item), item.task.id)
+    return None if found is None else prefix(item.path, item.shared) + list_key(found[0], found[1], item.lane)
 
 
 def open_repeat(run: WorkflowRun, key: str) -> OpenRepeat:
@@ -536,20 +833,35 @@ def writer_pending(run: WorkflowRun, repeat: OpenRepeat) -> bool:
     """Whether a task that writes this list has still to finish."""
 
     source = repeat.item.repeat.source if repeat.item.repeat is not None else ""
-    return bool(source) and any(item.task.id == source and run.tasks[item.id].status != "done"
+    return bool(source) and any(item.task.id == source and item.path == repeat.path and run.tasks[item.id].status != "done"
                                 for item in run.expansion.tasks)
 
 
-def preview_change(run: WorkflowRun, changes: list[dict[str, Any]], new_ids: list[str]) -> Workflow:
-    """The plan after a change, or FormError. Work that has started, and what it received,
-    cannot change."""
+def _shared_part(workflow: Workflow) -> list[dict[str, Any]]:
+    found = comparison(workflow)
+    return [] if found is None else [{**item.task.to_dict(), "stage": item.stage.id} for item in plan(workflow)
+                                     if item.group >= found.group]
 
-    changed = changed_workflow(run.workflow, changes, new_ids)
+
+def preview_change(run: WorkflowRun, changes: list[dict[str, Any]], new_ids: list[str], path: int = 1) -> Workflow:
+    """One path's plan after a change, or FormError. Work that has started, and what it received,
+    cannot change. A branch's change stays on the branch."""
+
+    before = run.path(path).workflow or run.workflow
+    changed = changed_workflow(before, changes, new_ids)
     if missing := [role for role in used_roles(changed) if role not in run.agents]:
         raise FormError(f"this run has no agent for {', '.join(missing)}; use the agents it started with")
-    after = replace(run, workflow=changed)
-    plan = after.expansion
-    now = {item.id: item for item in plan.tasks}
+    old, new = comparison(before), comparison(changed)
+    if old is not None and new is None:
+        raise FormError(f"“{old.task.name}” compares the paths and cannot be removed")
+    if path == 1:
+        after = replace(run, workflow=changed)
+    else:
+        if _shared_part(before) != _shared_part(changed):
+            raise FormError("the comparison and the tasks after it are shared by all paths; a branch cannot change them")
+        after = replace(run, paths=[replace(item, workflow=changed) if item.n == path else item for item in run.paths])
+    after_plan = after.expansion
+    now = {item.id: item for item in after_plan.tasks}
     for item in run.expansion.tasks:
         if run.tasks[item.id].status == "pending":
             continue
@@ -557,7 +869,7 @@ def preview_change(run: WorkflowRun, changes: list[dict[str, Any]], new_ids: lis
         if kept is None or kept.task != item.task:
             raise FormError(f"“{item.task.name}” has already started and cannot change")
         if [entry.id for entry in upstream(run, item.id)] != [
-            entry.id for entry in plan.tasks if kept.after(entry.group, entry.substage, entry.lane)
+            entry.id for entry in after_plan.tasks if kept.after(entry.spot)
         ]:
             raise FormError(f"“{item.task.name}” has already started, so nothing before it can change")
     return changed
@@ -568,15 +880,18 @@ def apply_change(run: WorkflowRun, proposal: Proposal) -> None:
     revision are out of date."""
 
     before = {place.id: [item.id for item in place.tasks] for place in run.expansion.places}
-    run.workflow = preview_change(run, proposal.changes, proposal.new_ids)
-    run.revision += 1
+    changed, branch = preview_change(run, proposal.changes, proposal.new_ids, proposal.path), run.path(proposal.path)
+    if branch.n == 1:
+        run.workflow, run.revision = changed, run.revision + 1
+    else:
+        branch.workflow, branch.revision = changed, branch.revision + 1
     run.match_tasks()
-    for place in run.expansion.places:  # an approval holds only for the tasks the user saw
-        if before.get(place.id) != [item.id for item in place.tasks]:
-            run.approvals.pop(place.id, None)
+    # An approval holds only for the tasks the user saw.
+    drop_approvals(run, [place.id for place in run.expansion.places
+                         if before.get(place.id) != [item.id for item in place.tasks]])
     proposal.status, proposal.decided_at = "approved", utc_now()
     for other in run.proposals:
-        if other.status == "pending":
+        if other.status == "pending" and other.path == proposal.path:
             other.status, other.decided_at = "outdated", utc_now()
 
 
@@ -608,7 +923,12 @@ def result_turns(run: WorkflowRun, task_id: str) -> list[TurnRef]:
     """What a finished task passes on: each participant's last discussion reply, so a
     disagreement is never dropped; or the single agent's or chat's last reply."""
 
-    item, task = run.planned(task_id), run.task(task_id)
+    return attempt_turns(run.planned(task_id), run.task(task_id))
+
+
+def attempt_turns(item: Instance, task: TaskRun) -> list[TurnRef]:
+    """The same for any attempt of the task, also a replaced one."""
+
     if item.task.mode != "debate":
         return task.completed("single" if item.task.mode == "single" else "chat")[-1:]
     last = {turn.role: turn for turn in task.completed("discussion")}
@@ -644,7 +964,7 @@ class WorkflowRunStore:
         return self.root / f"run-{number}"
 
     def create(self, run_id: str, workflow: Workflow, topic: str, agents: dict[str, BoundAgent],
-               *, local: bool, limits: dict[str, int | None] | None = None) -> WorkflowRun:
+               *, local: bool, limits: dict[str, int | None] | None = None, auto_branches: int = 0) -> WorkflowRun:
         ensure_owned_directory(self.root, self.store.root)
         number = self._next_number()
         atomic_write_json(self.root / "index.json", {"format": INDEX_FORMAT, "next_number": number + 1})
@@ -652,6 +972,7 @@ class WorkflowRunStore:
             id=validate_id(run_id, "workflow run id"), number=number, project_id=self.store.project.id,
             workflow=workflow, topic=topic, agents=agents, tasks={},
             created_at=utc_now(), local=local, limits=dict(limits or {}),
+            auto_branches=auto_branches, paths=[RunPath(1, "Original path", utc_now())],
         )
         run.match_tasks()
         ensure_owned_directory(self._dir(number), self.store.root)
@@ -671,15 +992,18 @@ class WorkflowRunStore:
 
         return self._dir(run.number)
 
-    def keep_plan(self, run: WorkflowRun) -> None:
-        """Keep the plan of this revision (R6)."""
+    def keep_plan(self, run: WorkflowRun, path: int = 1) -> None:
+        """Keep the run's or a branch's plan of this revision (R6)."""
 
-        plans = self._dir(run.number) / "plans"
+        plans, branch = self._dir(run.number) / "plans", run.path(path)
         ensure_owned_directory(plans, self.store.root)
-        atomic_write_json(plans / f"plan-{run.revision}.json", run.workflow.to_dict())
+        if branch.workflow is None:
+            atomic_write_json(plans / f"plan-{run.revision}.json", run.workflow.to_dict())
+        else:
+            atomic_write_json(plans / f"path-{path}-plan-{branch.revision}.json", branch.workflow.to_dict())
 
     def save(self, run: WorkflowRun) -> None:
-        atomic_write_json(self._dir(run.number) / "run.json", run.to_dict())
+        atomic_write_json(self._dir(run.number) / "run.json", run.to_dict(), indent=None)  # it is saved often
 
     def load(self, number: int) -> WorkflowRun:
         path = self._dir(number) / "run.json"
@@ -725,14 +1049,17 @@ class WorkflowRunStore:
             raise StorageError(f"A saved reply cannot be read: {path.name}") from exc
 
     def reply_path(self, turn: TurnRef) -> Path:
+        self.session_dir(turn.session_id)
+        return self.store.rounds_dir(turn.session_id) / f"round-{turn.round_n:02d}.md"
+
+    def session_dir(self, session_id: str) -> Path:
         try:
-            folder = self.store.rounds_dir(turn.session_id)
+            return self.store.session_dir(session_id)
         except NotFoundError:
             # A store remembers the session folders it found first; this one is newer. A new
             # object, not a cleared cache: another thread may be reading through the old one.
             self.store = ProjectStore(self.store.project)
-            folder = self.store.rounds_dir(turn.session_id)
-        return folder / f"round-{turn.round_n:02d}.md"
+            return self.store.session_dir(session_id)
 
     def clear(self) -> None:
         """Remove every run (Clear and reset); the index keeps the next number."""
@@ -760,7 +1087,7 @@ def settle_restored(staged: ProjectStore, live: ProjectStore) -> None:
     if broken:
         raise StorageError("The archive holds a workflow run Delibra cannot read")
     for run in runs:
-        for task in run.tasks.values():
+        for task in [*run.tasks.values(), *run.history]:
             for turn in task.active():
                 turn.status = "error"
         if run.status not in ("done", "stopped"):
@@ -828,7 +1155,7 @@ def interrupted(run: WorkflowRun, reason: str) -> bool:
     touched = run.status in ("running", "pausing")
     if touched:
         run.status, run.reason = "paused", reason
-    for task in run.tasks.values():
+    for task in [*run.tasks.values(), *run.history]:
         for turn in task.active():
             turn.status, touched = "error", True
             if task.status == "running":

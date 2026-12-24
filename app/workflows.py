@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 import re
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import uuid4
 
 FORMAT = "delibra-workflow/1"
@@ -179,9 +179,11 @@ class Task:
     # Runs alongside the task before it, in the same stage or sub-stage (D8).
     with_previous: bool = False
     repeat: Repeat | None = None
+    # Compares every path of the run. It and the tasks after it belong to the whole run (D12, R4).
+    compare: bool = False
 
     KEYS = {"kind", "id", "name", "mode", "instructions", "agents", "approval", "decision", "prepare",
-            "agreement", "agreement_threshold", "max_cycles", "with_previous", "repeat"}
+            "agreement", "agreement_threshold", "max_cycles", "with_previous", "repeat", "compare"}
 
     @classmethod
     def from_dict(cls, raw: object) -> "Task":
@@ -201,7 +203,9 @@ class Task:
         cycles = data.get("max_cycles", DEFAULT_CYCLES)
         if type(cycles) is not int or not 1 <= cycles <= MAX_CYCLES:
             raise WorkflowError(f"{name}: cycles must be a whole number from 1 to {MAX_CYCLES}")
-        decision = _flag(data, "decision")
+        decision, compare = _flag(data, "decision"), _flag(data, "compare")
+        if compare and (decision or data.get("repeat") is not None):
+            raise WorkflowError(f"{name}: a task that compares the paths runs once and cannot also ask for a decision")
         return cls(
             id=_item_id(data.get("id")), name=name, mode=mode,
             instructions=clean_text(data.get("instructions", ""), f"{name}: instructions", INSTRUCTIONS_MAX,
@@ -211,6 +215,7 @@ class Task:
             decision=decision, prepare=_flag(data, "prepare") and mode == "debate",
             agreement=agreement, agreement_threshold=threshold, max_cycles=cycles,
             with_previous=_flag(data, "with_previous"), repeat=Repeat.from_dict(data.get("repeat"), name),
+            compare=compare,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -220,6 +225,7 @@ class Task:
             "approval": self.approval, "decision": self.decision, "prepare": self.prepare,
             "agreement": self.agreement, "agreement_threshold": self.agreement_threshold, "max_cycles": self.max_cycles,
             "with_previous": self.with_previous, "repeat": None if self.repeat is None else self.repeat.to_dict(),
+            "compare": self.compare,
         }
 
 
@@ -326,6 +332,7 @@ class Workflow:
         if len(set(ids)) != len(ids):
             raise WorkflowError("two items have the same id")
         _check_sources(workflow, planned)
+        _check_comparison(workflow, planned)
         return workflow
 
     def to_dict(self) -> dict[str, Any]:
@@ -409,6 +416,8 @@ class ItemList:
     allowed: int
     # Items the user decided not to run, kept for the record.
     left_out: tuple[WorkItem, ...] = ()
+    # Names this list in a run: written again, it is another one even with the same items.
+    made: str = ""
 
 
 @dataclass(frozen=True)
@@ -424,6 +433,16 @@ class Part:
         return self.items[self.number - 1]
 
 
+class Spot(NamedTuple):
+    """Where work stands in a run, to tell what comes after what."""
+
+    path: int
+    shared: bool
+    group: int
+    substage: SubStage | None
+    lane: int | None
+
+
 @dataclass(frozen=True)
 class Instance(PlannedTask):
     """A planned task as it runs: once, or once per item (`<task id>_<number>`)."""
@@ -432,11 +451,25 @@ class Instance(PlannedTask):
     # The sub-stage run it belongs to: tasks of different runs do not see each other.
     lane: int | None = None
     parts: tuple[Part, ...] = ()
+    # The path it belongs to. The comparison and what follows are shared: 0, or one report per path.
+    path: int = 1
+    shared: bool = False
+    # For shared work: the paths whose results it builds on.
+    sources: tuple[int, ...] = ()
 
-    def after(self, group: int, substage: SubStage | None, lane: int | None) -> bool:
-        """Whether this task comes after work in that group and sub-stage run."""
+    @property
+    def spot(self) -> Spot:
+        return Spot(self.path, self.shared, self.group, self.substage, self.lane)
 
-        return group < self.group and (lane is None or substage is not self.substage or lane == self.lane)
+    def after(self, other: Spot) -> bool:
+        """Whether this task comes after that work. Groups count only within one plan."""
+
+        if self.shared and not other.shared:
+            return other.path in self.sources
+        if self.shared != other.shared or other.path not in ((0, self.path) if self.shared else (self.path,)):
+            return False
+        return other.group < self.group and (
+            other.lane is None or other.substage is not self.substage or other.lane == self.lane)
 
 
 @dataclass(frozen=True)
@@ -449,6 +482,12 @@ class OpenRepeat:
     substage: SubStage | None
     lane: int | None
     group: int  # the last group it covers
+    path: int = 1
+    shared: bool = False
+
+    @property
+    def spot(self) -> Spot:
+        return Spot(self.path, self.shared, self.group, self.substage, self.lane)
 
 
 @dataclass(frozen=True)
@@ -460,6 +499,9 @@ class Place:
     lane: int | None
     tasks: tuple[Instance, ...]
     open: tuple[OpenRepeat, ...]
+    group: int = 0  # the last group inside
+    path: int = 1
+    shared: bool = False
 
 
 @dataclass(frozen=True)
@@ -467,6 +509,8 @@ class Expansion:
     tasks: tuple[Instance, ...]
     places: tuple[Place, ...]
     open: tuple[OpenRepeat, ...]
+    # Every list this expansion asked for, with the last group its repeat covers.
+    keys: tuple[tuple[str, int], ...] = ()
 
 
 def repeated_items(workflow: Workflow) -> list[tuple[Task | SubStage, SubStage | None]]:
@@ -520,6 +564,33 @@ def _check_sources(workflow: Workflow, planned: list[PlannedTask]) -> None:
         sources.add(source)
 
 
+def comparison(workflow: Workflow, planned: list[PlannedTask] | None = None) -> PlannedTask | None:
+    """The task that compares the paths: what comes before it is done once per path."""
+
+    return next((item for item in planned or plan(workflow) if item.task.compare), None)
+
+
+def _check_comparison(workflow: Workflow, planned: list[PlannedTask]) -> None:
+    found = comparison(workflow, planned)
+    if found is None:
+        return
+    name = found.task.name
+    if sum(item.task.compare for item in planned) > 1:
+        raise WorkflowError("only one task can compare the paths")
+    if found.group == 0:
+        raise WorkflowError(f"{name}: a comparison needs earlier work to compare")
+    if sum(item.group == found.group for item in planned) > 1:
+        raise WorkflowError(f"{name}: nothing can run at the same time as the comparison")
+    if found.substage is not None and found.substage.repeat is not None:
+        raise WorkflowError(f"{name}: the comparison runs once, so its sub-stage cannot repeat")
+    groups = {item.task.id: item.group for item in planned}
+    for item, _substage in repeated_items(workflow):
+        assert item.repeat is not None
+        first = groups[item.id if isinstance(item, Task) else item.tasks[0].id]
+        if item.repeat.source and groups[item.repeat.source] <= found.group < first:
+            raise WorkflowError(f"{item.name}: the task that writes its list must come after “{name}”")
+
+
 def expand(workflow: Workflow, lists: Mapping[str, ItemList]) -> Expansion:
     """The plan as it runs, with every repeat whose list is known turned into its tasks."""
 
@@ -527,15 +598,19 @@ def expand(workflow: Workflow, lists: Mapping[str, ItemList]) -> Expansion:
     tasks: list[Instance] = []
     places: list[Place] = []
     waiting: list[OpenRepeat] = []
+    keys: list[tuple[str, int]] = []
+
+    def last_group(item: Task | SubStage) -> int:
+        return template[(item if isinstance(item, Task) else item.tasks[-1]).id].group
 
     def parts(item: Task | SubStage, substage: SubStage | None, lane: int | None, stage: Stage) -> list[Part | None]:
         if item.repeat is None:
             return [None]
         key = list_key(item, substage, lane)
         found = lists.get(key)
+        keys.append((key, last_group(item)))
         if found is None or len(found.items) > found.allowed:
-            last = item if isinstance(item, Task) else item.tasks[-1]
-            waiting.append(OpenRepeat(key, item, stage, substage, lane, template[last.id].group))
+            waiting.append(OpenRepeat(key, item, stage, substage, lane, last_group(item)))
         if found is None:
             return []
         return [Part(item.id, number, found.items) for number in range(1, min(found.allowed, len(found.items)) + 1)]
@@ -561,9 +636,10 @@ def expand(workflow: Workflow, lists: Mapping[str, ItemList]) -> Expansion:
                     add(task, stage, item, part)
                 lane = part.number if part is not None else None
                 places.append(Place(item.id if lane is None else f"{item.id}_{lane}", item, lane,
-                                    tuple(tasks[first_task:]), tuple(waiting[first_open:])))
-        places.append(Place(stage.id, stage, None, tuple(tasks[stage_tasks:]), tuple(waiting[stage_open:])))
-    return Expansion(tuple(tasks), tuple(places), tuple(waiting))
+                                    tuple(tasks[first_task:]), tuple(waiting[first_open:]), last_group(item)))
+        places.append(Place(stage.id, stage, None, tuple(tasks[stage_tasks:]), tuple(waiting[stage_open:]),
+                            last_group(stage.items[-1])))
+    return Expansion(tuple(tasks), tuple(places), tuple(waiting), tuple(keys))
 
 
 def used_roles(workflow: Workflow) -> list[str]:
@@ -589,7 +665,7 @@ def most_turns(workflow: Workflow, limits: Mapping[str, int | None] | None = Non
     for item in plan(workflow):
         task = item.task
         turns = len(item.roles) * (task.max_cycles + task.prepare) if task.mode == "debate" else 1
-        if task.mode != "chat" and (task.decision or fed_repeat(workflow, task.id) is not None):
+        if task.mode != "chat" and (task.decision or task.compare or fed_repeat(workflow, task.id) is not None):
             turns += MAX_FORM_TURNS
         total += turns * times(task) * times(item.substage)
     return total
@@ -635,7 +711,8 @@ their evidence, and list the objections that remain."""
 EVALUATE = """\
 Decide what follows from the findings. Check the claims that drive the outcome against their original \
 sources. Compare competing explanations, and say where the evidence is insufficient. State which \
-conclusions the report can support, and what needs more work before it is written. Do not draft the report."""
+conclusions the report can support, and what needs more work before it is written. Check sources that \
+several paths share, so that one source does not count as independent evidence twice. Do not draft the report."""
 
 DRAFT = """\
 Draft the report from the evaluated conclusions. Include the disagreements and the gaps in the evidence, \
@@ -653,8 +730,8 @@ def research_template() -> Workflow:
     Agents prepare independently before every debate except the draft: two complete drafts would leave
     the debate choosing between texts. The user approves the clarified topic, and the plan before the
     research starts: on the task, not the stage, because only a task can still be
-    discussed, and its list edited, then. Evaluate always stops for the user, because agents
-    cannot yet propose to go back or to branch (WF3)."""
+    discussed, and its list edited, then. Evaluate compares the paths of the run, and its review
+    can send work back or propose a branch (D12)."""
 
     def task(item_id: str, name: str, instructions: str, **more: Any) -> dict[str, Any]:
         return {"kind": "task", "id": item_id, "name": name, "mode": "debate", "instructions": instructions, **more}
@@ -673,7 +750,7 @@ def research_template() -> Workflow:
                 task("analyze", "Analyze research aspects", ANALYZE, prepare=True,
                      repeat={"grouping": "adaptive", "limit": None, "source": "plan"})]},
             {"id": "conclude", "name": "Conclude & Report", "items": [
-                task("evaluate", "Evaluate findings and conclusions", EVALUATE, prepare=True, approval=True),
+                task("evaluate", "Evaluate findings and conclusions", EVALUATE, prepare=True, compare=True),
                 task("draft", "Draft the report", DRAFT),
                 task("revise", "Review and revise", REVISE, prepare=True)]},
         ],

@@ -942,7 +942,7 @@ class WorkflowManager:
                 assert key is not None
                 set_list(run, key, chosen)
             run.limits.update(allowed)
-            limit_lists(run, changed)
+            limit_lists(run, changed, item)
             if decision is not None:
                 task.decisions.append(decision)
             task.status, task.approved_at, task.reason, task.pause, task.blocked_by = "done", utc_now(), None, None, []

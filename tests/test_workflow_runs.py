@@ -10,11 +10,12 @@ import pytest
 from app.models import SessionConfig
 from app.storage import ConflictError, NotFoundError, ProjectStore, RegistryStore, StorageError
 from app.workflow_forms import FormError, clean_decision, clean_items
+from app.workflow_paths import Review, RunPath
 from app.workflow_prompts import form_states, render_context, turn_prompt
 from app.workflow_runs import (
-    BoundAgent, Decision, Proposal, TurnRef, WorkflowNote, WorkflowRun, WorkflowRunStore, add_form, apply_change,
-    current_form, form_settled, held_by_proposal, is_finished, next_form_role, preview_change, ready_tasks,
-    result_turns, set_list, upstream, waiting_approvals,
+    BoundAgent, Decision, Focus, Proposal, TaskRun, TurnRef, WorkflowNote, WorkflowRun, WorkflowRunStore, add_form,
+    apply_change, current_form, form_settled, held_by_proposal, is_finished, log_approval, next_form_role, preview_change, ready_tasks,
+    result_turns, set_list, upstream, versions, waiting_approvals,
 )
 from app.workflow_views import run_context
 from app.workflows import FORMAT, ItemList, Workflow, WorkItem
@@ -52,7 +53,7 @@ def reply(store: ProjectStore, run: WorkflowRun, task_id: str, role: str, phase:
     session_id = entry.sessions.setdefault(role, f"{len(store.list_all_sessions()) + 10:032x}")
     if not any(item.id == session_id for item in store.list_all_sessions()):
         store.create_session(SessionConfig(
-            id=session_id, name=f"{role} {task_id}", agent="claude", model="", effort="low", role_instructions="",
+            id=session_id, name=f"{role} {task_id} {session_id[-4:]}", agent="claude", model="", effort="low", role_instructions="",
             cli_session_id=None, status="idle", created_at="2026-12-22T00:00:00Z"))
     turn = TurnRef(session_id, len(entry.turns) + 1, role, phase, "complete", **more)
     path = WorkflowRunStore(store).reply_path(turn)
@@ -178,7 +179,7 @@ def lists(*titles: str, allowed: int = 9) -> ItemList:
 
 def finish(run: WorkflowRun, *ids: str) -> None:
     for item in ids:
-        run.tasks[item].status = "done"
+        run.tasks[item].status, run.tasks[item].inputs = "done", versions(run, item)
 
 
 def ready(run: WorkflowRun) -> list[str]:
@@ -382,3 +383,36 @@ def test_a_change_says_what_else_it_does(store: ProjectStore) -> None:
     notes = [change["note"] for change in run_context(run, busy=(), waiting=())["proposals"][0]["changes"]]
     assert notes == ["Runs once per item of “Each”: 2 runs now.", "Your approval of its result goes with it.",
                      "Your decision in it goes with it.", ""]
+
+
+@pytest.mark.parametrize("damage", [
+    lambda data: data.update(paths=[]),
+    lambda data: data["paths"][0].update(n="1"),
+    lambda data: data["paths"][1].update(parent=7),
+    lambda data: data["paths"][1].update(asked={"Q1": ["open"]}),
+    lambda data: data["paths"][1]["workflow"].update(stages=[]),
+    lambda data: data["review"].update(accepted=[9]),
+    lambda data: data["review"].update(report="none"),
+    lambda data: data["history"][0].update(focus={"question": 4, "by": "user"}),
+    lambda data: data["history"][0].update(review={"accepted": [9], "report": "joint", "by": "user", "at": "now"}),
+    lambda data: data["tasks"]["a"].update(origin=["a"]),
+    lambda data: data["approval_log"][0].update(tasks={"a": "1"}),
+    lambda data: data["lists"]["b"].update(made=1),
+])
+def test_a_damaged_path_makes_the_run_unreadable(store: ProjectStore, damage) -> None:
+    files, run = make(store, definition({"id": "s", "name": "S", "items": [
+        task("a"), task("b", repeat={"grouping": "separate", "limit": 1, "source": "a"}), task("c", compare=True)]}))
+    run.paths.append(RunPath(2, "Second", "now", parent=1, workflow=run.workflow, asked={"Q1": ["open", 0]}))
+    run.match_tasks()
+    set_list(run, "b", ItemList((WorkItem("Debt", ("Debt",)),), 1))
+    finish(run, "a", "b_1")
+    run.review = Review([1, 2], "joint", "user", "now")
+    log_approval(run, "s", "now")
+    run.history.append(TaskRun("a", 3, focus=Focus("why", "user"), review=Review([1], "joint", "user", "now")))
+    run.tasks["a"].origin = ["a", 1]
+    files.save(run)
+    assert files.load(1) == run
+    data = json.loads(json.dumps(run.to_dict()))
+    damage(data)
+    with pytest.raises(StorageError, match="cannot be read"):
+        WorkflowRun.from_dict(data)
