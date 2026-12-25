@@ -1252,7 +1252,7 @@ class RoundRecord:
     # whenever the provider reported nothing.
     usage: TurnUsage | None = None
     # Commit requests this code-execution turn made (P2): {name, sha, subject,
-    # files} or {name, refused}. Absent when it made none.
+    # files, warning?}, {name, refused} or {name, unknown}. Absent when it made none.
     commits: list[dict[str, Any]] | None = None
     # What a code-execution turn changed in its write scope (P2 change report,
     # app/change_report.ChangeReport.to_dict). Absent on every other turn.
@@ -1336,7 +1336,8 @@ def _round_changes(value: Any) -> dict[str, Any] | None:
 def _round_commits(value: Any) -> list[dict[str, Any]] | None:
     if value is None:
         return None
-    allowed = {"name": str, "sha": (str, type(None)), "subject": (str, type(None)), "files": int, "refused": str}
+    allowed = {"name": str, "sha": (str, type(None)), "subject": (str, type(None)), "files": int, "refused": str,
+               "unknown": str, "warning": str}
     if not isinstance(value, list) or any(
         not isinstance(entry, dict) or "name" not in entry
         or any(key not in allowed or not isinstance(item, allowed[key]) for key, item in entry.items())

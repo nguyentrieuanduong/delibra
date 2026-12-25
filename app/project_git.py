@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
+import contextlib
 import os
 from pathlib import Path
 import shutil
@@ -19,7 +20,8 @@ PATHSPEC = ["--", ".", ":(exclude)envs", ":(exclude).delibra"]
 # Download folders are known only from Delibra's download records; without
 # them, commits fail closed rather than risk committing an old folder.
 DOWNLOADS_UNREADABLE = "download records are unreadable"
-SAFE = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false"]
+# Replacement refs show other objects than the stored ones: what Delibra checks must be what is there.
+SAFE = ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false"]
 COMMAND_TIMEOUT_SECONDS = 30
 # The commit runs under the participant's session lock, which Stop also
 # needs, so the whole sequence is bounded, not only each command.
@@ -216,15 +218,43 @@ def hooks_folder(root: Path) -> str | None:
     return git_reserved(root).hooks
 
 
-async def _git(root: Path, *args: str, executable: str = "git", stdin: bytes | None = None) -> tuple[int, str]:
+async def _start_git(
+    root: Path, *args: str, executable: str, stdin: int, stderr: int, index: Path | None = None,
+) -> asyncio.subprocess.Process:
+    # A temporary index is written whole: a split or sparse one leans on files beside the real one.
+    whole = () if index is None else ("-c", "core.splitIndex=false", "-c", "index.sparse=false")
+    return await asyncio.create_subprocess_exec(
+        executable, "-C", str(root), *SAFE, *whole, *args,
+        env=git_environment() | ({} if index is None else {"GIT_INDEX_FILE": str(index)}),
+        stdin=stdin, stdout=asyncio.subprocess.PIPE, stderr=stderr, start_new_session=True,
+    )
+
+
+async def _kill_git(process: asyncio.subprocess.Process) -> None:
+    # Git helpers can inherit stdout. Kill the entire process group,
+    # including a child that outlives its parent.
     try:
-        process = await asyncio.create_subprocess_exec(
-            executable, "-C", str(root), *SAFE, *args,
-            env=git_environment(),
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass  # already ended; macOS answers "not permitted" until the process is reaped
+    try:
+        await asyncio.wait_for(process.communicate(), timeout=2)
+    except TimeoutError:
+        try:
+            await asyncio.wait_for(process.wait(), timeout=1)
+        except TimeoutError:
+            pass  # unreaped; the cancellation or timeout still wins
+
+
+async def _git(
+    root: Path, *args: str, executable: str = "git", stdin: bytes | None = None, index: Path | None = None,
+) -> tuple[int, str]:
+    """`index`: the index file Git uses instead of the repository's own."""
+
+    try:
+        process = await _start_git(
+            root, *args, executable=executable, index=index, stderr=asyncio.subprocess.STDOUT,
             stdin=asyncio.subprocess.DEVNULL if stdin is None else asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True,
         )
     except OSError as exc:
         return 127, f"Git executable is unavailable: {exc}"
@@ -232,23 +262,94 @@ async def _git(root: Path, *args: str, executable: str = "git", stdin: bytes | N
         exchange = process.communicate() if stdin is None else process.communicate(stdin)
         out, _ = await asyncio.wait_for(exchange, timeout=COMMAND_TIMEOUT_SECONDS)
     except (TimeoutError, asyncio.CancelledError) as exc:
-        # Git helpers can inherit stdout. Kill the entire process group,
-        # including a child that outlives its parent.
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        try:
-            await asyncio.wait_for(process.communicate(), timeout=2)
-        except TimeoutError:
-            try:
-                await asyncio.wait_for(process.wait(), timeout=1)
-            except TimeoutError:
-                pass  # unreaped; the cancellation or timeout still wins
+        await _kill_git(process)
         if isinstance(exc, asyncio.CancelledError):
             raise
         return 124, "git command timed out"
     return process.returncode or 0, out.decode("utf-8", "replace").strip()
+
+
+class HeadNotLocked(Exception):
+    """Git's own words. Nothing has moved."""
+
+
+@contextlib.asynccontextmanager
+async def locked_head(
+    root: Path, new: str, old: str, reason: str, *, executable: str = "git",
+) -> AsyncIterator[Callable[[], Awaitable[tuple[int, str]]]]:
+    """HEAD and the branch it names, locked by Git and ready to go from `old` ("": no commits yet) to `new`:
+    meanwhile nobody can switch or move that branch. Gives the call that moves it, which answers as `_git`
+    does; without that call nothing moves. The move is always written to the reflog, with `reason`."""
+
+    try:
+        process = await _start_git(root, "-c", "core.logAllRefUpdates=true", "update-ref", "-m", reason, "--stdin",
+                                   executable=executable, stdin=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    except OSError as exc:
+        raise HeadNotLocked(f"Git executable is unavailable: {exc}") from exc
+    assert process.stdin is not None and process.stdout is not None
+
+    async def move() -> tuple[int, str]:
+        try:
+            out, _ = await asyncio.wait_for(process.communicate(b"commit\n"), timeout=COMMAND_TIMEOUT_SECONDS)
+        except TimeoutError:
+            return 124, "git command timed out"
+        return process.returncode or 0, out.decode("utf-8", "replace").strip()
+
+    try:
+        process.stdin.write(f"start\nupdate HEAD {new} {old or '0' * len(new)}\nprepare\n".encode())
+        said = []
+        try:
+            async with asyncio.timeout(COMMAND_TIMEOUT_SECONDS):
+                while (line := (await process.stdout.readline()).decode("utf-8", "replace")) != "prepare: ok\n":
+                    if not line:
+                        raise HeadNotLocked("".join(said).strip() or "git update-ref failed")
+                    if line != "start: ok\n":
+                        said.append(line)
+        except TimeoutError:
+            raise HeadNotLocked("git command timed out") from None
+        yield move
+    finally:
+        await _let_go(process)
+
+
+async def _let_go(process: asyncio.subprocess.Process) -> None:
+    """End a Git that holds locks. It removes them when its input ends or on SIGTERM, not when it is killed."""
+
+    if process.stdin is not None:
+        process.stdin.close()
+    for signal_first in (None, signal.SIGTERM):
+        if process.returncode is not None:
+            return
+        if signal_first is not None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal_first)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(process.wait(), timeout=1)
+            return
+    await _kill_git(process)
+
+
+async def git_fields(root: Path, *args: str, executable: str = "git") -> AsyncIterator[bytes]:
+    """What a `-z` command prints, field by field while Git runs, so a long answer is never held whole.
+    OSError when Git cannot run or fails. Close it (`aclosing`) to stop Git early; the caller limits the time."""
+
+    process = await _start_git(root, *args, executable=executable, stdin=asyncio.subprocess.DEVNULL,
+                               stderr=asyncio.subprocess.DEVNULL)
+    ended = False
+    try:
+        assert process.stdout is not None
+        rest = b""
+        while chunk := await process.stdout.read(64 * 1024):
+            *fields, rest = (rest + chunk).split(b"\0")
+            for item in fields:
+                yield item
+        code = await process.wait()
+        ended = True
+        if code != 0:
+            raise OSError(f"git {args[0]} failed")
+    finally:
+        if not ended:
+            await _kill_git(process)
 
 
 @dataclass(frozen=True)
@@ -275,6 +376,16 @@ async def _unsafe_filter_reason(root: Path, executable: str = "git") -> str | No
     return "could not inspect Git filters"
 
 
+def operation_refusal(git_dir: Path) -> str | None:
+    busy = (
+        "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+        "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer",
+    )
+    if any((git_dir / name).exists() for name in busy):
+        return "a merge, rebase, cherry-pick, revert or bisect is in progress"
+    return None
+
+
 async def repository_refusal(root: Path, executable: str = "git") -> str | None:
     """Why Delibra must not commit in this project now: not the worktree root, an
     executable filter, a detached HEAD, a merge/rebase/… in progress, no identity."""
@@ -292,12 +403,8 @@ async def repository_refusal(root: Path, executable: str = "git") -> str | None:
     code, git_dir = await _git(root, "rev-parse", "--absolute-git-dir", executable=executable)
     if code != 0:
         return "could not locate the Git directory"
-    busy = (
-        "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
-        "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer",
-    )
-    if any((Path(git_dir) / name).exists() for name in busy):
-        return "a merge, rebase, cherry-pick, revert or bisect is in progress"
+    if reason := operation_refusal(Path(git_dir)):
+        return reason
     for key in ("user.name", "user.email"):
         code, value = await _git(root, "config", key, executable=executable)
         if code != 0 or not value:

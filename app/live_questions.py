@@ -193,8 +193,12 @@ async def watch_spool(
     Used for every per-turn spool (questions, access requests, commits).
     """
 
+    sleeping = True
+
     async def rescan() -> None:
+        nonlocal sleeping
         await asyncio.sleep(REGISTRATION_RESCAN_SECONDS)
+        sleeping = False
         await harvest()
 
     async def woken() -> None:
@@ -218,6 +222,7 @@ async def watch_spool(
         LOGGER.warning("spool watch failed for %s", spool_dir, exc_info=True)
         on_failure()
     finally:
-        late.cancel()
+        if sleeping:  # a started harvest is never cut: it may be between a commit and its record
+            late.cancel()
         gate.cancel()
         await asyncio.gather(late, gate, return_exceptions=True)
