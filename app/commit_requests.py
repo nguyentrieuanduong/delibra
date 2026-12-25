@@ -280,7 +280,7 @@ class _Work:
     def clean(self) -> str | None:
         if self.folder is not None:
             shutil.rmtree(self.folder, ignore_errors=True)
-            if self.folder.exists():
+            if os.path.lexists(self.folder):  # unlike Path.exists, never raises
                 LOGGER.warning("the temporary folder %s could not be removed", self.folder)
         return None if self.lock is None else self.lock.release()
 
@@ -422,7 +422,8 @@ async def _all_there(root: Path, git: str, tree: str, request: CommitRequest, ch
         raise _Refusal("Git could not list the commit's files; check git status") from None
     if missing:
         raise _Refusal(f"{min(missing).decode()}: Git did not add it under exactly this name (letter case or the form of "
-                       "accented letters may differ); list it as git status shows it")
+                       "accented letters may differ); list it as git status shows it, "
+                       "or leave a rename of only the letter case to the user")
 
 
 async def _keep_marked(root: Path, git: str, listed: frozenset[bytes]) -> None:

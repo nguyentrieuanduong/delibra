@@ -1297,3 +1297,14 @@ def test_an_excluded_folder_is_recognised_in_either_unicode_form(repo) -> None:
 def test_text_that_is_not_unicode_is_a_bad_request(raw) -> None:
     with pytest.raises(cr.CommitFileError, match="valid Unicode"):
         cr.parse(raw)
+
+
+@pytest.mark.asyncio
+async def test_a_git_folder_that_cannot_be_read_while_cleaning_up_does_not_hide_the_commit(repo, monkeypatch) -> None:
+    (repo / "scripts/a.py").write_text("1")
+    monkeypatch.setattr(cr.shutil, "rmtree", lambda *args, **kwargs: (repo / ".git").chmod(0))
+    try:
+        result = await run(repo, listing(["scripts/a.py"]))
+    finally:
+        (repo / ".git").chmod(0o755)
+    assert result.status == "committed" and git(repo, "rev-parse", "HEAD").strip() == result.commit
