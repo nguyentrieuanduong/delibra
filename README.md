@@ -288,9 +288,9 @@ Accepted risks of Delibra tools (MCP step 1, 2026-12-17):
   local account can, unless `/proc` is mounted with `hidepid`) and could ask
   questions, request downloads, conversions and access, commit files, and mark notes read as that
   turn until it ends. A commit made this way can hold only files the agent may write, stays local (Delibra
-  never pushes) and is listed under that agent's message; access still waits for your decision. A note marked this way counts as delivered to that agent
+  never pushes) and is listed under that agent's message; access waits for your decision, except a missing default root, which Delibra creates as for the agent's own requests. A note marked this way counts as delivered to that agent
   when the turn completes, so the agent may never see it. Since MCP step 2 (2026-12-18), chat turns with downloads or conversion
-  on have such a URL too (Codex uses Delibra tools by default). Downloads wait
+  on have such a URL too, and since step 4 (2026-12-25) chat turns with code execution, also with both off (Codex uses Delibra tools by default). Downloads wait
   for your approval unless you chose Automatic; conversions of project files
   run without approval, at most 20 per turn. The private listener's access-log
   lines are dropped; Delibra's own log lines name a turn without the URL's
@@ -1417,7 +1417,7 @@ to that agent instead ("Notes reach <agent> while it replies."), even when an
 Auto run is paused. The agent reads `delibra-notes.json` in its workspace, is
 told to re-read it before each significant decision, and may mark notes read
 in `delibra-notes-read.json`, or with Delibra tools (when the chat has them,
-that is with downloads or conversion on) by calling `mark_notes_read`. A completed reply delivers the notes it saw at
+that is with downloads, conversion or code execution on) by calling `mark_notes_read`. A completed reply delivers the notes it saw at
 its start or marked; a note it never saw waits for that agent's next chat
 message. Failed, cancelled and compaction turns deliver nothing. A note sent
 after the reply ended is refused ("<agent> is not replying; send a message
@@ -1656,6 +1656,8 @@ Each item is classified at once:
   list). Lookups run in a few threads of their own, at most 16 hosts each time Delibra
   reads requests and 5 seconds for all of them; the others say "Not checked where
   <host> resolves (...)", and a lookup that ran out of time says "DNS timed out".
+  A `request_access` call looks up all its hosts (at most 32) before it is saved, within the same
+  5 seconds, and at most 64 in one turn.
 
 You decide **each item** in the **Access requests** part of the Questions panel:
 **Approve for this agent**, **Approve for the project** or **Deny**; there is no bulk
@@ -1707,7 +1709,9 @@ turn). Within seconds, one commit at a time per project, Delibra:
    commit would change a file that is not listed, as when a listed path was a folder:
    every file has to be listed. When you have staged something else for a listed file (another
    version, or its deletion), it refuses too, also when the file on disk has no change,
-   because the commit would drop what you staged or pass it over: commit or unstage that first;
+   because the commit would drop what you staged or pass it over: commit or unstage that first.
+   A file you marked with `git update-index --skip-worktree` is refused, and so is a listed file that Git knows
+   under another name (letter case, or another form of an accented letter);
 2. builds the commit in a temporary index of its own from the branch's current revision:
    only the listed files are added (literal pathspecs, NUL-separated), so nothing you
    staged gets in. It compares the finished commit with the list, as stored (replacement refs

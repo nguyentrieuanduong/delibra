@@ -1853,7 +1853,7 @@ class AutoManager:
                                 prompts, project=store.project_path,
                                 env=store.project_path / policy.env.dir, scope=code_paths,
                                 hosts=effective_hosts(policy, turn_config),
-                                # RunManager prepares these spools for every code-execution turn.
+                                # RunManager prepares these spools for a code-execution turn on Files.
                                 request_spool=turn_spool_paths(outbox_root).requests,
                                 requests_view=RequestStore(store).view_path,
                                 commit_spool=turn_spool_paths(outbox_root).commits,

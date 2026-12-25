@@ -543,7 +543,12 @@ async def call_tool(turn: McpTurn, name: str, arguments: Any) -> tuple[dict[str,
         async with contextlib.AsyncExitStack() as entered:
             try:
                 if tool.ready is not None:
-                    await tool.ready()
+                    try:
+                        await tool.ready()
+                    except ToolError:
+                        still_open()
+                        turn.lose(content, name)
+                        raise
                     still_open()  # before any work, and before a place under the limits is taken
                 prepared = () if tool.prepare is None else (await entered.enter_async_context(tool.prepare(arguments, turn.admits)),)
                 still_open()

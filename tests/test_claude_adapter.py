@@ -994,6 +994,13 @@ def test_claude_waits_long_enough_for_a_commit_call() -> None:
     assert json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]["delibra"]["timeout"] == 180_000
 
 
+def test_claude_progress_of_a_long_call_is_no_unknown_event() -> None:
+    # Claude 2.1.354, after 30 s of a tool call (spike/FINDINGS.md, MCP step 4).
+    line = json.dumps({"type": "tool_progress", "tool_use_id": "t-heartbeat-0", "tool_name": "mcp__delibra__request_commit",
+                       "parent_tool_use_id": "t", "elapsed_time_seconds": 30, "heartbeat": True})
+    assert ClaudeAdapter().parse_line(line) == []
+
+
 def test_claude_without_mcp_keeps_safe_mode_and_no_servers() -> None:
     for context in (chat_context(), shell_context()):
         argv = ClaudeAdapter().build_command(config(), context).argv

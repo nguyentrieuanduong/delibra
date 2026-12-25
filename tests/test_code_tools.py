@@ -326,6 +326,8 @@ async def test_a_call_before_the_turn_is_open_waits_and_then_says_so(monkeypatch
     _, turn = service_with_turn(list(CodeTools(asyncio.Lock, lambda: None).tools().values()))
     answer, is_error = await commit(turn)
     assert is_error and "still starting" in answer["error"]
+    turn.initialized = turn.listed = True
+    assert turn.warnings() == ["Delibra tool call failed: request_commit"]  # unless a retry saves it
 
 
 def test_the_longest_call_fits_what_the_clis_wait_for() -> None:

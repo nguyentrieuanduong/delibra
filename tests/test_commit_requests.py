@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from app import commit_requests as cr
+from tests.platform_marks import MAC
 
 
 def git(repo: Path, *args: str) -> str:
@@ -64,6 +65,10 @@ def user_commit(repo: Path, message: str = "The user's") -> str:
 
 def state_of(repo: Path) -> tuple[str, str, str]:
     return git(repo, "rev-parse", "HEAD"), git(repo, "ls-files", "-s"), git(repo, "status", "--porcelain")
+
+
+def listing(paths: list[str]) -> bytes:
+    return json.dumps({"message": "m", "paths": paths}).encode()
 
 
 def scripts_scope(repo: Path) -> cr.Scope:
@@ -1210,3 +1215,85 @@ async def test_a_half_written_commit_file_that_goes_away_leaves_nothing_behind(r
         (turn.spool_dir / f"c{number}.json").unlink()
     await turn.harvest(final=False)
     assert turn._unparsed == {} and turn.commits == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on_disk", [True, False])
+async def test_a_file_the_user_keeps_out_of_commits_is_refused(repo, on_disk) -> None:
+    """`git update-index --skip-worktree`: usually a local configuration."""
+
+    for name in ("a.py", "b.py"):
+        (repo / "scripts" / name).write_text("1")
+    git(repo, "add", "scripts")
+    git(repo, "commit", "-qm", "files")
+    git(repo, "update-index", "--skip-worktree", "scripts/a.py")
+    (repo / "scripts/b.py").write_text("2")
+    if on_disk:
+        (repo / "scripts/a.py").write_text("local")
+    else:
+        (repo / "scripts/a.py").unlink()
+    before = state_of(repo), git(repo, "ls-files", "-v")
+    result = await run(repo, listing(["scripts/a.py", "scripts/b.py"]))
+    assert result.status == "refused" and "scripts/a.py" in result.reason and "skip-worktree" in result.reason
+    assert (state_of(repo), git(repo, "ls-files", "-v")) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("others", [["scripts/a.py"], []])
+async def test_a_listed_file_that_git_leaves_out_refuses_the_request(repo, monkeypatch, others) -> None:
+    """Git may know a file under another name (letter case, or another form of an accented letter)."""
+
+    for name in ("a.py", "B.py"):
+        (repo / "scripts" / name).write_text("1")
+    real = cr._ask
+
+    async def add_forgets(root, git, *args, stdin=None, **kwargs):
+        if "add" in args:
+            stdin = stdin.replace(b"scripts/B.py\0", b"") or b"README.md\0"
+        return await real(root, git, *args, stdin=stdin, **kwargs)
+
+    monkeypatch.setattr(cr, "_ask", add_forgets)
+    before = state_of(repo)
+    result = await run(repo, listing([*others, "scripts/B.py"]))
+    assert result.status == "refused" and "scripts/B.py: Git did not add it under exactly this name" in result.reason
+    assert state_of(repo) == before
+
+
+@pytest.mark.asyncio
+@MAC
+async def test_a_case_only_rename_is_refused_and_not_left_out(repo) -> None:
+    for name in ("a.py", "b.py"):
+        (repo / "scripts" / name).write_text("1")
+    git(repo, "add", "scripts")
+    git(repo, "commit", "-qm", "files")
+    (repo / "scripts/a.py").write_text("2")
+    (repo / "scripts/b.py").rename(repo / "scripts/B.py")
+    result = await run(repo, listing(["scripts/a.py", "scripts/B.py", "scripts/b.py"]))
+    assert result.status == "refused" and "scripts/B.py" in result.reason
+
+
+@pytest.mark.asyncio
+async def test_a_listed_file_without_changes_does_not_stop_the_others(repo) -> None:
+    for name in ("a.py", "b.py"):
+        (repo / "scripts" / name).write_text("1")
+    git(repo, "add", "scripts")
+    git(repo, "commit", "-qm", "files")
+    (repo / "scripts/a.py").write_text("2")
+    result = await run(repo, listing(["scripts/a.py", "scripts/b.py"]))
+    assert (result.status, result.files) == ("committed", 1)
+
+
+def test_an_excluded_folder_is_recognised_in_either_unicode_form(repo) -> None:
+    import unicodedata
+
+    composed, split = (unicodedata.normalize(form, "scripts/Tài liệu") for form in ("NFC", "NFD"))
+    for folder, listed in ((composed, split), (split, composed)):
+        for scope in (cr.Scope((repo / "scripts",), (), excluded=(folder,)), cr.Scope((repo / "scripts",), (), env_dir=folder)):
+            assert "never committed" in cr.scope_refusal(repo, f"{listed}/a.pdf", scope)
+
+
+@pytest.mark.parametrize("raw", [rb'{"message": "bad \ud800", "paths": ["scripts/a.py"]}',
+                                 rb'{"message": "m", "paths": ["scripts/\ud800.py"]}'])
+def test_text_that_is_not_unicode_is_a_bad_request(raw) -> None:
+    with pytest.raises(cr.CommitFileError, match="valid Unicode"):
+        cr.parse(raw)

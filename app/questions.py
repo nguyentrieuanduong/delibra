@@ -43,7 +43,7 @@ ASSUMPTION_MAX_CHARS = 2_000
 ANSWER_MAX_CHARS = 20_000
 QUESTION_ID = re.compile(r"Q[1-9][0-9]{0,8}")
 _OUTBOX_KEYS = frozenset({"question", "assumption", "blocking"})
-_SURROGATE = re.compile("[\ud800-\udfff]")  # legal in JSON, but no file or page can hold one
+SURROGATE = re.compile("[\ud800-\udfff]")  # legal in JSON, but no file or page can hold one
 VIEW_COPY_NAME = "questions.json"
 # Live questions: one JSON file per question (or batch) in this directory.
 SPOOL_NAME = "outbox"
@@ -100,7 +100,7 @@ def proposal(item: Any, *, label: str) -> ProposedQuestion:
     # The user answers what the page shows, so agents must not read more than that in it.
     question = without_hidden(question) if isinstance(question, str) else question
     assumption = without_hidden(assumption) if isinstance(assumption, str) else assumption
-    if any(isinstance(text, str) and _SURROGATE.search(text) for text in (question, assumption)):
+    if any(isinstance(text, str) and SURROGATE.search(text) for text in (question, assumption)):
         raise OutboxError(f"{label} must be valid Unicode text")
     if (
         not isinstance(question, str)

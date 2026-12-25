@@ -18,6 +18,7 @@ import shutil
 import stat
 import struct
 import tempfile
+import unicodedata
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
@@ -29,6 +30,7 @@ from app.project_git import (
 from app.questions import (
     SPOOL_FILE,
     SPOOL_FILE_MAX_BYTES,
+    SURROGATE,
     OutboxError,
     read_spool_file,
     remove_spool_entry,
@@ -118,6 +120,8 @@ def checked(data: object) -> CommitRequest:
         raise CommitFileError(f"message must be 1 to {MESSAGE_MAX} characters")
     if len(message.strip().splitlines()[0].strip()) not in range(1, SUBJECT_MAX + 1):
         raise CommitFileError(f"the message's first line must be 1 to {SUBJECT_MAX} characters")
+    if SURROGATE.search(message):
+        raise CommitFileError("message must be valid Unicode")
     if not isinstance(paths, list) or not 1 <= len(paths) <= PATHS_MAX:
         raise CommitFileError(f"paths must list 1 to {PATHS_MAX} files")
     return CommitRequest(message, tuple(dict.fromkeys(_path(item) for item in paths)))
@@ -126,6 +130,8 @@ def checked(data: object) -> CommitRequest:
 def _path(value: object) -> str:
     if not isinstance(value, str) or any(ord(character) < 32 for character in value):
         raise CommitFileError("each path is text without control characters")
+    if SURROGATE.search(value):
+        raise CommitFileError("each path must be valid Unicode")
     try:
         parts = project_path_parts(value)
     except StorageError as exc:
@@ -136,7 +142,10 @@ def _path(value: object) -> str:
 
 
 def _inside(path: str, folder: str) -> bool:
-    path, folder = path.casefold(), folder.casefold().strip("/")
+    """Names that differ only in case or Unicode form count as one, as on a Mac's disk."""
+
+    path, folder = (unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold())
+                    for name in (path, folder.strip("/")))
     return path == folder or path.startswith(folder + "/")
 
 
@@ -271,6 +280,8 @@ class _Work:
     def clean(self) -> str | None:
         if self.folder is not None:
             shutil.rmtree(self.folder, ignore_errors=True)
+            if self.folder.exists():
+                LOGGER.warning("the temporary folder %s could not be removed", self.folder)
         return None if self.lock is None else self.lock.release()
 
 
@@ -392,9 +403,40 @@ async def _changes(root: Path, git: str, base: str, tree: str, listed: frozenset
                 found.append((mode, blob, path))
     except OSError:
         raise _Refusal("Git could not compare the commit with the branch; check git status") from None
-    if not found:
-        raise _Refusal("nothing to commit: the listed files have no changes")
     return found
+
+
+async def _all_there(root: Path, git: str, tree: str, request: CommitRequest, changes: list[tuple[bytes, bytes, bytes]]) -> None:
+    """Every listed file that is on disk is in the commit under exactly the listed name, changed or not. Git
+    may know it under another one (letter case, another form of an accented letter) and then says nothing."""
+
+    missing = {path.encode() for path in request.paths if os.path.lexists(root / path)}
+    missing -= {path for mode, _, path in changes if mode != b"0"}
+    if not missing:
+        return
+    try:
+        async with contextlib.aclosing(git_fields(root, "ls-tree", "-r", "-z", "--name-only", tree, executable=git)) as names:
+            async for name in names:
+                missing.discard(name)
+    except OSError:
+        raise _Refusal("Git could not list the commit's files; check git status") from None
+    if missing:
+        raise _Refusal(f"{min(missing).decode()}: Git did not add it under exactly this name (letter case or the form of "
+                       "accented letters may differ); list it as git status shows it")
+
+
+async def _keep_marked(root: Path, git: str, listed: frozenset[bytes]) -> None:
+    """A file that the user marked `skip-worktree` stays as committed: `git add` refuses it too, but the
+    commit's own index does not have the user's marks."""
+
+    try:
+        async with contextlib.aclosing(git_fields(root, "ls-files", "-v", "-z", executable=git)) as entries:
+            async for entry in entries:
+                if entry[2:] in listed and entry[:1] in b"Ss":
+                    raise _Refusal(f"{entry[2:].decode('utf-8', 'replace')}: the user keeps local changes to it out of commits "
+                                   "(git update-index --skip-worktree)")
+    except OSError:
+        raise _Refusal("Git could not read its index; check git status") from None
 
 
 async def _keep_staged(
@@ -465,7 +507,7 @@ async def _next_index(root: Path, git: str, index: Path, target: Path, changes: 
 
 def _message(request: CommitRequest, agent: str, auto_id: str | None) -> bytes:
     """Tidied as `git commit --cleanup=whitespace` does, whatever the user's settings. One final paragraph
-    of trailers, so `git interpret-trailers` and %(trailers) see both."""
+    of trailers, which %(trailers) reads; `git interpret-trailers` stops at a `---` line in the message."""
 
     trailers = [f"Delibra-Agent: {agent}", *([f"Delibra-Auto-Run: {auto_id}"] if auto_id else [])]
     lines = "\n".join(line.rstrip() for line in request.message.split("\n"))
@@ -535,6 +577,9 @@ async def _prepare(
     # A path also selects what lies below it, so the finished tree is judged, not the request.
     listed = frozenset(path.encode() for path in request.paths)
     changes = await _changes(root, git, base, tree, listed)
+    await _all_there(root, git, tree, request, changes)
+    if not changes:
+        raise _Refusal("nothing to commit: the listed files have no changes")
     commit = await _object(root, git, "-c", "i18n.commitEncoding=UTF-8", "commit-tree", tree,
                            *(("-p", before) if before else ()), "-F", "-", stdin=_message(request, agent, auto_id))
     work.lock = lock = _IndexLock(index)
@@ -542,6 +587,7 @@ async def _prepare(
         raise _Refusal(reason)
     if await _position(root, git) != position:
         raise _Refusal(BRANCH_CHANGED)
+    await _keep_marked(root, git, listed)
     await _keep_staged(root, git, base, listed, changes)
     await _next_index(root, git, index, folder / "index", changes)
     log = _log_tail(logs[0])

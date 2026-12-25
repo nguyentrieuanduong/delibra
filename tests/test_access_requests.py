@@ -862,3 +862,8 @@ def test_a_link_on_an_include_path_is_reserved_as_well_as_its_target(code_store:
     subprocess.run(["git", "-C", str(root), "config", "core.hooksPath", "alias/hooks"], check=True)
     reserved = {item.path for item in git_reserved(root).paths}
     assert {"alias/linked.gitconfig", "real/linked.gitconfig", "alias/hooks", "real/hooks"} <= reserved, reserved
+
+
+def test_text_that_is_not_unicode_is_a_bad_request() -> None:
+    with pytest.raises(ar.RequestFileError, match="valid Unicode"):
+        ar.parse_request(rb'{"access": [{"write": "data/\ud800", "reason": "r"}]}')

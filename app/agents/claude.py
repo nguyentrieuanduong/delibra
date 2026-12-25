@@ -565,7 +565,7 @@ class ClaudeAdapter:
             return self._mcp_calls_started(event.get("message"))
         if event_type == "user":
             return self._mcp_results(event.get("message"))
-        if event_type == "system":
+        if event_type in ("system", "tool_progress"):  # the second: a heartbeat every 30 s of a tool call
             return []
         return [AgentEvent("warning", "Claude emitted an unknown event type")]
 

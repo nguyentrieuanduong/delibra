@@ -31,6 +31,7 @@ from app.project_git import GitReserved, git_reserved
 from app.prompts import Prompts
 from app.questions import (
     SPOOL_FILE_MAX_BYTES,
+    SURROGATE,
     OutboxError,
     SpoolEntry,
     clear_spool,
@@ -170,6 +171,8 @@ def _parse_item(entry: object) -> Item:
     target = entry[kind]
     if not isinstance(target, str):
         raise RequestFileError(f"{kind} must be a string")
+    if SURROGATE.search(target) or SURROGATE.search(reason):
+        raise RequestFileError("text must be valid Unicode")
     if len(target) > TARGET_MAX:
         raise RequestFileError(f"{kind} must be at most {TARGET_MAX} characters")
     if kind == "host":
