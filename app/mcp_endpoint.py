@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 import contextlib
 from dataclasses import dataclass, field
 from hashlib import sha256
+import inspect
 import json
 import logging
 import re
@@ -44,6 +45,9 @@ WARN_UNAVAILABLE = "Delibra tools were unavailable in this turn"
 WARN_CALL_FAILED = "Delibra tool call failed: {tool}"
 WARN_UI_STALE = "a question was saved but the page did not update live; reload to see it"
 VERIFY_SECONDS = 10
+LOCK_BUSY = "Delibra was busy with another request; the call was not recorded, so call again with the same request_id"
+STILL_RUNNING = "this call is still being carried out; call again with the same request_id and arguments"
+LOST_MAX = 32
 LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1"})
 _AUTHORITY = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})")
 _SUFFIX_IN_PATH = re.compile(r"(round-[0-9]+-)[a-z0-9]{8}")
@@ -63,13 +67,52 @@ class Tool:
     name: str
     description: str
     input_schema: dict[str, Any]
-    # Runs under the turn's lock after the closing check; raises ToolError for a bad call.
-    handler: Callable[[dict[str, Any]], dict[str, Any]]
-    # Runs after the lock is released, when the handler changed something (live UI event).
+    # Runs under the lock after the closing check; raises ToolError for a bad call. May be async:
+    # it is then awaited with the lock held, and the turn waits for it to end.
+    # With `prepare`, its result is the second argument.
+    handler: Callable[..., dict[str, Any] | Awaitable[dict[str, Any]]]
+    # Runs after the lock is released, when the handler changed something (live UI event). May be async.
     after: Callable[[], object] | None = None
+    # Waits until the turn can take this call; may raise ToolError. The turn is checked again after it.
+    ready: Callable[[], Awaitable[None]] | None = None
+    # Slow reads the handler needs, and the call's place under the turn's limits, entered before the
+    # lock is taken and left when the call ends;
+    # may raise ToolError. It stores nothing: the turn does not wait for it to end. Its second argument
+    # says whether the turn still takes calls: once it does not, no further read may start.
+    prepare: Callable[[dict[str, Any], Callable[[], bool]], contextlib.AbstractAsyncContextManager[Any]] | None = None
+    # A lock of the tool's own instead of the turn's, and how long a call waits for it.
+    lock: LockFactory | None = None
+    lock_seconds: float | None = None
+    # The largest arguments in bytes, for a tool that needs more than the usual request (BODY_LIMIT).
+    payload_limit: int | None = None
+
+    @property
+    def body_limit(self) -> int:
+        return BODY_LIMIT if self.payload_limit is None else self.payload_limit + BODY_LIMIT
 
     def listing(self) -> dict[str, Any]:
         return {"name": self.name, "description": self.description, "inputSchema": self.input_schema}
+
+
+def request_id_schema(what: str = "call") -> dict[str, Any]:
+    return {"type": "string", "pattern": f"^{REQUEST_ID.pattern}$",
+            "description": f"A new id you choose for this {what}; reuse it only to retry the same call."}
+
+
+def tool_fields(arguments: dict[str, Any], schema: dict[str, Any]) -> dict[str, Any]:
+    """The arguments without request_id; ToolError when a required one is missing."""
+
+    missing = [key for key in schema["required"] if key not in arguments]
+    if missing:
+        raise ToolError(f"missing: {', '.join(missing)}")
+    return {key: value for key, value in arguments.items() if key != "request_id"}
+
+
+@dataclass(frozen=True)
+class _Call:
+    name: str
+    digest: str
+    done: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 @dataclass(eq=False)
@@ -113,9 +156,13 @@ class McpTurn:
     # request_id -> (tool name, arguments digest, result): retries of the same tool and
     # arguments return the same result; another tool or other arguments are refused (step 2, F3).
     results: dict[str, tuple[str, str, dict[str, Any]]] = field(default_factory=dict)
-    # Calls refused before Delibra verified the CLI, by their tool and content without
-    # request_id: a later saved call of the same tool and content (a retry) clears one.
+    # Calls that were not recorded: cleared when a retry that starts later is saved. One that came too
+    # early is known by its tool and content without request_id; one that waited too long for a lock also
+    # by its request_id, because the files may have changed before the next call with the same content.
+    # At most LOST_MAX; one more marks the tool as failed for good.
     lost: dict[str, str] = field(default_factory=dict)
+    # request_id -> the call being prepared or carried out: a retry waits for its outcome.
+    running: dict[str, "_Call"] = field(default_factory=dict)
     started: int = 0
     idle: asyncio.Event = field(default_factory=asyncio.Event)
     # The CLI process's liveness, bound by the runner right after spawn (R3 B3); None before.
@@ -149,6 +196,19 @@ class McpTurn:
         if self.cli_reported[name] > self.received[name]:
             return "the call did not reach Delibra"
         return self.last_refusal.get(name, "the agent got no answer to its last call")
+
+    def body_limit(self) -> int:
+        """The largest request this turn may send. A closed turn has no more than the usual."""
+
+        return max((tool.body_limit for tool in self.tools.values()), default=BODY_LIMIT) if self.admits() else BODY_LIMIT
+
+    def lose(self, content: str, name: str) -> None:
+        """A call that was not recorded: the turn warns unless a retry saves it (data completeness)."""
+
+        if content in self.lost or len(self.lost) < LOST_MAX:
+            self.lost[content] = name
+        else:
+            self.failed.setdefault(name, None)
 
     def warnings(self) -> list[str]:
         """Design "Failure detection"; a healthy turn that calls no tool stays quiet."""
@@ -319,12 +379,17 @@ def build_app(service: McpService) -> Starlette:
             return Response("Forbidden", status_code=403)
         if request.method != "POST":
             return Response(status_code=405, headers={"Allow": "POST"})
+        # scope["path"]: decoded once by the server. request.url.path re-parses it, so a
+        # decoded "?" or "#" in a project or agent name would cut the path (review R1 B4).
+        path = request.scope["path"]
+        turn = service.turn(path)
+        limit = BODY_LIMIT if turn is None else turn.body_limit()
         body = bytearray()
         try:
             async with asyncio.timeout(BODY_SECONDS):  # a stalled sender frees its slot (R1 B10)
                 async for chunk in request.stream():
                     body.extend(chunk)
-                    if len(body) > BODY_LIMIT:
+                    if len(body) > limit:
                         return Response("Request body too large", status_code=413)
         except TimeoutError:
             return Response("Request body too slow", status_code=408)
@@ -345,16 +410,17 @@ def build_app(service: McpService) -> Starlette:
             ident = message.get("id") if isinstance(message, dict) and _valid_id(message.get("id")) else None
             return _error(ident, -32600, problem, 400)
         method, request_id = message["method"], message.get("id")
-        # scope["path"]: decoded once by the server. request.url.path re-parses it, so a
-        # decoded "?" or "#" in a project or agent name would cut the path (review R1 B4).
-        path = request.scope["path"]
         turn = service.turn(path)
         if turn is None or not turn.admits():
             LOGGER.info("MCP request for an inactive turn refused: %s", log_label(path))
             return _error(request_id, TURN_NOT_ACTIVE, "turn not active", 404)
+        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        called = params.get("name") if method == "tools/call" and "id" in message else None
+        called = turn.tools.get(called) if isinstance(called, str) else None
+        if len(body) > (BODY_LIMIT if called is None else called.body_limit):  # the larger limit is a call's
+            return Response("Request body too large", status_code=413)
         if "id" not in message:
             return Response(status_code=202)
-        params = message.get("params") if isinstance(message.get("params"), dict) else {}
         if method == "initialize":
             turn.initialized = True
             asked = params.get("protocolVersion")
@@ -414,6 +480,12 @@ async def call_tool(turn: McpTurn, name: str, arguments: Any) -> tuple[dict[str,
         turn.refused[name] = turn.last_refusal[name] = reason
         return {"error": reason}, True
 
+    def still_open() -> None:
+        """After every wait: a closed turn is not changed any more, not even its notes on this call."""
+
+        if not turn.admits():  # closing, closed, or the CLI has exited (R3 B3)
+            raise TurnClosing
+
     tool = turn.tools[name]
     if not isinstance(arguments, dict):
         return refuse("arguments must be an object")
@@ -421,56 +493,134 @@ async def call_tool(turn: McpTurn, name: str, arguments: Any) -> tuple[dict[str,
     if not isinstance(request_id, str) or REQUEST_ID.fullmatch(request_id) is None:
         return refuse("request_id must be 1 to 64 letters, digits, - or _")
     try:
-        canonical = json.dumps(arguments, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        canonical = json.dumps(arguments, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     except UnicodeEncodeError:  # a lone surrogate (R1 B6)
         return refuse("arguments must be valid Unicode text")
+    if tool.payload_limit is not None and len(canonical) > tool.payload_limit:
+        return refuse(f"larger than {tool.payload_limit} bytes")
     digest = sha256(canonical).hexdigest()
-    content = _content_digest(name, arguments)
+    content, attempt = _content_digest(name, arguments), f"{request_id} {digest}"
     if not turn.verified.is_set():
         # Claude without --safe-mode: no write before its init passed the check (R1 B2).
         try:
             async with asyncio.timeout(VERIFY_SECONDS):
                 await turn.verified.wait()
         except TimeoutError:
-            turn.lost[content] = name  # the turn warns unless a retry saves it (data completeness)
+            still_open()
+            turn.lose(content, name)
             return refuse("Delibra has not verified this turn's CLI; the call was not recorded")
-    async with turn.lock():
-        if not turn.admits():  # closing, closed, or the CLI has exited (R3 B3)
-            raise TurnClosing
-        previous = turn.results.get(request_id)
-        if previous is not None:
-            if previous[0] != name:
-                return refuse("request_id was already used by another tool")
-            if previous[1] != digest:
-                return refuse("request_id was already used with other arguments")
+
+    def used_by(other_name: str, other_digest: str) -> str | None:
+        """Why this call cannot have the id of that one; None: it is the same call."""
+
+        if other_name != name:
+            return "request_id was already used by another tool"
+        return None if other_digest == digest else "request_id was already used with other arguments"
+
+    loop = asyncio.get_running_loop()
+    # One limit for both waits: for the first try of this call, then for the lock.
+    until = None if tool.lock_seconds is None else loop.time() + tool.lock_seconds
+    while True:
+        still_open()
+        if (previous := turn.results.get(request_id)) is not None:  # a retry: it needs no lock
+            if (problem := used_by(*previous[:2])) is not None:
+                return refuse(problem)
             turn.answered[name] += 1
             turn.refused.pop(name, None)
             return previous[2], False
-        turn.started += 1
-        turn.idle.clear()
+        if (first := turn.running.get(request_id)) is None:
+            break
+        if (problem := used_by(first.name, first.digest)) is not None:
+            return refuse(problem)
         try:
-            result = tool.handler(arguments)
-        except ToolError as exc:
-            return refuse(str(exc))
-        except Exception:
-            LOGGER.exception("Delibra tool %s failed in %s", name, log_label(turn.path))
-            turn.failed.setdefault(name, None)
-            return refuse("Delibra could not record this call")
-        finally:
-            turn.started -= 1
-            if turn.started == 0:
-                turn.idle.set()
-        turn.results[request_id] = (name, digest, result)
-        turn.answered[name] += 1
-        turn.refused.pop(name, None)
-        turn.lost.pop(content, None)
+            async with asyncio.timeout_at(until):
+                await first.done.wait()
+        except TimeoutError:
+            still_open()
+            return refuse(STILL_RUNNING)
+    call = turn.running[request_id] = _Call(name, digest)
+    try:
+        async with contextlib.AsyncExitStack() as entered:
+            try:
+                if tool.ready is not None:
+                    try:
+                        await tool.ready()
+                    except ToolError:
+                        still_open()
+                        turn.lose(content, name)
+                        raise
+                    still_open()  # before any work, and before a place under the limits is taken
+                prepared = () if tool.prepare is None else (await entered.enter_async_context(tool.prepare(arguments, turn.admits)),)
+                still_open()
+            except ToolError as exc:
+                still_open()
+                return refuse(str(exc))
+            except TurnClosing:
+                raise
+            except Exception:
+                LOGGER.exception("Delibra tool %s could not be prepared in %s", name, log_label(turn.path))
+                still_open()
+                turn.failed.setdefault(name, None)
+                return refuse("Delibra could not record this call")
+            try:
+                await entered.enter_async_context(await _enter(tool.lock or turn.lock, until))
+            except TimeoutError:
+                still_open()
+                turn.lose(attempt, name)
+                return refuse(LOCK_BUSY)
+            still_open()
+            # Only what was missed before now: a call that waits meanwhile may be about newer files.
+            missed = [key for key in (content, attempt) if turn.lost.pop(key, None) is not None]
+            turn.started += 1
+            turn.idle.clear()
+            try:
+                answer = tool.handler(arguments, *prepared)
+                result = await answer if inspect.isawaitable(answer) else answer
+                turn.results[request_id] = (name, digest, result)
+                missed = []
+            except ToolError as exc:
+                return refuse(str(exc))
+            except Exception:
+                LOGGER.exception("Delibra tool %s failed in %s", name, log_label(turn.path))
+                turn.failed.setdefault(name, None)
+                return refuse("Delibra could not record this call")
+            finally:
+                for key in missed:
+                    turn.lose(key, name)
+                turn.started -= 1
+                if turn.started == 0:
+                    turn.idle.set()
+            turn.answered[name] += 1
+            turn.refused.pop(name, None)
+    finally:
+        del turn.running[request_id]
+        call.done.set()
     if tool.after is not None:
         try:
-            tool.after()
+            done = tool.after()
+            if inspect.isawaitable(done):
+                await done
         except Exception:  # the call is saved: never report it as failed (R1 B5)
             LOGGER.warning("live update after %s failed", name, exc_info=True)
             turn.ui_stale = True
     return result, False
+
+
+async def _enter(lock: LockFactory, until: float | None) -> contextlib.AbstractAsyncContextManager[None]:
+    """Take the lock, by the loop time `until` when given (TimeoutError); the result releases it on exit."""
+
+    context = lock()
+    async with asyncio.timeout_at(until):
+        await context.__aenter__()
+
+    @contextlib.asynccontextmanager
+    async def held() -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await context.__aexit__(None, None, None)
+
+    return held()
 
 
 def log_label(path: str) -> str:

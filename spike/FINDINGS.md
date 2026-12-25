@@ -1710,3 +1710,22 @@ request id), both completed, no warning; Claude's turn did the same. Chat and Au
 No `/mcp/` access-log lines, no log warnings or errors. Negative control: the production address policy
 with the same resolver refuses the fetch ("the host resolves to a non-public address"). Copied Codex
 login deleted after the run.
+
+## MCP step 4 live check (2026-12-25, macOS arm64, plan step 5.3)
+
+Real CLIs through the real app, scratch home and Git project, code execution on, downloads and conversion off, both
+providers on Delibra tools. The agents' role instructions asked for one file, one access request and one commit per turn.
+
+| Turn | CLI | Result |
+|---|---|---|
+| Chat | codex-cli 0.180.0, gpt-6-luna | `request_access` → R1; `request_commit` held for 70 s by a test lock: committed, answered after 70.4 s |
+| Chat | Claude Code 2.1.354, haiku | `request_access` → R2; `request_commit` held for 70 s: committed, answered after 70.4 s. False warning "unknown event type" (below) |
+| Auto, 1 cycle | both | converged, no warnings; each agent one request (R3, R4) and one commit in under 0.5 s |
+
+Both CLIs waited longer than 60 s; the configured 180 s was not reached and is not measured. Each commit held exactly the
+listed file, with the `Delibra-Agent` trailer (and `Delibra-Auto-Run` in Auto). No `/mcp/` access-log line, no log warning.
+Codex also called `mark_notes_read` with no notes in both turns; it was refused, without harm. Copied Codex login deleted.
+
+**Claude's heartbeat.** After 30 s of a tool call, Claude Code 2.1.354 prints `{"type": "tool_progress", "heartbeat": true,
+"elapsed_time_seconds": 30, ...}`. Confirmed without a model: the CLI against a local mock Messages API with one 45 s Bash
+call. Delibra's parser now ignores it.

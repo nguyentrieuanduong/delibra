@@ -207,13 +207,16 @@ def commits_view(entries: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
         refused, sha = entry.get("refused"), entry.get("sha")
         if isinstance(refused, str):
             views.append({"refused": True, "text": f"Commit {name} refused: {refused}", "sha": None})
+        elif isinstance(entry.get("unknown"), str):
+            views.append({"refused": True, "text": f"Commit {name} not confirmed: {entry['unknown']}", "sha": None})
         elif isinstance(sha, str) and sha:
             subject = str(entry.get("subject") or "")
             if len(subject) > COMMIT_SUBJECT_SHOWN:
                 subject = subject[:COMMIT_SUBJECT_SHOWN] + "…"
             files = entry.get("files")
             count = f" · {files} file{'' if files == 1 else 's'}" if isinstance(files, int) else ""
-            views.append({"refused": False, "text": f"Committed {sha[:7]} · {subject}{count}", "sha": sha})
+            warning = f" · {entry['warning']}" if isinstance(entry.get("warning"), str) else ""
+            views.append({"refused": False, "text": f"Committed {sha[:7]} · {subject}{count}{warning}", "sha": sha})
     return views
 
 

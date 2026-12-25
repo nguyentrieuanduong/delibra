@@ -852,6 +852,12 @@ def test_codex_resume_and_code_turns_get_the_same_options() -> None:
                              "--config", 'mcp_servers.delibra.tools.ask_user.approval_mode="approve"']
 
 
+def test_codex_waits_long_enough_for_a_commit_call() -> None:
+    mcp = McpLaunch(MCP_URL, ("request_access", "request_commit"))
+    argv = CodexAdapter(executable="codex").build_command(config(), replace(code_context(), mcp=mcp)).argv
+    assert "mcp_servers.delibra.tool_timeout_sec=180" in argv
+
+
 def test_codex_without_mcp_is_unchanged() -> None:
     for turn in (context("Hi."), code_context()):
         argv = CodexAdapter(executable="codex").build_command(config(), turn).argv

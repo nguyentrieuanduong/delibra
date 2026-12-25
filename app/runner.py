@@ -43,21 +43,24 @@ from app.docker_backend import DockerUnavailable, TurnLease, setup_owner, shown_
 from app.global_instruction import read_global_instruction
 from app.config import Settings
 from app.pass_prompts import PassPromptTemplateError, render_pass_prompt
-from app.prompts import MARKING_WITHOUT_TOOL, PromptError, Prompts, load_prompts
+from app.prompts import CODE_TOOLS_RESUMED, MARKING_WITHOUT_TOOL, PromptError, Prompts, load_prompts
 from app.coding import CodingPolicyError, build_capable, docker_capable, read_guidance_files
 from app.access_requests import (
     CLEARED_CONTEXT,
     AccessTurn,
+    clear_turn_spools,
     RequestStore,
     prepare_turn_spools,
     private_host_warnings,
+    turn_spool_dirs,
     turn_spool_paths,
 )
 from app.change_report import Snapshot, diff, snapshot
+from app.code_tools import CodeTools
 from app.commit_requests import CommitTurn
 from app.commit_requests import Scope as CommitScope
 from app.download_store import project_download_excludes
-from app.download_manager import DownloadManager, DownloadTurn, turn_spool_notes
+from app.download_manager import DownloadManager, DownloadTurn, stray_file_warnings, turn_spool_notes
 from app.download_tools import DownloadTools
 from app import request_channels
 from app.live_questions import watch_spool
@@ -219,6 +222,8 @@ class ActiveRun:
     # Its commit requests (P2), executed by Delibra as they land.
     commit_turn: CommitTurn | None = None
     commit_watch: tuple[asyncio.Event, asyncio.Task[None]] | None = None
+    # On Delibra's tools (MCP step 4): the same two turns, reached by calls instead of files.
+    code_tools: CodeTools | None = None
     # A turn with a shell (code execution or build): its process group is
     # killed when the turn ends, so nothing it started outlives it (R1-S4).
     shell: bool = False
@@ -248,7 +253,6 @@ class ActiveRun:
     # requests are processed) or "refused" (none are, R11). "none": no check applies.
     isolation: str = "none"
     isolation_settled: bool = False
-    isolation_clean: asyncio.Event = field(default_factory=asyncio.Event)  # wakes the file watchers
     stopping: asyncio.Task[None] | None = None
     usage: TurnUsage | None = None
     context_reading: ContextReading | None = None
@@ -344,6 +348,8 @@ class AutoRunRequest:
     code_scope: CodeScope | None = None
     # MCP step 1: the turn's registered Delibra tools; None when it uses files.
     mcp_turn: McpTurn | None = None
+    # MCP step 4: its access and commit tools, opened by the runner; None when they use files.
+    code_tools: CodeTools | None = None
 
 
 def _files_allowed(active: ActiveRun) -> bool:
@@ -977,7 +983,8 @@ class RunManager:
         workspace = store.workspace_dir(session_id)
         if plan.spools is not None:
             # Before the round exists, so a failure here orphans nothing.
-            prepare_turn_spools(workspace)
+            on_tools = request.auto.code_tools is not None if request.auto is not None else plan.channel.channel == "mcp"
+            (clear_turn_spools if on_tools else prepare_turn_spools)(workspace)
         if request.requests is not None:
             request.requests.prepare(store.project_path, workspace, plan.channel.channel)
         round_n = store.allocate_round(session_id)
@@ -1012,7 +1019,9 @@ class RunManager:
                 raise
         context = RunContext(
             # Only the CLI gets the marking sentence: the saved prompt stays the user's own.
-            user_prompt=staged.prompt + self._marking_note(store, session_id, config, plan, session, tools),
+            user_prompt=(staged.prompt + self._marking_note(store, session_id, config, plan, session, tools)
+                         + (CODE_TOOLS_RESUMED if tools.code is not None and session.strategy == "native"
+                            and session.resume_id else "")),
             resume_id=session.resume_id,
             resume_strategy=session.strategy,
             staged_history=staged.history,
@@ -1068,6 +1077,7 @@ class RunManager:
             compact=request.compact,
             chat_notes_seen=plan.notes_seen,
             note_tool=tools.notes,
+            code_tools=request.auto.code_tools if request.auto is not None else tools.code,
             resumed=session.resume_id is not None,
             warnings=list(record.warnings),
             start_roots=start_roots,
@@ -1181,18 +1191,7 @@ class RunManager:
         if plan.code_paths is None:
             skills_note = await self._chat_skills_note(store, project_id, session_id, prompts)
         else:
-            assert plan.spools is not None
-            policy = store.coding_policy()
-            skills_note = " ".join(part for part in (
-                await self._code_skills_note(store, project_id, session_id, prompts),
-                render_code_execution_note(
-                    prompts, project=store.project_path,
-                    env=store.project_path / policy.env.dir, scope=plan.code_paths,
-                    hosts=effective_hosts(policy, config),
-                    request_spool=plan.spools.requests, requests_view=RequestStore(store).view_path,
-                    commit_spool=plan.spools.commits, commit_results=plan.spools.commit_results,
-                ) + (docker_note(plan.docker_lease.state.backend, prompts=prompts) if plan.docker_lease else ""),
-            ) if part)
+            skills_note = await self._code_skills_note(store, project_id, session_id, prompts)
         notes = chat_note_store(store, session_id)
         # Settles an earlier reply's credit before building this view.
         plan.notes_seen = notes.turn_start(
@@ -1202,8 +1201,19 @@ class RunManager:
         # MCP step 2: one channel decision per chat turn (R15), before anything reads it.
         turn_policy = turn_download_policy(store.coding_policy().downloads)
         transfers = self.downloads is not None and (turn_policy.enabled or turn_policy.convert)
-        if transfers or request.requests is not None:
+        if transfers or request.requests is not None or plan.code_paths is not None:
             plan.channel, plan.fresh_native = await self._chat_channel(store, config, request, plan.code_paths)
+        if plan.code_paths is not None:
+            assert plan.spools is not None
+            policy = store.coding_policy()
+            skills_note = " ".join(part for part in (skills_note, render_code_execution_note(
+                prompts, project=store.project_path,
+                env=store.project_path / policy.env.dir, scope=plan.code_paths,
+                hosts=effective_hosts(policy, config),
+                request_spool=plan.spools.requests, requests_view=RequestStore(store).view_path,
+                commit_spool=plan.spools.commits, commit_results=plan.spools.commit_results,
+                tool=plan.channel.channel == "mcp",
+            ) + (docker_note(plan.docker_lease.state.backend, prompts=prompts) if plan.docker_lease else "")) if part)
         if transfers:
             plan.download_policy = turn_policy
             spool_notes = turn_spool_notes(
@@ -1253,6 +1263,9 @@ class RunManager:
             tools = {**DownloadTools(self.downloads, downloads).tools(), **tools}
         if requests is not None:
             tools.update(requests.tools())
+        code = self.code_tools(project_id) if plan.code_paths is not None else None
+        if code is not None:
+            tools.update(code.tools())
         turn = self.mcp.register(
             project_name=store.project.name, agent_name=config.name, project_id=project_id,
             session_id=session_id, round_n=round_n, tools=tools,
@@ -1261,7 +1274,16 @@ class RunManager:
         )
         if requests is not None:
             requests.mcp_turn = turn
-        return ChatTools(downloads, turn, notes)
+        return ChatTools(downloads, turn, notes, code)
+
+    def code_tools(self, project_id: str) -> CodeTools:
+        """The access and commit tools of one code-execution turn, chat or Auto (MCP step 4)."""
+
+        def publish() -> None:
+            if self.downloads is not None:
+                self.downloads.publish(project_id)  # the page channel carries access too
+
+        return CodeTools(lambda: self._commit_locks.setdefault(project_id, asyncio.Lock()), publish)
 
     def _stage_inputs(
         self, store: ProjectStore, session_id: str, config: SessionConfig, request: RunRequest, round_n: int,
@@ -1531,8 +1553,8 @@ class RunManager:
                 cycle=auto_request.cycle if auto_request is not None else None,
                 round_n=round_n, global_roots=await asyncio.to_thread(global_code_roots, self.settings.home),
             )
-            active.access_watch = self._start_access_watch(
-                project_id, active.access_turn, partial(_files_allowed, active), active.isolation_clean)
+            if active.code_tools is None:
+                active.access_watch = self._start_access_watch(project_id, active.access_turn)
             excluded = project_download_excludes(store)
             active.commit_turn = CommitTurn(
                 store.project_path, spools.commits, spools.commit_results,
@@ -1545,8 +1567,10 @@ class RunManager:
                 agent=config.name, auto_id=auto_request.auto_id if auto_request is not None else None,
                 lock=self._commit_locks.setdefault(project_id, asyncio.Lock()),
             )
-            active.commit_watch = self._start_commit_watch(
-                active.commit_turn, partial(_files_allowed, active), active.isolation_clean)
+            if active.code_tools is None:
+                active.commit_watch = self._start_commit_watch(active.commit_turn)
+            else:
+                active.code_tools.open(active.access_turn, active.commit_turn)
         active.task = asyncio.create_task(
             self._run_active(active, command.stdin),
             name=f"delibra-run-{session_id}-{round_n}",
@@ -2227,7 +2251,6 @@ class RunManager:
                 # A clean init: file requests may be processed, even when Claude reports
                 # Delibra's server as not connected (that is the "unavailable" warning, R11).
                 active.isolation = "clean"
-                active.isolation_clean.set()  # files written before the check are taken now
             if turn is not None:
                 turn.cli_unavailable = not event.ok
                 if event.ok:  # Claude says Delibra's server is not connected: the gate stays shut (R2 B2)
@@ -2555,14 +2578,11 @@ class RunManager:
             raise
 
     def _start_access_watch(
-        self, project_id: str, turn: AccessTurn, allowed: Callable[[], bool] = lambda: True,
-        wake: asyncio.Event | None = None,
+        self, project_id: str, turn: AccessTurn,
     ) -> tuple[asyncio.Event, asyncio.Task[None]]:
         stop = asyncio.Event()
 
         async def harvest() -> None:
-            if not allowed():
-                return  # R11: the files wait in the spool until Claude's init check passes
             # Git is read off the event loop and outside the lock, once per harvest.
             reserved = await asyncio.to_thread(git_reserved, turn.store.project_path)
             async with self.locks.project_lock(project_id):
@@ -2575,23 +2595,20 @@ class RunManager:
         return stop, asyncio.create_task(watch_spool(
             turn.spool_dir, harvest, stop,
             on_failure=lambda: turn.warn("live access requests unavailable; requests arrive at turn end"),
-            wake=wake,
         ))
 
     @staticmethod
     def _start_commit_watch(
-        turn: CommitTurn, allowed: Callable[[], bool] = lambda: True, wake: asyncio.Event | None = None,
+        turn: CommitTurn,
     ) -> tuple[asyncio.Event, asyncio.Task[None]]:
         stop = asyncio.Event()
 
         async def harvest() -> None:
-            if allowed():  # R11: none before Claude's init check passes
-                await turn.harvest(final=False)
+            await turn.harvest(final=False)
 
         return stop, asyncio.create_task(watch_spool(
             turn.spool_dir, harvest, stop,
             on_failure=lambda: turn.warn("live commit requests unavailable; commits run at turn end"),
-            wake=wake,
         ))
 
     async def _finish_commit_turn(self, active: ActiveRun) -> None:
@@ -2605,7 +2622,8 @@ class RunManager:
             active.commit_watch = None
         if not _files_allowed(active):
             return  # the refusal discarded the spool (R11)
-        await turn.harvest(final=True)
+        if active.code_tools is None:
+            await turn.harvest(final=True)
         active.warnings.extend(turn.warnings)
 
     async def _note_host_warnings(self, project_id: str, store: ProjectStore, added: list) -> None:
@@ -2631,6 +2649,12 @@ class RunManager:
             active.access_watch = None
         if not _files_allowed(active):
             return  # the refusal discarded the spool (R11)
+        if active.code_tools is not None:
+            # Saved as they arrived; files written anyway are named, never read (S2-2).
+            active.warnings.extend(turn.warnings)
+            active.warnings.extend(stray_file_warnings(
+                turn_spool_dirs(turn.store.workspace_dir(active.key.session_id))))
+            return
         reserved = await asyncio.to_thread(git_reserved, turn.store.project_path)
         async with self.locks.project_lock(active.key.project_id):
             added = turn.harvest(final=True, reserved=reserved)

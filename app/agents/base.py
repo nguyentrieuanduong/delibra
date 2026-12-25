@@ -159,6 +159,10 @@ def shell_only_environment(coding: CodingContext) -> dict[str, str]:
     return environment
 
 
+# What the CLIs give a call when the turn may commit; app/code_tools.py adds up the longest one.
+COMMIT_CALL_SECONDS = 180
+
+
 @dataclass(frozen=True)
 class McpLaunch:
     """Delibra's MCP server for one turn: its URL and the exact tool names offered."""

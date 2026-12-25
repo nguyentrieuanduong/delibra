@@ -13,7 +13,7 @@ import logging
 from typing import Any
 
 from app.live_questions import STORE_UNAVAILABLE, VIEW_STALE, label_turn_outcome
-from app.mcp_endpoint import Tool, ToolError
+from app.mcp_endpoint import Tool, ToolError, request_id_schema, tool_fields
 from app.questions import (
     ASSUMPTION_MAX_CHARS, QUESTION_MAX_CHARS, TURN_MAX_QUESTIONS, OutboxError, Question, QuestionStore,
     QuestionsViewWriteError, proposal,
@@ -28,8 +28,7 @@ ASK_USER_DESCRIPTION = (
 ASK_USER_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "request_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$",
-                       "description": "A new id you choose for this question; reuse it only to retry the same call."},
+        "request_id": request_id_schema("question"),
         "question": {"type": "string", "minLength": 1, "maxLength": QUESTION_MAX_CHARS},
         "assumption": {"type": "string", "maxLength": ASSUMPTION_MAX_CHARS},
         "blocking": {"type": "boolean"},
@@ -37,7 +36,6 @@ ASK_USER_SCHEMA: dict[str, Any] = {
     "required": ["request_id", "question", "assumption", "blocking"],
     "additionalProperties": False,
 }
-_FIELDS = ("question", "assumption", "blocking")
 
 
 @dataclass
@@ -67,10 +65,7 @@ class QuestionTool:
         label_turn_outcome(self.store, self.asked, outcome)  # shared with LiveQuestions (R1 nit)
 
     def handle(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        fields = {key: value for key, value in arguments.items() if key != "request_id"}
-        missing = [key for key in _FIELDS if key not in fields]
-        if missing:
-            raise ToolError(f"missing: {', '.join(missing)}")
+        fields = tool_fields(arguments, ASK_USER_SCHEMA)
         try:
             proposed = proposal(fields, label="question")
         except OutboxError as exc:

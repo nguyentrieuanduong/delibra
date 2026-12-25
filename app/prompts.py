@@ -185,6 +185,30 @@ CODE_REQUESTS = (
     "exactly those files and writes the result to {commit_results}/ under the same name within "
     "seconds; read it. Commit when a coherent piece of work is done and verified."
 )
+# The same for turns on Delibra's tools (MCP step 4). Python format: {requests_view}.
+CODE_TOOLS = (
+    " To get write access to another place in the project, or shell network access to another host, call the "
+    "request_access tool from Delibra's MCP server with access, a list such as "
+    '[{{"write": "data/raw", "reason": "store the crawled pages"}}, '
+    '{{"write": "pyproject.toml", "create": "file", "reason": "add requests as a dependency"}}, '
+    '{{"host": "api.example.org", "reason": "the dataset API"}}], and blocking. Each item has exactly one of write '
+    "(a path relative to the project; for one that does not exist yet, add create: folder or file, folder by "
+    "default) or host (one exact host name), and a reason. Plan first and ask for everything you expect to need "
+    "in one call, as early as you can; at most 32 items. If you cannot continue without the access, set blocking "
+    "true and end your turn with a one-line status; otherwise set blocking false and go on. Decisions appear in "
+    "{requests_view}; approved access applies from your next turn. To commit, call the request_commit tool with "
+    "message (a subject line, then why and what) and paths, the files (not folders) to commit, deletions too, "
+    "only where you may write. Delibra commits exactly those files during the call and answers with the revision, "
+    "or why it was refused; status unknown means that Git did not say, so read git log before you "
+    "ask again. Commit when a coherent piece of work is done and verified. Both tools take a "
+    "request_id you choose (letters, digits, - and _; a new one for each call). If a call gets no answer, call "
+    "again with the same request_id and arguments; Delibra carries it out once. If a tool is not available, say "
+    "in your reply what you need or which files to commit."
+)
+# In the message of every resumed chat on Delibra's tools: its system text may be from before these tools.
+CODE_TOOLS_RESUMED = (
+    "\n\n(From Delibra: request access and commits with the request_access and request_commit tools, not with files.)"
+)
 DOWNLOAD_REQUEST_FILE = (
     "write a new JSON file in {spool}/ named like d1.json (letters, digits, - and _ only): "
     '{{"url": "...", "purpose": "...", "filename": "optional"}}'

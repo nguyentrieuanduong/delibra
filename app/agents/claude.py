@@ -7,6 +7,7 @@ import math
 from typing import Any
 
 from app.agents.base import (
+    COMMIT_CALL_SECONDS,
     AgentEvent,
     Command,
     McpLaunch,
@@ -312,8 +313,10 @@ def with_mcp(argv: list[str], mcp: McpLaunch | None) -> list[str]:
     if mcp is None:
         return argv
     out = list(argv)
-    out[out.index("--mcp-config") + 1] = json.dumps(
-        {"mcpServers": {"delibra": {"type": "http", "url": mcp.url}}}, separators=(",", ":"))
+    server: dict[str, Any] = {"type": "http", "url": mcp.url}
+    if "request_commit" in mcp.tools:
+        server["timeout"] = COMMIT_CALL_SECONDS * 1000  # else no answer within 60 s fails the call
+    out[out.index("--mcp-config") + 1] = json.dumps({"mcpServers": {"delibra": server}}, separators=(",", ":"))
     if "--strict-mcp-config" not in out:
         raise ValueError("Delibra's Claude argv lost --strict-mcp-config")
     allowed = out.index("--allowedTools") + 1
@@ -562,7 +565,7 @@ class ClaudeAdapter:
             return self._mcp_calls_started(event.get("message"))
         if event_type == "user":
             return self._mcp_results(event.get("message"))
-        if event_type == "system":
+        if event_type in ("system", "tool_progress"):  # the second: a heartbeat every 30 s of a tool call
             return []
         return [AgentEvent("warning", "Claude emitted an unknown event type")]
 

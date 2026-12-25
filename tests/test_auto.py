@@ -5,11 +5,13 @@ import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from hashlib import sha256
 import json
 import logging
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -6141,6 +6143,89 @@ async def test_code_participants_read_guidance_and_the_code_skills(tmp_path, mon
     assert b"GUIDE-TEXT" in alpha["material"] and b"GUIDE-TEXT" not in beta["material"]
     assert b"Plot data" in alpha["material"] and b"Plot data" not in beta["material"]
     assert str(store.root / "skills" / "code") in alpha["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_a_blocking_access_call_pauses_the_run_like_a_file(
+    tmp_path, monkeypatch, mcp_service, mcp_for_fake,
+) -> None:
+    from app.access_requests import RequestStore
+
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("A", mcp_calls=({"__tool": "request_access", "request_id": "r1", "blocking": True,
+                                                  "access": [{"host": "api.example.org", "reason": "x"}]},)),
+                   PlannedOutput("B")],
+        agents=("fake-mcp", "fake"), mcp=mcp_service)
+    enable_code(store, monkeypatch, session_ids[0])
+    monkeypatch.setitem(CODE_EXECUTION_VERIFIED_VERSIONS, "fake-mcp", "1")
+    created = await start_discussion(manager, project_id, session_ids, max_cycles=2)
+    record = await wait_for_auto_terminal(manager, project_id, created.id)
+    assert record.terminal_reason == "paused: Agent 1 needs access (R1)" and len(factory.calls) == 1
+    [request] = RequestStore(store).load().requests
+    assert (request.id, request.blocking, request.auto_run, request.cycle) == ("R1", True, record.number, 1)
+    assert {"request_access", "request_commit"} <= set(factory.calls[0]["mcp"].tools)
+    assert "request_access tool" in factory.calls[0]["prompt"] and "requests/outbox" not in factory.calls[0]["prompt"]
+
+
+def git_project(root: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., str]:
+    from tests.test_commit_requests import git, isolated_repository
+
+    isolated_repository(root, monkeypatch)
+    git(root, "commit", "-q", "--allow-empty", "-m", "init")
+    return partial(git, root)
+
+
+@pytest.mark.asyncio
+async def test_files_and_tools_share_one_store_but_count_per_turn(
+    tmp_path, monkeypatch, mcp_service, mcp_for_fake,
+) -> None:
+    """Agent 1 calls tools and Agent 2 writes files: one numbering, and each turn has its own limits."""
+
+    from app import access_requests, commit_requests
+    from app.access_requests import RequestStore
+
+    monkeypatch.setattr(access_requests, "FILES_PER_TURN", 1)
+    monkeypatch.setattr(commit_requests, "REQUESTS_PER_TURN", 1)
+
+    def host(name: str) -> dict:
+        return {"access": [{"host": f"{name}.example.org", "reason": "x"}], "blocking": False}
+
+    def commit(name: str) -> dict:
+        return {"message": f"Add {name}", "paths": [f"figures/{name}.txt"]}
+
+    written = {"requests": {"r1": host("c"), "r2": host("d")}, "commits": {"c1": commit("c"), "c2": commit("d")}}
+    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [
+            PlannedOutput("A", "agree", mcp_calls=(
+                {"__tool": "request_access", "request_id": "r1", **host("a")},
+                {"__tool": "request_access", "request_id": "r2", **host("b")},
+                {"__tool": "request_commit", "request_id": "c1", **commit("a")},
+                {"__tool": "request_commit", "request_id": "c2", **commit("b")})),
+            PlannedOutput("B", "agree", shell="; ".join(
+                f"printf %s {shlex.quote(json.dumps(body))} > {folder}/outbox/{name}.json"
+                for folder, bodies in written.items() for name, body in bodies.items()))],
+        agents=("fake-mcp", "fake"), mcp=mcp_service)
+    for number, session_id in enumerate(session_ids):
+        if number:
+            config = store.load_session(session_id)
+            config.code_execution = True
+            store.save_session(config)
+        else:
+            enable_code(store, monkeypatch, session_id)
+    monkeypatch.setitem(CODE_EXECUTION_VERIFIED_VERSIONS, "fake-mcp", "1")
+    git = git_project(store.project_path, monkeypatch)
+    for name in "abcd":
+        (store.project_path / f"figures/{name}.txt").write_text(name)
+    created = await start_discussion(manager, project_id, session_ids)
+    record = await wait_for_auto_terminal(manager, project_id, created.id)
+    assert record.status == "converged", record.terminal_reason
+    assert [(item.id, item.agent, item.items[0].target) for item in RequestStore(store).load().requests] == [
+        ("R1", session_ids[0], "a.example.org"), ("R2", session_ids[1], "c.example.org")]
+    assert git("log", "--format=%s").split("\n")[:3] == ["Add c", "Add a", "init"]
+    for session_id in session_ids:
+        [turn] = [item for item in store.load_session(session_id).rounds if item.commits]
+        assert [("sha" in row) for row in turn.commits] == [True]
+        assert {commit_requests.OVER_CAP, access_requests.OVER_CAP} <= set(turn.warnings)
 
 
 @pytest.mark.asyncio

@@ -14,7 +14,7 @@ from app import mcp_endpoint
 from app.storage import ConflictError, StorageError
 from app.workflow_runs import WorkflowRunStore, list_state
 from app.workflow_views import run_context
-from tests.test_auto import PlannedOutput, mcp_service, qualify_for_mcp  # noqa: F401  (a fixture)
+from tests.test_auto import PlannedOutput, enable_code, git_project, mcp_service, qualify_for_mcp  # noqa: F401  (a fixture)
 from tests.test_workflow_manager import (  # noqa: F401  (a fixture)
     LEAD, SECOND, Bench, _full_disk, bench, definition, say, task,
 )
@@ -786,3 +786,23 @@ async def test_a_run_without_questions_does_not_mention_them_where_nobody_may_as
     await bench.start(definition(task("a", "debate", prepare=True)))
     await bench.until(lambda run: run.status == "done")
     assert not any("questions.json" in prompt for prompt in bench.prompts()[:2])
+
+
+async def test_a_code_task_submits_its_form_beside_access_and_commit_calls(mcp_bench: Bench, monkeypatch) -> None:
+    from app.access_requests import RequestStore
+
+    enable_code(mcp_bench.store, monkeypatch, LEAD)
+    git = git_project(mcp_bench.store.project_path, monkeypatch)
+    (mcp_bench.store.project_path / "figures/a.txt").write_text("a")
+    mcp_bench.factory.outputs += [calls(
+        "list", {"__tool": "request_commit", "request_id": "c1", "message": "Add a", "paths": ["figures/a.txt"]},
+        {"__tool": "submit_item_list", "request_id": "f1", **ITEMS},
+        {"__tool": "request_access", "request_id": "r1", "blocking": False,
+         "access": [{"write": "corpus", "reason": "x"}]}), *say("R1", "R2")]
+    await mcp_bench.start(definition(task("a"), task("b", repeat=EACH)))
+    run = await mcp_bench.until_task("a", "done", "approval", "paused")
+    [turn] = run.tasks["a"].turns
+    assert run.tasks["a"].status == "done" and [form.confirmed for form in run.tasks["a"].forms] == [True]
+    assert git("log", "-1", "--format=%s").strip() == "Add a"
+    [request] = RequestStore(mcp_bench.store).load().requests
+    assert request.agent == turn.session_id and request.items[0].target == "corpus"
