@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.mcp_endpoint import Tool, ToolError
+from app.mcp_endpoint import Tool, ToolError, request_id_schema
 from app.notes import MARKS_MAX_IDS, NOTE_ID, NoteStore
 
 TURN_MAX_MARK_CALLS = 100
@@ -20,8 +20,7 @@ MARK_NOTES_DESCRIPTION = (
 MARK_NOTES_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "request_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$",
-                       "description": "A new id you choose for this call; reuse it only to retry the same call."},
+        "request_id": request_id_schema(),
         "notes": {"type": "array", "minItems": 1, "maxItems": MARKS_MAX_IDS,
                   "items": {"type": "string", "pattern": f"^{NOTE_ID.pattern}$"}},
     },

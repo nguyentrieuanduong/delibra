@@ -14,6 +14,7 @@ import json
 import re
 from typing import Any
 
+from app.mcp_endpoint import request_id_schema
 from app.workflow_paths import REPORTS
 from app.workflows import (
     INSTRUCTIONS_MAX, MAX_ITEMS, MODES, NAME_MAX, ItemList, Workflow, WorkflowError, WorkItem,
@@ -280,12 +281,8 @@ def _string(maximum: int = TEXT_MAX, description: str = "") -> dict[str, Any]:
     return {"type": "string", "maxLength": maximum, **({"description": description} if description else {})}
 
 
-_REQUEST_ID = {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$",
-               "description": "A new id you choose for this call; reuse it only to retry the same call."}
-
-
 def _schema(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
-    return _object({"request_id": _REQUEST_ID, **properties}, ["request_id", *required])
+    return _object({"request_id": request_id_schema(), **properties}, ["request_id", *required])
 
 
 @dataclass(frozen=True)

@@ -7,9 +7,11 @@ import json
 import logging
 import os
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -31,6 +33,7 @@ from app.questions import (
     SPOOL_FILE_MAX_BYTES,
     OutboxError,
     SpoolEntry,
+    clear_spool,
     prepare_spool,
     read_spool_file,
     remove_spool_entry,
@@ -84,8 +87,28 @@ REQUESTS_DIR, COMMITS_DIR = "requests", "commits"
 OUTBOX, RESULTS = "outbox", "results"
 
 
+STORE_UNAVAILABLE = "access requests store unavailable; some requests were not saved"
+
+
+OVER_CAP = (f"access requests past the limits were not saved (in one turn {FILES_PER_TURN} requests, "
+            f"{ITEMS_PER_TURN} items and {ITEMS_PER_TURN} host lookups; {ITEMS_PER_FILE} items in one request)")
+VIEW_STALE = "an access request was saved, but the agents' view of the decisions could not be updated"
+
+
+class RequestViewWriteError(StorageError):
+    """The request is in the history; only the derived view agents read is behind."""
+
+    def __init__(self, saved: "AccessRequest") -> None:
+        super().__init__("the access request was saved but the agent view write failed")
+        self.saved = saved
+
+
 class RequestFileError(ValueError):
     """A request file broke its contract; the turn records a warning."""
+
+
+class TooManyItemsError(RequestFileError):
+    """A well-formed request over the limit of one request; the turn warns as for its other limits."""
 
 
 @dataclass(frozen=True)
@@ -116,13 +139,20 @@ def parse_request(raw: bytes) -> Batch:
         data = json.loads(raw)
     except (ValueError, RecursionError) as exc:
         raise RequestFileError("not JSON") from exc
+    return checked(data)
+
+
+def checked(data: object) -> Batch:
+    """The same rules for a file and for a tool call."""
+
     if not isinstance(data, dict) or set(data) - {"access", "blocking"} or "access" not in data:
         raise RequestFileError('expected {"access": [...], "blocking": bool}')
     entries, blocking = data["access"], data.get("blocking", True)
     if type(blocking) is not bool:
         raise RequestFileError("blocking must be true or false")
     if not isinstance(entries, list) or not 1 <= len(entries) <= ITEMS_PER_FILE:
-        raise RequestFileError(f"access must list 1 to {ITEMS_PER_FILE} items")
+        too_many = isinstance(entries, list) and entries
+        raise (TooManyItemsError if too_many else RequestFileError)(f"access must list 1 to {ITEMS_PER_FILE} items")
     return Batch(tuple(_parse_item(entry) for entry in entries), blocking)
 
 
@@ -393,12 +423,17 @@ class RequestStore:
     def _save(self, book: RequestBook) -> None:
         # History first; a stale view is rewritten by the next save.
         atomic_write_json_recovery_pair(self.history_path, book.to_dict())
+        self._write_view(book)
+
+    def _write_view(self, book: RequestBook) -> None:
         atomic_write_bytes(self.view_path, render_view(book))
 
     def add(
         self, config: SessionConfig, *, auto_run: int | None, cycle: int | None, round_n: int,
-        blocking: bool, classified: Sequence[Classified],
+        blocking: bool, classified: Sequence[Classified], warnings: Mapping[str, str] | None = None,
     ) -> AccessRequest:
+        """`warnings`: where hosts resolve, when known already. RequestViewWriteError: saved, view behind."""
+
         items = [AccessItem.from_classified(entry) for entry in classified]
         for item in items:
             if item.default_root and item.status == "auto_approved":
@@ -408,12 +443,24 @@ class RequestStore:
                     item.status, item.note, item.default_root = "auto_denied", f"Could not create it: {exc}", False
             if item.status != "pending":
                 item.decided_at = utc_now()
+            elif item.kind == "host":
+                item.warning = (warnings or {}).get(item.target)
         book = self.load()
         request = AccessRequest(f"R{book.next_id}", config.id, config.name, auto_run, cycle, round_n, utc_now(),
                                 blocking, items)
         book.next_id += 1
         book.requests.append(request)
-        self._save(book)
+        try:
+            atomic_write_json_recovery_pair(self.history_path, book.to_dict())
+        except StorageError:
+            # The write has two steps. What readers find now decides: a request they see is saved.
+            if request not in self.load().requests:
+                raise
+            LOGGER.warning("access request saved, but not in both copies of the history", exc_info=True)
+        try:
+            self._write_view(book)
+        except (StorageError, OSError) as exc:
+            raise RequestViewWriteError(request) from exc
         return request
 
     def decide(self, request_id: str, index: int, decision: str) -> AccessRequest:
@@ -481,24 +528,44 @@ async def private_host_warnings(
     of the app needs), at most `HOSTS_CHECKED_PER_HARVEST` hosts, all within one
     `timeout`; a host not looked up says so. Call outside locks."""
 
+    hosts = _waiting_hosts(requests)
+    warnings = await look_up_hosts(hosts[:HOSTS_CHECKED_PER_HARVEST], resolve=resolve, timeout=timeout)
+    return warnings | {host: f"Not checked where {host} resolves (too many hosts at once)"
+                       for host in hosts[HOSTS_CHECKED_PER_HARVEST:]}
+
+
+async def look_up_hosts(
+    hosts: Sequence[str], *, resolve: Callable[[str], list[str]] | None = None, timeout: float = HOST_CHECK_SECONDS,
+    wanted: Callable[[], bool] = lambda: True, begun: set[str] | None = None,
+) -> dict[str, str]:
+    """Warnings as `private_host_warnings`, for different host names. No lookup starts after the time is up or
+    the caller is cancelled, or once `wanted` (asked from the pool's threads) says no. `begun` gets the hosts
+    whose lookup started; it is final when this ends, also when it ends by cancellation."""
+
+    gate, begun, ended = threading.Lock(), set() if begun is None else begun, False
+
     def check(host: str) -> list[str]:
-        started.add(host)
+        with gate:  # what starts is counted, and nothing starts after the count
+            if ended or not wanted():
+                return []
+            begun.add(host)
         return private_resolution_warnings([host], resolve=resolve or system_resolve)
 
-    hosts = _waiting_hosts(requests)
-    checked = hosts[:HOSTS_CHECKED_PER_HARVEST]
-    warnings = {host: f"Not checked where {host} resolves (too many hosts at once)"
-                for host in hosts[HOSTS_CHECKED_PER_HARVEST:]}
-    if not checked:
-        return warnings
-    started: set[str] = set()
+    if not hosts:
+        return {}
+    warnings: dict[str, str] = {}
     loop = asyncio.get_running_loop()
-    lookups = {host: loop.run_in_executor(_HOST_LOOKUPS, check, host) for host in checked}
-    await asyncio.wait(lookups.values(), timeout=timeout)
+    lookups = {host: loop.run_in_executor(_HOST_LOOKUPS, check, host) for host in hosts}
+    try:
+        done, _ = await asyncio.wait(lookups.values(), timeout=timeout)
+    finally:
+        with gate:
+            ended = True
+        for lookup in lookups.values():
+            lookup.cancel()  # a queued lookup leaves the pool; a running one ends on its own
     for host, lookup in lookups.items():
-        if not lookup.done():
-            lookup.cancel()  # a queued lookup never starts; a running one ends on its own
-            warnings[host] = (f"Could not check where {host} resolves (DNS timed out)" if host in started
+        if lookup not in done:
+            warnings[host] = (f"Could not check where {host} resolves (DNS timed out)" if host in begun
                               else f"Not checked where {host} resolves (earlier lookups are still running)")
         elif lookup.exception() is None and (found := lookup.result()):
             warnings[host] = found[0]
@@ -670,6 +737,18 @@ def turn_spool_paths(workspace: Path) -> TurnSpools:
                       workspace / COMMITS_DIR / RESULTS)
 
 
+def clear_turn_spools(workspace: Path) -> None:
+    """A turn on Delibra's tools: nowhere to write request files, and none from an earlier turn."""
+
+    clear_spool(workspace, REQUESTS_DIR, OUTBOX)
+    clear_spool(workspace, COMMITS_DIR, OUTBOX, extra_names=(RESULTS,))
+
+
+def turn_spool_dirs(workspace: Path) -> tuple[tuple[str, Path], ...]:
+    spools = turn_spool_paths(workspace)
+    return (("access", spools.requests), ("commit", spools.commits))
+
+
 def prepare_turn_spools(workspace: Path) -> TurnSpools:
     """Empty request and commit spools for a code-execution turn; a previous turn's
     files are dropped and a planted symlink is replaced, never followed."""
@@ -696,6 +775,10 @@ class AccessTurn:
     _warnings: dict[str, None] = field(default_factory=dict)
     _consumed: set[tuple[str, str]] = field(default_factory=set)
     _unparsed: dict[str, tuple[int, int]] = field(default_factory=dict)
+    _held: dict[int, int] = field(default_factory=dict)  # id(batch) -> its items, for `room_for`
+    # Tool calls' host lookups: how many were started, also for calls that were not saved, and what they found.
+    _lookups: int = 0
+    _looked_up: dict[str, str | None] = field(default_factory=dict)
     _book: RequestBook | None = None
     _reserved: GitReserved | None = None
 
@@ -717,6 +800,8 @@ class AccessTurn:
         except (OutboxError, OSError) as exc:
             self.warn(f"access requests outbox unreadable: {exc}")
             return []
+        present = {entry.name for entry in entries}  # what is kept about a file goes with it
+        self._unparsed = {name: seen for name, seen in self._unparsed.items() if name in present}
         added: list[AccessRequest] = []
         self._book = None  # the history, read once per harvest for the "denied earlier" checks
         self._reserved = reserved
@@ -753,39 +838,107 @@ class AccessTurn:
             return None
         try:
             batch = parse_request(data)
+        except TooManyItemsError:
+            self.warn(OVER_CAP)
+            self._remove(entry.name)
+            return None
         except RequestFileError as exc:
             if final:
                 self._reject(entry.name, str(exc))
             else:
                 self._unparsed[entry.name] = entry.signature
             return None
-        if len(self.requests) >= FILES_PER_TURN:
-            self._reject(entry.name, f"more than {FILES_PER_TURN} request files in one turn")
-            return None
-        if sum(len(request.items) for request in self.requests) + len(batch.items) > ITEMS_PER_TURN:
-            self._reject(entry.name, f"more than {ITEMS_PER_TURN} items in one turn")
+        if self.over_cap(batch) is not None:
+            self._remove(entry.name)
             return None
         try:
-            config = self.store.load_session(self.session_id)
-            if self._book is None:
-                self._book = RequestStore(self.store).load()
-            if self._reserved is None:
-                self._reserved = git_reserved(self.store.project_path)
-            if self._reserved.unreadable is not None and any(item.kind == "write" for item in batch.items):
-                self.warn(f"{GIT_UNREADABLE} ({self._reserved.unreadable})")
-            classified = [classify(self.store, config, item, global_roots=self.global_roots, auto_run=self.auto_run,
-                                   book=self._book, reserved=self._reserved) for item in batch.items]
-            request = RequestStore(self.store).add(config, auto_run=self.auto_run, cycle=self.cycle,
-                                                   round_n=self.round_n, blocking=batch.blocking,
-                                                   classified=classified)
+            request = self._save(batch)
         except StorageError:
             LOGGER.exception("could not save access request %s", entry.name)
-            self.warn("access requests store unavailable; some requests were not saved")
+            self.warn(STORE_UNAVAILABLE)
             return False
         self._consumed.add(consumed)
-        self._unparsed.pop(entry.name, None)
-        self.requests.append(request)
         self._remove(entry.name)
+        return request
+
+    def over_cap(self, batch: Batch) -> str | None:
+        """Why this request is not taken, counting the calls still being looked up. The turn warns once."""
+
+        if len(self.requests) + len(self._held) >= FILES_PER_TURN:
+            over = f"more than {FILES_PER_TURN} access requests in one turn"
+        elif (sum(len(request.items) for request in self.requests) + sum(self._held.values())
+                + len(batch.items) > ITEMS_PER_TURN):
+            over = f"more than {ITEMS_PER_TURN} items in one turn"
+        else:
+            return None
+        self.warn(OVER_CAP)
+        return over
+
+    @contextmanager
+    def room_for(self, batch: Batch) -> Iterator[None]:
+        """A tool call's place under the limits, from before its host lookups until it is saved or given up."""
+
+        if (over := self.over_cap(batch)) is not None:
+            raise RequestFileError(over)
+        self._held[id(batch)] = len(batch.items)
+        try:
+            yield
+        finally:
+            self._held.pop(id(batch), None)
+
+    async def host_warnings(self, batch: Batch, wanted: Callable[[], bool]) -> dict[str, str]:
+        """Where a tool call's hosts resolve. A turn starts at most ITEMS_PER_TURN lookups, however many
+        saves fail; a host it knows is not looked up again. One whose lookup never started costs nothing and
+        is looked up by the next call. Nothing is kept once `wanted` says no."""
+
+        names = list(dict.fromkeys(item.target for item in batch.items if item.kind == "host"))
+        new = [name for name in names if name not in self._looked_up]
+        if self._lookups + len(new) > ITEMS_PER_TURN:
+            self.warn(OVER_CAP)
+            raise RequestFileError(f"more than {ITEMS_PER_TURN} host lookups in one turn")
+        started: set[str] = set()
+        self._lookups += len(new)  # held for calls at the same time, then only what was started
+        try:
+            found = await look_up_hosts(new, wanted=wanted, begun=started)
+        finally:  # also when the call is cancelled
+            self._lookups -= len(new) - len(started)
+        if not wanted():
+            return {}
+        self._looked_up.update((name, found.get(name)) for name in started)
+        known = {name: warning for name in names if (warning := self._looked_up.get(name)) is not None}
+        return found | known
+
+    def accept(self, batch: Batch, reserved: GitReserved | None, warnings: Mapping[str, str]) -> AccessRequest:
+        """One tool call, under the project lock and with `room_for` it: judged and saved exactly as a file."""
+
+        self._book, self._reserved = None, reserved
+        try:
+            request = self._save(batch, warnings)
+        except StorageError:
+            self.warn(STORE_UNAVAILABLE)
+            raise
+        self._held.pop(id(batch), None)  # counted as saved from here
+        return request
+
+    def _save(self, batch: Batch, warnings: Mapping[str, str] | None = None) -> AccessRequest:
+        config = self.store.load_session(self.session_id)
+        if self._book is None:
+            self._book = RequestStore(self.store).load()
+        if self._reserved is None:
+            self._reserved = git_reserved(self.store.project_path)
+        if self._reserved.unreadable is not None and any(item.kind == "write" for item in batch.items):
+            self.warn(f"{GIT_UNREADABLE} ({self._reserved.unreadable})")
+        classified = [classify(self.store, config, item, global_roots=self.global_roots, auto_run=self.auto_run,
+                               book=self._book, reserved=self._reserved) for item in batch.items]
+        try:
+            request = RequestStore(self.store).add(config, auto_run=self.auto_run, cycle=self.cycle,
+                                                   round_n=self.round_n, blocking=batch.blocking,
+                                                   classified=classified, warnings=warnings)
+        except RequestViewWriteError as exc:  # saved: counted once, and a retry must not save it again
+            LOGGER.warning("access request saved but its view was not", exc_info=True)
+            self.warn(VIEW_STALE)
+            request = exc.saved
+        self.requests.append(request)
         return request
 
     def _reject(self, name: str, reason: str) -> None:
@@ -793,6 +946,7 @@ class AccessTurn:
         self._remove(name)
 
     def _remove(self, name: str) -> None:
+        self._unparsed.pop(name, None)
         try:
             remove_spool_entry(self.spool_dir, name)
         except (OutboxError, OSError):

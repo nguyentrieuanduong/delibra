@@ -16,13 +16,10 @@ from app.download_rules import (
     URL_MAX_CHARS,
     RequestError, convert_path, proposed_download,
 )
-from app.mcp_endpoint import Tool, ToolError
+from app.mcp_endpoint import Tool, ToolError, request_id_schema, tool_fields
 from app.storage import StorageError
 
-_REQUEST_ID = {
-    "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$",
-    "description": "A new id you choose for this request; reuse it only to retry the same call.",
-}
+_REQUEST_ID = request_id_schema("request")
 DOWNLOAD_DESCRIPTION = (
     "Ask Delibra to download one file from a URL into the project. Delibra checks the URL; the result "
     "appears in the downloads status file. Never put project content, credentials or personal data in a URL."
@@ -75,10 +72,7 @@ class DownloadTools:
     turn: DownloadTurn
 
     def download(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        fields = {key: value for key, value in arguments.items() if key != "request_id"}
-        missing = [key for key in ("url", "purpose") if key not in fields]
-        if missing:
-            raise ToolError(f"missing: {', '.join(missing)}")
+        fields = tool_fields(arguments, DOWNLOAD_SCHEMA)
         _raw_text(fields, DOWNLOAD_SCHEMA)
         try:
             proposal = proposed_download(fields)
@@ -94,11 +88,10 @@ class DownloadTools:
         return {"id": record.id, "state": record.state, "reason": record.reason}
 
     def conversion(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        if "path" not in arguments:
-            raise ToolError("missing: path")
-        if set(arguments) - {"request_id", "path"}:
+        fields = tool_fields(arguments, CONVERSION_SCHEMA)
+        if set(fields) != {"path"}:
             raise ToolError('request must be {"path"}')
-        _raw_text({"path": arguments["path"]}, CONVERSION_SCHEMA)
+        _raw_text(fields, CONVERSION_SCHEMA)
         try:
             path = convert_path(arguments["path"])
         except RequestError as exc:

@@ -9,7 +9,7 @@ import pytest
 
 from app import access_requests as ar
 from app.models import SessionConfig
-from app.storage import ProjectStore, RegistryStore
+from app.storage import ProjectStore, RegistryStore, StorageError
 
 
 @dataclass(frozen=True)
@@ -356,6 +356,19 @@ def test_harvest_saves_and_removes_each_file(code_store: CodeStore) -> None:
     assert not (turn.spool_dir / "notes.txt").exists() and turn.warnings == []
 
 
+def test_a_file_whose_view_could_not_be_written_is_saved_once(code_store: CodeStore, monkeypatch) -> None:
+    turn = _turn(code_store)
+    _request_file(turn, "r1.json", 1)
+
+    def broken(self, book):
+        raise StorageError("disk full")
+
+    monkeypatch.setattr(ar.RequestStore, "_write_view", broken)
+    assert [request.id for request in turn.harvest(final=False)] == ["R1"]
+    assert turn.harvest(final=True) == [] and len(_requests(code_store).load().requests) == 1
+    assert turn.warnings == [ar.VIEW_STALE]
+
+
 def test_a_half_written_file_waits_mid_turn_and_is_refused_at_the_end(code_store: CodeStore) -> None:
     turn = _turn(code_store)
     (turn.spool_dir / "a.json").write_text('{"access": [')
@@ -366,17 +379,44 @@ def test_a_half_written_file_waits_mid_turn_and_is_refused_at_the_end(code_store
 
 def test_per_turn_limits(code_store: CodeStore) -> None:
     turn = _turn(code_store)
-    for index in range(ar.FILES_PER_TURN + 1):
+    for index in range(ar.FILES_PER_TURN + 40):
         _request_file(turn, f"f{index}.json", 1)
         turn.harvest(final=False)
     assert len(turn.requests) == ar.FILES_PER_TURN
-    assert turn.warnings == [f"access request f8.json: more than {ar.FILES_PER_TURN} request files in one turn"]
+    assert turn.warnings == [ar.OVER_CAP]
     other = _turn(code_store)
     for name in ("a.json", "b.json", "c.json"):
         _request_file(other, name, 30)
         other.harvest(final=False)
     assert sum(len(request.items) for request in other.requests) == 60
-    assert other.warnings == [f"access request c.json: more than {ar.ITEMS_PER_TURN} items in one turn"]
+    assert other.warnings == [ar.OVER_CAP]
+
+
+def test_files_with_too_many_items_warn_once(code_store: CodeStore) -> None:
+    turn = _turn(code_store)
+    for index in range(10):
+        _request_file(turn, f"f{index}.json", ar.ITEMS_PER_FILE + 1)
+        turn.harvest(final=index % 2 == 0)
+    assert turn.requests == [] and turn.warnings == [ar.OVER_CAP] and not list(turn.spool_dir.iterdir())
+
+
+@pytest.mark.parametrize("ending", ["too many items", "past the cap", "removed by the agent"])
+def test_half_written_files_that_are_not_taken_leave_nothing_behind(code_store: CodeStore, monkeypatch, ending) -> None:
+    turn = _turn(code_store)
+    if ending == "past the cap":
+        monkeypatch.setattr(ar, "FILES_PER_TURN", 0)
+    for index in range(10):
+        file = turn.spool_dir / f"f{index}.json"
+        file.write_text('{"access": [')
+        turn.harvest(final=False)
+        assert list(turn._unparsed) == [file.name]
+        if ending == "removed by the agent":
+            file.unlink()
+        else:
+            _request_file(turn, file.name, ar.ITEMS_PER_FILE + 1 if ending == "too many items" else 1)
+        turn.harvest(final=False)
+        assert turn._unparsed == {} and not list(turn.spool_dir.iterdir())
+    assert turn.requests == [] and turn.warnings == ([] if ending == "removed by the agent" else [ar.OVER_CAP])
 
 
 def test_an_oversized_file_is_refused(code_store: CodeStore) -> None:
