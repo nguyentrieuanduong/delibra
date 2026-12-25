@@ -518,7 +518,8 @@ step. A system-call filter and a process limit that narrow this are planned.
 
 **Unverified on Android.** A Boox Note Air 6C user installed Core and ran a Claude
 research turn in Ubuntu under Termux. Start with Claude. Its research turns have no
-shell and need no sandbox switch. Codex and conversion still need device checks.
+shell and need no sandbox switch. Codex, conversion and the converter's memory and CPU use
+have not been measured on the device.
 
 Inside Ubuntu 24.04 arm64, use Ubuntu Python. Check the actual interpreter in the
 environment you select, especially if a previous install failed at `psutil`.
