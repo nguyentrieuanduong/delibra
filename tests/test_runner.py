@@ -3717,8 +3717,8 @@ async def test_a_failure_after_spawn_kills_the_process_group_and_stops_the_watch
         spawned.append(process)
         return process
 
-    def recording_watch(project_id, turn, allowed=lambda: True, wake=None):
-        watch = real_watch(project_id, turn, allowed, wake)
+    def recording_watch(project_id, turn):
+        watch = real_watch(project_id, turn)
         watches.append(watch[1])
         return watch
 
@@ -4345,18 +4345,46 @@ async def test_an_unverified_claude_turn_processes_no_file_requests(tmp_path, mo
     assert store.load_session(session_id).cli_session_id is None
 
 
+def set_calls(monkeypatch, *calls: dict) -> None:
+    monkeypatch.setattr(sys.modules[__name__], "MCP_CALLS", [dict(call) for call in calls])
+
+
+ASK_ACCESS = {"__tool": "request_access", "request_id": "r1", "blocking": False, "access": [
+    {"host": "api.example.org", "reason": "the dataset API"}, {"write": ".git/hooks", "reason": "x"}]}
+ASK_COMMIT = {"__tool": "request_commit", "request_id": "c1", "message": "Add a chart", "paths": ["figures/out.txt"]}
+
+
 @pytest.mark.asyncio
-async def test_a_request_held_for_the_startup_check_is_taken_when_it_passes(tmp_path, monkeypatch, mcp_service):
-    # Review round 2: the runner wakes the access watcher on "verified" (not only watch_spool's own test).
+async def test_a_code_chat_on_tools_requests_access_and_commits_by_call(tmp_path, monkeypatch, mcp_service):
     from app.access_requests import RequestStore
 
     contexts: list[RunContext] = []
     manager, project_id, session_id, store = code_chat_on_mcp(tmp_path, monkeypatch, mcp_service,
-                                                              mode="access-before-verified", contexts=contexts)
+                                                              mode="mcp-ask-claude", contexts=contexts)
+    published = []
+    manager.downloads.publish = lambda project: published.append(project)
+    policy = store.coding_policy()  # the tools are offered with downloads and conversion off too
+    policy.downloads = DownloadPolicy(convert=False)
+    store.replace_coding_policy(policy)
+    (store.project_path / "figures" / "out.txt").write_text("chart")
+    set_calls(monkeypatch, ASK_ACCESS, ASK_COMMIT, ASK_COMMIT)
     record = await manager.wait(await manager.start(project_id, session_id, "Work"))
-    assert record.status == "complete"
-    assert (store.rounds_dir(session_id) / f"round-{record.n:02d}.md").read_text().strip() == "taken live"
-    assert len(RequestStore(store).load().requests) == 1
+    access, commit, retry = json.loads(record_output(store, session_id, record.n))
+    assert contexts[0].mcp.tools == ("mark_notes_read", "request_access", "request_commit")
+    assert access["id"] == "R1" and [item["status"] for item in access["items"]] == ["not decided yet", "denied"]
+    assert [item.id for item in RequestStore(store).load().requests] == ["R1"] and published == [project_id]
+    assert commit["status"] == "committed" and retry == commit
+    assert git_commits(store.project_path) == 2
+    assert [entry["name"] for entry in record.commits] == ["c1"]
+    workspace = store.workspace_dir(session_id)
+    assert not (workspace / "requests" / "outbox").exists() and not (workspace / "commits" / "outbox").exists()
+    note = contexts[0].system_note
+    assert "request_access tool" in note and "outbox" not in note
+    assert "not with files" not in contexts[0].user_prompt  # only a resumed chat is told again
+    set_calls(monkeypatch)
+    await manager.wait(await manager.start(project_id, session_id, "More"))
+    assert contexts[1].resume_id and contexts[1].user_prompt.endswith(
+        "request_access and request_commit tools, not with files.)")
 
 
 @pytest.mark.asyncio
@@ -4391,17 +4419,17 @@ async def test_a_refused_research_chat_warns_once_without_watchers(tmp_path, mon
 
 
 @pytest.mark.asyncio
-async def test_a_clean_init_without_delibra_connected_still_processes_files(tmp_path, monkeypatch, mcp_service):
+async def test_request_files_on_a_tools_turn_are_named_and_never_carried_out(tmp_path, monkeypatch, mcp_service):
     from app.access_requests import RequestStore
 
     contexts: list[RunContext] = []
     manager, project_id, session_id, store = code_chat_on_mcp(tmp_path, monkeypatch, mcp_service,
                                                               mode="unconnected-with-files", contexts=contexts)
     record = await manager.wait(await manager.start(project_id, session_id, "Work"))
-    assert contexts[0].mcp is not None
-    assert record.status == "complete"
-    assert len(RequestStore(store).load().requests) == 1
-    assert git_commits(store.project_path) == 2           # the requested commit ran
+    assert contexts[0].mcp is not None and record.status == "complete"
+    assert RequestStore(store).load().requests == [] and git_commits(store.project_path) == 1
+    assert "access request files were ignored: this turn used Delibra's tools (r1.json)" in record.warnings
+    assert "commit request files were ignored: this turn used Delibra's tools (c1.json)" in record.warnings
     assert "Delibra tools were unavailable in this turn" in record.warnings
     assert ISOLATION not in record.warnings
 
@@ -4509,6 +4537,7 @@ async def test_a_failure_after_spawn_on_a_refused_resume_settles_once(tmp_path, 
     workspace = store.workspace_dir(session_id)
 
     def broken_commit_turn(*args, **kwargs):
+        (workspace / "requests" / "outbox").mkdir()  # a tools turn has none; an agent may make it
         (workspace / "requests" / "outbox" / "r1.json").write_text('{"access": []}')
         (workspace / "delibra-notes-read.json").write_text('{"read": []}')
         raise RuntimeError("commit spool unreadable")

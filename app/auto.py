@@ -49,6 +49,7 @@ from app.platform_support import admission_needed, research_admission, turn_down
 from app.security import CODE_EXECUTION_HERE
 from app.access_requests import APPROVED, RequestStore, continuation_prompt, turn_spool_paths
 from app.change_report import ChangeReport
+from app.code_tools import CodeTools
 from app.continuation import modified_files_since
 from app.live_questions import LIVE_UNAVAILABLE, LiveQuestions, watch_spool
 from app import request_channels
@@ -1805,6 +1806,7 @@ class AutoManager:
         question_tool: QuestionTool | None = None
         note_tool: NoteTool | None = None
         mcp_turn: McpTurn | None = None
+        code_tools: CodeTools | None = None
         download_turn: DownloadTurn | None = None
         download_ended = False
         stray_warnings: list[str] = []
@@ -1856,6 +1858,7 @@ class AutoManager:
                                 requests_view=RequestStore(store).view_path,
                                 commit_spool=turn_spool_paths(outbox_root).commits,
                                 commit_results=turn_spool_paths(outbox_root).commit_results,
+                                tool=channel.channel == "mcp",
                             ) + (
                                 docker_note(lease.state.backend, prompts=prompts)
                                 if lease is not None
@@ -1892,6 +1895,9 @@ class AutoManager:
                             if download_turn is not None:
                                 assert self.downloads is not None
                                 tools.update(DownloadTools(self.downloads, download_turn).tools())
+                            if coding_turn:
+                                code_tools = self.runner.code_tools(record.project_id)
+                                tools.update(code_tools.tools())
                             mcp_turn = self.mcp.register(
                                 project_name=store.project.name, agent_name=participant.name,
                                 project_id=record.project_id, session_id=participant.session_id,
@@ -1944,6 +1950,7 @@ class AutoManager:
                             preserve_native_session=False,
                             ignore_returned_session=True,
                             mcp_turn=mcp_turn,
+                            code_tools=code_tools,
                         )
                         if download_turn is not None:
                             assert self.downloads is not None

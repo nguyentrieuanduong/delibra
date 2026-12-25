@@ -988,6 +988,12 @@ def test_claude_mcp_turn_replaces_the_server_list_and_drops_safe_mode() -> None:
         assert argv[argv.index("--allowedTools") + 1].endswith(",mcp__delibra__ask_user")
 
 
+def test_claude_waits_long_enough_for_a_commit_call() -> None:
+    mcp = McpLaunch(MCP_URL, ("request_access", "request_commit"))
+    argv = ClaudeAdapter().build_command(config(), replace(shell_context(), mcp=mcp)).argv
+    assert json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]["delibra"]["timeout"] == 180_000
+
+
 def test_claude_without_mcp_keeps_safe_mode_and_no_servers() -> None:
     for context in (chat_context(), shell_context()):
         argv = ClaudeAdapter().build_command(config(), context).argv

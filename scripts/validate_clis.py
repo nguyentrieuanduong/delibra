@@ -363,11 +363,12 @@ def argv_variants(provider: str, executable: str, root: Path) -> dict[str, list[
     }
     # MCP step 1 (R1 Q5): Delibra's tool server on Auto turns; the file variants above stay as controls.
     mcp = McpLaunch("http://127.0.0.1:9/mcp/P/A/round-1-abcdefgh", ("ask_user",))
+    code = replace(mcp, tools=("ask_user", "request_access", "request_commit"))
     variants.update({
         "Auto discussion, Delibra tools": adapter.build_command(session, replace(_chat(root, stateless=True), mcp=mcp)).argv,
         "Auto discussion resume, Delibra tools": adapter.build_command(
             session, replace(_chat(root, resume=resume), mcp=mcp)).argv,
-        "code execution, Delibra tools": adapter.build_command(session, replace(_code(root), mcp=mcp)).argv,
+        "code execution, Delibra tools": adapter.build_command(session, replace(_code(root), mcp=code)).argv,
     })
     if provider == "codex":
         with patch.object(platform_support, "current_system", return_value="linux"), \

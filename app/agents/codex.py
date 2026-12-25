@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from app.agents.base import (
+    COMMIT_CALL_SECONDS,
     AgentEvent,
     CodingContext,
     Command,
@@ -290,6 +291,8 @@ def mcp_options(mcp: McpLaunch | None) -> list[str]:
     if mcp is None:
         return []
     options = ["--config", f"mcp_servers.delibra.url={json.dumps(mcp.url)}"]
+    if "request_commit" in mcp.tools:  # Codex gives a call 60 s by default
+        options += ["--config", f"mcp_servers.delibra.tool_timeout_sec={COMMIT_CALL_SECONDS}"]
     for name in mcp.tools:
         options += ["--config", f'mcp_servers.delibra.tools.{name}.approval_mode="approve"']
     return options

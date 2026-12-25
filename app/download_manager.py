@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Iterator
+from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Iterable, Iterator
 from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -101,9 +101,13 @@ def clear_request_spools(temp_root: Path) -> None:
 def stray_request_warnings(temp_root: Path) -> list[str]:
     """S2-2: one warning per kind naming request files written on a tools turn."""
 
+    return stray_file_warnings((("download", temp_root / DOWNLOADS_DIR / DOWNLOAD_SPOOL),
+                                ("convert", temp_root / CONVERT_DIR / CONVERT_SPOOL)))
+
+
+def stray_file_warnings(spools: Iterable[tuple[str, Path]]) -> list[str]:
     warnings: list[str] = []
-    for kind, spool in (("download", temp_root / DOWNLOADS_DIR / DOWNLOAD_SPOOL),
-                        ("convert", temp_root / CONVERT_DIR / CONVERT_SPOOL)):
+    for kind, spool in spools:
         names = _first_names(spool, STRAY_NAMES + 1)
         if names:
             shown = ", ".join(names[:STRAY_NAMES]) + (", …" if len(names) > STRAY_NAMES else "")

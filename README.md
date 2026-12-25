@@ -233,13 +233,14 @@ in an agent's edit form, clearing the model switches that agent to the CLI
 default. The Delibra downloads model check keeps its own setting.
 
 **Request channel.** The **Agents** tab also chooses, per provider, how
-agents send requests to Delibra: Auto questions, and downloads and
-conversions in chat and Auto. **Files** means JSON files in the turn's
+agents send requests to Delibra: Auto questions, downloads and conversions
+in chat and Auto, and the access and commit requests of code execution. **Files** means JSON files in the turn's
 workspace (see [Auto questions](#auto-questions) and
 [Delibra downloads](#delibra-downloads-every-turn-kind)); **Delibra tools
 (MCP)** means the agent calls Delibra's `ask_user`, `request_download`,
-`request_conversion` or `mark_notes_read` tool, which checks each request when it arrives, saves it
+`request_conversion`, `request_access`, `request_commit` or `mark_notes_read` tool, which checks each request when it arrives, saves it
 under the same project lock, caps and store as a file, and answers with its id
+(`request_commit`: holds the commit lock instead, and answers with the revision or why it was refused)
 (or the exact error, so the agent can fix and retry; a retry with the same
 `request_id` and arguments is saved once, and a `request_id` already used by
 another tool is refused). Defaults: Claude **Files**, Codex **Delibra tools**;
@@ -270,8 +271,8 @@ report on every such turn and stops the turn, saving nothing, if Claude
 loaded anything else (other MCP servers, memory, skills, custom commands, an
 output style, non-built-in plugins) or if the report is not in the form
 Delibra checks; no request is saved before that check passes. Until then Delibra also holds
-the turn's access, commit and note-read files, and if the check fails it
-discards them, marks the turn failed and forgets the chat's native session,
+the turn's note-read file, and if the check fails it
+discards it, marks the turn failed and forgets the chat's native session,
 so the next turn starts from the saved history. A turn cancelled or timed out
 before the check also has its files discarded and its native session
 forgotten (it stays cancelled or timed out, and says the check never ran), and
@@ -285,8 +286,9 @@ Accepted risks of Delibra tools (MCP step 1, 2026-12-17):
   with its turn, but there is no other authentication: programs running as
   you can see it in `ps` (it is on the CLI's command line; on Linux, every
   local account can, unless `/proc` is mounted with `hidepid`) and could ask
-  questions, request downloads and conversions, and mark notes read as that
-  turn until it ends. A note marked this way counts as delivered to that agent
+  questions, request downloads, conversions and access, commit files, and mark notes read as that
+  turn until it ends. A commit made this way can hold only files the agent may write, stays local (Delibra
+  never pushes) and is listed under that agent's message; access still waits for your decision. A note marked this way counts as delivered to that agent
   when the turn completes, so the agent may never see it. Since MCP step 2 (2026-12-18), chat turns with downloads or conversion
   on have such a URL too (Codex uses Delibra tools by default). Downloads wait
   for your approval unless you chose Automatic; conversions of project files
@@ -296,7 +298,7 @@ Accepted risks of Delibra tools (MCP step 1, 2026-12-17):
 - **Containers.** Where containers reach this machine's `127.0.0.1` (Lima
   2.2.x, local Docker; see [Docker for code execution](#docker-for-code-execution)),
   a container that learns a live turn URL can do the same: ask questions,
-  request downloads and conversions, and mark notes read as that turn.
+  request downloads, conversions and access, commit files, and mark notes read as that turn.
 - **Old prompt overrides.** A `questions_ask` prompt override saved before this
   change keeps the sentence "Prefer one question per file" on MCP turns
   (Settings → Prompts shows it); edit or reset it to drop it. Likewise a saved
@@ -1628,6 +1630,10 @@ The Code execution note tells the agent the format, to ask for everything at onc
 where decisions appear: `.delibra/requests.json` (the history, with a recovery copy, is
 `.delibra/requests-history.json`).
 
+With **Delibra tools** ([Request channel](#reaching-delibra-from-another-machine)) the agent calls `request_access`
+with the same `access` list and `blocking` instead. The answer gives the request's id and each item's state; the
+rules, limits and your decisions are the same.
+
 Each item is classified at once:
 
 - **Denied automatically**: `.delibra`, `.git`, `.hg`, `.svn` (at any depth), the project
@@ -1696,21 +1702,47 @@ turn). Within seconds, one commit at a time per project, Delibra:
    example LFS) is configured, `user.name` or `user.email` is unset, a listed path is a
    folder ("list files, not directories"), is outside the agent's write scope this turn,
    or is under `.delibra`, `.git`, the environment folder or a download folder (deleting
-   files in scope is allowed), or there is nothing to commit;
-2. runs `git add -A` and then `git commit --no-verify --only` with exactly those paths
-   (literal pathspecs, NUL-separated), `-c core.hooksPath=/dev/null -c
-   core.fsmonitor=false -c commit.gpgSign=false`, the message plus `Delibra-Agent:
-   <name>` (and `Delibra-Auto-Run: <id>` in Auto); no hook runs, and what you staged
-   yourself stays staged and uncommitted. Git is the absolute path found on the
-   server's `PATH`, never one inside the project. The whole commit has 60 seconds;
+   files in scope is allowed), or there is nothing to commit. It also refuses when the
+   commit would change a file that is not listed, as when a listed path was a folder:
+   every file has to be listed. When you have staged something else for a listed file (another
+   version, or its deletion), it refuses too, also when the file on disk has no change,
+   because the commit would drop what you staged or pass it over: commit or unstage that first;
+2. builds the commit in a temporary index of its own from the branch's current revision:
+   only the listed files are added (literal pathspecs, NUL-separated), so nothing you
+   staged gets in. It compares the finished commit with the list, as stored (replacement refs
+   are ignored), then lets Git lock `HEAD` and the branch and moves it, only if it is still the
+   same branch at that revision, and updates those files in your index. No hook runs, nothing is signed, your Git settings do not change
+   the message, and what you staged yourself stays staged and uncommitted. The message
+   gets `Delibra-Agent: <name>` (and `Delibra-Auto-Run: <id>` in Auto). Git is the
+   absolute path found on the server's `PATH`, never one inside the project. The whole
+   commit has 60 seconds. For the last part of a second Delibra holds Git's
+   `index.lock`; when another Git command holds it, the request is refused;
 3. writes `commits/results/<name>.json`: `{"status": "committed", "commit": "<sha>",
-   "files": 3}` or `{"status": "refused", "reason": "..."}`, and records the commit (or
+   "files": 3}`, `{"status": "refused", "reason": "..."}` or, when Git does not say what
+   happened, `{"status": "unknown", "reason": "..."}`, and records the commit (or
    the refusal) on the round: under the agent's message, a line "Committed abc1234 ·
    <subject> · 3 files" (the subject shortened after 72 characters) or "Commit <name>
-   refused: <reason>", in the order they ran.
+   refused: <reason>" (or "not confirmed: <reason>"), in the order they ran. If the commit is
+   made but your index cannot be updated (for example, the disk is full), both the result
+   (`warning`) and that line tell you to look at `git diff --cached` before you commit again.
+   They also say so when `index.lock` could not be removed: Git stops at that file until you
+   remove it. Requests past the 20 are not carried out; the turn warns once instead of listing them.
 
-Delibra never amends, resets, rebases, pushes or creates branches. If the commit itself
-fails after `git add`, the listed files stay staged; check `git status`.
+With **Delibra tools** the agent calls `request_commit` with `message` and `paths`. The commit is made during the
+call, which answers with the same result, and the agent goes on in the same turn. A call waits at most 75 seconds
+for another agent's commit; then nothing is recorded and the agent may call again with the same
+`request_id`.
+
+Each commit leaves its own mark in the repository's reflog (`commit (delibra 1f2e...): <subject>`), also when the
+repository keeps no reflog otherwise. When Git is too slow or fails, Delibra looks at the branch and for that mark before
+it answers. A commit that exists is never reported as refused, also when you took it back or switched branches meanwhile.
+The mark alone does not count as a commit: the branch must have it, or a later move must have started from it. "Refused"
+needs proof: Git said so itself, or its reflog is unchanged. Otherwise, also when a repository without a reflog gives no
+answer, the result is "unknown".
+
+Delibra never amends, resets, rebases, pushes or creates branches. A refused request
+changes neither the branch nor your index. A file that Git ignores and no commit has yet
+is refused, even when you staged it with `git add -f`.
 
 ### Change report
 
@@ -1789,7 +1821,7 @@ report). The report is shown only when something changed or the scan stopped ear
 - **Chat replies** resume natively with this argv (the spike verified `--resume` and
   `codex exec resume` with the sandbox, and on 2026-12-02 with a widened one); the
   reply's system part gains the Code execution note and the code-execution skills note
-  instead of the chat one. Each code-execution turn gets fresh `requests/outbox/`,
+  instead of the chat one. Each code-execution turn on the Files channel gets fresh `requests/outbox/`,
   `commits/outbox/` and `commits/results/` folders in its workspace.
 - **Auto discussion runs** give these capabilities only to participants whose code
   execution is in effect, each turn; the others are plain discussion turns.
@@ -1956,7 +1988,7 @@ Residual risks (the UI repeats them):
 
 | Risk | Lima 2.2.x | Lima ≥ 2.3 | Local Docker |
 |---|---|---|---|
-| Containers reach this machine's 127.0.0.1, including Delibra and its private MCP listener (no authentication; a container that learns a live turn URL can ask questions, request downloads and conversions, and mark notes read as that turn until the turn ends) | yes | no (probe-verified; Delibra must bind loopback only) | yes |
+| Containers reach this machine's 127.0.0.1, including Delibra and its private MCP listener (no authentication; a container that learns a live turn URL can ask questions, request downloads, conversions and access, commit files inside that agent's write scope, and mark notes read as that turn until the turn ends) | yes | no (probe-verified; Delibra must bind loopback only) | yes |
 | Containers reach the LAN and services bound to `*` | yes | yes | yes |
 | Container internet egress (the command allowlist does not apply) | unrestricted | unrestricted | unrestricted |
 | Project secrets (e.g. `.env`) readable by containers, and sendable through their egress | yes | yes | yes |

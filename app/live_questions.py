@@ -183,10 +183,8 @@ async def watch_spool(
     stop: asyncio.Event,
     *,
     on_failure: Callable[[], None],
-    wake: asyncio.Event | None = None,
 ) -> None:
-    """Harvest now, once more after registration, once when `wake` is set (a Claude turn's
-    start-up check passing, MCP step 2), and on every spool change.
+    """Harvest now, once more after registration, and on every spool change.
 
     Events only say "look now": each harvest rescans the whole directory,
     so a coalesced or missed event loses nothing the turn end won't find.
@@ -201,14 +199,8 @@ async def watch_spool(
         sleeping = False
         await harvest()
 
-    async def woken() -> None:
-        if wake is not None:
-            await wake.wait()
-            await harvest()
-
     await harvest()
     late = asyncio.create_task(rescan())
-    gate = asyncio.create_task(woken())
     try:
         async for _changes in awatch(
             spool_dir,
@@ -224,5 +216,4 @@ async def watch_spool(
     finally:
         if sleeping:  # a started harvest is never cut: it may be between a commit and its record
             late.cancel()
-        gate.cancel()
-        await asyncio.gather(late, gate, return_exceptions=True)
+        await asyncio.gather(late, return_exceptions=True)

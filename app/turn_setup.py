@@ -17,6 +17,7 @@ from app.request_channels import ChannelChoice
 
 if TYPE_CHECKING:
     from app.access_requests import TurnSpools
+    from app.code_tools import CodeTools
     from app.code_execution import CodeScope
     from app.coding import DownloadPolicy
     from app.docker_backend import TurnLease
@@ -81,6 +82,7 @@ class ChatTools:
     downloads: DownloadTurn | None = None
     turn: McpTurn | None = None
     notes: NoteTool | None = None
+    code: CodeTools | None = None
 
 
 @dataclass

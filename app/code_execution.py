@@ -11,7 +11,7 @@ from app.config import read_config_file, write_config_file
 from app.models import SessionConfig
 from app.platform_support import capabilities
 from app.project_git import GitReserved, ReservedPath, git_reserved
-from app.prompts import CODE_REQUESTS, Prompts
+from app.prompts import CODE_REQUESTS, CODE_TOOLS, Prompts
 from app.storage import (
     RESERVED_SHARED_ROOTS,
     ProjectStore,
@@ -331,7 +331,7 @@ def project_code_reason(store: ProjectStore) -> str | None:
 
 def render_code_execution_note(
     prompts: Prompts, *, project: Path, env: Path, scope: CodeScope, hosts: Sequence[str],
-    request_spool: Path, requests_view: Path, commit_spool: Path, commit_results: Path,
+    request_spool: Path, requests_view: Path, commit_spool: Path, commit_results: Path, tool: bool = False,
 ) -> str:
     """The Code execution note with every path absolute: the turn's cwd is the
     workspace, so a project-relative name would point inside it (Codex review B1)."""
@@ -343,8 +343,9 @@ def render_code_execution_note(
         env=str(env),
         roots=roots or "nothing else",
         hosts=", ".join(hosts) or "no hosts",
-        requests=CODE_REQUESTS.format(request_spool=request_spool, requests_view=requests_view,
-                                      commit_spool=commit_spool, commit_results=commit_results),
+        requests=CODE_TOOLS.format(requests_view=requests_view) if tool else CODE_REQUESTS.format(
+            request_spool=request_spool, requests_view=requests_view,
+            commit_spool=commit_spool, commit_results=commit_results),
     )
 
 
