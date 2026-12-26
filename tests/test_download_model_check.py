@@ -20,6 +20,8 @@ def test_codex_argv_disables_the_shell(tmp_path: Path) -> None:
     argv = codex_argv("codex", "gpt-5.5-mini", tmp_path)
     assert ["--disable", "shell_tool"] == argv[argv.index("shell_tool") - 1: argv.index("shell_tool") + 1]
     assert "--search" not in argv and "read-only" in argv and "--output-schema" in argv
+    assert argv[argv.index('approval_policy="never"') - 1] == "--config"
+    assert "--ask-for-approval" not in argv
 
 def test_parse_accepts_exact_ids() -> None:
     text = json.dumps({"verdicts": [{"id": "D1", "verdict": "allow", "reason": "ok"},
