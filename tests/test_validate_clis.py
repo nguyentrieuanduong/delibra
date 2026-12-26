@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 import random
 
@@ -224,6 +225,66 @@ def test_rollout_developer_messages_are_read_per_thread(tmp_path: Path) -> None:
     assert v.rollout_developer_tags(tmp_path, "t-1", ("TAG-ALPHA", "TAG-BRAVO")) == {"TAG-ALPHA": 1, "TAG-BRAVO": 0}
 
 
+def _write_rollout(home: Path, thread_id: str, turns: list[tuple[str, object]]) -> None:
+    """A thread's rollout with one turn_context per (time, policy), among lines a reader must skip."""
+
+    import json
+
+    folder = home / "sessions" / "2026" / "12" / "26"
+    folder.mkdir(parents=True, exist_ok=True)
+    lines = ["not json", "[]", "{}", '{"type": "turn_context", "payload": null}']
+    lines += [json.dumps({"timestamp": at, "type": "turn_context", "payload": {"approval_policy": policy}})
+              for at, policy in turns]
+    (folder / f"rollout-2026-12-26T00-00-00-{thread_id}.jsonl").write_text("\n".join(lines))
+
+
+BEFORE, SINCE, AFTER = "2026-12-26T09:59:59.999Z", datetime(2026, 12, 26, 10, tzinfo=UTC), "2026-12-26T10:00:01Z"
+
+
+@pytest.mark.parametrize(("turns", "status"), [
+    ([(AFTER, "never")], "PASS"),
+    ([(BEFORE, "on-request"), (AFTER, "never")], "PASS"),
+    ([(AFTER, "never"), (AFTER, "on-request")], "FAIL"),
+    ([(AFTER, None)], "FAIL"),
+    ([(AFTER, {"granular": {"rules": True}})], "FAIL"),
+    ([(BEFORE, "never")], "INCONCLUSIVE"),  # only the turn before a resume was recorded
+    ([("soon", "never"), (None, "never"), ("2026-12-26T10:00:01", "never")], "INCONCLUSIVE"),
+    ([], "INCONCLUSIVE"),
+])
+def test_the_approval_check_judges_only_the_turn_that_just_ran(tmp_path: Path, turns, status: str) -> None:
+    _write_rollout(tmp_path, "t-1", turns)
+    _write_rollout(tmp_path, "t-2", [(AFTER, "on-request")])
+    check = v.approval_check(tmp_path, "t-1", "chat turn", SINCE)
+    assert (check.name, check.status) == ("chat turn: approval policy never", status)
+    assert v.approval_check(tmp_path, None, "chat turn", SINCE).status == "INCONCLUSIVE"
+
+
+def _recording_turn(home: Path, policy: str):
+    """A stand-in for run_turn whose turn Codex recorded with this policy."""
+
+    from app.agents.base import AgentEvent
+
+    def run(*_a, **_k):
+        _write_rollout(home, "t-1", [(datetime.now(UTC).isoformat(), policy)])
+        return v.Turn([AgentEvent("init", cli_session_id="t-1")], 0, "", [])
+    return run
+
+
+@pytest.mark.parametrize(("policy", "status"), [("never", "PASS"), ("on-request", "FAIL")])
+def test_the_code_turn_reports_its_approval_policy(tmp_path: Path, monkeypatch, policy: str, status: str) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    spike = SimpleNamespace(
+        probes=lambda *a: {}, write_script=lambda *a: None, environment=lambda *a: {}, context=lambda *a: None,
+        judge=lambda *a: {}, PROMPT="", ALLOWLIST=(), BASELINE_PROBES=())
+    setup = SimpleNamespace(spike=spike, tree=SimpleNamespace(workspace=tmp_path), delibra=None, proxy=None)
+    monkeypatch.setattr(v, "probe_tree", lambda *a, **k: nullcontext(setup))
+    monkeypatch.setattr(v, "run_turn", _recording_turn(tmp_path, policy))
+    rows = {row.name: row.status for row in v.codex_sandbox_turn("codex", tmp_path, tmp_path, "m")}
+    assert rows == {"code turn: approval policy never": status}
+
+
 def test_the_lan_override_restores_the_spike_settings() -> None:
     import spike.spike_build_sandbox as spike
 
@@ -381,6 +442,16 @@ def test_codex_tier2_runs_the_sandbox_turn_only_in_full_scope(tmp_path, monkeypa
     monkeypatch.setattr("app.codex_quota.read_codex_account_rate_limits", no_limits)
     v.tier2_codex("codex", tmp_path, "m", validation_scope=scope)
     assert (calls == ["sandbox"]) is sandbox_turn
+    for policy, status in (("never", "PASS"), ("on-request", "FAIL")):
+        monkeypatch.setattr(v, "run_turn", _recording_turn(settings.codex_home, policy))
+        rows = {row.name: row.status for row in v.tier2_codex("codex", tmp_path, "m", validation_scope=scope)}
+        assert rows["chat turn: approval policy never"] == rows["resume turn: approval policy never"] == status
+    # A resume Codex did not record is not covered by the chat turn's record.
+    record, turns = _recording_turn(settings.codex_home, "never"), []
+    monkeypatch.setattr(v, "run_turn", lambda *a, **k: turns.append(record() if not turns else turns[0]) or turns[-1])
+    rows = {row.name: row.status for row in v.tier2_codex("codex", tmp_path, "m", validation_scope=scope)}
+    assert rows["chat turn: approval policy never"] == "PASS"
+    assert rows["resume turn: approval policy never"] == "INCONCLUSIVE"
 
 
 def test_the_chat_sandbox_probes_every_way_to_place_a_private_folder() -> None:

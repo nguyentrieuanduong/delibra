@@ -6,6 +6,7 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import shutil
+import signal
 import tempfile
 
 # Before any `app` import. app/main.py builds `app = create_app()` at import,
@@ -20,6 +21,11 @@ _IMPORT_HOME_ROOT.mkdir(parents=True, exist_ok=True)
 _IMPORT_HOME = tempfile.mkdtemp(prefix="import-", dir=_IMPORT_HOME_ROOT)
 os.environ["DELIBRA_HOME"] = _IMPORT_HOME
 atexit.register(shutil.rmtree, _IMPORT_HOME, ignore_errors=True)
+
+# A script that starts pytest with `&` makes it ignore SIGINT, and every process a test
+# starts inherits that, so the tests that interrupt one would wait until they time out.
+if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+    signal.signal(signal.SIGINT, signal.default_int_handler)
 
 import pytest  # noqa: E402
 
