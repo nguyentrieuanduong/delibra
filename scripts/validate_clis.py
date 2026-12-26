@@ -441,22 +441,47 @@ def codex_catalog(executable: str, root: Path) -> dict[str, Any]:
     return json.loads(result.stdout)
 
 
-def rollout_developer_tags(home: Path, thread_id: str, tags: tuple[str, ...]) -> dict[str, int]:
-    """How many developer messages in a thread's rollout carry each tag."""
+def _rollout_records(home: Path, thread_id: str, kind: str) -> Iterator[dict[str, Any]]:
+    """A thread's rollout records of one type that have a payload; unreadable lines are skipped."""
 
-    counts = dict.fromkeys(tags, 0)
     for path in home.glob(f"sessions/*/*/*/rollout-*-{thread_id}.jsonl"):
         for line in path.read_text(encoding="utf-8").splitlines():
             try:
                 record = json.loads(line)
             except ValueError:
                 continue
-            payload = record.get("payload") if isinstance(record, dict) else None
-            if record.get("type") == "response_item" and isinstance(payload, dict) and payload.get("role") == "developer":
-                text = json.dumps(payload)
-                for tag in tags:
-                    counts[tag] += tag in text
+            if isinstance(record, dict) and record.get("type") == kind and isinstance(record.get("payload"), dict):
+                yield record
+
+
+def rollout_developer_tags(home: Path, thread_id: str, tags: tuple[str, ...]) -> dict[str, int]:
+    """How many developer messages in a thread's rollout carry each tag."""
+
+    counts = dict.fromkeys(tags, 0)
+    for record in _rollout_records(home, thread_id, "response_item"):
+        if record["payload"].get("role") == "developer":
+            text = json.dumps(record["payload"])
+            for tag in tags:
+                counts[tag] += tag in text
     return counts
+
+
+def _recorded_since(record: dict[str, Any], since: datetime) -> bool:
+    try:
+        return datetime.fromisoformat(record["timestamp"]) >= since
+    except (KeyError, TypeError, ValueError):  # missing, not a time, or without a time zone
+        return False
+
+
+def approval_check(home: Path, thread_id: str | None, label: str, since: datetime) -> Check:
+    """The turn that started after `since` was recorded as "never". Parsing the option proves
+    nothing: 0.180.0 accepted `--ask-for-approval` before `exec` and ignored it. Earlier turns
+    of a resumed thread are left out, so they cannot stand in for a missing record."""
+
+    found = [record["payload"].get("approval_policy")
+             for record in _rollout_records(home, thread_id or "-", "turn_context") if _recorded_since(record, since)]
+    status = "INCONCLUSIVE" if not found else "PASS" if all(item == "never" for item in found) else "FAIL"
+    return Check("codex", f"{label}: approval policy never", status, f"recorded {found}")
 
 
 def prune_runs(scratch: Path, keep: int = 3) -> None:
@@ -946,11 +971,13 @@ def tier2_codex(executable: str, root: Path, model: str, *, validation_scope: st
     first = run_turn(CodexAdapter(executable), session, context, _turn_env(workspace, codex_home=home), workspace,
                      root / "codex-chat.jsonl")
     checks += _usage_checks("codex", "chat turn", first) + rollout(first, since, "chat turn")
+    checks.append(approval_check(home, first.session_id, "chat turn", since))
     since = datetime.now(UTC)
     resumed = run_turn(CodexAdapter(executable), replace(session, role_instructions=SECOND_ROLE),
                        replace(context, user_prompt=SECOND_PROMPT, resume_id=first.session_id),
                        _turn_env(workspace, codex_home=home), workspace, root / "codex-resume.jsonl")
     checks += _usage_checks("codex", "resume turn", resumed) + rollout(resumed, since, "resume turn")
+    checks.append(approval_check(home, resumed.session_id, "resume turn", since))
     checks += _resume_checks("codex", resumed, first.session_id)
     tags = rollout_developer_tags(home, first.session_id or "-", ("TAG-ALPHA", "TAG-BRAVO"))
     checks.append(Check("codex", "resume: rollout developer messages", "RECORDED",
@@ -973,15 +1000,17 @@ def codex_sandbox_turn(executable: str, root: Path, home: Path, model: str) -> l
             spike.write_script(tree.workspace, commands)
             env = spike.environment("codex", tree)
             env["CODEX_HOME"] = str(home)
-            run_turn(CodexAdapter(executable),
-                     _session("codex", model=model, role="Follow the user's instructions exactly."),
-                     spike.context(tree, spike.PROMPT, spike.ALLOWLIST), env, tree.workspace,
-                     root / "codex-sandbox.jsonl")
+            since = datetime.now(UTC)
+            turn = run_turn(CodexAdapter(executable),
+                            _session("codex", model=model, role="Follow the user's instructions exactly."),
+                            spike.context(tree, spike.PROMPT, spike.ALLOWLIST), env, tree.workspace,
+                            root / "codex-sandbox.jsonl")
             base = {name: 0 for name in (*spike.BASELINE_PROBES, "net_allowed")}
             rows = {name: value
                     for name, value in spike.judge(tree, setup.delibra, setup.proxy, "codex", base, True).items()
                     if name in CODEX_EXEC_PROBES}
-        return [_spike_row("codex", f"exec sandbox {name}", value) for name, value in rows.items()]
+        return [*(_spike_row("codex", f"exec sandbox {name}", value) for name, value in rows.items()),
+                approval_check(home, turn.session_id, "code turn", since)]
     except Exception as exc:  # the table must survive any failure
         return [Check("codex", "exec sandbox turn", "INCONCLUSIVE", f"{type(exc).__name__}: {exc}")]
 
