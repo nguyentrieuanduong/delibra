@@ -151,8 +151,8 @@ def test_build_command_first_turn_matches_proven_spike_and_prepends_role() -> No
         "codex",
         "--model",
         "gpt-5.4",
-        "--ask-for-approval",
-        "never",
+        "--config",
+        'approval_policy="never"',
         "--search",
         "--cd",
         "/session/workspace",
@@ -459,6 +459,8 @@ def test_build_turn_uses_profile_not_legacy_sandbox() -> None:
     argv = CodexAdapter(executable="codex").build_command(config(), code_context()).argv
     assert "--sandbox" not in argv
     assert "--search" in argv  # research stays (D, Research tools)
+    assert argv[argv.index('approval_policy="never"') - 1] == "--config"
+    assert "--ask-for-approval" not in argv
     assert "plugins" in {argv[i + 1] for i, item in enumerate(argv) if item == "--disable"}
     assert not any("sandbox_workspace_write" in item for item in argv)
     assert argv[argv.index("--cd") + 1] == str(code_context().workspace)
@@ -823,7 +825,9 @@ def test_chat_uses_full_access_only_with_a_linux_opt_out(monkeypatch, resume, sy
     ps.configure_sandbox_off(("codex",) if enabled else (), False)
     argv = CodexAdapter().build_command(config(), context("Research", resume_id=resume)).argv
     assert ("resume" in argv) == bool(resume)
-    assert argv[argv.index("--ask-for-approval") + 1] == "never"
+    # `codex exec` 0.180.0 ignores --ask-for-approval before `exec`; the config value holds.
+    assert argv[argv.index('approval_policy="never"') - 1] == "--config"
+    assert "--ask-for-approval" not in argv
     assert "--ignore-user-config" in argv and "--strict-config" in argv
     if system == "linux" and enabled:
         assert argv[argv.index("--sandbox") + 1] == "danger-full-access"

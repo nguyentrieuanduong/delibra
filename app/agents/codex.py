@@ -210,6 +210,9 @@ def codex_code_overrides(coding: CodingContext, workspace: Path) -> list[str]:
     return overrides
 
 
+# No approval prompts in unattended turns. As config, because `codex exec` ignores
+# `--ask-for-approval` given before `exec` and then runs as "on-request" (0.180.0).
+NEVER_ASK = ("--config", 'approval_policy="never"')
 CHAT_PROFILE = "delibra_chat"
 LINUX_GLOB_SCAN_DEPTH = 64
 # Ubuntu U1 (user decision 2026-12-09, accepted risk): Codex's Linux sandbox applies the
@@ -322,8 +325,7 @@ class CodexAdapter:
         global_options = [
             self.executable,
             *model_option(config.model),
-            "--ask-for-approval",
-            "never",
+            *NEVER_ASK,
             "--search",
             "--cd",
             str(context.workspace),
@@ -380,8 +382,7 @@ class CodexAdapter:
         argv = [
             self.executable,
             *model_option(config.model),
-            "--ask-for-approval",
-            "never",
+            *NEVER_ASK,
             "--search",
             "--cd",
             str(context.workspace),

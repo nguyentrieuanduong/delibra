@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import uuid
 
+from app.agents.codex import NEVER_ASK
 from app.prompts import ANSWER_FORMAT, BUILT_IN, Prompts
 
 CHECK_TIMEOUT_SECONDS = 60
@@ -49,7 +50,7 @@ def claude_argv(executable: str, model: str) -> list[str]:
 
 def codex_argv(executable: str, model: str, workdir: Path) -> list[str]:
     argv = [
-        executable, "--model", model, "--ask-for-approval", "never", "--sandbox", "read-only",
+        executable, "--model", model, *NEVER_ASK, "--sandbox", "read-only",
         "--cd", str(workdir), "--config", 'model_reasoning_effort="low"',
         "--config", "project_root_markers=[]", "--config", "project_doc_max_bytes=0",
     ]
