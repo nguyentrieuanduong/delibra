@@ -1405,9 +1405,12 @@ Auto setup and editable on **Continue Auto**. When on, a turn that asks a
 blocking question ends the run as `stopped` with
 `paused: <agent> needs input (<ids>)`; **Continue Auto** lists blocking
 questions with their current status and resumes with the next speaker,
-answered or not. If that same turn converged the run or reached its cycle
-limit, that outcome stands and Continue Auto still lists the questions. When off,
-agents are told the run will not pause and continue on their assumptions.
+answered or not. A question you answered, dismissed or deleted before the turn
+ended does not pause the run: the next speaker reads your answer, and the agent
+that asked sees it in its next turn if it did not read it in this one. If that
+same turn converged the run or reached its cycle limit, that outcome stands and
+Continue Auto still lists the questions. When off, agents are told the run will
+not pause and continue on their assumptions.
 Preparation and compaction turns neither see nor ask questions.
 
 ## Notes to agents

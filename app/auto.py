@@ -2297,13 +2297,14 @@ class AutoManager:
         self._advance_discussion_locked(store, record)
         if record.status not in ACTIVE_AUTO_STATUSES:
             return
+        questions = self._open_blocking_questions_locked(store, record, asked)
         pending = [request.id for request in blocking if request.pending]
         changed = any(
             item.default_root or item.status in APPROVED for request in blocking for item in request.items
         )
         if not pending and not changed:
             # Nothing to wait for and no new access: a normal turn (Codex review B3).
-            self._pause_for_blocking_questions_locked(store, record, participant, asked)
+            self._pause_for_blocking_questions_locked(store, record, participant, questions)
             return
         key = f"{participant.session_id}:{cycle}"
         count = record.continuations.get(key, 0) + 1
@@ -2315,9 +2316,6 @@ class AutoManager:
         record.continuations[key] = count
         record.current_cycle, record.next_participant = cycle, position
         record.continuation_of = round_n
-        questions = (
-            [question.id for question in asked if question.blocking] if record.pause_on_blocking_questions else []
-        )
         if not pending and not questions:
             store.save_auto_run(record)  # the continuation starts at once
             return
@@ -2381,21 +2379,32 @@ class AutoManager:
             )
         return continuation_prompt(prompts, requests, output, files) + "\n\n"
 
+    def _open_blocking_questions_locked(
+        self, store: ProjectStore, record: AutoRunRecord, asked: list[Question]
+    ) -> list[str]:
+        """The turn's blocking questions that still wait for the user; none when pausing is off.
+
+        The user can answer, dismiss or delete a question while the turn still works, so
+        the saved status decides, not `asked`, which holds each question as it was asked.
+        """
+
+        blocking = [question.id for question in asked if question.blocking]
+        if not blocking or not record.pause_on_blocking_questions:
+            return []
+        book = QuestionStore(store.root, self.settings.auto_questions_view_limit).load()
+        still_open = {question.id for question in book.questions if question.status == "open"}
+        return [question_id for question_id in blocking if question_id in still_open]
+
     def _pause_for_blocking_questions_locked(
         self,
         store: ProjectStore,
         record: AutoRunRecord,
         participant: AutoParticipant,
-        asked: list[Question],
+        blocking: list[str],
     ) -> None:
-        blocking = [question.id for question in asked if question.blocking]
         # A turn that already converged the run or reached its cycle limit
         # keeps that outcome; Continue Auto lists the open questions.
-        if (
-            not blocking
-            or not record.pause_on_blocking_questions
-            or record.status not in ACTIVE_AUTO_STATUSES
-        ):
+        if not blocking or record.status not in ACTIVE_AUTO_STATUSES:
             return
         # The cursor already moved past this turn, so Continue Auto starts
         # with the next speaker.
