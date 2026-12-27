@@ -150,4 +150,5 @@ async def mark_duplicate(
 
 @router.post("/projects/{project_id}/questions/{question_id}/delete", response_class=HTMLResponse)
 async def delete_question(request: Request, project_id: str, question_id: str) -> HTMLResponse:
-    return await _act(request, project_id, question_id, lambda store, qid: store.delete(qid))
+    # A deleted blocking question no longer pauses the run, as a dismissed one does not.
+    return await _act(request, project_id, question_id, lambda store, qid: store.delete(qid), steers=True)

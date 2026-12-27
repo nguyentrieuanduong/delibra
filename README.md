@@ -1405,9 +1405,12 @@ Auto setup and editable on **Continue Auto**. When on, a turn that asks a
 blocking question ends the run as `stopped` with
 `paused: <agent> needs input (<ids>)`; **Continue Auto** lists blocking
 questions with their current status and resumes with the next speaker,
-answered or not. If that same turn converged the run or reached its cycle
-limit, that outcome stands and Continue Auto still lists the questions. When off,
-agents are told the run will not pause and continue on their assumptions.
+answered or not. A question you answered, dismissed, marked as a duplicate or
+deleted before the turn ended does not pause the run: the next speaker reads your
+answer, and the agent that asked sees it in its next turn if it did not read it in
+this one. If that same turn converged the run or reached its cycle limit, that
+outcome stands and Continue Auto still lists the questions. When off, agents are
+told the run will not pause and continue on their assumptions.
 Preparation and compaction turns neither see nor ask questions.
 
 ## Notes to agents
@@ -1884,7 +1887,7 @@ Code-execution agents run commands as you. Only this machine (loopback) may, whe
 execution is involved: send a chat message, a Pass, a Retry or a note to an agent with
 the code execution flag, or edit its notes; start, continue, add cycles to, Keep going
 on, or note an Auto run in which any participant has the flag; extend the time limit
-of such a turn; answer, clear, dismiss, restore or mark as duplicate a question of
+of such a turn; answer, clear, dismiss, restore, delete or mark as duplicate a question of
 such a run that can still continue; and, while any agent of the project has the flag,
 edit the LAN-editable project prompts or change the project's default turn time
 limit. Refusals say "Only this machine can run agents with code

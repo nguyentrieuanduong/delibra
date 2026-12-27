@@ -5308,6 +5308,87 @@ async def test_a_blocking_question_pauses_the_run_after_its_turn(tmp_path: Path)
     assert reconstruct_resume_cursor(terminal) == ResumeCursor("discussing", 1, 1)
 
 
+# Holds a scripted turn open until the test has acted on its questions.
+_HOLD_TURN = "while [ ! -e release-turn ]; do sleep 0.05; done"
+
+
+async def _settle_mid_turn(manager, store, session_id: str, count: int, *settle) -> None:
+    """Wait for the held turn's questions, apply each change to the store, and let it finish."""
+
+    limit = manager.settings.auto_questions_view_limit
+    await _wait_for_questions(store, limit, count, 10)
+    for change in settle:
+        change(QuestionStore(store.root, limit))
+    (store.workspace_dir(session_id) / "release-turn").touch()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "settle",
+    [
+        lambda questions: questions.answer("Q1", "Staging"),
+        lambda questions: questions.dismiss("Q1"),
+        lambda questions: questions.mark_duplicate("Q1", "Q2"),
+        lambda questions: questions.delete("Q1"),
+    ],
+    ids=["answered", "dismissed", "duplicate", "deleted"],
+)
+async def test_a_blocking_question_settled_mid_turn_does_not_pause_the_run(
+    tmp_path: Path, settle
+) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path,
+        [
+            PlannedOutput(
+                "Alpha",
+                outbox=_outbox(
+                    {"question": "Deploy where?", "blocking": True}, {"question": "Which host?"}
+                ),
+                shell=_HOLD_TURN,
+            ),
+            PlannedOutput("Beta"),
+        ],
+        run_timeout=30,
+    )
+
+    run = asyncio.create_task(_one_cycle(manager, project_id, session_ids))
+    await _settle_mid_turn(manager, store, session_ids[0], 2, settle)
+    _, terminal = await run
+
+    assert terminal.status == "limit_reached"
+    assert [turn.session_id for turn in terminal.discussion] == session_ids
+    assert terminal.discussion[0].asked == ["Q1", "Q2"]
+    assert factory.created == 2
+
+
+@pytest.mark.asyncio
+async def test_a_pause_names_only_the_blocking_questions_still_open(tmp_path: Path) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path,
+        [
+            PlannedOutput(
+                "Alpha",
+                outbox=_outbox(
+                    {"question": "Deploy where?", "blocking": True},
+                    {"question": "Deploy when?", "blocking": True},
+                ),
+                shell=_HOLD_TURN,
+            ),
+            PlannedOutput("must not run"),
+        ],
+        run_timeout=30,
+    )
+
+    run = asyncio.create_task(_one_cycle(manager, project_id, session_ids))
+    await _settle_mid_turn(
+        manager, store, session_ids[0], 2, lambda questions: questions.answer("Q1", "Staging")
+    )
+    _, terminal = await run
+
+    assert (terminal.status, terminal.terminal_reason) == ("stopped", "paused: Agent 1 needs input (Q2)")
+    assert factory.created == 1
+
+
 @pytest.mark.asyncio
 async def test_committed_blocking_question_pauses_when_view_write_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -6663,6 +6744,32 @@ async def test_a_blocking_request_with_a_pending_item_pauses_for_the_same_speake
     assert reconstruct_resume_cursor(record) == ResumeCursor("discussing", 1, 0)
     [request] = _access_store(store).load().requests
     assert (request.auto_run, request.cycle, request.round) == (record.number, 1, record.discussion[0].round_n)
+
+
+@pytest.mark.asyncio
+async def test_an_access_pause_omits_a_question_answered_mid_turn(tmp_path, monkeypatch) -> None:
+    manager, _, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path,
+        [
+            PlannedOutput(
+                "Alpha needs a folder",
+                access=_access(_write("corpus")),
+                outbox=_outbox({"question": "Which corpus?", "blocking": True}),
+                shell=_HOLD_TURN,
+            ),
+            PlannedOutput("no"),
+        ],
+        run_timeout=30,
+    )
+    enable_code(store, monkeypatch, session_ids[0])
+
+    created = await start_discussion(manager, project_id, session_ids, max_cycles=2)
+    await _settle_mid_turn(
+        manager, store, session_ids[0], 1, lambda questions: questions.answer("Q1", "The small one")
+    )
+    record = await wait_for_auto_terminal(manager, project_id, created.id)
+
+    assert (record.status, record.terminal_reason) == ("stopped", "paused: Agent 1 needs access (R1)")
 
 
 @pytest.mark.asyncio
