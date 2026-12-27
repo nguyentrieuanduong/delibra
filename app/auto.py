@@ -2386,14 +2386,16 @@ class AutoManager:
 
         The user can answer, dismiss or delete a question while the turn still works, so
         the saved status decides, not `asked`, which holds each question as it was asked.
+        A history recovered from an older backup lacks a question without its being settled;
+        its `next_id` tells that apart from a deletion, which keeps the count.
         """
 
-        blocking = [question.id for question in asked if question.blocking]
+        blocking = [question for question in asked if question.blocking]
         if not blocking or not record.pause_on_blocking_questions:
             return []
         book = QuestionStore(store.root, self.settings.auto_questions_view_limit).load()
         still_open = {question.id for question in book.questions if question.status == "open"}
-        return [question_id for question_id in blocking if question_id in still_open]
+        return [question.id for question in blocking if question.id in still_open or question.number >= book.next_id]
 
     def _pause_for_blocking_questions_locked(
         self,

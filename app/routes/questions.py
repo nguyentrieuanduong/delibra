@@ -104,9 +104,10 @@ async def _act(
     project = request_project(request, project_id)
     question_id = _question_id(question_id)
     questions = question_store(request, project)
-    if steers:
-        _require_local_for_answers(request, project, questions, question_id)
     async with request.app.state.locks.project_lock(project.id):
+        # Under the lock: the question may be saved while this request waits for it.
+        if steers:
+            _require_local_for_answers(request, project, questions, question_id)
         question = action(questions, question_id)
     context = questions_panel_context(request, project)
     if question is None:
