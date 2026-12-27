@@ -91,7 +91,7 @@ def test_occupied_project_keeps_ended_run_question_policy(tmp_path, monkeypatch)
     guard.assert_called_once()
 
 
-@pytest.mark.parametrize("action", ["answer", "clear", "restore", "duplicate", "dismiss"])
+@pytest.mark.parametrize("action", ["answer", "clear", "restore", "duplicate", "dismiss", "delete"])
 def test_answering_questions_of_an_unfinished_code_run_is_this_machine_only(tmp_path, action) -> None:
     for code in (True, False):
         app, store, prefix = lan_app(tmp_path / str(code), code=code)

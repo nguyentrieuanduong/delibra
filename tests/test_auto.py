@@ -5328,9 +5328,10 @@ async def _settle_mid_turn(manager, store, session_id: str, count: int, *settle)
     [
         lambda questions: questions.answer("Q1", "Staging"),
         lambda questions: questions.dismiss("Q1"),
+        lambda questions: questions.mark_duplicate("Q1", "Q2"),
         lambda questions: questions.delete("Q1"),
     ],
-    ids=["answered", "dismissed", "deleted"],
+    ids=["answered", "dismissed", "duplicate", "deleted"],
 )
 async def test_a_blocking_question_settled_mid_turn_does_not_pause_the_run(
     tmp_path: Path, settle
@@ -5340,7 +5341,9 @@ async def test_a_blocking_question_settled_mid_turn_does_not_pause_the_run(
         [
             PlannedOutput(
                 "Alpha",
-                outbox=_outbox({"question": "Deploy where?", "blocking": True}),
+                outbox=_outbox(
+                    {"question": "Deploy where?", "blocking": True}, {"question": "Which host?"}
+                ),
                 shell=_HOLD_TURN,
             ),
             PlannedOutput("Beta"),
@@ -5349,12 +5352,12 @@ async def test_a_blocking_question_settled_mid_turn_does_not_pause_the_run(
     )
 
     run = asyncio.create_task(_one_cycle(manager, project_id, session_ids))
-    await _settle_mid_turn(manager, store, session_ids[0], 1, settle)
+    await _settle_mid_turn(manager, store, session_ids[0], 2, settle)
     _, terminal = await run
 
     assert terminal.status == "limit_reached"
     assert [turn.session_id for turn in terminal.discussion] == session_ids
-    assert terminal.discussion[0].asked == ["Q1"]
+    assert terminal.discussion[0].asked == ["Q1", "Q2"]
     assert factory.created == 2
 
 
