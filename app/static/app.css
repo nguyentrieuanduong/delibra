@@ -16,7 +16,7 @@ body.chat-page > header {
   white-space: nowrap;
 }
 header { font-size: 1.25rem; font-weight: 700; margin-bottom: 2rem; }
-footer { border-top: 1px solid #8885; display: flex; gap: 1rem; margin-top: 3rem; padding-top: 1rem; }
+footer { border-top: 1px solid #8885; display: flex; gap: 1rem; line-height: 1.3; margin-top: 1rem; padding-top: .25rem; }
 .round { border: 1px solid #8885; border-radius: .5rem; margin: 1rem 0; padding: 1rem; }
 .round.error { border-color: #c43b2f; }
 .round.cancelled { border-color: #b47b20; }
@@ -70,7 +70,7 @@ textarea { min-height: 7rem; }
 .usage-window.warning { color: #b47b20; }
 .usage-window.pause { color: #c43b2f; font-weight: 600; }
 .usage-window.unknown { opacity: .7; }
-.health { font-size: .85rem; }
+.health { font-size: .7rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-workspace {
   display: grid;
   gap: .65rem;

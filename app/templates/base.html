@@ -15,10 +15,21 @@
     <header><a href="/">Delibra</a>{% if request is defined and is_loopback_client(request) %} · <a href="/settings">Settings</a>{% endif %}</header>
     <main>{% block content %}{% endblock %}</main>
     <footer>
+      {# One line, always: the text is short, and its tooltip has the full sentence. #}
       {% for provider in health %}
-        <span class="health {{ 'warning' if provider.checking or provider.warning else 'ok' }}">
-          {% if provider.checking %}Checking {{ provider.name|title }} CLI…{% else %}{{ provider.warning or (provider.name|title ~ ' ' ~ provider.version) }}{% if provider.available and build_capable(provider.name, provider.version) %} · {% if cli_newer_than_verified(provider.name, provider.version) %}accepted for code execution (newer than the verified version){% else %}verified for code execution{% endif %}{% endif %}{% endif %}
+        {% if provider.checking %}
+        <span class="health warning">Checking {{ provider.name|title }} CLI…</span>
+        {% elif not provider.available %}
+        <span class="health warning" title="{{ provider.warning }}">{{ provider.warning }}</span>
+        {% else %}
+        {% set capable = build_capable(provider.name, provider.version) %}
+        {% set newer = capable and cli_newer_than_verified(provider.name, provider.version) %}
+        <span class="health {{ 'warning' if provider.warning else 'ok' }}" title="{{ provider.warning or (provider.name|title ~ ' CLI ' ~ provider.version) }}{% if capable %} · {{ 'accepted for code execution (newer than the verified version)' if newer else 'verified for code execution' }}{% endif %}">
+          {{- provider.name|title }} {{ provider.version|replace(' (Claude Code)', '')|replace('codex-cli ', '') }}
+          {%- if provider.warning %} · usage unverified{% endif %}
+          {%- if capable %} · {{ 'code execution accepted' if newer else 'verified for code execution' }}{% endif -%}
         </span>
+        {% endif %}
       {% endfor %}
     </footer>
   </body>
