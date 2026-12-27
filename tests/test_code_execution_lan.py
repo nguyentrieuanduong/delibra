@@ -8,9 +8,11 @@ allowed LAN client twice: once with an agent that has the code execution flag
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from urllib.parse import quote
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -100,6 +102,32 @@ def test_answering_questions_of_an_unfinished_code_run_is_this_machine_only(tmp_
         with TestClient(app, base_url="http://localhost", client=LAN) as lan:
             response = lan.post(f"{prefix}/questions/{question_id}/{action}", data=data)
         assert refused(response) is code, (code, response.status_code, response.text[:200])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["answer", "delete"])
+async def test_a_question_saved_while_a_network_request_waits_is_still_guarded(tmp_path, action) -> None:
+    """The request names the next id before the question exists, then waits for the project."""
+
+    app, store, prefix = lan_app(tmp_path, code=True)
+    transport = httpx.ASGITransport(app=app, client=LAN)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=transport, base_url="http://localhost"
+    ) as lan:
+        lock = app.state.locks.project_lock(store.project.id)
+        async with lock:
+            request = asyncio.create_task(
+                lan.post(f"{prefix}/questions/Q1/{action}", data={"answer": "SQLite"})
+            )
+            async with asyncio.timeout(10):
+                while not lock._waiters:
+                    await asyncio.sleep(0.01)
+            assert seed_question(store) == "Q1"
+        response = await request
+
+    assert refused(response), (response.status_code, response.text[:200])
+    [question] = QuestionStore(store.root, 96 * 1024).load().questions
+    assert question.status == "open"
 
 
 def test_keep_going_and_turn_time_limits_are_this_machine_only_with_code_execution(tmp_path) -> None:

@@ -5362,6 +5362,39 @@ async def test_a_blocking_question_settled_mid_turn_does_not_pause_the_run(
 
 
 @pytest.mark.asyncio
+async def test_a_blocking_question_missing_from_a_recovered_history_still_pauses(tmp_path: Path) -> None:
+    """A damaged history falls back to its backup, which can predate the question:
+    unlike a deleted question, that one was never settled."""
+
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path,
+        [
+            PlannedOutput(
+                "Alpha",
+                outbox=_outbox({"question": "Deploy where?", "blocking": True}),
+                shell=_HOLD_TURN,
+            ),
+            PlannedOutput("must not run"),
+        ],
+        run_timeout=30,
+    )
+    QuestionStore(store.root, manager.settings.auto_questions_view_limit).add(
+        [ProposedQuestion("Earlier?", "", False)], asked_by=session_ids[1], asked_by_name="Agent 2",
+        auto_run=None, cycle=None, round_n=1,
+    )
+
+    run = asyncio.create_task(_one_cycle(manager, project_id, session_ids))
+    await _settle_mid_turn(
+        manager, store, session_ids[0], 2, lambda questions: questions.history_path.write_text("damaged")
+    )
+    _, terminal = await run
+
+    assert [q.id for q in QuestionStore(store.root, 96 * 1024).load().questions] == ["Q1"]
+    assert (terminal.status, terminal.terminal_reason) == ("stopped", "paused: Agent 1 needs input (Q2)")
+    assert factory.created == 1
+
+
+@pytest.mark.asyncio
 async def test_a_pause_names_only_the_blocking_questions_still_open(tmp_path: Path) -> None:
     manager, factory, project_id, session_ids, store = auto_manager_fixture(
         tmp_path,
