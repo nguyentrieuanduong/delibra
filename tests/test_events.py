@@ -31,7 +31,7 @@ async def test_a_new_subscriber_first_gets_every_kind_it_accepts() -> None:
     project_page = hub.subscribe("p1")
     global_page = hub.subscribe(None)
 
-    assert await next_kinds(project_page) == {"notes", "transfers", "usage", "workflow"}
+    assert await next_kinds(project_page) == {"notes", "notices", "transfers", "usage", "workflow"}
     assert await next_kinds(global_page) == set(ACCOUNT_KINDS)
     await project_page.aclose()
     await global_page.aclose()
@@ -120,5 +120,5 @@ async def test_the_first_wake_is_not_held_for_coalescing() -> None:
     hub = EventHub(coalesce_seconds=5)
     page = hub.subscribe("p1")
 
-    assert await next_kinds(page, timeout=1) == {"notes", "transfers", "usage", "workflow"}
+    assert await next_kinds(page, timeout=1) == {"notes", "notices", "transfers", "usage", "workflow"}
     await page.aclose()

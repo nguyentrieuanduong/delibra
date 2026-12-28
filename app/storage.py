@@ -751,7 +751,8 @@ def read_owned_bytes(path: Path, root: Path, limit: int) -> ProjectFileContents:
     try:
         descriptor = os.open(
             path,
-            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            # Nonblocking: opening a pipe would otherwise wait for a writer, before its type is known.
+            os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
         )
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise OwnershipError(f"owned path is not a regular file: {path}")

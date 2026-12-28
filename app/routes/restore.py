@@ -53,6 +53,7 @@ async def _restore(app, project: Project, name: str, level: str, token: str, acc
         gate.open(project.id)
         raise
     gate.count_restore(project.id)
+    app.state.notices.forget(project.id)
     gate.open(project.id)
     return backup
 

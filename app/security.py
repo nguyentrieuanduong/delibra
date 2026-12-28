@@ -312,67 +312,74 @@ class AccessHolder:
         self.policy = policy
 
 
+def access_refusal(policy: AccessPolicy, scope: Scope) -> str | None:
+    """Why this peer or this Host may not use Delibra now, or None. Asked for every request, and
+    again by the page's long stream before it sends."""
+
+    # Sandbox-off design D9 (review SO-2): read per request from the same process-wide
+    # flag the Codex argv and the converter wrapper read; no policy or Settings change undoes it.
+    # Uvicorn may already have replaced the transport peer when it trusts proxy headers.
+    if platform_support.any_sandbox_off() and (
+        not _is_loopback(_peer_address(scope)) or _header(scope, b"x-forwarded-for") is not None
+    ):
+        return LOCAL_ONLY_REFUSAL
+    # Before the Host check, so a peer outside the range learns nothing
+    # about which Host values this server is configured to answer to.
+    if not _client_allowed(policy, scope):
+        return "Forbidden Client"
+    host = _header(scope, b"host")
+    return None if host is not None and _host_allowed(policy, host) else "Forbidden Host"
+
+
+def _client_allowed(policy: AccessPolicy, scope: Scope) -> bool:
+    if not policy.restrict_clients:
+        return True
+    address = _peer_address(scope)
+    if _is_loopback(address):
+        return True
+    # A transport with no IP peer cannot be shown to be inside the range, so
+    # a configured restriction fails closed rather than waving it through.
+    return _within(address, policy.allowed_client_networks)
+
+
+def _host_allowed(policy: AccessPolicy, value: str) -> bool:
+    parsed = _parse_authority(value)
+    if parsed is None:
+        return False
+    hostname, port = parsed
+    address = _address(hostname)
+    if hostname == LOCALHOST or _is_loopback(address):
+        return True
+    if policy.allow_any_host:
+        return True
+    # A portless entry matches any port; a ported one binds that port only.
+    if (hostname, port) in policy.allowed_authorities or (
+        hostname,
+        None,
+    ) in policy.allowed_authorities:
+        return True
+    # A range matches the literal a browser sent, never a name that would
+    # resolve into it: this check reads the header and resolves nothing.
+    return _within(address, policy.allowed_host_networks)
+
+
 class LocalSecurityMiddleware:
     def __init__(self, app, *, body_limit: int, access: AccessHolder) -> None:
         self.app = app
         self.body_limit = body_limit
         self.access = access
 
-    def _client_allowed(self, policy: AccessPolicy, scope: Scope) -> bool:
-        if not policy.restrict_clients:
-            return True
-        address = _peer_address(scope)
-        if _is_loopback(address):
-            return True
-        # A transport with no IP peer cannot be shown to be inside the range, so
-        # a configured restriction fails closed rather than waving it through.
-        return _within(address, policy.allowed_client_networks)
-
-    def _host_allowed(self, policy: AccessPolicy, value: str) -> bool:
-        parsed = _parse_authority(value)
-        if parsed is None:
-            return False
-        hostname, port = parsed
-        address = _address(hostname)
-        if hostname == LOCALHOST or _is_loopback(address):
-            return True
-        if policy.allow_any_host:
-            return True
-        # A portless entry matches any port; a ported one binds that port only.
-        if (hostname, port) in policy.allowed_authorities or (
-            hostname,
-            None,
-        ) in policy.allowed_authorities:
-            return True
-        # A range matches the literal a browser sent, never a name that would
-        # resolve into it: this check reads the header and resolves nothing.
-        return _within(address, policy.allowed_host_networks)
-
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
 
-        # Sandbox-off design D9 (review SO-2): read per request from the same process-wide
-        # flag the Codex argv and the converter wrapper read; no policy or Settings change undoes it.
-        # Uvicorn may already have replaced the transport peer when it trusts proxy headers.
-        if platform_support.any_sandbox_off() and (
-            not _is_loopback(_peer_address(scope)) or _header(scope, b"x-forwarded-for") is not None
-        ):
-            await _plain_response(send, HTTPStatus.FORBIDDEN, LOCAL_ONLY_REFUSAL)
+        refusal = access_refusal(self.access.policy, scope)
+        if refusal is not None:
+            await _plain_response(send, HTTPStatus.FORBIDDEN, refusal)
             return
-
-        policy = self.access.policy
-        # Before the Host check, so a peer outside the range learns nothing
-        # about which Host values this server is configured to answer to.
-        if not self._client_allowed(policy, scope):
-            await _plain_response(send, HTTPStatus.FORBIDDEN, "Forbidden Client")
-            return
-
         host = _header(scope, b"host")
-        if host is None or not self._host_allowed(policy, host):
-            await _plain_response(send, HTTPStatus.FORBIDDEN, "Forbidden Host")
-            return
+        assert host is not None  # refused above
 
         if scope.get("method", "GET").upper() not in {"GET", "HEAD", "OPTIONS"}:
             # Fetch Metadata (review B4, chosen over per-form CSRF tokens): a

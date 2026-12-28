@@ -350,6 +350,7 @@ async def rebind_project(
             # The manifest at the new path may have been written by an agent (R2-S2-1).
             candidate_store.reset_code_execution()
         rebound = registry.rebind(resolved_project_id, candidate_path)
+        request.app.state.notices.forget(resolved_project_id)
     return RedirectResponse(
         project_url(rebound.name, "/chat"),
         status_code=303,
@@ -457,6 +458,7 @@ async def _unregister_project(request: Request, project_id: str):
             require_vm_unused(controller, vm)
         claim = secrets.token_hex(8) if vm is not None else None
         request.app.state.registry.unregister(resolved_project_id, vm_claim=claim)
+        request.app.state.notices.forget(resolved_project_id)
     if vm is not None:
         log_other_vm(resolved_project_id, docker.lima_instance if docker else None, vm)
         deleted = False

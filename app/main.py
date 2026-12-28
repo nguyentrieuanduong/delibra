@@ -34,6 +34,8 @@ from app.image_view import ImageService, human_size
 from app.log_setup import LOG_DIRNAME, LOG_FILENAME, install_logging
 from app.markdown import render_markdown
 from app.mcp_endpoint import McpService
+from app.notices import Notices
+from app.quota_notices import QuotaNotices
 from app.project_list import DEFAULT_SORT
 from app.remove_build_runs import remove_build_runs_locked
 from app.restore import recover as recover_restore
@@ -277,7 +279,8 @@ def create_app(
             mcp = McpService()
             app.state.mcp = mcp  # before start: the outermost cleanup must see it (R2 Q2)
             await mcp.start()
-            usage_monitor.on_change = functools.partial(events.publish, "usage")
+            notices = Notices(app_settings.home, registry, events, app.state.restore_gate)
+            app.state.notices = notices
             manager = RunManager(
                 registry=registry,
                 locks=locks,
@@ -312,6 +315,22 @@ def create_app(
             workflow_manager = WorkflowManager(
                 registry=registry, locks=locks, settings=app_settings, runner=manager, events=events)
             download_manager.saving = workflow_manager.pool.saving
+
+            def still_stopped(entry) -> bool:
+                return (workflow_manager if entry["workflow"] else auto_manager).stopped_by_quota(entry)
+
+            quota_notices = QuotaNotices(notices, usage_monitor, app_settings, still_stopped,
+                                         closed=app.state.restore_gate.reason)
+            app.state.quota_notices = quota_notices
+            for reporter in (manager, download_manager, auto_manager, workflow_manager):
+                reporter.notices = notices
+            auto_manager.quota_notices = workflow_manager.quota_notices = quota_notices
+
+            def quota_changed() -> None:
+                events.publish("usage")
+                quota_notices.check_low()
+
+            usage_monitor.on_change = quota_changed
             app.state.workflow_manager = workflow_manager
             app.state.registry = registry
             app.state.locks = locks
@@ -399,9 +418,12 @@ def create_app(
             docker_recovery = asyncio.create_task(
                 docker_controller.stop_all(), name="delibra-docker-recovery"
             )
+            quota_watch = asyncio.create_task(quota_notices.watch(), name="delibra-quota-notices")
             try:
                 yield
             finally:
+                quota_watch.cancel()
+                await asyncio.gather(quota_watch, return_exceptions=True)
                 health_task.cancel()
                 try:
                     await asyncio.wait_for(health_task, timeout=2)
@@ -484,6 +506,7 @@ def create_app(
     def restore_ended(project_id: str) -> None:
         for kind in ("transfers", "notes", "workflow"):  # what the project's open pages skipped meanwhile
             app.state.events.publish(kind, project_id)
+        app.state.quota_notices.wake()
 
     app.state.restore_gate = RestoreGate(restore_ended)
     app.state.workflow_manager = None
@@ -493,7 +516,7 @@ def create_app(
     # Every converter models action (check, update, choose, remove) takes this lock.
     app.state.converter_models_lock = asyncio.Lock()
     app.state.usage_monitor = None
-    app.state.events = None
+    app.state.events = app.state.notices = app.state.quota_notices = None
     app.state.mcp = None
     app.state.templates = templates
     app.state.health = []

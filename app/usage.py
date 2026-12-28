@@ -240,6 +240,11 @@ class UsageMonitor:
 
         return self._live(self._entries.get((provider, account_key, window)))
 
+    def current(self) -> list[RateLimitObservation]:
+        """Every window whose state is known now."""
+
+        return [item for item in self._entries.values() if self._live(item) is not None]
+
     def verdict(
         self, provider: str, window: str, account_key: str = "default"
     ) -> str:

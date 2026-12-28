@@ -291,7 +291,8 @@ async def test_an_open_pages_reads_finish_before_the_swap(tmp_path: Path, monkey
         async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
             data = form((await client.get(f"{prefix}/reset/archives/{name}")).text)
             monkeypatch.setattr(events, "access_state", slow)
-            stream = events.page_events(SimpleNamespace(app=app), project)
+            stream = events.page_events(SimpleNamespace(app=app, scope={"client": LOCAL, "headers": [(b"host", b"localhost")]}), project)
+            assert (await anext(stream))["event"] == "ready"
             assert (await anext(stream))["event"] == "restored"  # the mark, before anything is read
             first = asyncio.create_task(anext(stream))
             assert await asyncio.to_thread(reading.wait, 5)
@@ -625,7 +626,7 @@ async def test_a_page_hears_what_it_missed_when_a_restore_is_refused(tmp_path: P
         gate = app.state.restore_gate
 
         async def page() -> None:
-            async for event in events.page_events(SimpleNamespace(app=app), project):
+            async for event in events.page_events(SimpleNamespace(app=app, scope={"client": LOCAL, "headers": [(b"host", b"localhost")]}), project):
                 got.append(event["event"])
 
         reader = asyncio.create_task(page())
