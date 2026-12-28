@@ -506,6 +506,7 @@ def create_app(
     def restore_ended(project_id: str) -> None:
         for kind in ("transfers", "notes", "workflow"):  # what the project's open pages skipped meanwhile
             app.state.events.publish(kind, project_id)
+        app.state.events.publish("notices")  # held back meanwhile; a finished restore has dropped its own
         app.state.quota_notices.wake()
 
     app.state.restore_gate = RestoreGate(restore_ended)

@@ -273,6 +273,14 @@ def _saved_rows(presets: tuple[GuidancePreset, ...]) -> list[dict[str, object]]:
     ]
 
 
+def _notifications_context(request: Request) -> dict[str, object]:
+    switches = read_switches(request.app.state.settings.home)
+    return {
+        "notice_switches": [(kind, label, switches[kind]) for kind, (label, _on) in NOTICE_KINDS.items()],
+        "quota_file_damaged": request.app.state.quota_notices.damaged,
+    }
+
+
 def _settings_page(
     request: Request,
     tab: str,
@@ -341,11 +349,7 @@ def _settings_page(
             **(library_context(request.app.state.settings.home, workflow_pools_typed) if tab == "workflows" else {}),
             **(_code_roots_context(request.app.state.settings.home, code_roots_typed) if tab == "agents" else {}),
             **(_browser_context(request) if tab == "access" else {}),
-            "notice_switches": (
-                [(kind, label, switches[kind]) for kind, (label, _on) in NOTICE_KINDS.items()]
-                if tab == "notifications" and (switches := read_switches(request.app.state.settings.home)) else []
-            ),
-            "quota_file_damaged": tab == "notifications" and request.app.state.quota_notices.damaged,
+            **(_notifications_context(request) if tab == "notifications" else {}),
             "docker_orphans": _docker_orphans(request) if tab == "agents" else [],
             "request_channel_rows": (
                 _request_channel_rows(request.app.state.settings.home, request_channel_typed)

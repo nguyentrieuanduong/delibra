@@ -273,6 +273,7 @@ class DownloadTurn:
     prompts_loader: Callable[[], Prompts] = field(default=lambda: BUILT_IN)
     # MCP step 2: "mcp" turns take requests through Delibra's tools; no spool is read.
     channel: Literal["files", "mcp"] = "files"
+    stopped: bool = False  # by the user, who is not told then that its requests wait
 
     @property
     def spool(self) -> Path:
@@ -365,10 +366,10 @@ class DownloadManager:
             self.notices.batch("failed", project_id, noun, rid, one="failed", many="failed")
 
     @never_raises
-    def _awaiting(self, project_id: str, store: DownloadStore, rid: str) -> None:
-        if self.notices is not None:
+    def _awaiting(self, turn: DownloadTurn, store: DownloadStore, rid: str) -> None:
+        if self.notices is not None and not turn.stopped:
             self.notices.batch(
-                "input", project_id, "download", rid, one="waits for your approval",
+                "input", turn.project_id, "download", rid, one="waits for your approval",
                 many="Several downloads wait for your approval",
                 waiting=lambda: {item.id for item in store.load().requests if item.state == "awaiting"})
 
@@ -453,6 +454,16 @@ class DownloadManager:
             stop.set(); task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             turn.watch = None
+
+    @never_raises
+    def turn_stopped(self, project_id: str, session_id: str) -> None:
+        """The user stopped the agent's turn: its requests are kept and wait, without a notice."""
+
+        turn = self._turns.get((project_id, session_id))
+        if turn is not None:
+            turn.stopped = True
+            if self.notices is not None:
+                self.notices.withdraw("input", project_id, "download", turn.ids)
 
     def end_turn(self, turn: DownloadTurn) -> None:
         key = (turn.project_id, turn.session_id)
@@ -548,7 +559,7 @@ class DownloadManager:
                 if turn.policy.model_check:
                     self._queue_check(turn, record.id)
                 else:
-                    record = self._after_checks(turn.project_id, turn.project_root, store, record.id, turn.policy)
+                    record = self._after_checks(turn, store, record.id, turn.policy)
                     if record.state == "failed":
                         turn.warnings.append(f"download request {record.id} could not be queued")
         except Exception:
@@ -1026,7 +1037,7 @@ class DownloadManager:
                 if store.get(rid).state != "checking":
                     continue  # settled already
                 if verdict == "allow":
-                    record = self._after_checks(turn.project_id, turn.project_root, store, rid, policy)
+                    record = self._after_checks(turn, store, rid, policy)
                 elif verdict == "flag":
                     # The model's words stay out of every rendered surface (B3).
                     record = store.update(rid, state="refused", reason="flagged by model check",
@@ -1071,13 +1082,13 @@ class DownloadManager:
         return list(dict.fromkeys(turn.warnings))
 
     # ----- approval and queue
-    def _after_checks(self, project_id: str, project_root: Path, store: DownloadStore,
-                      rid: str, policy: DownloadPolicy) -> DownloadRecord:
+    def _after_checks(self, turn: DownloadTurn, store: DownloadStore, rid: str,
+                      policy: DownloadPolicy) -> DownloadRecord:
         if policy.approval == "manual":
             record = store.update(rid, state="awaiting", reason="waiting for your approval")
-            self._awaiting(project_id, store, rid)
+            self._awaiting(turn, store, rid)
             return record
-        return self._enqueue(project_id, project_root, store, rid)
+        return self._enqueue(turn.project_id, turn.project_root, store, rid)
 
     def _enqueue(self, project_id: str, project_root: Path, store: DownloadStore, rid: str) -> DownloadRecord:
         record = store.update(rid, state="queued", reason=None)

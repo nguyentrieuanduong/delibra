@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from functools import wraps
 import logging
@@ -153,10 +153,11 @@ class Notices:
         def send() -> None:
             if self._batches.get(key) is not batch:
                 return  # its project was restored meanwhile
+            if waiting is not None and self._gate.reason(project_id) is not None:
+                loop.call_later(self._batch_seconds, send)  # a refused restore leaves the old data in place
+                return
             del self._batches[key]
             if waiting is not None:
-                if self._gate.reason(project_id) is not None:
-                    return
                 batch[noun] &= waiting()
             number = sum(map(len, batch.values()))
             if not number:
@@ -167,6 +168,11 @@ class Notices:
                       current=None if waiting is None else lambda: bool(batch[noun] & waiting()))
 
         loop.call_later(self._batch_seconds, send)
+
+    def withdraw(self, kind: str, project_id: str, noun: str, ids: Iterable[str]) -> None:
+        """Take things out of a batch that has not gone out yet."""
+
+        self._batches.get((project_id, kind), {}).get(noun, set()).difference_update(ids)
 
     def forget(self, project_id: str) -> None:
         """The project's data was replaced by a restore, or the project moved or was removed: what
@@ -233,7 +239,7 @@ class Notices:
     def _matters(item: Notice, age: float, *, live: bool) -> bool:
         if live and age <= FRESH_SECONDS:
             return True
-        if not item.replay or age > REPLAY_SECONDS:
+        if (not live and not item.replay) or age > REPLAY_SECONDS:
             return False
         try:
             return item.current is None or item.current()

@@ -93,11 +93,12 @@ def test_a_replay_leaves_out_what_is_settled_old_or_only_live(tmp_path: Path) ->
     assert [item.body for item in due(notices, 0)] == ["approve", "back", "Failed", "Converged"]
 
     clock.now += 20
-    assert [item.body for item in due(notices, 0)] == ["approve", "Converged"]
+    joined = notices.position()
+    assert [item.body for item in due(notices, 0, joined)] == ["approve", "Converged"]
     waiting.clear()
-    assert [item.body for item in due(notices, 0)] == ["Converged"]
+    assert [item.body for item in due(notices, 0, joined)] == ["Converged"]
     clock.now += 41
-    assert due(notices, 0) == []
+    assert due(notices, 0, joined) == []
 
 
 def test_memory_is_bounded_and_a_failure_never_reaches_the_caller(tmp_path: Path) -> None:
@@ -285,6 +286,36 @@ async def test_a_project_being_restored_is_not_read_and_its_old_notices_are_void
         assert (len(await seen()), reads) == (1, [1])
         notices.forget(project.id)  # what a finished restore does
         assert (await seen(), reads) == ([], [1])
+
+
+@pytest.mark.asyncio
+async def test_what_came_during_a_refused_restore_is_told_when_the_project_opens_again(tmp_path: Path) -> None:
+    app, project = _app(tmp_path)
+    async with app.router.lifespan_context(app):
+        notices, gate = app.state.notices, app.state.restore_gate
+        notices._batch_seconds = 0.1
+        stream = events_route.page_events(_page(app, "127.0.0.1"), project)
+        while (await anext(stream))["event"] != "usage":
+            pass
+        listening = asyncio.create_task(_told(stream, quiet=1.5))
+        await asyncio.sleep(0)
+        await gate.close(project.id)
+        notices.batch("failed", project.id, "download", "D1", one="failed", many="failed")
+        notices.batch("input", project.id, "download", "D2", one="waits", many="Several wait", waiting=lambda: {"D2"})
+        await asyncio.sleep(0.4)
+        gate.open(project.id)  # refused: the old data is still there, and nothing was forgotten
+        assert sorted(item["body"] for item in await listening) == ["1 download failed", "1 download waits"]
+
+
+def test_quota_back_reaches_a_live_page_that_was_slow_but_never_a_late_one(tmp_path: Path) -> None:
+    notices, _project, clock = _notices(tmp_path)
+    save_switches(notices.home, {"quota_back": True})
+    notices.send("quota_back", None, "Back", "1 stopped run can continue", replay=False)
+    clock.now += 5
+    assert len(due(notices, 0)) == 1
+    assert due(notices, 0, notices.position()) == []
+    clock.now += 60
+    assert due(notices, 0) == []
 
 
 @pytest.mark.asyncio

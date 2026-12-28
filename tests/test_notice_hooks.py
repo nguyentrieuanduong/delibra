@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 import gc
 import json
@@ -12,8 +13,9 @@ import weakref
 
 import pytest
 
-from app.access_requests import AccessItem, AccessRequest
+from app.access_requests import AccessItem, AccessRequest, RequestStore
 from app.convert_store import ConversionStore
+from app.download_manager import DownloadManager
 from app.download_store import DownloadStore
 from app.events import EventHub
 from app.models import AutoContextPolicy, RateLimitObservation
@@ -141,6 +143,91 @@ async def test_a_question_found_after_the_user_stopped_the_run_is_kept_and_silen
     assert told(notices) == []
 
 
+async def held_run(manager, project_id: str, session_ids: list[str]):
+    created = await manager.create(project_id, topic="T", participant_ids=session_ids, agreement_policy="all_agree",
+                                   max_cycles=1, preparation_enabled=False)
+    await asyncio.sleep(0.6)
+    return created
+
+
+async def test_an_access_request_found_after_the_user_stopped_the_run_is_kept_and_silent(tmp_path, monkeypatch) -> None:
+    async def unwatched(_folder, _harvest, stop, **_options) -> None:
+        await stop.wait()
+
+    monkeypatch.setattr("app.runner.watch_spool", unwatched)
+    manager, _factory, project_id, session_ids, store = auto_manager_fixture(tmp_path, [
+        PlannedOutput("A", access=auto._access(auto._write("corpus")), shell=auto._HOLD_TURN)], run_timeout=30)
+    auto.enable_code(store, monkeypatch, session_ids[0])
+    notices = listen(manager, manager.runner)
+    created = await held_run(manager, project_id, session_ids)
+    assert (await manager.stop(project_id, created.id)).terminal_reason == "stopped by user"
+    assert [item.pending for item in RequestStore(store).load().requests] == [True]
+    assert told(notices) == []
+
+
+@pytest.mark.parametrize("found", ["before the stop", "after the stop"])
+async def test_a_download_of_a_turn_the_user_stopped_waits_silently(tmp_path, monkeypatch, found: str) -> None:
+    manager, _factory, project_id, session_ids, store = auto_manager_fixture(tmp_path, [
+        PlannedOutput("A", downloads=(auto.request_file("https://arxiv.org/pdf/1"),), shell=auto._HOLD_TURN)],
+        run_timeout=30)
+    auto.enable_downloads(store, approval="manual")
+    manager.downloads = manager.runner.downloads = DownloadManager(manager.settings, {}, fetcher=auto.StubFetcher())
+    if found == "after the stop":
+        monkeypatch.setattr(DownloadManager, "_watch", Unwatched.watch)
+    notices = listen(manager, manager.runner, manager.downloads, batch_seconds=1.5)
+    created = await held_run(manager, project_id, session_ids)
+    assert bool(DownloadStore(store.root).load().requests) is (found == "before the stop")
+    await manager.stop(project_id, created.id)
+    await asyncio.sleep(1.7)
+    assert [item.state for item in DownloadStore(store.root).load().requests] == ["awaiting"]
+    assert told(notices) == []
+
+
+@pytest.mark.parametrize("output, reason", [
+    (dict(content="q", failure_mode="quota-stderr"), "paused: provider quota exhausted"),
+    (dict(content="x", provider_error=True), ""),
+    (dict(content="A"), "stopped after the current turn by user"),
+], ids=["quota", "error", "no failure"])
+async def test_a_turn_that_ends_after_a_graceful_stop_is_silent(tmp_path, output, reason: str) -> None:
+    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput(**output, shell=auto._HOLD_TURN)], run_timeout=30)
+    notices, waiting = listen(manager, manager.runner), []
+    manager.quota_notices = SimpleNamespace(stopped=lambda **stop: waiting.append(stop))
+    created = await held_run(manager, project_id, session_ids)
+    await manager.request_stop_after_turn(project_id, created.id)
+    (store.workspace_dir(session_ids[0]) / "release-turn").touch()
+    record = await wait_for_auto_terminal(manager, project_id, created.id)
+    assert record.status in ("stopped", "error") and record.terminal_reason.startswith(reason)
+    assert (told(notices), waiting) == ([], [])
+
+
+async def test_a_stop_whose_round_cannot_be_saved_is_silent(tmp_path, monkeypatch) -> None:
+    async def broken(*_args) -> None:
+        raise RuntimeError("disk full")
+
+    (tmp_path / "auto").mkdir()
+    manager, _factory, project_id, session_ids, _store = auto_manager_fixture(
+        tmp_path / "auto", [PlannedOutput("A", shell=auto._HOLD_TURN)], run_timeout=30)
+    notices = listen(manager, manager.runner)
+    created = await held_run(manager, project_id, session_ids)
+    monkeypatch.setattr("app.runner.RunManager._finalize_locked", broken)
+    with suppress(RuntimeError):
+        await manager.stop(project_id, created.id)
+    assert (await wait_for_auto_terminal(manager, project_id, created.id)).stop_requested
+    assert told(notices) == []
+
+    monkeypatch.setattr("app.runner.REPLY_SECONDS", 0.0)
+    (tmp_path / "chat").mkdir()
+    runner, project_id, session_id, _ = chat.setup_manager(tmp_path / "chat", mode="sleep")
+    notices = listen(runner)
+    key = await runner.start(project_id, session_id, "Hello")
+    await asyncio.sleep(0.3)
+    with suppress(RuntimeError):
+        await runner.cancel(key)
+    await asyncio.sleep(0.1)
+    assert told(notices) == []
+
+
 async def test_a_graceful_stop_during_the_quota_check_is_the_users_stop(tmp_path) -> None:
     manager, _factory, project_id, session_ids, store = auto_manager_fixture(
         tmp_path, [PlannedOutput("must not run")], run_timeout=30)
@@ -242,7 +329,7 @@ async def test_a_notice_of_an_access_request_does_not_keep_its_contents(tmp_path
     notices = listen(manager)
     request = AccessRequest("R1", "a", "Alpha", None, None, 1, "2026-12-28T00:00:00Z", True, [
         AccessItem("host", "a.example", "why", None, "pending")])
-    manager._access_asked(store, request)
+    manager._access_asked(SimpleNamespace(cancel_requested=False), store, request)
     seen = weakref.ref(request)
     del request
     gc.collect()

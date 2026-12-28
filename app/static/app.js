@@ -1854,8 +1854,6 @@ function retargetDetachedSwap(detail, documentRoot) {
   return true;
 }
 
-// A copy for a new stream. The new stream replays the round from its start,
-// so the text the old one showed would otherwise appear twice.
 // Browser notifications (NT). The server decides what is worth telling; every open page hears
 // it, and exactly one acts. A page that is being looked at and shows the subject blinks. While
 // it is looked at, it holds one Web Lock per thing it shows: the browser frees them when the
@@ -1973,6 +1971,8 @@ function streamFrom(url, cursor) {
   return path + "?" + params.toString();
 }
 
+// A copy for a new stream. The new stream replays the round from its start,
+// so the text the old one showed would otherwise appear twice.
 function freshStreamElement(element) {
   const fresh = element.cloneNode(true);
   fresh.querySelectorAll(".live-text, .live-progress").forEach(function (node) {
@@ -2814,8 +2814,18 @@ if (typeof document !== "undefined") {
       area.classList.remove("notice-blink");
     }, 1300);
   }
+  function newNotification(title, options) {
+    try {
+      return new Notification(title, options);
+    } catch (_error) {
+      return null; // some browsers, such as Chrome on Android, say "granted" but refuse a page
+    }
+  }
   function showNotification(notice, id) {
-    const shown = new Notification(notice.title, { body: notice.body, tag: id });
+    const shown = newNotification(notice.title, { body: notice.body, tag: id });
+    if (!shown) {
+      return;
+    }
     shown.onclick = function () {
       shown.close();
       window.focus();
@@ -2926,7 +2936,10 @@ if (typeof document !== "undefined") {
       Notification.requestPermission().then(describe);
     });
     test.addEventListener("click", function () {
-      new Notification("Delibra", { body: "Notifications work." });
+      if (!newNotification("Delibra", { body: "Notifications work." })) {
+        notifyState.textContent = "This browser cannot show notifications from a page. Pages you look at still blink.";
+        test.hidden = true;
+      }
     });
     describe();
   }

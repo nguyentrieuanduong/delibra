@@ -229,3 +229,19 @@ def test_the_settings_tab_saves_the_switches(live_server: LiveServer, page: Any,
     page.wait_for_load_state()
     assert page.locator("input[name=quota_back]").is_checked()
     assert not page.locator("input[name=ended]").is_checked()
+
+
+@pytest.mark.browser
+def test_a_browser_that_cannot_show_notifications_is_told_so(live_server: LiveServer, page: Any, tmp_path: Path) -> None:
+    app = live_server(["success"], tmp_path)
+    page.add_init_script("""window.Notification = class {
+      constructor() { throw new TypeError("Illegal constructor"); }
+      static permission = "granted";
+    };""")
+    errors: list[str] = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.goto(f"{app['base_url']}/settings/notifications")
+    page.get_by_role("button", name="Send a test notification").click()
+    assert "cannot show" in page.locator("#notify-state").inner_text()
+    assert page.locator("#notify-test").is_hidden()
+    assert errors == []

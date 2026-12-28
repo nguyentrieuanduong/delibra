@@ -2652,6 +2652,8 @@ class AutoManager:
         (the question or request a pause waits for), or Delibra itself is stopping. `quota_session`:
         who hit the quota, if it was not the next speaker."""
 
+        if record.stop_requested or record.stop_after_turn:
+            notice = None  # the user has turned away from it, however its last turn ends
         if status not in TERMINAL_AUTO_STATUSES:
             raise ValueError("Auto terminal status is invalid")
         if record.status in ACTIVE_AUTO_STATUSES:

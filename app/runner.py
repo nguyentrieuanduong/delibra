@@ -1555,7 +1555,7 @@ class RunManager:
                 auto_run=auto_record.number if auto_record is not None else None,
                 cycle=auto_request.cycle if auto_request is not None else None,
                 round_n=round_n, global_roots=await asyncio.to_thread(global_code_roots, self.settings.home),
-                on_saved=partial(self._access_asked, store),
+                on_saved=partial(self._access_asked, active, store),
             )
             if active.code_tools is None:
                 active.access_watch = self._start_access_watch(project_id, active.access_turn)
@@ -2640,8 +2640,9 @@ class RunManager:
                 RequestStore(store).note_host_warnings(warnings)
 
     @never_raises
-    def _access_asked(self, store: ProjectStore, request: AccessRequest) -> None:
-        if self.notices is None or not request.pending:
+    def _access_asked(self, active: ActiveRun, store: ProjectStore, request: AccessRequest) -> None:
+        # A stopped turn's last request is collected too: kept, but the user has just turned away from it.
+        if self.notices is None or not request.pending or active.cancel_requested:
             return
         request_id = request.id  # the notice keeps no more of it: its items can be long
         self.notices.send(
@@ -2655,7 +2656,8 @@ class RunManager:
 
         seconds = asyncio.get_running_loop().time() - active.started_monotonic
         if (self.notices is None or active.auto_request is not None or active.compact
-                or active.config.workflow is not None or active.record.status not in ("complete", "error")
+                or active.config.workflow is not None or active.cancel_requested
+                or active.record.status not in ("complete", "error")
                 or seconds < REPLY_SECONDS):
             return
         ended = "replied" if active.record.status == "complete" else "could not reply"
@@ -3318,7 +3320,7 @@ class RunManager:
         async with self.locks.project_sessions(key.project_id, [key.session_id]):
             store = ProjectStore(self.registry.get(key.project_id))
             self._require_turn_owner(store, store.load_session(key.session_id), workflow)
-            active.cancel_requested = True
+            self._claim_cancel(active)
         await self._terminate(active)
         await asyncio.shield(active.completion)
 
@@ -3339,8 +3341,13 @@ class RunManager:
             or process.returncode is not None
         ):
             return False
-        active.cancel_requested = True
+        self._claim_cancel(active)
         return True
+
+    def _claim_cancel(self, active: ActiveRun) -> None:
+        active.cancel_requested = True
+        if self.downloads is not None:
+            self.downloads.turn_stopped(active.key.project_id, active.key.session_id)
 
     async def finish_auto_cancel(self, key: RunKey) -> None:
         active = self._active.get(key)
