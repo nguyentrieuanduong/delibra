@@ -21,6 +21,9 @@ import pytest
 import pytest_asyncio
 from fastapi.testclient import TestClient
 
+from app.events import EventHub
+from app.notices import Notices
+from tests.test_notices import due
 from app.agents.base import AgentEvent, Command, DockerAccess, RunContext
 from app.auto_agreement import parse_auto_verdict
 from app.auto_context import (
@@ -6272,9 +6275,12 @@ async def test_a_blocking_access_call_pauses_the_run_like_a_file(
         agents=("fake-mcp", "fake"), mcp=mcp_service)
     enable_code(store, monkeypatch, session_ids[0])
     monkeypatch.setitem(CODE_EXECUTION_VERIFIED_VERSIONS, "fake-mcp", "1")
+    notices = Notices(manager.settings.home, manager.registry, EventHub())
+    manager.notices = manager.runner.notices = notices
     created = await start_discussion(manager, project_id, session_ids, max_cycles=2)
     record = await wait_for_auto_terminal(manager, project_id, created.id)
     assert record.terminal_reason == "paused: Agent 1 needs access (R1)" and len(factory.calls) == 1
+    assert [(item.kind, item.body) for item in due(notices, 0)] == [("input", "Agent 1 asks for access")]
     [request] = RequestStore(store).load().requests
     assert (request.id, request.blocking, request.auto_run, request.cycle) == ("R1", True, record.number, 1)
     assert {"request_access", "request_commit"} <= set(factory.calls[0]["mcp"].tools)

@@ -1,6 +1,7 @@
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import quote
 from fastapi.testclient import TestClient
 from app.coding import DownloadPolicy
@@ -598,12 +599,15 @@ def test_unlock_replacement_skips_secret_and_preserves_download_hash(tmp_path, u
             called.append(True)
 
         manager.converter = unexpected
+        told = []
+        manager.notices = SimpleNamespace(batch=lambda kind, _project, noun, rid, **_: told.append((kind, noun, rid)))
         revision = re.search(r'data-revision="([a-f0-9]{64})"', client.get(url + "list").text)[1]
         response = client.post(url + "D1/unlock", headers={"Content-Type": "application/octet-stream",
                                "X-Conversion-Revision": revision}, content=b"fixture only")
         assert response.status_code == 202
         client.portal.call(manager.idle)
         assert not called and "changed" in records.get(rec.id).convert_reason
+        assert told == [("failed", "conversion", "D1")]
         assert records.get(rec.id).sha256 == digest
 
 
@@ -808,6 +812,8 @@ def test_unlock_waits_for_worker_exit_before_releasing_slot(tmp_path, unlock_pac
         manager = app.state.download_manager
         manager.converter = partial(convert_file, worker=worker)
         scratch = store.root / "downloads/.converting"
+        told = []
+        manager.notices = SimpleNamespace(batch=lambda kind, _project, noun, rid, **_: told.append((kind, noun, rid)))
 
         async def check():
             for cancel in (True, False):
@@ -837,6 +843,7 @@ def test_unlock_waits_for_worker_exit_before_releasing_slot(tmp_path, unlock_pac
                     assert all(not p.is_running() for p in owned)
                     assert not list(scratch.iterdir())
                     assert records.load()[-1].state == ("cancelled" if cancel else "failed")
+            assert told == []  # neither a Cancel nor a shutdown is a failure
 
         client.portal.call(check)
 

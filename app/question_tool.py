@@ -47,6 +47,7 @@ class QuestionTool:
     cycle: int | None
     round_n: int
     asked: list[Question] = field(default_factory=list)
+    on_saved: Callable[[list[Question]], object] | None = None  # the user's notice; never raises
     _warnings: dict[str, None] = field(default_factory=dict)
 
     @property
@@ -83,6 +84,8 @@ class QuestionTool:
             self.warn(STORE_UNAVAILABLE)
             raise  # call_tool records the failed call
         self.asked.extend(saved)
+        if self.on_saved is not None:
+            self.on_saved(saved)
         return {"id": saved[0].id, "blocking": saved[0].blocking}
 
     def tool(self, after: Callable[[], object] | None = None) -> Tool:

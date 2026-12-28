@@ -68,7 +68,11 @@ class ConversionQueue:
             raise ValueError(f"conversion {key[1]} is already queued")
         job = QueueJob(key, project_id)
         self._jobs[key] = job
-        self._changed()
+        try:
+            self._changed()
+        except BaseException:  # the caller gets no job, so nothing would ever end this one
+            del self._jobs[key]
+            raise
         return job
 
     async def reserve_now(self, key: JobKey, project_id: str) -> QueueJob | None:

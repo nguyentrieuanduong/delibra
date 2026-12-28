@@ -11,7 +11,7 @@ from functools import partial
 from hashlib import sha256
 import logging
 from pathlib import Path
-from typing import AsyncIterator, Literal, Sequence, TYPE_CHECKING
+from typing import Any, AsyncIterator, Literal, Mapping, Sequence, TYPE_CHECKING
 from uuid import uuid4
 
 from app.auto_agreement import choice_problem, end_reason
@@ -55,8 +55,10 @@ from app.live_questions import LIVE_UNAVAILABLE, LiveQuestions, watch_spool
 from app import request_channels
 from app.mcp_endpoint import McpService, McpTurn
 from app.note_tool import NoteTool
+from app.notices import Notices, never_raises
 from app.providers import traits
 from app.question_tool import QuestionTool
+from app.quota_notices import QuotaNotices
 from app.agents.errors import is_retryable
 from app.models import (
     AUTO_KINDS,
@@ -202,6 +204,16 @@ def discussion_prompt(staged: str, *, prompts: Prompts = BUILT_IN) -> str:
 
 def docker_note(backend: str, *, prompts: Prompts = BUILT_IN) -> str:
     return " " + prompts.render(f"docker_{backend}")
+
+
+# What the user is told when a run ends: never `terminal_reason`, which quotes provider errors.
+ENDED_TEXT = {
+    "converged": "Converged",
+    "limit_reached": "Reached its cycle limit",
+    "stopped": "Stopped; open it to see why",
+    "error": "Failed",
+    "interrupted": "Interrupted",
+}
 
 
 @dataclass(frozen=True)
@@ -366,6 +378,8 @@ class AutoManager:
     ) -> None:
         self.registry = registry
         self.downloads = downloads
+        self.notices: Notices | None = None  # what the user is told about, set by the app
+        self.quota_notices: QuotaNotices | None = None
         # MCP step 1: Delibra's private tool listener; None or unavailable means files.
         self.mcp = mcp
         self.locks = locks
@@ -978,6 +992,7 @@ class AutoManager:
                 auto_id,
                 "interrupted",
                 "application shutdown",
+                notice=None,
             )
         except asyncio.CancelledError:
             raise
@@ -1011,25 +1026,28 @@ class AutoManager:
         session_ids = [participant.session_id for participant in record.participants]
         async with self.locks.project_sessions(record.project_id, session_ids):
             current = store.load_auto_run(record.id)
-            pause = AutoQuotaPause(
-                observation=observation,
-                paused_at=datetime.now(UTC),
-            )
-            current.quota_override = None
-            window = "5-hour" if observation.window == "five_hour" else "weekly"
-            remaining = observation.remaining_percent
-            signal = (
-                f"{remaining:g}% remaining"
-                if remaining is not None
-                else f"status {observation.status}"
-            )
-            self._transition_terminal_locked(
-                store,
-                current,
-                "stopped",
-                f"paused: {observation.provider.title()} {window} limit, {signal}",
-                quota_pause=pause,
-            )
+            # The user may have asked for a stop while the quota was looked up.
+            if not self._halted_locked(store, current):
+                pause = AutoQuotaPause(
+                    observation=observation,
+                    paused_at=datetime.now(UTC),
+                )
+                current.quota_override = None
+                window = "5-hour" if observation.window == "five_hour" else "weekly"
+                remaining = observation.remaining_percent
+                signal = (
+                    f"{remaining:g}% remaining"
+                    if remaining is not None
+                    else f"status {observation.status}"
+                )
+                self._transition_terminal_locked(
+                    store,
+                    current,
+                    "stopped",
+                    f"paused: {observation.provider.title()} {window} limit, {signal}",
+                    quota_pause=pause,
+                    notice="quota_paused",
+                )
         self._publish_status(current)
 
     def _halted_locked(
@@ -1050,6 +1068,7 @@ class AutoManager:
                 current,
                 "interrupted",
                 "application shutdown",
+                notice=None,
             )
             return True
         if current.stop_requested:
@@ -1058,6 +1077,7 @@ class AutoManager:
                 current,
                 "stopped",
                 "stopped by user",
+                notice=None,
             )
             return True
         # The graceful stop is honoured here and nowhere else: every step that
@@ -1069,6 +1089,7 @@ class AutoManager:
                 current,
                 "stopped",
                 "stopped after the current turn by user",
+                notice=None,
             )
             return True
         return False
@@ -1153,6 +1174,7 @@ class AutoManager:
                     current,
                     "stopped",
                     "stopped by user",
+                    notice=None,
                 )
             elif result.status != "complete":
                 self._transition_terminal_locked(
@@ -1160,6 +1182,7 @@ class AutoManager:
                     current,
                     "error",
                     f"preparation provider failed: {result.error or result.status}",
+                    notice="quota_paused" if result.error_category == "quota" else "ended",
                 )
             else:
                 if current.active_key != key:
@@ -1338,6 +1361,7 @@ class AutoManager:
                     record.id,
                     "interrupted",
                     "application shutdown",
+                    notice=None,
                 )
                 return
             if self.get(record.project_id, record.id).stop_requested:
@@ -1346,6 +1370,7 @@ class AutoManager:
                     record.id,
                     "stopped",
                     "stopped by user",
+                    notice=None,
                 )
                 return
 
@@ -1475,6 +1500,7 @@ class AutoManager:
                     current,
                     "stopped",
                     "stopped by user",
+                    notice=None,
                 )
             elif result.status != "complete":
                 outcome = self._classify_compaction_failure(
@@ -1523,6 +1549,9 @@ class AutoManager:
                 current,
                 "stopped",
                 "paused: provider quota exhausted during compaction",
+                notice="quota_paused",
+                # Another agent than the next speaker may write the summary.
+                quota_session=session_id,
             )
             return "done"
         if is_retryable(category) and attempt < self.settings.auto_turn_retries:
@@ -1652,6 +1681,7 @@ class AutoManager:
                 current,
                 "stopped",
                 f"paused: provider quota exhausted during {phase}",
+                notice="quota_paused",
             )
             return "done"
         if is_retryable(category) and attempt < self.settings.auto_turn_retries:
@@ -1699,6 +1729,7 @@ class AutoManager:
                     record.id,
                     "interrupted",
                     "application shutdown",
+                    notice=None,
                 )
                 return
             if self.get(record.project_id, record.id).stop_requested:
@@ -1707,6 +1738,7 @@ class AutoManager:
                     record.id,
                     "stopped",
                     "stopped by user",
+                    notice=None,
                 )
                 return
 
@@ -1882,6 +1914,7 @@ class AutoManager:
                                 QuestionStore(store.root, self.settings.auto_questions_view_limit),
                                 asked_by=participant.session_id, asked_by_name=participant.name,
                                 auto_run=record.number, cycle=turn_cycle, round_n=round_n,
+                                on_saved=partial(self._tell_asked, store, record),
                             )
                             tools = {"ask_user": question_tool.tool(
                                 after=partial(self.publish_questions, record.project_id, record.id))}
@@ -1976,6 +2009,7 @@ class AutoManager:
                     auto_run=record.number,
                     cycle=turn_cycle,
                     round_n=key.round_n,
+                    on_saved=partial(self._tell_asked, store, record),
                 )
                 if spool_dir is not None
                 else None
@@ -2027,6 +2061,7 @@ class AutoManager:
                     current,
                     "stopped",
                     "stopped by user",
+                    notice=None,
                 )
             elif result.status != "complete":
                 discard_outbox(outbox_root, name=MARKS_NAME)
@@ -2325,7 +2360,8 @@ class AutoManager:
             *([f"access ({', '.join(pending)})"] if pending else []),
         ]
         self._transition_terminal_locked(
-            store, record, "stopped", f"paused: {participant.name} needs {' and '.join(needs)}"
+            store, record, "stopped", f"paused: {participant.name} needs {' and '.join(needs)}",
+            notice=None,
         )
         if self.downloads is not None:
             # Continue on the request now depends on this pause, which changed no
@@ -2415,6 +2451,7 @@ class AutoManager:
             record,
             "stopped",
             f"paused: {participant.name} needs input ({', '.join(blocking)})",
+            notice=None,
         )
 
     def _pause_for_download_approval_locked(
@@ -2437,6 +2474,7 @@ class AutoManager:
             record,
             "stopped",
             f"paused: {participant.name} waiting for download approval ({', '.join(awaiting)})",
+            notice=None,
         )
 
     def _recheck_channel(
@@ -2586,6 +2624,8 @@ class AutoManager:
         auto_id: str,
         status: str,
         reason: str,
+        *,
+        notice: Literal["ended", "quota_paused"] | None = "ended",
     ) -> AutoRunRecord:
         project = self.registry.get(project_id)
         store = ProjectStore(project)
@@ -2593,19 +2633,25 @@ class AutoManager:
         session_ids = [participant.session_id for participant in record.participants]
         async with self.locks.project_sessions(project_id, session_ids):
             record = store.load_auto_run(auto_id)
-            self._transition_terminal_locked(store, record, status, reason)
+            self._transition_terminal_locked(store, record, status, reason, notice=notice)
         self._publish_status(record)
         return record
 
-    @staticmethod
     def _transition_terminal_locked(
+        self,
         store: ProjectStore,
         record: AutoRunRecord,
         status: str,
         reason: str,
         *,
         quota_pause: AutoQuotaPause | None = None,
+        notice: Literal["ended", "quota_paused"] | None = "ended",
+        quota_session: str | None = None,
     ) -> None:
+        """`notice`: what the user is told. None: they did it, or they were told already
+        (the question or request a pause waits for), or Delibra itself is stopping. `quota_session`:
+        who hit the quota, if it was not the next speaker."""
+
         if status not in TERMINAL_AUTO_STATUSES:
             raise ValueError("Auto terminal status is invalid")
         if record.status in ACTIVE_AUTO_STATUSES:
@@ -2620,13 +2666,53 @@ class AutoManager:
             LOGGER.info(
                 "Auto run %s #%s ended: %s", record.project_id, record.number, record.status
             )
+            if notice is not None:
+                self._tell_ended(record, notice, quota_session)
         elif record.finished_at is None:
             record.finished_at = utc_now()
             if record.terminal_reason is None:
                 record.terminal_reason = reason[:2_000]
             store.save_auto_run(record)
+            if notice is not None:  # the runner ended it when its round could not be saved
+                self._tell_ended(record, notice, quota_session)
         if store.active_auto_run_id() == record.id:
             store.clear_auto_reservation(record.id)
+
+    @never_raises
+    def _tell_asked(self, store: ProjectStore, record: AutoRunRecord, questions: list[Question]) -> None:
+        # A stopped turn's last questions are collected too: kept, but the user has just turned away from it.
+        if self.notices is not None and not self._quiescing and not store.load_auto_run(record.id).stop_requested:
+            book = QuestionStore(store.root, self.settings.auto_questions_view_limit)
+            self.notices.asked(record.project_id, f"Auto {record.number}", questions, lambda ids: any(
+                item.status == "open" and item.id in ids for item in book.load().questions))
+
+    @never_raises
+    def _tell_ended(self, record: AutoRunRecord, notice: Literal["ended", "quota_paused"],
+                    quota_session: str | None) -> None:
+        if self.notices is not None:
+            self.notices.send(
+                notice, record.project_id, f"Auto {record.number}",
+                "Stopped: quota limit reached" if notice == "quota_paused" else ENDED_TEXT[record.status],
+                view="quota" if notice == "quota_paused" else None)
+        if notice == "quota_paused" and self.quota_notices is not None:
+            # A provider's own refusal names no window; the monitor may know which one is used up.
+            speaker = next((item for place, item in enumerate(record.participants) if (
+                place == record.next_participant if quota_session is None else item.session_id == quota_session)), None)
+            window = (record.quota_pause.observation if record.quota_pause is not None else
+                      self.runner.known_quota_stop(speaker.agent) if speaker is not None else None)
+            self.quota_notices.stopped(
+                run_id=record.id, workflow=False, project_id=record.project_id, number=record.number or 0,
+                stop=record.finished_at or "", window=window)
+
+    def stopped_by_quota(self, entry: Mapping[str, Any]) -> bool:
+        """Whether a run is still stopped by the quota stop `entry` names. A run's file is always
+        whole, so reading it needs no lock."""
+
+        try:
+            record = self.get(entry["project"], entry["run"])
+        except StorageError:
+            return False
+        return record.status in ("stopped", "error") and record.finished_at == entry["stop"]
 
     async def stop(self, project_id: str, auto_id: str) -> AutoRunRecord:
         project = self.registry.get(project_id)
@@ -2658,6 +2744,7 @@ class AutoManager:
                             record,
                             "stopped",
                             "stopped by user",
+                            notice=None,
                         )
                     break
             if attempt + 1 == AUTO_STOP_MAX_ATTEMPTS:
@@ -2900,6 +2987,7 @@ class AutoManager:
             record,
             "interrupted",
             "interrupted by restart",
+            notice=None,
         )
 
     def reconcile_store_locked(
@@ -2967,6 +3055,7 @@ class AutoManager:
                                 record,
                                 "interrupted",
                                 "application shutdown",
+                                notice=None,
                             )
                         break
                 self._publish_status(record)

@@ -47,6 +47,7 @@ from app.download_rules import (
     safe_host, sanitize_filename, url_flags, url_host,
 )
 from app.events import EventHub
+from app.notices import Notices, never_raises
 from app import page_capture
 from app.health import probe_build_version
 from app.platform_support import admission_needed, research_admission
@@ -322,6 +323,7 @@ class DownloadManager:
         self._adding: set[JobKey] = set()  # records a user's file is being added to
         # The page channel (`GET /events`) this manager wakes on every change.
         self.events = events or EventHub()
+        self.notices: Notices | None = None  # what the user is told about, set by the app
         self.commands = dict(provider_commands)
         self.fetcher = fetcher or Fetcher()
         self.model_check = model_check or run_model_check
@@ -354,6 +356,21 @@ class DownloadManager:
         """Wake the project's pages for a change the channel also carries (access requests)."""
 
         self._publish(project_id)
+
+    @never_raises
+    def _failed(self, project_id: str, noun: str, rid: str) -> None:
+        """Call it once a failure is saved. What a shutdown cut is no failure."""
+
+        if self.notices is not None and not self._closing:
+            self.notices.batch("failed", project_id, noun, rid, one="failed", many="failed")
+
+    @never_raises
+    def _awaiting(self, project_id: str, store: DownloadStore, rid: str) -> None:
+        if self.notices is not None:
+            self.notices.batch(
+                "input", project_id, "download", rid, one="waits for your approval",
+                many="Several downloads wait for your approval",
+                waiting=lambda: {item.id for item in store.load().requests if item.state == "awaiting"})
 
     def _publish_all(self) -> None:
         # Every project's pages: a finished conversion moves every queue position. Also the
@@ -532,6 +549,8 @@ class DownloadManager:
                     self._queue_check(turn, record.id)
                 else:
                     record = self._after_checks(turn.project_id, turn.project_root, store, record.id, turn.policy)
+                    if record.state == "failed":
+                        turn.warnings.append(f"download request {record.id} could not be queued")
         except Exception:
             LOGGER.exception("download request %s could not be queued", record.id)
             record = self._mark_failed(turn, record, "download", store.update,
@@ -542,8 +561,7 @@ class DownloadManager:
             LOGGER.warning("download request %s saved; its status did not update", record.id, exc_info=True)
         return record
 
-    @staticmethod
-    def _mark_failed(turn: DownloadTurn, record: T, kind: str,
+    def _mark_failed(self, turn: DownloadTurn, record: T, kind: str,
                      update: Callable[..., T], stored: Callable[[], T]) -> T:
         """R13: fail a saved record whose next step failed. If that write fails too, report
         the state actually stored (round 3, F4: a step may have saved "queued" first)."""
@@ -559,6 +577,7 @@ class DownloadManager:
             except Exception:
                 return record  # unreadable: the last state this call saw saved
         turn.warnings.append(f"{kind} request {rid} could not be queued")
+        self._failed(turn.project_id, kind, rid)
         return failed
 
     def _remove(self, spool: Path, name: str) -> None:
@@ -794,6 +813,8 @@ class DownloadManager:
             else:
                 saved = downloads.update(cid, convert_state=state, convert_reason=reason, **changes)
                 self._refresh(project.id, store.project_path, downloads, saved)
+            if state == "failed":
+                self._failed(project.id, "conversion", cid)
             return saved
 
         try:
@@ -815,6 +836,8 @@ class DownloadManager:
                 async with self.saving(project.id, record.agent, f"{record.path}.md"):
                     saved = self._download_result(store.project_path, downloads, record, result)
                 self._refresh(project.id, store.project_path, downloads, saved)
+                if saved.convert_state == "failed":
+                    self._failed(project.id, "conversion", cid)
         except asyncio.CancelledError:
             if job.cancelled:
                 update("cancelled", CANCELLED)
@@ -850,16 +873,19 @@ class DownloadManager:
                                 for r in records.load()):
             raise StorageError("Conversion unavailable or already in progress")
         record = records.add(path, request="", auto_run=0, round_n=None, agent="", manual=True)
-        job = self._queue.enqueue(_job_key(store_root, record.id), project_id)
         changed = partial(self._publish, project_id)
+        job, reason = None, "Server stopping"
         try:
+            job = self._queue.enqueue(_job_key(store_root, record.id), project_id)
             started = self._start(self._convert_request(project_root, store_root, folder, record, job, changed))
         except Exception:
-            started = False
+            LOGGER.exception("conversion %s could not be started", record.id)
+            started, reason = False, UNEXPECTED
         if not started:
-            self._queue.discard(job)
-            records.update(record.id, state="failed", reason="Server stopping")
-            raise StorageError("Server stopping")
+            if job is not None:
+                self._queue.discard(job)
+            records.update(record.id, state="failed", reason=reason)
+            raise StorageError(reason)
         changed()
         return record
 
@@ -877,6 +903,8 @@ class DownloadManager:
                 LOGGER.exception("conversion %s failed unexpectedly", record.id)
                 changes = {"state": "failed", "reason": UNEXPECTED}
             conversions.update(record.id, **changes)
+            if changes["state"] == "failed":
+                self._failed(job.project_id, "conversion", record.id)
         except StorageError:
             LOGGER.exception("conversion %s could not be recorded", record.id)
         finally:
@@ -1046,12 +1074,19 @@ class DownloadManager:
     def _after_checks(self, project_id: str, project_root: Path, store: DownloadStore,
                       rid: str, policy: DownloadPolicy) -> DownloadRecord:
         if policy.approval == "manual":
-            return store.update(rid, state="awaiting", reason="waiting for your approval")
+            record = store.update(rid, state="awaiting", reason="waiting for your approval")
+            self._awaiting(project_id, store, rid)
+            return record
         return self._enqueue(project_id, project_root, store, rid)
 
     def _enqueue(self, project_id: str, project_root: Path, store: DownloadStore, rid: str) -> DownloadRecord:
         record = store.update(rid, state="queued", reason=None)
-        self._start(self._download(project_id, project_root, store, rid))
+        try:
+            self._start(self._download(project_id, project_root, store, rid))
+        except Exception:  # nothing else would ever settle it
+            LOGGER.exception("download %s could not be started", rid)
+            record = store.update(rid, state="failed", reason=UNEXPECTED)
+            self._failed(project_id, "download", rid)
         return record
 
     async def _download(self, project_id: str, project_root: Path, store: DownloadStore, rid: str) -> None:
@@ -1080,10 +1115,15 @@ class DownloadManager:
         finally:
             store.finish_reservation(rid)  # S2: nothing stays held once the fetch ended
         self._refresh(project_id, project_root, store, record)
+        if record.state == "failed":
+            self._failed(project_id, "download", rid)
         if record.state == "downloaded" and record.convert:
             # Outside the download slots: a long conversion never holds up other downloads.
             record, job = self._queue_download_conversion(project_id, store, rid)
-            await self._converted_download(project_id, project_root, store, record, job)
+            if job is None:
+                self._refresh(project_id, project_root, store, record)
+            else:
+                await self._converted_download(project_id, project_root, store, record, job)
 
     async def _try(self, store: DownloadStore, rid: str, by: str,
                    fetching: Awaitable[FetchResult]) -> tuple[DownloadRecord, bool]:
@@ -1296,9 +1336,7 @@ class DownloadManager:
                 LOGGER.warning("the byte reservation of %s could not be closed", rid, exc_info=True)
         self._refresh(project_id, project_root, store, record)
         if record.convert:
-            record, job = self._queue_download_conversion(project_id, store, rid)
-            if not self._start(self._converted_download(project_id, project_root, store, record, job)):
-                self._queue.discard(job)
+            record = self._start_download_conversion(project_id, project_root, store, rid)
         return record
 
     @staticmethod
@@ -1329,13 +1367,40 @@ class DownloadManager:
 
     def _queue_download_conversion(
         self, project_id: str, store: DownloadStore, rid: str
-    ) -> tuple[DownloadRecord, QueueJob]:
-        """Mark a download's conversion queued and register its job, at once."""
+    ) -> tuple[DownloadRecord, QueueJob | None]:
+        """Mark a download's conversion queued and register its job, at once. No job: it failed."""
 
         if self._queue.registered(_job_key(store.root, rid)):
             raise StorageError("Conversion already in progress")
         record = store.update(rid, convert_state="queued", convert_reason=None, convert_source_sha256=None)
-        return record, self._queue.enqueue(_job_key(store.root, rid), project_id)
+        try:
+            return record, self._queue.enqueue(_job_key(store.root, rid), project_id)
+        except Exception:
+            return self._conversion_unstarted(project_id, store, rid), None
+
+    def _conversion_unstarted(self, project_id: str, store: DownloadStore, rid: str) -> DownloadRecord:
+        """Called while an error is handled: nothing else would ever settle it."""
+
+        LOGGER.exception("conversion of download %s could not be started", rid)
+        record = store.update(rid, convert_state="failed", convert_reason=UNEXPECTED)
+        self._failed(project_id, "conversion", rid)
+        return record
+
+    def _start_download_conversion(
+        self, project_id: str, project_root: Path, store: DownloadStore, rid: str
+    ) -> DownloadRecord:
+        record, job = self._queue_download_conversion(project_id, store, rid)
+        if job is None:
+            return record
+        started = False
+        try:
+            started = self._start(self._converted_download(project_id, project_root, store, record, job))
+        except Exception:
+            record = self._conversion_unstarted(project_id, store, rid)
+        finally:
+            if not started:
+                self._queue.discard(job)
+        return record
 
     async def _converted_download(
         self, project_id: str, project_root: Path, store: DownloadStore, record: DownloadRecord, job: QueueJob
@@ -1353,6 +1418,8 @@ class DownloadManager:
                 LOGGER.exception("conversion of download %s failed unexpectedly", rid)  # review B1
                 record = store.update(rid, convert_state="failed", convert_reason=UNEXPECTED)
             self._refresh(project_id, project_root, store, record)
+            if record.convert_state == "failed":
+                self._failed(project_id, "conversion", rid)
         finally:
             self._queue.discard(job)
             job.settled.set()
@@ -1369,9 +1436,7 @@ class DownloadManager:
         if _job_key(store_root, rid) in self._adding:
             raise StorageError(f"A file is being added to {rid}")
         pid = project_id or self._project_id(store_root)
-        record, job = self._queue_download_conversion(pid, store, rid)
-        if not self._start(self._converted_download(pid, project_root, store, record, job)):
-            self._queue.discard(job)
+        record = self._start_download_conversion(pid, project_root, store, rid)
         self._refresh(pid, project_root, store, record)
         return record
 

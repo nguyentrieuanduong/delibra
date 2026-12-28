@@ -64,6 +64,7 @@ class LiveQuestions:
     cycle: int | None
     round_n: int
     asked: list[Question] = field(default_factory=list)
+    on_saved: Callable[[list[Question]], object] | None = None  # the user's notice; never raises
     _warnings: dict[str, None] = field(default_factory=dict)
     # (file name, sha256 of its bytes) already saved: a file whose removal
     # failed is never saved twice, and a reused name with new content is.
@@ -164,6 +165,8 @@ class LiveQuestions:
         self._unparsed.pop(entry.name, None)
         self.asked.extend(saved)
         self._remove(entry.name)
+        if self.on_saved is not None and saved:
+            self.on_saved(saved)
         return saved
 
     def _reject(self, name: str, reason: str) -> None:

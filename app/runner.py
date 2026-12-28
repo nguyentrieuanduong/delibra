@@ -46,6 +46,7 @@ from app.pass_prompts import PassPromptTemplateError, render_pass_prompt
 from app.prompts import CODE_TOOLS_RESUMED, MARKING_WITHOUT_TOOL, PromptError, Prompts, load_prompts
 from app.coding import CodingPolicyError, build_capable, docker_capable, read_guidance_files
 from app.access_requests import (
+    AccessRequest,
     CLEARED_CONTEXT,
     AccessTurn,
     clear_turn_spools,
@@ -83,6 +84,7 @@ from app.models import (
     TurnUsage,
 )
 from app.note_tool import NoteTool
+from app.notices import Notices, REPLY_SECONDS, never_raises, short
 from app.notes import CHAT_NOTES_RUN, CHAT_MARKS_NAME, MARKS_NAME, chat_note_store, notes_prompt
 from app.skill_folders import chat_skills_note, refresh_skill_folder, skill_folder, skill_index_path
 from app.project_git import git_reserved
@@ -396,6 +398,7 @@ class RunManager:
         # Set by the app (MCP step 2): chat replies may request downloads through its tools.
         self.mcp: McpService | None = None
         self.events: EventHub | None = None  # the page channel, set by the app
+        self.notices: Notices | None = None  # what the user is told about, set by the app
         # Set by the app (P4): code-execution chat replies lease the project's
         # Docker VM through it, and every turn holding a lease releases it here.
         self.docker: Any | None = None
@@ -1552,6 +1555,7 @@ class RunManager:
                 auto_run=auto_record.number if auto_record is not None else None,
                 cycle=auto_request.cycle if auto_request is not None else None,
                 round_n=round_n, global_roots=await asyncio.to_thread(global_code_roots, self.settings.home),
+                on_saved=partial(self._access_asked, store),
             )
             if active.code_tools is None:
                 active.access_watch = self._start_access_watch(project_id, active.access_turn)
@@ -2635,6 +2639,42 @@ class RunManager:
             async with self.locks.project_lock(project_id):
                 RequestStore(store).note_host_warnings(warnings)
 
+    @never_raises
+    def _access_asked(self, store: ProjectStore, request: AccessRequest) -> None:
+        if self.notices is None or not request.pending:
+            return
+        request_id = request.id  # the notice keeps no more of it: its items can be long
+        self.notices.send(
+            "input", store.project.id, f"Auto {request.auto_run}" if request.auto_run is not None else "",
+            f"{short(request.agent_name)} asks for access",
+            current=lambda: any(item.id == request_id and item.pending for item in RequestStore(store).load().requests))
+
+    @never_raises
+    def _reply_ended(self, active: ActiveRun) -> None:
+        """A chat reply the user waited for. Auto, workflow and compaction turns have their own notices."""
+
+        seconds = asyncio.get_running_loop().time() - active.started_monotonic
+        if (self.notices is None or active.auto_request is not None or active.compact
+                or active.config.workflow is not None or active.record.status not in ("complete", "error")
+                or seconds < REPLY_SECONDS):
+            return
+        ended = "replied" if active.record.status == "complete" else "could not reply"
+        self.notices.send(
+            "reply", active.key.project_id, "", f"{short(active.config.name)} {ended}",
+            path=f"/chat?agent={active.key.session_id}", view=f"chat:{active.key.project_id}:{active.key.session_id}")
+
+    def known_quota_stop(self, provider: str) -> RateLimitObservation | None:
+        """After a provider refused for quota: the window that explains it, when one is known. It is
+        only for a notice, so it never raises into the stop itself."""
+
+        try:
+            reports = [self.usage.report(provider, window) for window in ("five_hour", "seven_day")]
+            return next((item for item in reports
+                         if item is not None and quota_verdict(item, settings=self.settings) == "pause"), None)
+        except Exception:
+            LOGGER.warning("the quota window of %s could not be looked up", provider, exc_info=True)
+            return None
+
     async def _finish_access_turn(self, active: ActiveRun) -> None:
         """Stop the request watch and take what is left, before the session lock
         (the project lock is always taken first)."""
@@ -2773,6 +2813,7 @@ class RunManager:
             if not active.completion.done():
                 active.completion.set_exception(exc)
         finally:
+            self._reply_ended(active)  # here, so that a round ended by the fallback is told too
             if active.mcp_turn is not None and active.auto_request is None and self.mcp is not None:
                 self.mcp.forget(active.mcp_turn)  # chat: the URL answers 404 from here, on every path
             if active.download_turn is not None and self.downloads is not None and not active.download_ended:

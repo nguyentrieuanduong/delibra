@@ -186,6 +186,8 @@ class TaskRun:
     # The titles of the items it works on. A new list can give its id to another item, whose
     # history this is not.
     about: list[str] = field(default_factory=list)
+    # How often it has come to wait: tells one pause or wait from the next.
+    waits: int = 0
 
     @property
     def version(self) -> tuple[str, int]:

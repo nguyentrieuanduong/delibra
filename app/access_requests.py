@@ -775,6 +775,7 @@ class AccessTurn:
     round_n: int
     global_roots: list[str]
     requests: list[AccessRequest] = field(default_factory=list)
+    on_saved: Callable[[AccessRequest], object] | None = None  # the user's notice; never raises
     _warnings: dict[str, None] = field(default_factory=dict)
     _consumed: set[tuple[str, str]] = field(default_factory=set)
     _unparsed: dict[str, tuple[int, int]] = field(default_factory=dict)
@@ -942,6 +943,8 @@ class AccessTurn:
             self.warn(VIEW_STALE)
             request = exc.saved
         self.requests.append(request)
+        if self.on_saved is not None:
+            self.on_saved(request)
         return request
 
     def _reject(self, name: str, reason: str) -> None:
