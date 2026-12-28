@@ -325,7 +325,8 @@ class DownloadManager:
         self.events = events or EventHub()
         self.notices: Notices | None = None  # what the user is told about, set by the app
         # Whether the user stopped the run, task or reply that asked for a download, set by the app.
-        self.stopped_by_user: Callable[[str, DownloadRecord], bool] = lambda _project_id, _record: False
+        self.stopped_by_user: Callable[[str], Callable[[DownloadRecord], bool]] = lambda _project_id: (
+            lambda _record: False)
         self.commands = dict(provider_commands)
         self.fetcher = fetcher or Fetcher()
         self.model_check = model_check or run_model_check
@@ -372,17 +373,22 @@ class DownloadManager:
             self.notices.batch(
                 "input", project_id, "download", rid, one="waits for your approval",
                 many="Several downloads wait for your approval",
-                waiting=lambda ids: {item.id for item in store.load().requests if item.id in ids
-                                     and item.state == "awaiting" and not self._abandoned(project_id, item)})
+                waiting=partial(self._still_awaiting, project_id, store))
 
-    def _abandoned(self, project_id: str, record: DownloadRecord) -> bool:
-        """Asked when the notice goes out, so that no way of stopping has to say it (review round 3)."""
+    def _still_awaiting(self, project_id: str, store: DownloadStore, ids: set[str]) -> set[str]:
+        """Without those of work the user stopped. Asked when the notice goes out, so that no way of
+        stopping has to say it, and once per turn, however many downloads it asked for."""
 
+        turns: dict[tuple[int | None, str, int | None], list[DownloadRecord]] = {}
+        for item in store.load().requests:
+            if item.id in ids and item.state == "awaiting":
+                turns.setdefault((item.auto_run, item.agent, item.round_n), []).append(item)
         try:
-            return self.stopped_by_user(project_id, record)
+            stopped = self.stopped_by_user(project_id) if turns else None
+            return {item.id for items in turns.values() if not stopped(items[0]) for item in items}
         except Exception:
-            LOGGER.warning("whether download %s is still wanted could not be read", record.id, exc_info=True)
-            return False
+            LOGGER.warning("whether downloads are still wanted could not be read", exc_info=True)
+            return {item.id for items in turns.values() for item in items}
 
     def _publish_all(self) -> None:
         # Every project's pages: a finished conversion moves every queue position. Also the

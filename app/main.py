@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import asyncio
 import functools
 import os
@@ -324,10 +325,11 @@ def create_app(
                                          closed=app.state.restore_gate.reason)
             app.state.quota_notices = quota_notices
 
-            def stopped_by_user(project_id: str, record: DownloadRecord) -> bool:
-                if record.auto_run:
-                    return auto_manager.stopped_by_user(project_id, record.auto_run)
-                return workflow_manager.stopped_by_user(project_id, record.agent, record.round_n)
+            def stopped_by_user(project_id: str) -> Callable[[DownloadRecord], bool]:
+                store = ProjectStore(registry.get(project_id))  # one for all: it reads the agents' folders once
+                return lambda record: (
+                    auto_manager.stopped_by_user(store, record.auto_run) if record.auto_run else
+                    workflow_manager.stopped_by_user(store, record.agent, record.round_n))
 
             download_manager.stopped_by_user = stopped_by_user
             for reporter in (manager, download_manager, auto_manager, workflow_manager):

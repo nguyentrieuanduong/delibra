@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
+from functools import partial
 import gc
 import json
 from pathlib import Path
@@ -147,9 +148,9 @@ def asking(manager) -> DownloadManager:
     """A download manager that asks this Auto or workflow manager what the user stopped, as in the app."""
 
     downloads = DownloadManager(manager.settings, {}, fetcher=auto.StubFetcher())
-    downloads.stopped_by_user = lambda project_id, item: (
-        manager.stopped_by_user(project_id, item.auto_run) if item.auto_run else
-        manager.stopped_by_user(project_id, item.agent, item.round_n))
+    downloads.stopped_by_user = lambda project_id: partial(
+        lambda store, item: manager.stopped_by_user(store, item.auto_run) if item.auto_run else
+        manager.stopped_by_user(store, item.agent, item.round_n), ProjectStore(manager.registry.get(project_id)))
     return downloads
 
 
@@ -643,11 +644,93 @@ async def test_a_download_of_workflow_work_the_user_stopped_waits_silently(bench
     assert new == ([("input", "1 download waits for your approval")] if how == "nothing" else [])
 
 
+WAITS = [("input", "1 download waits for your approval")]
+
+
+def downloads_told(notices: Notices) -> list[tuple[str, str]]:
+    return [item for item in told(notices) if "download" in item[1]]
+
+
+async def test_a_stopped_reply_in_an_open_workflow_chat_is_silent(bench) -> None:  # noqa: F811
+    manager, project_id = bench.manager, bench.project_id
+    manager.runner.downloads = asking(manager)
+    notices = listen(manager, manager.runner.downloads, batch_seconds=0.6)
+    bench.factory.outputs += [*say("ONE"), PlannedOutput("X", shell=auto._HOLD_TURN)]
+    await bench.start(definition(task("a", "chat")))
+    await bench.until_task("a", "chat")
+    await manager.ask(project_id, 1, "a", None, "And?")
+    await bench.until(lambda run: run.tasks["a"].active())
+    await asyncio.sleep(0.3)
+    [session_id] = manager.get(project_id, 1).tasks["a"].sessions.values()
+    waits_for_approval(manager.runner.downloads, ProjectStore(manager.registry.get(project_id)), session_id, round_n=2)
+    await manager.stop_task(project_id, 1, "a")
+    assert manager.get(project_id, 1).tasks["a"].status == "chat"  # the task itself stays open
+    await asyncio.sleep(0.8)
+    assert downloads_told(notices) == []
+
+
+@pytest.mark.parametrize("mode", ["chat", "debate"])
+@pytest.mark.parametrize("ended", [False, True])
+async def test_what_the_user_asks_for_after_a_stop_is_told(bench, mode: str, ended: bool) -> None:  # noqa: F811
+    manager, project_id = bench.manager, bench.project_id
+    manager.runner.downloads = asking(manager)
+    notices = listen(manager, manager.runner.downloads, batch_seconds=0.4)
+    bench.factory.outputs += [PlannedOutput("X", shell=auto._HOLD_TURN), *(
+        say("Y") if ended else [PlannedOutput("Y", shell="sleep 1.2")])]
+    await bench.start(definition(task("a", mode)))
+    await bench.until(lambda run: run.tasks["a"].active())
+    await asyncio.sleep(0.3)
+    session_id = manager.get(project_id, 1).tasks["a"].active()[0].session_id
+    store = ProjectStore(manager.registry.get(project_id))
+    await manager.stop_task(project_id, 1, "a")
+    waits_for_approval(manager.runner.downloads, store, session_id, round_n=1)
+    await asyncio.sleep(0.6)
+    assert downloads_told(notices) == []
+    role = manager.get(project_id, 1).tasks["a"].turns[0].role
+    await manager.ask(project_id, 1, "a", role if mode == "debate" else None, "Get the paper")
+    await bench.until(lambda run: len(run.tasks["a"].turns) == 2 and (not ended or not run.tasks["a"].active()))
+    waits_for_approval(manager.runner.downloads, store, session_id, round_n=2)
+    await asyncio.sleep(0.6)
+    assert downloads_told(notices) == WAITS
+
+
+async def test_a_retried_task_wants_its_downloads_again(bench) -> None:  # noqa: F811
+    manager, project_id = bench.manager, bench.project_id
+    manager.runner.downloads = asking(manager)
+    notices = listen(manager, manager.runner.downloads, batch_seconds=1.5)
+    bench.factory.outputs += [*say("ONE"), PlannedOutput("TWO", shell=auto._HOLD_TURN),
+                              PlannedOutput("TWO", shell="sleep 2")]
+    await bench.start(definition(task("a", "debate")))
+    await bench.until(lambda run: len(run.tasks["a"].turns) == 2)
+    await asyncio.sleep(0.3)
+    first = manager.get(project_id, 1).tasks["a"].turns[0]
+    waits_for_approval(manager.runner.downloads, ProjectStore(manager.registry.get(project_id)), first.session_id,
+                       round_n=first.round_n)
+    await manager.stop_task(project_id, 1, "a")
+    await manager.retry(project_id, 1, "a")
+    await asyncio.sleep(1.6)
+    assert downloads_told(notices) == WAITS
+
+
+async def test_many_downloads_of_one_agent_are_looked_up_once(tmp_path, monkeypatch) -> None:
+    manager, project_id, session_id, store = chat.setup_manager(tmp_path)
+    asked, downloads = [], DownloadManager(manager.settings, {}, fetcher=auto.StubFetcher())
+    downloads.stopped_by_user = lambda project: asked.append(project) or (
+        lambda item: asked.append((item.agent, item.round_n)) or False)
+    notices = listen(manager, downloads, batch_seconds=0.2)
+    for round_n in [1] * 20 + [2]:
+        waits_for_approval(downloads, store, session_id, round_n=round_n)
+    await asyncio.sleep(0.4)
+    assert downloads_told(notices) == [("input", "Several downloads wait for your approval")]
+    assert asked[:3] == [project_id, (session_id, 1), (session_id, 2)] and len(asked) % 3 == 0
+
+
 @pytest.mark.parametrize("cancelled", [False, True])
 async def test_a_download_of_a_cancelled_chat_reply_waits_silently(tmp_path, cancelled: bool) -> None:
     manager, project_id, session_id, store = chat.setup_manager(tmp_path, mode="sleep" if cancelled else "success")
     downloads = DownloadManager(manager.settings, {}, fetcher=auto.StubFetcher())
-    downloads.stopped_by_user = lambda project, item: manager.stopped_by_user(project, item.agent, item.round_n)
+    downloads.stopped_by_user = lambda _project_id: (
+        lambda item: manager.stopped_by_user(store, item.agent, item.round_n))
     notices = listen(manager, downloads, batch_seconds=0.3)
     key = await manager.start(project_id, session_id, "Hello")
     waits_for_approval(downloads, store, session_id, round_n=key.round_n)
@@ -659,7 +742,7 @@ async def test_a_download_of_a_cancelled_chat_reply_waits_silently(tmp_path, can
 async def test_a_download_whose_run_cannot_be_read_is_told(tmp_path) -> None:
     manager, _project_id, session_id, store = chat.setup_manager(tmp_path)
     downloads = DownloadManager(manager.settings, {}, fetcher=auto.StubFetcher())
-    downloads.stopped_by_user = lambda _project, _item: 1 / 0
+    downloads.stopped_by_user = lambda _project_id: lambda _item: 1 / 0
     notices = listen(manager, downloads, batch_seconds=0.05)
     waits_for_approval(downloads, store, session_id, round_n=1)
     await asyncio.sleep(0.2)

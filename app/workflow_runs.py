@@ -1068,10 +1068,14 @@ class WorkflowRunStore:
         return run
 
     def by_id(self, run_id: str) -> WorkflowRun:
-        found = next((run for run in self.list()[0] if run.id == run_id), None)
-        if found is None:
-            raise NotFoundError("workflow run not found")
-        return found
+        for number in reversed(self._numbers()):  # one by one: it is mostly the newest
+            try:
+                run = self.load(number)
+            except StorageError:
+                continue
+            if run.id == run_id:
+                return run
+        raise NotFoundError("workflow run not found")
 
     def list(self) -> tuple[list[WorkflowRun], list[int]]:
         """Runs, newest first, and the numbers of runs that cannot be read."""

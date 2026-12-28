@@ -3344,14 +3344,15 @@ class RunManager:
         active.cancel_requested = True
         return True
 
-    def stopped_by_user(self, project_id: str, session_id: str, round_n: int | None) -> bool:
-        """Whether the user cancelled this chat reply."""
+    def stopped_by_user(self, store: ProjectStore, session_id: str, round_n: int | None) -> bool:
+        """Whether the user cancelled this chat reply. Also asked from a thread, hence the copy."""
 
-        active = next((run for key, run in self._active.items()
-                       if (key.project_id, key.session_id, key.round_n) == (project_id, session_id, round_n)), None)
+        asked = (store.project.id, session_id, round_n)
+        active = next((run for key, run in list(self._active.items())
+                       if (key.project_id, key.session_id, key.round_n) == asked), None)
         if active is not None:
             return active.cancel_requested
-        rounds = ProjectStore(self.registry.get(project_id)).load_session(session_id).rounds
+        rounds = store.load_session(session_id).rounds
         return any(item.n == round_n and item.status == "cancelled" for item in rounds)
 
     async def finish_auto_cancel(self, key: RunKey) -> None:

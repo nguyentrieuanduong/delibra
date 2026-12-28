@@ -2716,8 +2716,9 @@ class AutoManager:
             return False
         return record.status in ("stopped", "error") and record.finished_at == entry["stop"]
 
-    def stopped_by_user(self, project_id: str, number: int) -> bool:
-        return ProjectStore(self.registry.get(project_id)).load_auto_run_reference(str(number)).stop_requested
+    @staticmethod
+    def stopped_by_user(store: ProjectStore, number: int) -> bool:
+        return store.load_auto_run_reference(str(number)).stop_requested
 
     async def stop(self, project_id: str, auto_id: str) -> AutoRunRecord:
         project = self.registry.get(project_id)

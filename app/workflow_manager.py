@@ -137,6 +137,9 @@ class WorkflowManager:
         self.quota_notices: QuotaNotices | None = None
         self.pool = TurnPool(lambda: read_workflow_pools(settings.home))
         self._live: dict[str, _Live] = {}  # by project id: one executing workflow per project
+        # By session: the last turn that a stop of its task covers, until the task itself goes on. Not
+        # saved: only notices of the last minute ask for it.
+        self._stopped_turns: dict[str, int] = {}
         self._backoff = backoff or (lambda attempt: min(
             settings.auto_retry_backoff_seconds * 2 ** (attempt - 1), 4 * settings.auto_retry_backoff_seconds))
         self._closing = False
@@ -388,6 +391,8 @@ class WorkflowManager:
         """Run one attempt until it needs the user, is done, or may not go on. When it is replaced
         meanwhile, what it still brings is kept with it and changes nothing else (R5)."""
 
+        for session_id in task.sessions.values():
+            self._stopped_turns.pop(session_id, None)  # it goes on, so what it asked for counts again
         window = None  # the quota window that paused the task
         try:
             while task.status == "running" and self._wanted(live, task):
@@ -458,21 +463,29 @@ class WorkflowManager:
             return None
         return run if run.id == run_id and run.status not in ("done", "stopped") else None
 
-    def stopped_by_user(self, project_id: str, session_id: str, round_n: int | None) -> bool:
-        """Whether the user stopped or ended what this agent worked on, or replaced it: its task, its
-        path or the whole run. Of an agent that is no workflow's: whether they cancelled its reply."""
+    def stopped_by_user(self, store: ProjectStore, session_id: str, round_n: int | None) -> bool:
+        """Whether the user stopped the turn in which this agent asked for something, ended its run or
+        path, or replaced its task. What they ask for after a stop counts again. Of an agent that is
+        no workflow's: whether they cancelled its reply. Also asked from a thread, hence the copy."""
 
-        files = self.files(project_id)
-        copy = files.store.load_session(session_id).workflow
-        if copy is None:
-            return self.runner.stopped_by_user(project_id, session_id, round_n)
-        live = self._live.get(project_id)
-        run = live.run if live is not None and live.run.id == copy.run_id else next(
-            item for item in files.list()[0] if item.id == copy.run_id)
-        task = next((item for item in run.tasks.values() if session_id in item.sessions.values()), None)
+        live = self._live.get(store.project.id)
+        run = None if live is None else live.run
+        task = None if run is None else self._task_of(run, session_id)
+        if run is None or task is None:
+            copy = store.load_session(session_id).workflow
+            if copy is None:
+                return self.runner.stopped_by_user(store, session_id, round_n)
+            if run is None or run.id != copy.run_id:
+                run = WorkflowRunStore(store).by_id(copy.run_id)
+                task = self._task_of(run, session_id)
         return (run.status == "stopped" or task is None or not is_current(run, task)
-                or (task.status, task.pause) == ("paused", "stopped")
-                or (live is not None and live.run is run and task.id in live.stopping))
+                or (round_n or 0) <= self._stopped_turns.get(session_id, 0)
+                or any((turn.session_id, turn.round_n, turn.status) == (session_id, round_n, "cancelled")
+                       for turn in list(task.turns)))
+
+    @staticmethod
+    def _task_of(run: WorkflowRun, session_id: str) -> TaskRun | None:
+        return next((task for task in list(run.tasks.values()) if session_id in list(task.sessions.values())), None)
 
     @never_raises
     def _tell_asked(self, live: _Live, task: TaskRun, questions: list[Question]) -> None:
@@ -1080,6 +1093,7 @@ class WorkflowManager:
         if worker is None:
             raise ConflictError("This task has no turn to stop")
         live.stopping.add(task_id)
+        self._stopped_turns.update({turn.session_id: turn.round_n for turn in task.turns})  # in order: the last
         self.pool.recheck()
         await self._cancel_turns(live, [task])
         await asyncio.gather(asyncio.shield(worker), return_exceptions=True)
