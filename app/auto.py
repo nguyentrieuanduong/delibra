@@ -2739,6 +2739,9 @@ class AutoManager:
                             )
                     record.stop_requested = True
                     store.save_auto_run(record)
+                    if self.downloads is not None:
+                        self.downloads.agents_stopped(
+                            project_id, store.root, [item.session_id for item in record.participants])
                     active_key = expected_key
                     if active_key is None:
                         self._transition_terminal_locked(

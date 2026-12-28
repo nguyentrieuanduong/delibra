@@ -153,7 +153,7 @@ class Notices:
         def send() -> None:
             if self._batches.get(key) is not batch:
                 return  # its project was restored meanwhile
-            if waiting is not None and self._gate.reason(project_id) is not None:
+            if waiting is not None and any(batch.values()) and self._gate.reason(project_id) is not None:
                 loop.call_later(self._batch_seconds, send)  # a refused restore leaves the old data in place
                 return
             del self._batches[key]

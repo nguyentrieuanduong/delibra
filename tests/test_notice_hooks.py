@@ -183,6 +183,25 @@ async def test_a_download_of_a_turn_the_user_stopped_waits_silently(tmp_path, mo
     assert told(notices) == []
 
 
+async def test_a_stop_also_silences_the_downloads_of_the_runs_earlier_turns(tmp_path) -> None:
+    manager, _factory, project_id, session_ids, store = auto_manager_fixture(tmp_path, [
+        PlannedOutput("A", downloads=(auto.request_file("https://arxiv.org/pdf/1"),)),
+        PlannedOutput("B", shell=auto._HOLD_TURN)], run_timeout=30)
+    auto.enable_downloads(store, approval="manual")
+    manager.downloads = manager.runner.downloads = DownloadManager(manager.settings, {}, fetcher=auto.StubFetcher())
+    notices = listen(manager, manager.runner, manager.downloads, batch_seconds=2.5)
+    created = await manager.create(project_id, topic="T", participant_ids=session_ids, agreement_policy="all_agree",
+                                   max_cycles=1, preparation_enabled=False, pause_on_blocking_questions=False)
+    async with asyncio.timeout(2):
+        while (key := manager.get(project_id, created.id).active_key) is None or key.session_id != session_ids[1]:
+            await asyncio.sleep(0.02)
+    await asyncio.sleep(0.2)
+    await manager.stop(project_id, created.id)
+    assert [item.state for item in DownloadStore(store.root).load().requests] == ["awaiting"]
+    await asyncio.sleep(2.7)
+    assert told(notices) == []
+
+
 @pytest.mark.parametrize("output, reason", [
     (dict(content="q", failure_mode="quota-stderr"), "paused: provider quota exhausted"),
     (dict(content="x", provider_error=True), ""),
@@ -558,6 +577,26 @@ async def test_a_workflow_question_found_after_a_stop_is_kept_and_silent(bench, 
     run = bench.manager.get(bench.project_id, 1)
     book = bench.manager.questions(bench.manager.files(bench.project_id), run).load()
     assert [item.id for item in book.questions] == ["Q1"]
+    assert told(notices) == []
+
+
+@pytest.mark.parametrize("how", ["stop", "end"])
+async def test_a_workflow_stop_also_silences_the_downloads_of_earlier_turns(bench, how: str) -> None:  # noqa: F811
+    downloads = DownloadManager(bench.manager.settings, {}, fetcher=auto.StubFetcher())
+    bench.manager.runner.downloads = downloads
+    notices = listen(bench.manager, downloads, batch_seconds=0.3)
+    bench.factory.outputs += [PlannedOutput("A", shell=auto._HOLD_TURN)]
+    await bench.start(definition(task("a")))
+    await bench.until(lambda run: run.tasks["a"].active())
+    await asyncio.sleep(0.4)
+    [session_id] = bench.manager.get(bench.project_id, 1).tasks["a"].sessions.values()
+    store = DownloadStore(ProjectStore(bench.manager.registry.get(bench.project_id)).root)
+    record = store.add("https://arxiv.org/pdf/1", purpose="", filename=None, flags=[], auto_run=None, cycle=None,
+                       round_n=1, agent=session_id, agent_name="Lead", folder="downloads")
+    store.update(record.id, state="awaiting")
+    downloads._awaiting(SimpleNamespace(project_id=bench.project_id, stopped=False), store, record.id)
+    await (bench.manager.stop_task(bench.project_id, 1, "a") if how == "stop" else bench.manager.end(bench.project_id, 1))
+    await asyncio.sleep(0.5)
     assert told(notices) == []
 
 

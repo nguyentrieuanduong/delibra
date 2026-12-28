@@ -3320,7 +3320,7 @@ class RunManager:
         async with self.locks.project_sessions(key.project_id, [key.session_id]):
             store = ProjectStore(self.registry.get(key.project_id))
             self._require_turn_owner(store, store.load_session(key.session_id), workflow)
-            self._claim_cancel(active)
+            self._claim_cancel(active, store)
         await self._terminate(active)
         await asyncio.shield(active.completion)
 
@@ -3341,13 +3341,13 @@ class RunManager:
             or process.returncode is not None
         ):
             return False
-        self._claim_cancel(active)
+        active.cancel_requested = True
         return True
 
-    def _claim_cancel(self, active: ActiveRun) -> None:
+    def _claim_cancel(self, active: ActiveRun, store: ProjectStore) -> None:
         active.cancel_requested = True
-        if self.downloads is not None:
-            self.downloads.turn_stopped(active.key.project_id, active.key.session_id)
+        if self.downloads is not None and not active.finalized:  # else the agent may be in its next turn
+            self.downloads.agents_stopped(active.key.project_id, store.root, [active.key.session_id])
 
     async def finish_auto_cancel(self, key: RunKey) -> None:
         active = self._active.get(key)

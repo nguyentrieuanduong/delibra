@@ -2632,7 +2632,7 @@ class RecordingDownloads:
     def harvest(self, turn, *, final: bool) -> None:
         self.events.append(("harvest", final))
 
-    def turn_stopped(self, _project_id, _session_id) -> None:
+    def agents_stopped(self, _project_id, _store_root, _session_ids) -> None:
         pass
 
     def end_turn(self, turn) -> None:

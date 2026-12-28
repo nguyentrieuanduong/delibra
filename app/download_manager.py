@@ -456,14 +456,17 @@ class DownloadManager:
             turn.watch = None
 
     @never_raises
-    def turn_stopped(self, project_id: str, session_id: str) -> None:
-        """The user stopped the agent's turn: its requests are kept and wait, without a notice."""
+    def agents_stopped(self, project_id: str, store_root: Path, session_ids: Iterable[str]) -> None:
+        """The user stopped these agents, all of a run's or a reply's one: their requests, also of
+        earlier turns, are kept and wait, without a notice."""
 
-        turn = self._turns.get((project_id, session_id))
-        if turn is not None:
-            turn.stopped = True
-            if self.notices is not None:
-                self.notices.withdraw("input", project_id, "download", turn.ids)
+        stopped = set(session_ids)
+        for session_id in stopped:
+            if (turn := self._turns.get((project_id, session_id))) is not None:
+                turn.stopped = True
+        if self.notices is not None:
+            self.notices.withdraw("input", project_id, "download", [
+                item.id for item in DownloadStore(store_root).load().requests if item.agent in stopped])
 
     def end_turn(self, turn: DownloadTurn) -> None:
         key = (turn.project_id, turn.session_id)
