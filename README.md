@@ -916,6 +916,33 @@ global instruction heading — 26 prompts in all.
   wording, and the tab warns where it matters. Locked placeholders, staged-file
   checks and digests stay enforced whatever the wording.
 
+## Notifications
+
+Delibra can tell you through the browser when it needs you or when something you wait for has
+ended. Allow it once under **Settings → Notifications**; the switches there choose what you
+hear about: a question or approval that waits for you, the end of an Auto or workflow run, a
+quota stop, low quota, a chat reply that took 2 minutes or more, other questions, and failed
+downloads or conversions. "Quota is back" is off by default and comes at most once per run,
+ever, so a run you leave stopped never reminds you again.
+
+- A Delibra project list, chat or workflow run page (not the list of workflows) must be open in the browser. Browsers allow
+  notifications only on `localhost` or HTTPS.
+- However many tabs of one browser are open, one shows the notification. If you are looking at the
+  page it is about, that page blinks instead. Another browser or profile shows its own, and a browser
+  that blocks site storage can repeat one that has already blinked.
+- Browsers allow about six connections to one address over plain HTTP. Each open chat or workflow run
+  page keeps one, and a chat a second one while an agent works; all project lists together keep one.
+  With six in use, further pages wait.
+- The text names the project, the agent and the event, never what was asked or answered.
+  Over plain HTTP, pages on your network get no names and can only blink. A proxy or tunnel on
+  this machine looks local to Delibra, so pages behind it do get the names.
+- What was already announced about quota is kept in `~/.delibra/notices.json`.
+- **Going back to an older Delibra.** Workflow runs saved since this version hold a new field, `waits`. An older
+  Delibra lists them as "cannot be read", in the run list and wherever it needs all runs, and leaves their files alone.
+  Do not use Clear and reset there. They open again after an update. To keep working on one in the older version, stop
+  Delibra, copy the project's `.delibra` folder, and remove every `"waits": <number>` from that run's
+  `.delibra/workflow-runs/run-<number>/run.json`; nothing else is lost.
+
 ## Auto discussions and live timeouts
 
 Auto runs display and store a per-project number while retaining an internal UUID
