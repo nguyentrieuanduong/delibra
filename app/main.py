@@ -25,6 +25,7 @@ from app.agents.codex import CodexAdapter
 from app.auto import AutoManager
 from app.converter_models import mark_interrupted
 from app.download_manager import DownloadManager
+from app.download_store import DownloadRecord
 from app.coding import CodingEnvState, build_capable, cli_newer_than_verified
 from app.config import Settings, read_config_file, write_config_file
 from app.docker_backend import DockerController
@@ -322,6 +323,13 @@ def create_app(
             quota_notices = QuotaNotices(notices, usage_monitor, app_settings, still_stopped,
                                          closed=app.state.restore_gate.reason)
             app.state.quota_notices = quota_notices
+
+            def stopped_by_user(project_id: str, record: DownloadRecord) -> bool:
+                if record.auto_run:
+                    return auto_manager.stopped_by_user(project_id, record.auto_run)
+                return workflow_manager.stopped_by_user(project_id, record.agent, record.round_n)
+
+            download_manager.stopped_by_user = stopped_by_user
             for reporter in (manager, download_manager, auto_manager, workflow_manager):
                 reporter.notices = notices
             auto_manager.quota_notices = workflow_manager.quota_notices = quota_notices

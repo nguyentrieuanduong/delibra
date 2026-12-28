@@ -12,7 +12,7 @@ keeps its slot until its CLI is gone (`_ended`); nothing else starts.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import logging
@@ -285,10 +285,8 @@ class WorkflowManager:
                 open_for_input(run)
                 run.status, run.reason, run.finished_at = "stopped", reason, utc_now()
                 self._save(files, run)
-                self._silence_downloads(project_id, files.store, run.tasks.values())
             return run
         live.run.status, live.run.reason = "stopped", reason
-        self._silence_downloads(project_id, live.files.store, live.run.tasks.values())
         self._change(live)
         await self._halt(live)
         return live.run
@@ -300,11 +298,6 @@ class WorkflowManager:
         await self._cancel_turns(live, live.run.tasks.values())
         if live.driver is not None:
             await asyncio.shield(live.driver)
-
-    def _silence_downloads(self, project_id: str, store: ProjectStore, tasks: Iterable[TaskRun]) -> None:
-        if self.runner.downloads is not None:
-            self.runner.downloads.agents_stopped(
-                project_id, store.root, [item for task in tasks for item in task.sessions.values()])
 
     async def _cancel_turns(self, live: _Live, tasks) -> None:
         keys = [RunKey(live.run.project_id, turn.session_id, turn.round_n)
@@ -464,6 +457,22 @@ class WorkflowManager:
         except StorageError:
             return None
         return run if run.id == run_id and run.status not in ("done", "stopped") else None
+
+    def stopped_by_user(self, project_id: str, session_id: str, round_n: int | None) -> bool:
+        """Whether the user stopped or ended what this agent worked on, or replaced it: its task, its
+        path or the whole run. Of an agent that is no workflow's: whether they cancelled its reply."""
+
+        files = self.files(project_id)
+        copy = files.store.load_session(session_id).workflow
+        if copy is None:
+            return self.runner.stopped_by_user(project_id, session_id, round_n)
+        live = self._live.get(project_id)
+        run = live.run if live is not None and live.run.id == copy.run_id else next(
+            item for item in files.list()[0] if item.id == copy.run_id)
+        task = next((item for item in run.tasks.values() if session_id in item.sessions.values()), None)
+        return (run.status == "stopped" or task is None or not is_current(run, task)
+                or (task.status, task.pause) == ("paused", "stopped")
+                or (live is not None and live.run is run and task.id in live.stopping))
 
     @never_raises
     def _tell_asked(self, live: _Live, task: TaskRun, questions: list[Question]) -> None:
@@ -1071,7 +1080,6 @@ class WorkflowManager:
         if worker is None:
             raise ConflictError("This task has no turn to stop")
         live.stopping.add(task_id)
-        self._silence_downloads(project_id, live.files.store, [task])
         self.pool.recheck()
         await self._cancel_turns(live, [task])
         await asyncio.gather(asyncio.shield(worker), return_exceptions=True)

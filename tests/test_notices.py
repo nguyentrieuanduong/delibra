@@ -132,7 +132,7 @@ async def test_what_was_settled_before_the_batch_goes_out_is_left_out(tmp_path: 
     def ask(*ids: str) -> None:
         for item in ids:
             notices.batch("input", project, "download", item, one="waits", many="Several wait",
-                          waiting=lambda: waiting)
+                          waiting=lambda ids: ids & waiting)
 
     ask("D1", "D2")
     await asyncio.sleep(0.1)
@@ -301,7 +301,7 @@ async def test_what_came_during_a_refused_restore_is_told_when_the_project_opens
         await asyncio.sleep(0)
         await gate.close(project.id)
         notices.batch("failed", project.id, "download", "D1", one="failed", many="failed")
-        notices.batch("input", project.id, "download", "D2", one="waits", many="Several wait", waiting=lambda: {"D2"})
+        notices.batch("input", project.id, "download", "D2", one="waits", many="Several wait", waiting=lambda ids: ids & {"D2"})
         await asyncio.sleep(0.4)
         gate.open(project.id)  # refused: the old data is still there, and nothing was forgotten
         assert sorted(item["body"] for item in await listening) == ["1 download failed", "1 download waits"]

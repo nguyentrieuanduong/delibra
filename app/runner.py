@@ -3320,7 +3320,7 @@ class RunManager:
         async with self.locks.project_sessions(key.project_id, [key.session_id]):
             store = ProjectStore(self.registry.get(key.project_id))
             self._require_turn_owner(store, store.load_session(key.session_id), workflow)
-            self._claim_cancel(active, store)
+            active.cancel_requested = True
         await self._terminate(active)
         await asyncio.shield(active.completion)
 
@@ -3344,10 +3344,15 @@ class RunManager:
         active.cancel_requested = True
         return True
 
-    def _claim_cancel(self, active: ActiveRun, store: ProjectStore) -> None:
-        active.cancel_requested = True
-        if self.downloads is not None and not active.finalized:  # else the agent may be in its next turn
-            self.downloads.agents_stopped(active.key.project_id, store.root, [active.key.session_id])
+    def stopped_by_user(self, project_id: str, session_id: str, round_n: int | None) -> bool:
+        """Whether the user cancelled this chat reply."""
+
+        active = next((run for key, run in self._active.items()
+                       if (key.project_id, key.session_id, key.round_n) == (project_id, session_id, round_n)), None)
+        if active is not None:
+            return active.cancel_requested
+        rounds = ProjectStore(self.registry.get(project_id)).load_session(session_id).rounds
+        return any(item.n == round_n and item.status == "cancelled" for item in rounds)
 
     async def finish_auto_cancel(self, key: RunKey) -> None:
         active = self._active.get(key)

@@ -2716,6 +2716,9 @@ class AutoManager:
             return False
         return record.status in ("stopped", "error") and record.finished_at == entry["stop"]
 
+    def stopped_by_user(self, project_id: str, number: int) -> bool:
+        return ProjectStore(self.registry.get(project_id)).load_auto_run_reference(str(number)).stop_requested
+
     async def stop(self, project_id: str, auto_id: str) -> AutoRunRecord:
         project = self.registry.get(project_id)
         store = ProjectStore(project)
@@ -2739,9 +2742,6 @@ class AutoManager:
                             )
                     record.stop_requested = True
                     store.save_auto_run(record)
-                    if self.downloads is not None:
-                        self.downloads.agents_stopped(
-                            project_id, store.root, [item.session_id for item in record.participants])
                     active_key = expected_key
                     if active_key is None:
                         self._transition_terminal_locked(

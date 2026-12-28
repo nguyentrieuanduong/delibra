@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import wraps
 import logging
@@ -137,9 +137,9 @@ class Notices:
 
     @never_raises
     def batch(self, kind: str, project_id: str, noun: str, item_id: str, *, one: str, many: str,
-              waiting: Callable[[], set[str]] | None = None) -> None:
+              waiting: Callable[[set[str]], set[str]] | None = None) -> None:
         """Things that come in bursts: one notice for all of the next seconds, "2 downloads and
-        1 conversion" + many. `waiting`: which ids still need the user, asked again at the end and
+        1 conversion" + many. `waiting`: which of these ids still need the user, asked again at the end and
         before a replay; as some may be settled by then, `many` is the whole text and names no number."""
 
         key = (project_id, kind)
@@ -153,26 +153,21 @@ class Notices:
         def send() -> None:
             if self._batches.get(key) is not batch:
                 return  # its project was restored meanwhile
-            if waiting is not None and any(batch.values()) and self._gate.reason(project_id) is not None:
+            if waiting is not None and self._gate.reason(project_id) is not None:
                 loop.call_later(self._batch_seconds, send)  # a refused restore leaves the old data in place
                 return
             del self._batches[key]
             if waiting is not None:
-                batch[noun] &= waiting()
+                batch[noun] = waiting(batch[noun])
             number = sum(map(len, batch.values()))
             if not number:
                 return
             things = " and ".join(count(len(ids), name) for name, ids in batch.items())
             self.send(kind, project_id, "", f"{things} {one}" if number == 1 else
                       f"{things} {many}" if waiting is None else many,
-                      current=None if waiting is None else lambda: bool(batch[noun] & waiting()))
+                      current=None if waiting is None else lambda: bool(waiting(batch[noun])))
 
         loop.call_later(self._batch_seconds, send)
-
-    def withdraw(self, kind: str, project_id: str, noun: str, ids: Iterable[str]) -> None:
-        """Take things out of a batch that has not gone out yet."""
-
-        self._batches.get((project_id, kind), {}).get(noun, set()).difference_update(ids)
 
     def forget(self, project_id: str) -> None:
         """The project's data was replaced by a restore, or the project moved or was removed: what
