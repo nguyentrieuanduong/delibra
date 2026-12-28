@@ -17,6 +17,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 
 from app import converter_formats as cf
 from app import browser_env, converter_env, converter_install, converter_models, platform_support, request_channels
+from app.notices import KINDS as NOTICE_KINDS, read_switches, save_switches
 from app.code_execution import (
     CONFIG_KEY as CODE_ROOTS_KEY,
     global_code_roots_view,
@@ -98,6 +99,7 @@ GLOBAL_TABS = (
     ("agents", "Agents", "/settings/agents"),
     ("converter", "Converter", "/settings/converter"),
     ("workflows", "Workflows", "/settings/workflows"),
+    ("notifications", "Notifications", "/settings/notifications"),
 )
 GLOBAL_TABS_LABELS = tuple((key, label) for key, label, _url in GLOBAL_TABS)
 
@@ -339,6 +341,11 @@ def _settings_page(
             **(library_context(request.app.state.settings.home, workflow_pools_typed) if tab == "workflows" else {}),
             **(_code_roots_context(request.app.state.settings.home, code_roots_typed) if tab == "agents" else {}),
             **(_browser_context(request) if tab == "access" else {}),
+            "notice_switches": (
+                [(kind, label, switches[kind]) for kind, (label, _on) in NOTICE_KINDS.items()]
+                if tab == "notifications" and (switches := read_switches(request.app.state.settings.home)) else []
+            ),
+            "quota_file_damaged": tab == "notifications" and request.app.state.quota_notices.damaged,
             "docker_orphans": _docker_orphans(request) if tab == "agents" else [],
             "request_channel_rows": (
                 _request_channel_rows(request.app.state.settings.home, request_channel_typed)
@@ -1250,6 +1257,20 @@ async def change_browser_pack(request: Request, action: Literal["install", "remo
         return _settings_page(request, "access", None, settings.allowed_clients, settings.allowed_hosts,
                               error=_sentence(problem), status_code=409)
     return RedirectResponse("/settings/access#downloads-heading", status_code=303)
+
+
+@router.post("/settings/notifications")
+async def save_notifications(request: Request):
+    _require_local(request)
+    form = await request.form()
+    async with request.app.state.global_settings_lock:
+        settings = request.app.state.settings
+        try:
+            save_switches(settings.home, {kind: kind in form for kind in NOTICE_KINDS})
+        except (StorageError, OSError, ValueError) as exc:
+            return _settings_page(request, "notifications", None, settings.allowed_clients, settings.allowed_hosts,
+                                  error=f"Nothing was saved: {exc}", status_code=422)
+    return RedirectResponse("/settings/notifications", status_code=303)
 
 
 # Declared last: /settings/preset-files is POST-only, so a GET for it is an unknown tab.

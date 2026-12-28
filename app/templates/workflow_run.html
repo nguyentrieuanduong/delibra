@@ -5,7 +5,7 @@
   <p><a href="{{ project_url(project.name, '/chat') }}">{{ project.name }}</a> · <a href="{{ project_url(project.name, '/workflows') }}">Workflows</a></p>
   {# One stream (GET /events): each change draws the status again. Fields being typed in keep
      their text through hx-preserve. #}
-  <div hx-ext="sse" sse-connect="/events?project={{ project.id|urlencode }}">
+  <div hx-ext="sse" sse-connect="/events?project={{ project.id|urlencode }}" data-notice-views="workflow:{{ project.id }}:{{ run.number }}">
     <div hx-get="{{ run_url }}/status" hx-trigger="sse:workflow delay:150ms" hx-target="#workflow-status" hx-swap="outerHTML" hidden></div>
     {% include "_workflow_status.html" %}
   </div>

@@ -1856,6 +1856,123 @@ function retargetDetachedSwap(detail, documentRoot) {
 
 // A copy for a new stream. The new stream replays the round from its start,
 // so the text the old one showed would otherwise appear twice.
+// Browser notifications (NT). The server decides what is worth telling; every open page hears
+// it, and exactly one acts. A page that is being looked at and shows the subject blinks. While
+// it is looked at, it holds one Web Lock per thing it shows: the browser frees them when the
+// tab closes or crashes, so the other tabs can always tell whether to stay quiet.
+const NOTICE_SEEN_KEY = "delibra.notices";
+const NOTICE_SEEN_MAX = 100;
+const VIEW_LOCK = "delibra-view:";
+
+function noticePath(url) {
+  // Only Delibra's own pages; "//host" would leave the site.
+  return typeof url === "string" && /^\/(projects\/[^\\]*)?$/.test(url) ? url : null;
+}
+
+function atPage(url, path, sessionId) {
+  // Whether a page is the one a notice opens. A chat is, whichever agent it shows, unless one is named.
+  const [target, query] = url.split("?");
+  const agent = new URLSearchParams(query || "").get("agent");
+  return target === path && (!agent || agent === sessionId);
+}
+
+function hasDraft(fields) {
+  // Anything typed, ticked or chosen that a new page would throw away.
+  return Array.prototype.some.call(fields, function (field) {
+    return field.options
+      ? field.selectedIndex !== Math.max(0, Array.from(field.options).findIndex((option) => option.defaultSelected))
+      : field.value !== field.defaultValue || Boolean(field.checked) !== Boolean(field.defaultChecked);
+  });
+}
+
+function firstToShow(storage, id) {
+  // Called under a lock. Without storage the notification's tag still replaces a duplicate silently.
+  try {
+    const seen = JSON.parse(storage.getItem(NOTICE_SEEN_KEY)) || [];
+    if (seen.includes(id)) {
+      return false;
+    }
+    storage.setItem(NOTICE_SEEN_KEY, JSON.stringify(seen.concat(id).slice(-NOTICE_SEEN_MAX)));
+  } catch (_error) {
+    // Blocked or damaged: go on.
+  }
+  return true;
+}
+
+// page: {looking(), views(), blink(notice), allowed(), locks, storage, show(notice, id)}
+async function takeNotice(notice, id, page) {
+  function lookedAt() {
+    return page.looking() && page.views().includes(notice.view);
+  }
+  if (!page.locks) { // plain HTTP: no notifications either, so every page looks after itself
+    if (lookedAt()) {
+      page.blink(notice);
+      return "blink";
+    }
+    return "none";
+  }
+  // Both ways of telling claim the notice under one lock, so a late tab never repeats it.
+  return page.locks.request("delibra-notice", async function () {
+    if (lookedAt()) {
+      if (!firstToShow(page.storage, id)) {
+        return "none";
+      }
+      page.blink(notice);
+      return "blink";
+    }
+    if (!notice.title || !page.allowed()) {
+      return "none";
+    }
+    const held = (await page.locks.query()).held || [];
+    const seenElsewhere = held.some(function (lock) {
+      return lock.name === VIEW_LOCK + notice.view;
+    });
+    if (seenElsewhere || !firstToShow(page.storage, id)) {
+      return "none";
+    }
+    page.show(notice, id);
+    return "shown";
+  });
+}
+
+function viewHolder(locks) {
+  let held = "";
+  let release = null;
+  return function hold(views) {
+    const wanted = views.join(" ");
+    if (!locks || wanted === held) {
+      return;
+    }
+    held = wanted;
+    if (release) {
+      release();
+      release = null;
+    }
+    if (!views.length) {
+      return;
+    }
+    const until = new Promise(function (resolve) {
+      release = resolve;
+    });
+    views.forEach(function (view) {
+      locks.request(VIEW_LOCK + view, { mode: "shared" }, function () {
+        return until;
+      });
+    });
+  };
+}
+
+function streamFrom(url, cursor) {
+  // A replaced stream has forgotten the last event id, so its URL carries it.
+  if (!cursor || !/^\/events(\?|$)/.test(url)) {
+    return url;
+  }
+  const [path, query] = url.split("?");
+  const params = new URLSearchParams(query || "");
+  params.set("after", cursor);
+  return path + "?" + params.toString();
+}
+
 function freshStreamElement(element) {
   const fresh = element.cloneNode(true);
   fresh.querySelectorAll(".live-text, .live-progress").forEach(function (node) {
@@ -2225,6 +2342,13 @@ if (typeof module !== "undefined" && module.exports) {
     formatRemainingSeconds,
     tickElapsedClocks,
     freshStreamElement,
+    noticePath,
+    atPage,
+    hasDraft,
+    firstToShow,
+    takeNotice,
+    viewHolder,
+    streamFrom,
     handleFocusDialogCancel,
     handleFocusDialogClosed,
     isDialogBackdropClick,
@@ -2640,6 +2764,7 @@ if (typeof document !== "undefined") {
     }
     const attempts = streamRetries.get(element) || 0;
     const fresh = freshStreamElement(element);
+    fresh.setAttribute("sse-connect", streamFrom(fresh.getAttribute("sse-connect"), noticeCursor));
     streamRetries.set(fresh, attempts + 1);
     element.replaceWith(fresh);
     window.setTimeout(function () {
@@ -2652,6 +2777,159 @@ if (typeof document !== "undefined") {
   document.addEventListener("htmx:sseOpen", function (event) {
     streamRetries.delete(event.target);
   });
+
+  let noticeCursor = null;
+  const noticeStreams = new WeakSet();
+  const noticeHost = document.querySelector("[data-notice-views]");
+
+  function chosenAgent() {
+    const composer = document.querySelector(".composer[data-session-id], form[data-session-id]");
+    return composer ? composer.dataset.sessionId : "";
+  }
+  function noticeViews() {
+    if (!noticeHost) {
+      return [];
+    }
+    const views = noticeHost.dataset.noticeViews.split(" ").filter(Boolean);
+    const chat = views.find(function (view) {
+      return view.startsWith("chat:");
+    });
+    if (chat && chosenAgent()) {
+      views.push(chat + ":" + chosenAgent());
+    }
+    return views;
+  }
+  function looking() {
+    return !document.hidden && document.hasFocus();
+  }
+  function notificationsAllowed() {
+    return "Notification" in window && window.isSecureContext && Notification.permission === "granted";
+  }
+  function blink(notice) {
+    const area = (notice.view === "quota" && document.getElementById("usage-area")) || document.querySelector("main");
+    area.classList.remove("notice-blink");
+    void area.offsetWidth; // starts the animation again
+    area.classList.add("notice-blink");
+    window.setTimeout(function () {
+      area.classList.remove("notice-blink");
+    }, 1300);
+  }
+  function showNotification(notice, id) {
+    const shown = new Notification(notice.title, { body: notice.body, tag: id });
+    shown.onclick = function () {
+      shown.close();
+      window.focus();
+      const url = noticePath(notice.url);
+      if (!url || atPage(url, window.location.pathname, chosenAgent())) {
+        return;
+      }
+      if (hasDraft(document.querySelectorAll("textarea, input, select"))) {
+        window.open(url, "_blank", "noopener");
+      } else {
+        window.location.assign(url);
+      }
+    };
+  }
+  const holdViews = viewHolder(navigator.locks);
+  let listening = false; // only a page that would hear a notice may keep the other tabs quiet
+  function holdShownViews() {
+    holdViews(listening && looking() ? noticeViews() : []);
+  }
+  let tellPosition = function () {}; // to the projects pages that wait for the shared stream
+  if (noticeHost) {
+    window.addEventListener("focus", holdShownViews);
+    window.addEventListener("blur", holdShownViews);
+    window.addEventListener("pageshow", holdShownViews);
+    window.addEventListener("pagehide", function () {
+      holdViews([]);
+    });
+    document.addEventListener("visibilitychange", holdShownViews);
+    document.addEventListener("htmx:afterSettle", holdShownViews);
+    document.addEventListener("htmx:sseOpen", function (event) {
+      const source = event.detail && event.detail.source;
+      const url = event.target.getAttribute && event.target.getAttribute("sse-connect");
+      if (!source || !/^\/events(\?|$)/.test(url || "") || noticeStreams.has(source)) {
+        return; // the browser's own reconnect opens the same source again
+      }
+      noticeStreams.add(source);
+      source.addEventListener("ready", function (message) {
+        noticeCursor = message.lastEventId;
+        listening = true;
+        holdShownViews();
+        tellPosition();
+      });
+      source.addEventListener("error", function () {
+        listening = false;
+        holdShownViews();
+      });
+      source.addEventListener("notice", function (message) {
+        noticeCursor = message.lastEventId;
+        takeNotice(JSON.parse(message.data), message.lastEventId, {
+          looking: looking,
+          views: noticeViews,
+          blink: blink,
+          allowed: notificationsAllowed,
+          locks: navigator.locks,
+          storage: browserStorage(window),
+          show: showNotification,
+        }).then(tellPosition); // only then: if this page closes before, the next one takes it
+      });
+    });
+  }
+
+  // These pages show no notice's subject, so one listens for all of them. When it closes, the
+  // browser hands the lock, and with it the stream, to the next. Without Web Locks (plain HTTP)
+  // there are no notifications either, and nothing to listen for. The page that listens tells the
+  // others its position, so the next one goes on from there; a page opened alone starts at "now".
+  const oneStream = document.querySelector("[data-one-stream]");
+  if (oneStream && navigator.locks) {
+    const others = new BroadcastChannel("delibra-projects-stream");
+    let mine = false;
+    tellPosition = function () {
+      if (mine && noticeCursor) {
+        others.postMessage(noticeCursor);
+      }
+    };
+    others.onmessage = function (event) {
+      if (event.data === "") { // a page that has just opened asks
+        tellPosition();
+      } else if (!mine) {
+        noticeCursor = event.data;
+      }
+    };
+    others.postMessage("");
+    navigator.locks.request("delibra-projects-stream", function () {
+      mine = true;
+      oneStream.setAttribute("sse-connect", streamFrom(oneStream.dataset.oneStream, noticeCursor));
+      htmx.process(oneStream);
+      return new Promise(function () {}); // held until the page goes
+    });
+  }
+
+  const notifyState = document.getElementById("notify-state");
+  if (notifyState) {
+    const allow = document.getElementById("notify-allow");
+    const test = document.getElementById("notify-test");
+    const describe = function () {
+      const usable = "Notification" in window && window.isSecureContext;
+      const permission = usable ? Notification.permission : "unavailable";
+      notifyState.textContent = {
+        granted: "Notifications are allowed.",
+        denied: "Notifications are blocked. Allow them for this site in the browser's settings.",
+        default: "Notifications are not allowed yet.",
+        unavailable: "Notifications are not available here: they need HTTPS or localhost.",
+      }[permission];
+      allow.hidden = permission !== "default";
+      test.hidden = permission !== "granted";
+    };
+    allow.addEventListener("click", function () {
+      Notification.requestPermission().then(describe);
+    });
+    test.addEventListener("click", function () {
+      new Notification("Delibra", { body: "Notifications work." });
+    });
+    describe();
+  }
 
   document.addEventListener("submit", function (event) {
     const form = event.target;

@@ -5,6 +5,8 @@
   {# app.js shows this as a browser alert, like the confirm before Start new phase. #}
   {% if error %}<div hidden data-page-alert>{{ error }}</div>{% endif %}
   <h1>Projects</h1>
+  {# Only for notifications. app.js connects one projects page per browser: each stream takes one of its six connections. #}
+  <div hx-ext="sse" data-one-stream="/events" data-notice-views="" hidden></div>
   <details>
     <summary>Register project</summary>
     <form method="post" action="/projects">

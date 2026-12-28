@@ -14,7 +14,8 @@
           <h1>{{ project.name }}</h1>
           <p class="project-path">{{ project.path }}</p>
         </div>
-        {% include "_usage_badge.html" %}
+        {# Stays when the table is replaced, so a quota notice can blink for its whole time (NT). #}
+        <div id="usage-area">{% include "_usage_badge.html" %}</div>
       </section>
       {% include "_agent_sidebar.html" %}
     </section>
