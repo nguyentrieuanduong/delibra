@@ -105,6 +105,7 @@ class TurnRequests:
     # Whether this turn may ask; if not, it only reads the answers.
     asks: bool
     changed: Callable[[], object]
+    on_asked: Callable[[list[Question]], object] | None = None  # the user's notice; never raises
     channel: str = "files"
     live: LiveQuestions | QuestionTool | None = None
     mcp_turn: McpTurn | None = None
@@ -137,7 +138,8 @@ class TurnRequests:
         if self.questions is None or not self.asks:
             return
         who: dict[str, Any] = {"asked_by": self.session_id, "asked_by_name": self.role, "auto_run": None,
-                               "cycle": self.cycle, "round_n": round_n}
+                               "cycle": self.cycle, "round_n": round_n,
+                               "on_saved": self.on_asked}
         assert self._workspace is not None
         self.live = (QuestionTool(self.questions, **who) if self.channel == "mcp" else
                      LiveQuestions(self.questions, self._workspace / QUESTIONS_DIR / SPOOL_NAME, **who))

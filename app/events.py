@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 
 
 # Account-wide kinds reach every page, with or without a project.
-ACCOUNT_KINDS = frozenset({"usage"})
+ACCOUNT_KINDS = frozenset({"usage", "notices"})
 # Project kinds reach only pages of their project.
 PROJECT_KINDS = frozenset({"transfers", "notes", "workflow"})
 # How long a wake carrying quota waits for the rest of its burst: parallel turns

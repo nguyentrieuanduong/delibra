@@ -589,3 +589,15 @@ body.workflow-page { max-width: 1100px; }
 .workflow-page .auto-choice input[type="number"], .workflow-branches input[type="number"] { width: 4rem; }
 label.workflow-branches { align-items: center; display: flex; flex-wrap: wrap; gap: .35rem; }
 .workflow-branches input { flex: none; width: auto; }
+
+/* A notice about what this page shows (NT): a light white flash over the window or the quota
+   table, twice. On a white page only the text and lines can turn lighter, so it needs more. */
+@keyframes notice-blink { 50% { opacity: 1; } }
+.notice-blink::after {
+  animation: notice-blink .6s ease-in-out 2; background: rgb(255 255 255 / .55); content: ""; inset: 0;
+  opacity: 0; pointer-events: none; position: fixed; z-index: 2;
+}
+#usage-area { position: relative; }
+#usage-area.notice-blink::after { position: absolute; }
+@media (prefers-color-scheme: dark) { .notice-blink::after { background: rgb(255 255 255 / .15); } }
+@media (prefers-reduced-motion: reduce) { .notice-blink::after { animation: none; opacity: .6; } }

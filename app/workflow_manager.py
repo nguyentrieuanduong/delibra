@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import logging
 from pathlib import Path
+from functools import partial
 from typing import Any
 from uuid import uuid4
 
@@ -26,10 +27,12 @@ from app.code_execution import code_execution_in_effect, lan_code_execution_allo
 from app.config import Settings, read_workflow_pools
 from app.events import EventHub
 from app.live_questions import LIVE_UNAVAILABLE, LiveQuestions, watch_spool
-from app.models import RoundRecord, RunKey, SessionConfig, WorkflowSession
+from app.models import RateLimitObservation, RoundRecord, RunKey, SessionConfig, WorkflowSession
 from app.platform_support import provider_sandbox_off
 from app.prompts import load_prompts
+from app.notices import Notices, REPLY_SECONDS, never_raises, short
 from app.questions import Question
+from app.quota_notices import QuotaNotices
 from app.runner import RunManager, WorkflowTurn
 from app.storage import (
     ConflictError, LockCoordinator, NotFoundError, ProjectStore, RegistryStore, StorageError,
@@ -68,9 +71,9 @@ LAN_OFF = "LAN clients may no longer run agents with code execution; resume from
 class _TaskPaused(Exception):
     """The task needs the user; `kind` picks the page's buttons."""
 
-    def __init__(self, reason: str, kind: str) -> None:
+    def __init__(self, reason: str, kind: str, window: RateLimitObservation | None = None) -> None:
         super().__init__(reason)
-        self.reason, self.kind = reason, kind
+        self.reason, self.kind, self.window = reason, kind, window  # the quota window that stopped it, if known
 
 
 class _AccessChanged(Exception):
@@ -88,6 +91,8 @@ class _Live:
     tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     # Tasks the user stopped: their turns end and no new one starts.
     stopping: set[str] = field(default_factory=set)
+    # Stages the user knows to be waiting: told, or already so when the user started or resumed the run.
+    told: set[tuple[str, str]] = field(default_factory=set)
 
 
 def _held_access(copy: SessionConfig) -> tuple[bool, list[str], bool]:
@@ -128,8 +133,13 @@ class WorkflowManager:
         events: EventHub | None = None, backoff: Callable[[int], float] | None = None,
     ) -> None:
         self.registry, self.locks, self.settings, self.runner, self.events = registry, locks, settings, runner, events
+        self.notices: Notices | None = None  # what the user is told about, set by the app
+        self.quota_notices: QuotaNotices | None = None
         self.pool = TurnPool(lambda: read_workflow_pools(settings.home))
         self._live: dict[str, _Live] = {}  # by project id: one executing workflow per project
+        # By session: the last turn that a stop of its task covers, until the task itself goes on. Not
+        # saved: only notices of the last minute ask for it.
+        self._stopped_turns: dict[str, int] = {}
         self._backoff = backoff or (lambda attempt: min(
             settings.auto_retry_backoff_seconds * 2 ** (attempt - 1), 4 * settings.auto_retry_backoff_seconds))
         self._closing = False
@@ -230,6 +240,7 @@ class WorkflowManager:
         self._save(files, run)
         store.set_active_workflow_run(run.id)
         live = _Live(run, files)
+        self._note_stages(live)
         self._live[run.project_id] = live
         live.driver = asyncio.create_task(self._drive(live), name=f"delibra-workflow-{run.id}")
 
@@ -307,11 +318,13 @@ class WorkflowManager:
                 if run.status == "running":
                     if is_finished(run):
                         run.status, run.finished_at = "done", utc_now()
+                        self._tell(run, "ended", "Finished")
                         break
                     for item in ready_tasks(run) if not held_by_proposal(run) else ():
                         task = run.tasks[item.id]
                         task.status, task.inputs = "running", versions(run, item.id)
                         self._save(live.files, run)
+                    self._tell_stages(live)
                     for task in run.tasks.values():
                         if task.status == "running" and task.id not in live.tasks and task.id not in live.stopping:
                             live.tasks[task.id] = asyncio.create_task(
@@ -324,6 +337,7 @@ class WorkflowManager:
         except Exception as exc:
             LOGGER.exception("Workflow run %s failed", run.id)
             run.status, run.reason = "paused", f"Delibra error: {type(exc).__name__}: {exc}"[:2_000]
+            self._tell(run, "ended", "Failed")
             self.pool.recheck()
             await self._cancel_turns(live, run.tasks.values())
             await asyncio.gather(*live.tasks.values(), return_exceptions=True)
@@ -377,6 +391,9 @@ class WorkflowManager:
         """Run one attempt until it needs the user, is done, or may not go on. When it is replaced
         meanwhile, what it still brings is kept with it and changes nothing else (R5)."""
 
+        for session_id in task.sessions.values():
+            self._stopped_turns.pop(session_id, None)  # it goes on, so what it asked for counts again
+        window = None  # the quota window that paused the task
         try:
             while task.status == "running" and self._wanted(live, task):
                 await self._step(live, item, task)
@@ -385,6 +402,7 @@ class WorkflowManager:
             pass
         except _TaskPaused as paused:
             task.status, task.reason, task.pause = "paused", paused.reason, paused.kind
+            window = paused.window
         except StorageError as exc:  # a refusal made for the user: missing folder, unverified CLI
             task.status, task.reason, task.pause = "paused", str(exc), "failed"
         except Exception as exc:
@@ -394,9 +412,147 @@ class WorkflowManager:
         finally:
             if task.id in live.stopping and task.status == "running":
                 task.status, task.reason, task.pause = "paused", "Stopped by you", "stopped"
+            stopped = task.id in live.stopping  # by the user, also when something else ended it just then
             live.stopping.discard(task.id)
             live.tasks.pop(task.id, None)
+            task.waits += 1
             self._change(live)
+            if not stopped:
+                self._tell_task(live.run, task, window)
+
+    @never_raises
+    def _tell(self, run: WorkflowRun, kind: str, body: str, *, view: str | None = None,
+              current: Callable[[WorkflowRun], object] | None = None) -> None:
+        """`current`: whether it still matters, asked of the run as it is then. It must not hold the
+        run itself, which would stay in memory with the notice. A run the user ended says nothing more."""
+
+        if run.status == "stopped":
+            return
+        project_id, number, run_id = run.project_id, run.number, run.id
+
+        def still() -> bool:
+            now = self._open_run(project_id, number, run_id)
+            return now is not None and bool(current(now))
+
+        if self.notices is not None:
+            self.notices.send(kind, run.project_id, f"Run {run.number}", body, path=f"/workflows/{run.number}",
+                              view=view or f"workflow:{run.project_id}:{run.number}",
+                              current=None if current is None else still)
+
+    @staticmethod
+    def _waiting_stages(run: WorkflowRun) -> set[tuple[str, str]]:
+        return {(place, place_state(run, place)) for place in waiting_approvals(run)}
+
+    @never_raises
+    def _note_stages(self, live: _Live) -> None:
+        live.told |= self._waiting_stages(live.run)
+
+    @never_raises
+    def _tell_stages(self, live: _Live) -> None:
+        for stage in sorted(self._waiting_stages(live.run) - live.told):
+            self._tell(live.run, "input", "A stage waits for your approval",
+                       current=lambda run, stage=stage: stage in self._waiting_stages(run))
+            live.told.add(stage)
+
+    def _open_run(self, project_id: str, number: int, run_id: str) -> WorkflowRun | None:
+        """The run as it is now, unless it has ended or its number belongs to another one."""
+
+        try:
+            run = self.get(project_id, number)
+        except StorageError:
+            return None
+        return run if run.id == run_id and run.status not in ("done", "stopped") else None
+
+    def stopped_by_user(self, store: ProjectStore, session_id: str, round_n: int | None) -> bool:
+        """Whether the user stopped the turn in which this agent asked for something, ended its run or
+        path, or replaced its task. What they ask for after a stop counts again. Of an agent that is
+        no workflow's: whether they cancelled its reply. Also asked from a thread, hence the copy."""
+
+        live = self._live.get(store.project.id)
+        run = None if live is None else live.run
+        task = None if run is None else self._task_of(run, session_id)
+        if run is None or task is None:
+            copy = store.load_session(session_id).workflow
+            if copy is None:
+                return self.runner.stopped_by_user(store, session_id, round_n)
+            if run is None or run.id != copy.run_id:
+                run = WorkflowRunStore(store).by_id(copy.run_id)
+                task = self._task_of(run, session_id)
+        return (run.status == "stopped" or task is None or not is_current(run, task)
+                or (round_n or 0) <= self._stopped_turns.get(session_id, 0)
+                or any((turn.session_id, turn.round_n, turn.status) == (session_id, round_n, "cancelled")
+                       for turn in list(task.turns)))
+
+    @staticmethod
+    def _task_of(run: WorkflowRun, session_id: str) -> TaskRun | None:
+        return next((task for task in list(run.tasks.values()) if session_id in list(task.sessions.values())), None)
+
+    @never_raises
+    def _tell_asked(self, live: _Live, task: TaskRun, questions: list[Question]) -> None:
+        run = live.run
+        # A stopped turn's last questions are collected too: kept, but nobody waits for the answer.
+        if (self.notices is None or self._closing or run.status == "stopped" or task.id in live.stopping
+                or not is_current(run, task)):
+            return
+        project_id, number, run_id, asker = run.project_id, run.number, run.id, questions[0].asked_by
+
+        def waits(ids: set[str]) -> bool:
+            now = self._open_run(project_id, number, run_id)
+            return now is not None and not asked_on_closed_path(now, asker) and any(
+                item.status == "open" and item.id in ids
+                for item in self.questions(self.files(project_id), now).load().questions)
+
+        self.notices.asked(project_id, f"Run {number}", questions, waits,
+                           path=f"/workflows/{number}", view=f"workflow:{project_id}:{number}")
+
+    @never_raises
+    def _tell_task(self, run: WorkflowRun, task: TaskRun, window: RateLimitObservation | None) -> None:
+        """The one notice for how a task stands now, if any. Silent: a pause for a question
+        (told when it was asked), what the user stopped, a restart, and a replaced attempt.
+        A task's name can come from an agent's plan change, so it is left out."""
+
+        if self._closing or run.status == "stopped" or not is_current(run, task):
+            return
+        task_id, stands = task.id, self._stands(task)
+
+        def current(now: WorkflowRun) -> bool:
+            found = now.tasks.get(task_id)
+            return found is not None and self._stands(found) == stands and is_current(now, found)
+
+        kind, body = {
+            ("approval", None): ("input", "A task waits for your approval"),
+            ("chat", None): ("input", "A chat task waits for your message"),
+            ("paused", "form"): ("input", "A task needs your decision"),
+            ("paused", "blocked"): ("input", "A task needs your decision"),
+            ("paused", "limit"): ("ended", "A task reached its cycle limit"),
+            ("paused", "failed"): ("ended", "A task failed"),
+            ("paused", "quota"): ("quota_paused", "A task stopped: quota limit reached"),
+        }.get((task.status, task.pause if task.status == "paused" else None), (None, ""))
+        if kind is not None:
+            self._tell(run, kind, body, view="quota" if kind == "quota_paused" else None, current=current)
+        if kind == "quota_paused" and self.quota_notices is not None:
+            self.quota_notices.stopped(
+                run_id=run.id, workflow=True, project_id=run.project_id, number=run.number,
+                stop=self._stop_id(task), window=window)
+
+    @staticmethod
+    def _stands(task: TaskRun) -> tuple[object, ...]:
+        """One wait of a task. A chat's is over with the user's next message (`ask`); a debate waits
+        on while an agent answers a question about it."""
+
+        return task.attempt, task.waits, task.status, task.pause
+
+    @staticmethod
+    def _stop_id(task: TaskRun) -> str:
+        return f"{task.id}:{task.attempt}:{task.waits}"
+
+    def stopped_by_quota(self, entry: Mapping[str, Any]) -> bool:
+        """Whether quota still holds the task whose stop `entry` names."""
+
+        run = self._open_run(entry["project"], entry["number"], entry["run"])
+        return run is not None and any(
+            task.status == "paused" and task.pause == "quota" and self._stop_id(task) == entry["stop"]
+            and is_current(run, task) for task in run.tasks.values())
 
     async def _step(self, live: _Live, item: Instance, task: TaskRun) -> None:
         if item.task.mode == "chat":
@@ -537,7 +693,9 @@ class WorkflowManager:
                 raise _TaskPaused("Stopped by you", "stopped")
             category = record.error_category or "permanent"
             if category == "quota":
-                raise _TaskPaused(f"{live.run.agents[role].agent.title()} quota limit reached", "quota")
+                provider = live.run.agents[role].agent
+                raise _TaskPaused(f"{provider.title()} quota limit reached", "quota",
+                                  self.runner.known_quota_stop(provider))
             attempt += 1
             if not is_retryable(category) or attempt > self.settings.auto_turn_retries:
                 raise _TaskPaused(f"{role} failed: {record.error or record.status}"[:2_000], "failed")
@@ -583,7 +741,7 @@ class WorkflowManager:
                      if phase != "preparation" and (form := current_form(run, task.id, kind)) is not None}
             native_chat = phase == "chat" and message is not None and config.cli_session_id is not None
             context: tuple[Path, str] | None = None
-            requests = self._requests(live, item, config.id, role, phase, cycle, material=not native_chat)
+            requests = self._requests(live, item, task, config.id, role, phase, cycle, material=not native_chat)
             if not native_chat:
                 material = await asyncio.to_thread(
                     render_context, run, live.files, task.id, phase, limit=self.settings.stateless_history_limit)
@@ -671,7 +829,7 @@ class WorkflowManager:
 
         return RunQuestions(files.folder(run), self.settings.auto_questions_view_limit, run, item)
 
-    def _requests(self, live: _Live, item: Instance, session_id: str, role: str, phase: str,
+    def _requests(self, live: _Live, item: Instance, task: TaskRun, session_id: str, role: str, phase: str,
                   cycle: int | None, *, material: bool = True) -> TurnRequests | None:
         """The questions, forms and plan changes this turn may send."""
 
@@ -693,7 +851,8 @@ class WorkflowManager:
         return TurnRequests(
             session_id=session_id, role=role, cycle=cycle, forms=forms, state=state,
             questions=questions if reads else None, asks=asks,
-            changed=lambda: self._publish(run))
+            changed=lambda: self._publish(run),
+            on_asked=partial(self._tell_asked, live, task))
 
     @staticmethod
     def _checked_review(run: WorkflowRun, raw: object) -> dict[str, Any]:
@@ -761,6 +920,10 @@ class WorkflowManager:
             len(run.proposals) + 1, task.id, turn.role, turn.session_id, turn.round_n, change["revision"],
             change["reason"], change["changes"], ids, utc_now(),
             status="pending" if change["revision"] == revision else "outdated", path=path))
+        number = len(run.proposals)
+        if run.proposals[-1].status == "pending":
+            self._tell(run, "input", f"{short(turn.role)} proposes a plan change", current=lambda now: any(
+                proposal.id == number and proposal.status == "pending" for proposal in now.proposals))
 
     async def _session(self, store: ProjectStore, live: _Live, item: Instance, task: TaskRun, role: str) -> SessionConfig:
         """This agent's private session for this task, copied from the project agent."""
@@ -822,7 +985,7 @@ class WorkflowManager:
         observation = await self.runner.quota_pause_observation(config.agent)
         if observation is not None:
             window = "5-hour" if observation.window == "five_hour" else "weekly"
-            raise _TaskPaused(f"{config.agent.title()} {window} limit reached", "quota")
+            raise _TaskPaused(f"{config.agent.title()} {window} limit reached", "quota", observation)
 
     def _check_lan(self, run: WorkflowRun, store: ProjectStore) -> None:
         if run.local or lan_code_execution_allowed(self.settings.home):
@@ -876,14 +1039,18 @@ class WorkflowManager:
             raise ConflictError("A single-agent task takes notes, not messages")
         with self._action(live.files, run, live):
             task.message_error, task.unsent, task.unsent_role = None, text, role
+            if phase == "chat" and task.pause != "quota":  # quota holds the task until a reply gets through
+                task.waits += 1
         live.tasks[task_id] = asyncio.create_task(self._answer(live, item, task, role, phase, text))
         return run
 
     async def _answer(self, live: _Live, item: Instance, task: TaskRun, role: str, phase: str, text: str) -> None:
         """One reply to the user. The task stays where it was: same status, same next speaker."""
 
+        started, ended = asyncio.get_running_loop().time(), None
         try:
             await self._turn(live, item, task, role, phase, message=text)
+            ended = "replied"
             task.unsent = task.unsent_role = None
             if phase == "chat":
                 task.status, task.reason, task.pause = "chat", None, None
@@ -891,13 +1058,19 @@ class WorkflowManager:
             task.message_error = "Your message was not sent; send it again"
         except (_TaskPaused, StorageError) as exc:
             task.message_error = str(exc)
+            if not isinstance(exc, _TaskPaused) or exc.kind not in ("stopped", "interrupted"):
+                ended = "could not reply"
         except Exception as exc:
             LOGGER.exception("Workflow message failed in run %s", live.run.id)
             task.message_error = f"Delibra error: {type(exc).__name__}: {exc}"[:2_000]
+            ended = "could not reply"
         finally:
+            stopped = task.id in live.stopping
             live.stopping.discard(task.id)
             live.tasks.pop(task.id, None)
             self._change(live)
+            if ended is not None and not stopped and asyncio.get_running_loop().time() - started >= REPLY_SECONDS:
+                self._tell(live.run, "reply", f"{short(role)} {ended}")
 
     async def note(self, project_id: str, number: int, task_id: str, text: str) -> WorkflowRun:
         """A note for a task; every later turn of that task reads it."""
@@ -920,6 +1093,7 @@ class WorkflowManager:
         if worker is None:
             raise ConflictError("This task has no turn to stop")
         live.stopping.add(task_id)
+        self._stopped_turns.update({turn.session_id: turn.round_n for turn in task.turns})  # in order: the last
         self.pool.recheck()
         await self._cancel_turns(live, [task])
         await asyncio.gather(asyncio.shield(worker), return_exceptions=True)

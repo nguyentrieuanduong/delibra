@@ -31,7 +31,7 @@ def _app(tmp_path: Path):
 
 def _request(app) -> Request:
     return Request({"type": "http", "app": app, "method": "GET", "path": "/events",
-                    "headers": [], "query_string": b""})
+                    "headers": [(b"host", b"localhost")], "query_string": b""})
 
 
 def _reading(provider: str, used: float) -> RateLimitObservation:
@@ -53,8 +53,9 @@ async def test_a_project_page_first_gets_its_transfers_and_the_quota(tmp_path: P
     async with app.router.lifespan_context(app):
         stream = events_route.page_events(_request(app), project)
 
-        first = await anext(stream)  # the page compares it with its own mark (AR-20)
-        assert first == {"event": "restored", "data": app.state.restore_gate.mark(project.id)}
+        assert await _names(stream, 1) == ["ready"]  # its id is where a cut stream goes on
+        second = await anext(stream)  # the page compares it with its own mark (AR-20)
+        assert second == {"event": "restored", "data": app.state.restore_gate.mark(project.id)}
         assert await _names(stream, 6) == ["downloads", "conversions", "access", "notes", "workflow", "usage"]
         await stream.aclose()
 
@@ -66,7 +67,7 @@ async def test_quota_from_parallel_turns_reaches_the_page_once_without_a_file_re
     app, project = _app(tmp_path)
     async with app.router.lifespan_context(app):
         stream = events_route.page_events(_request(app), project)
-        await _names(stream, 7)
+        await _names(stream, 8)
 
         def no_file_read(*_args, **_kwargs):
             raise AssertionError("a quota event must not re-read project files")
@@ -76,7 +77,8 @@ async def test_quota_from_parallel_turns_reaches_the_page_once_without_a_file_re
         for provider, used in (("claude", 93.0), ("codex", 40.0), ("claude", 94.0)):
             app.state.usage_monitor.record(_reading(provider, used))
 
-        assert await _names(stream, 1) == ["usage"]
+        # 93 % used is also the one "quota is low" notice.
+        assert sorted(await _names(stream, 2)) == ["notice", "usage"]
         quiet = asyncio.ensure_future(anext(stream))
         done, _ = await asyncio.wait({quiet}, timeout=0.8)
         assert not done
@@ -90,7 +92,7 @@ async def test_a_page_without_a_project_gets_only_the_quota(tmp_path: Path) -> N
     async with app.router.lifespan_context(app):
         stream = events_route.page_events(_request(app), None)
 
-        assert await _names(stream, 1) == ["usage"]
+        assert await _names(stream, 2) == ["ready", "usage"]
         app.state.download_manager.publish("any-project")
         app.state.usage_monitor.record(_reading("claude", 50.0))
         assert await _names(stream, 1) == ["usage"]

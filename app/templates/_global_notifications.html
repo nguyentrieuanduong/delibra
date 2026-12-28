@@ -1,0 +1,19 @@
+{% from "_form_macros.html" import takes_effect %}
+<section class="global-settings" aria-labelledby="notify-browser-heading">
+  <h2 id="notify-browser-heading">This browser</h2>
+  <p id="notify-state" role="status">Notifications need JavaScript.</p>
+  <button type="button" id="notify-allow" hidden>Allow notifications</button>
+  <button type="button" id="notify-test" hidden>Send a test notification</button>
+  <p class="hint">They arrive while a Delibra project list, chat or workflow page is open in this browser. If the page you are looking at shows it already, that page blinks instead. If the test shows nothing, check macOS System Settings → Notifications for this browser, and Focus.</p>
+</section>
+<form method="post" action="/settings/notifications" class="global-settings">
+  <section aria-labelledby="notify-kinds-heading">
+    <h2 id="notify-kinds-heading">Notify me when</h2>
+    {{ takes_effect("now") }}
+    {% if quota_file_damaged %}<p class="error" role="alert">Quota notices are off: Delibra cannot read <code>notices.json</code> in its home folder, so it does not know what it has announced. Delete that file and restart Delibra to turn them on again; a run may then be announced once more.</p>{% endif %}
+    {% for kind, label, on in notice_switches %}
+      <label class="auto-choice"><input type="checkbox" name="{{ kind }}"{% if on %} checked{% endif %}> {{ label }}</label>
+    {% endfor %}
+    <button type="submit">Save notifications</button>
+  </section>
+</form>
