@@ -6,6 +6,8 @@ import asyncio
 import json
 from pathlib import Path
 import re
+import subprocess
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -307,6 +309,11 @@ def test_an_address_keeps_its_plain_ampersands(tmp_path: Path, page: str, link: 
     assert copy(tmp_path, page)[0].endswith(f"[x](http://files.test{link})\n\n")
 
 
+def test_wide_spaces_do_not_end_a_name_or_an_address(tmp_path: Path) -> None:
+    text, _ = copy(tmp_path, '<a href=/a&b\u3000c>x</a> <img alt=R&D\xa0Lab>')
+    assert text == "[x](http://files.test/a&b%E3%80%80c) [image: R&D Lab]\n\n"
+
+
 def test_an_image_description_and_a_frame_are_read_as_browsers_do(tmp_path: Path) -> None:
     text, _ = copy(tmp_path, '<img alt="R&D &copy; 1 &copy=2"><iframe src="/f?a=1&copy=2"></iframe>')
     assert text == "[image: R&D \xa9 1 &copy=2] [frame](http://files.test/f?a=1&copy=2)\n\n"
@@ -319,12 +326,53 @@ def test_an_image_description_and_a_frame_are_read_as_browsers_do(tmp_path: Path
     (("iso-8859-9", "latin5"), "cp1254", "\u201c\u015feker\u201d \u2013"),
     (("tis-620", "iso-8859-11", "windows-874"), "cp874", "\u201c\u0e44\u0e17\u0e22\u201d"),
     (("gb2312", "gbk", "x-gbk"), "gb18030", "\u9555\u20ac\u4e02"),
-    (("us-ascii", "latin-1", "latin1", "iso-8859-1"), "cp1252", "caf\xe9 \u201cq\u201d"),
+    (("koi8-r", "koi8_r", "cskoi8r"), "koi8-r", "\u0446\u0435\u043d\u0430"),
+    (("macintosh", "x-mac-roman"), "mac-roman", "caf\xe9 \u201cq\u201d"),
+    (("x-cp1251", "windows-1251"), "cp1251", "\u0446\u0435\u043d\u0430"),
+    (("iso-8859-2", "iso_8859-2:1987", "latin2", "csisolatin2"), "iso8859-2", "\u0159e\u010d"),
+    (("iso-8859-8", "iso-8859-8-i"), "iso8859-8", "\u05e9\u05dc\u05d5\u05dd"),
+    (("us-ascii", "latin-1", "latin1", "iso-8859-1", "cp819", "iso8859_1"), "cp1252", "caf\xe9 \u201cq\u201d"),
 ])
 def test_encodings_are_read_as_browsers_read_them(tmp_path: Path, names, codec: str, text: str) -> None:
     for name in names:
         assert copy(tmp_path, text.encode(codec), charset=header_charset(f"text/html; charset={name}"))[0].strip() == text
         assert copy(tmp_path, f'<meta charset="{name}">'.encode() + text.encode(codec))[0].strip() == text
+
+
+@pytest.mark.parametrize(("name", "data", "text"), [
+    # NEC and IBM characters, which Python's own decoders lack: the text beside them was lost too.
+    ("euc-jp", b"\xad\xa1" + "\u6771\u4eac\u90fd".encode("euc_jp") + b" \xad\xea\xf9\xa1.", "\u2460\u6771\u4eac\u90fd \u3231\u7e8a."),
+    ("x-euc-jp", "\u6771\u4eac".encode("euc_jp") + b"\xff.", "\u6771\u4eac\ufffd."),
+    ("iso-2022-jp", b"\x1b$B\x2d\x21" + "\u6771".encode("euc_jp").translate(bytes(b & 127 for b in range(256))) + b"\x1b(B ok", "\u2460\u6771 ok"),
+    ("big5", b"\xa3\xe1" + "\u4e2d".encode("big5") + b"\xff", "\u20ac\u4e2d\ufffd"),
+])
+def test_characters_that_python_does_not_know_are_read_as_browsers_do(tmp_path: Path, name: str, data: bytes, text: str) -> None:
+    assert copy(tmp_path, b"<p>" + data, charset=known_charset(name))[0].strip() == text
+    page = b"x" * (page_text.FEED_CHARS - 4) + data  # a character on the edge of two pieces
+    assert copy(tmp_path, page, charset=known_charset(name))[0].split() == f"{'x' * (page_text.FEED_CHARS - 4)}{text}".split()
+
+
+@pytest.mark.parametrize(("page", "xhtml"), [
+    (b'<?xml version="1.0" encoding="windows-1251"?><html><p>%s</p></html>', True),
+    (b"<?xml version='1.0' encoding='windows-1251'?><html><p>%s</p></html>", False),
+    (b'<?xml version="1.0" encoding="windows-1251"?><meta charset="utf-8"/><p>%s</p>', True),
+    (b'<?xml version="1.0" encoding="utf-8"?><meta charset="windows-1251"><p>%s</p>', False),
+    (b"<meta http-equiv=Content-Type content='text/html charset=windows-1251'><p>%s</p>", False),
+])
+def test_a_page_may_name_its_encoding_in_its_first_line(tmp_path: Path, page: bytes, xhtml: bool) -> None:
+    (tmp_path / "raw").mkdir()
+    made = publish_text(tmp_path, "raw/a.html", page % "\u0446\u0435\u043d\u0430".encode("cp1251"), URL, "D1", charset=None,
+                        affordable=lambda n: None, xhtml=xhtml)
+    assert (tmp_path / made.file.path).read_text().strip() == "\u0446\u0435\u043d\u0430"
+
+
+@pytest.mark.parametrize(("page", "text"), [
+    ('<iframe src="/f"><p>Your browser does not support frames.</p></iframe><p>words', "[frame](http://files.test/f)\n\nwords\n\n"),
+    ('<iframe src="/f"/>no</iframe>words', "[frame](http://files.test/f) words\n\n"),
+    ("<pre>a<iframe><b>no</b></iframe>b</pre>", "```\nab\n```\n\n"),
+])
+def test_what_no_browser_shows_of_a_frame_is_left_out(tmp_path: Path, page: str, text: str) -> None:
+    assert copy(tmp_path, page)[0] == text
 
 
 @pytest.mark.parametrize("inside", ['<iframe src="/gtm">', "<noscript>", '<img src="x>', "<style>", "<!--", ""])
@@ -369,6 +417,41 @@ def test_the_time_limit_holds_inside_one_piece_of_the_page(tmp_path: Path, monke
     assert time.monotonic() - began < 4
 
 
+def test_the_time_limit_holds_inside_one_block(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(page_text, "TEXT_SECONDS", 2)
+    began = time.monotonic()
+    with pytest.raises(FetchError, match="too long"):
+        copy(tmp_path, "<code>" + "ab\n" * 5_000_000)
+    assert time.monotonic() - began < 6
+
+
+PEAK = """
+import resource, sys
+from pathlib import Path
+from app.page_text import publish_text
+root, page = Path(sys.argv[1]), {pages}[sys.argv[2]]
+(root / "raw").mkdir(exist_ok=True)
+scale = 1 if sys.platform == "darwin" else 1024
+before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * scale
+try:
+    publish_text(root, "raw/a.html", page, "http://files.test/", "D1", charset="cp1252", affordable=lambda n: None)
+except Exception as exc:
+    print(exc)
+print(before // 2**20, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * scale // 2**20)
+"""
+BLOCKS = """{
+    "lines of code": b"<code>" + b"\\x80\\n" * 4_000_000, "words": b"<p>" + b"\\x80 " * 5_000_000,
+    "a cell": b"<table><tr><td>" + b"\\x80 " * 5_000_000, "marks in code": b"<pre>" + b"`a" * 5_000_000}"""
+
+
+@pytest.mark.parametrize("block", ["lines of code", "words", "a cell", "marks in code"])
+def test_one_block_of_very_many_parts_needs_little_memory(tmp_path: Path, block: str) -> None:
+    done = subprocess.run([sys.executable, "-c", PEAK.replace("{pages}", BLOCKS), str(tmp_path), block],
+                          capture_output=True, text=True, check=True, cwd=Path(__file__).parents[1])
+    before, peak = map(int, done.stdout.split()[-2:])
+    assert peak - before < 350, done.stdout
+
+
 @pytest.mark.parametrize(("page", "code"), [
     ("<pre><div>line1</div><div>line2</div></pre>", "line1\nline2\n"),
     ("<pre><code><p>a = 1</p><p>b = 2</p></code></pre>", "a = 1\nb = 2\n"),
@@ -385,6 +468,7 @@ def test_blocks_inside_code_are_lines(tmp_path: Path, page: str, code: str) -> N
     ("<ol><li><div class=icon></div>Install</li><li>Run</li></ol>", "1. Install\n2. Run\n\n"),
     ("<h2><div></div>Prices</h2>", "## Prices\n\n"),
     ("<ul><li><h3></h3>one<li><h3>Two</h3>three</ul>", "- one\n- ### Two\n  three\n\n"),
+    ("<ol><li><ul class=tags></ul>Install</li><li>Run</li></ol>", "1. Install\n2. Run\n\n"), ("<h2><ul></ul>Prices</h2>", "\n## Prices\n\n"),
     ("<h2><img></h2><p>x", "x\n\n"), ("<ul><li></li></ul><p>x", "\nx\n\n"), ("<ul><li></ul><p>x", "\nx\n\n"),
 ])
 def test_an_empty_block_does_not_take_a_mark(tmp_path: Path, page: str, text: str) -> None:
@@ -406,6 +490,13 @@ def test_credentials_in_the_pages_address_are_never_written(tmp_path: Path) -> N
     text, _ = copy(tmp_path, '<a href="b.html">x</a> <a href=" ">y</a> <a href="?p=2">z</a> <a href="#t">t</a> <a href="//o.test/">o</a>'
                              '<iframe src=""></iframe>', url="https://alice:pw123@example.com:8443/d/a?key=SECRETQ")
     assert text == "[x](https://example.com:8443/d/b.html) y [z](https://example.com:8443/d/a?p=2) t [o](https://o.test/)\n\n"
+
+
+@pytest.mark.parametrize("address", ["https://a:pw1@[::1]:80/a;?key=SECRETQ", "https://a:pw1@o.test/a/?key=SECRETQ", "https://a:pw1@o.test?key=SECRETQ"])
+def test_a_link_to_the_page_itself_never_repeats_its_query(tmp_path: Path, address: str) -> None:
+    text, _ = copy(tmp_path, '<a href="#">t</a> <a href="">u</a> <a href="#x">v</a> <iframe src="#"></iframe><base href=""><a href="">w</a>',
+                   url=address)
+    assert text == "t u v w\n\n"
 
 
 @pytest.mark.asyncio

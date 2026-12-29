@@ -284,3 +284,23 @@ async def test_a_retry_that_waits_obeys_the_settings_saved_meanwhile(tmp_path: P
     assert browser.calls == [] and records.get(rid).state == "failed"
     assert records.get(rid).reason == (
         "HTTP 403; no retry in the hidden browser: it is switched off, or the project's settings cannot be read")
+
+
+@pytest.mark.asyncio
+async def test_a_retry_that_may_not_run_names_what_the_site_sent(tmp_path: Path, pack) -> None:
+    store, records, settings = project_with(tmp_path, browser_retry=True, page_capture=False)
+    page = b"<!doctype html><html><p>Please log in</p></html>"
+    manager = DownloadManager(settings, {}, browse=FakeBrowser(tmp_path, PDF), fetcher=server_fetcher({"/p.pdf": (200, {}, page)}))
+    rid = request(records, "http://files.test/p.pdf").id
+    async with manager.changing_browser():
+        manager._enqueue(store.project.id, store.project_path, records, rid)
+        async with asyncio.timeout(10):
+            while not records.get(rid).browser_retry_used:
+                await asyncio.sleep(0.01)
+        policy = store.coding_policy()
+        policy.downloads = DownloadPolicy(enabled=True, folder="raw", browser_retry=False)
+        store.replace_coding_policy(policy)
+    await manager.idle()
+    record = records.get(rid)
+    assert record.state == "downloaded" and record.reason is None
+    assert "Expected a PDF, received a web page; no retry in the hidden browser: it is switched off" in str(record.attempts[-1])

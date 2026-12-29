@@ -119,18 +119,34 @@ FLAG_TEXT = {
 _HEADER_CHARSET = re.compile(r";\s*charset\s*=\s*(?:[\"']\s*)?([A-Za-z0-9_:.-]{1,40})", re.IGNORECASE)
 _HEADER_MAX_CHARS = 1000
 # Only text encodings a page may name: Python also has codecs that are not one ("zlib", "unicode_escape").
-_ENCODINGS = re.compile(
-    r"utf-?8|utf-?16(?:le|be)?|iso-?8859-\d{1,2}|latin-?1|us-ascii|ascii|windows-\d{3,4}|cp\d{3,4}|gb2312|gbk|gb18030|"
-    r"big5|big5-hkscs|euc-(?:jp|kr)|shift[_-]jis|iso-2022-jp|koi8-[ru]|tis-620")
+_ENCODINGS = re.compile(r"utf-?8|utf-?16(?:le|be)|big5-hkscs|gb18030|euc-jp|iso-2022-jp|koi8-[ru]|cp\d{3,4}|(?:windows-|x-cp)(\d{3,4})")
+_ISO_8859 = re.compile(r"(?:cs)?iso[-_]?8859[-_]?(\d{1,2})(?:-[ei])?(?::\d{4})?")
+_WINDOWS_FOR_ISO = {1: "cp1252", 9: "cp1254", 11: "cp874"}
 _BROWSERS_READ = {name: codec for codec, names in {  # they read the older names as the Windows encodings
-    "cp1252": "iso-8859-1 iso8859-1 latin1 latin-1 us-ascii ascii",
-    "cp1254": "iso-8859-9 iso8859-9 latin5",
-    "cp874": "iso-8859-11 iso8859-11 tis-620 windows-874",
-    "cp932": "shift_jis shift-jis sjis x-sjis windows-31j ms932",
-    "cp949": "euc-kr ks_c_5601-1987 ks_c_5601-1989 ksc5601 korean windows-949",
-    "big5hkscs": "big5 big5-hkscs cn-big5 x-x-big5",  # the closest that Python has
-    "gb18030": "gb2312 gb_2312-80 gbk x-gbk chinese",
-    "utf-16-le": "utf-16 utf16",  # the file's own mark is read first
+    "cp1252": "latin1 latin-1 csisolatin1 l1 cp819 ibm819 us-ascii ascii ansi_x3.4-1968",
+    "cp1254": "latin5 csisolatin5 l5",
+    "cp874": "tis-620 dos-874",
+    "cp932": "shift_jis shift-jis csshiftjis sjis x-sjis ms_kanji windows-31j ms932",
+    "cp949": "euc-kr cseuckr ks_c_5601-1987 ks_c_5601-1989 ksc_5601 ksc5601 korean",
+    "big5hkscs": "big5 cn-big5 csbig5 x-x-big5",  # the closest that Python has
+    "gb18030": "gb2312 csgb2312 gb_2312 gb_2312-80 gbk x-gbk chinese",
+    "euc_jp": "x-euc-jp cseucpkdfmtjapanese",
+    "iso2022_jp": "csiso2022jp",
+    "iso8859-2": "latin2 csisolatin2 l2",
+    "iso8859-3": "latin3 csisolatin3 l3",
+    "iso8859-4": "latin4 csisolatin4 l4",
+    "iso8859-5": "cyrillic csisolatincyrillic",
+    "iso8859-6": "arabic csisolatinarabic",
+    "iso8859-7": "greek greek8 csisolatingreek",
+    "iso8859-8": "hebrew visual logical csisolatinhebrew",
+    "iso8859-10": "latin6 csisolatin6 l6",
+    "koi8-r": "koi koi8 koi8_r cskoi8r",
+    "koi8-u": "koi8-ru",
+    "cp866": "866 ibm866 csibm866",
+    "mac-roman": "macintosh mac x-mac-roman csmacintosh",
+    "mac-cyrillic": "x-mac-cyrillic x-mac-ukrainian",
+    "utf-8": "x-unicode20utf8 unicode11utf8 unicode20utf8 unicode-1-1-utf-8",
+    "utf-16-le": "utf-16 utf16 unicode csunicode ucs-2 iso-10646-ucs-2",  # the file's own mark is read first
 }.items() for name in names.split()}
 
 
@@ -138,10 +154,12 @@ def known_charset(name: str | None) -> str | None:
     """The Python name of an encoding a page may use, read as browsers read it."""
 
     plain = (name or "").strip().lower()
-    if plain not in _BROWSERS_READ and not _ENCODINGS.fullmatch(plain):
-        return None
+    if (iso := _ISO_8859.fullmatch(plain)) is not None:
+        codec = _WINDOWS_FOR_ISO.get(int(iso[1]), f"iso8859-{int(iso[1])}")
+    elif (codec := _BROWSERS_READ.get(plain, "")) == "" and (known := _ENCODINGS.fullmatch(plain)) is not None:
+        codec = f"cp{known[1]}" if known[1] else plain
     try:
-        return codecs.lookup(_BROWSERS_READ.get(plain, plain)).name
+        return codecs.lookup(codec).name if codec else None
     except LookupError:
         return None
 

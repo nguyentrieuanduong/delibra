@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from html import unescape
 from html.entities import html5
 from html.parser import HTMLParser
+import io
 import re
 import time
 from pathlib import Path, PurePosixPath
@@ -45,11 +46,15 @@ _DRAWINGS = frozenset({"svg", "math"})  # only in here does the slash of <style/
 _EDGE = "\0"  # where a link begins or ends: a line may be cut there
 _HOLD = str.maketrans(" \t\xa0", "\1\2\3")  # spaces of inline code, which stay as they are
 _RESTORE = str.maketrans("\1\2\3", " \t\xa0")
-_MARKS = re.compile("[\0-\x08\x0b\x0e-\x1f\x7f]")  # and the other control characters, which say nothing
+_MARKS = re.compile("[\0-\x08\x0e-\x1f\x7f]")  # and the other control characters, which say nothing
 _BREAK = re.compile("[ \0\1\2]")
 _SPACES = re.compile(r"\s+")
-_TAG_NAME = re.compile(r"<[^\s/>]+")
-_ATTRIBUTE = re.compile(r"""[\s/]*([^\s/>][^\s/=>]*)(?:\s*=\s*("[^"]*"|'[^']*'|(?!["'])[^\s>]*))?""")
+WORDS_CHARS = 64 * 1024  # text is split into words this many characters at a time
+_TAG_NAME = re.compile(r"<[^ \t\n\r\f/>]+")
+_ATTRIBUTE = re.compile(  # not \s: a wide or no-break space is part of a name or an address
+    r"""[ \t\n\r\f/]*([^ \t\n\r\f/>][^ \t\n\r\f/=>]*)"""
+    r"""(?:[ \t\n\r\f]*=[ \t\n\r\f]*("[^"]*"|'[^']*'|(?!["'])[^ \t\n\r\f>]*))?""")
+_XML_ENCODING = re.compile(rb"""\s*<\?xml\s[^>]{0,200}?encoding\s*=\s*["']([A-Za-z0-9_:.-]{1,40})["']""")
 _CHARACTER = re.compile(r"&(?:#(?:[0-9]+|[xX][0-9a-fA-F]+);?|([a-zA-Z][a-zA-Z0-9]*)(;|=)?)")
 
 
@@ -65,11 +70,37 @@ class _MetaCharset(HTMLParser):
         if given.get("charset"):
             self.found = known_charset(given["charset"])
         elif (given.get("http-equiv") or "").strip().lower() == "content-type":
-            self.found = header_charset(given.get("content") or "")
+            content = given.get("content") or ""  # here the ";" before it may be missing
+            self.found = header_charset(f";{content[at:]}" if (at := content.lower().find("charset")) >= 0 else "")
 
 
-def page_encoding(data: bytes, charset: str | None) -> str:
-    """As browsers decide: the file's own mark, the header, the page's <meta>, then a guess."""
+_LACKING = frozenset({"euc_jp", "iso2022_jp", "big5hkscs"})
+
+
+def _as_browsers(error: UnicodeError) -> tuple[str, int]:
+    """Two bytes that Python's decoder does not know, read as browsers do: Japanese pages hold characters
+    of NEC and IBM, such as a circled number. Else the usual mark for one that cannot be read."""
+
+    assert isinstance(error, UnicodeDecodeError)
+    pair, big5 = error.object[error.start:error.start + 2], error.encoding.startswith("big5")
+    if len(pair) == 2 and (big5 or all(0x21 <= byte & 0x7F <= 0x7E for byte in pair) and pair[0] & 0x80 == pair[1] & 0x80):
+        if not big5:  # from its row and place to Shift_JIS
+            row, place = (pair[0] & 0x7F) - 0x21, (pair[1] & 0x7F) - 0x21
+            low = place + (0x9F if row % 2 else 0x40 + (place >= 63))
+            pair = bytes((row // 2 + (0x81 if row < 62 else 0xC1), low))
+        try:
+            return pair.decode("cp950" if big5 else "cp932"), error.start + 2
+        except UnicodeDecodeError:
+            pass
+    return "\ufffd", error.end
+
+
+codecs.register_error("delibra-as-browsers", _as_browsers)
+
+
+def page_encoding(data: bytes, charset: str | None, *, xhtml: bool = False) -> str:
+    """As browsers decide: the file's own mark, the header, the page's <meta>, its XML line, then a guess.
+    For XHTML the XML line comes first."""
 
     if data.startswith(codecs.BOM_UTF8):
         return "utf-8-sig"
@@ -79,13 +110,37 @@ def page_encoding(data: bytes, charset: str | None) -> str:
         return charset
     meta = _MetaCharset()
     meta.feed(data[:4096].decode("latin-1"))
-    if meta.found is not None:
-        return "utf-8" if meta.found.startswith("utf-16") else meta.found  # it was read as ASCII, so it is not UTF-16
+    line = _XML_ENCODING.match(data[:1024])
+    declared = known_charset(line[1].decode("ascii")) if line is not None else None
+    if (named := declared or meta.found if xhtml else meta.found or declared) is not None:
+        return "utf-8" if named.startswith("utf-16") else named  # it was read as ASCII, so it is not UTF-16
     try:
         data.decode("utf-8")
     except UnicodeDecodeError:
         return "cp1252"
     return "utf-8"
+
+
+def _one_space(text: str) -> str:
+    """`text` with one space between words. In parts: a list of every word of a 20 MB page takes 1 GB."""
+
+    if len(text) <= WORDS_CHARS:
+        return " ".join(text.split())
+    parts, at = [], 0
+    while at < len(text):
+        gap = _SPACES.search(text, at + WORDS_CHARS)
+        cut = gap.start() if gap is not None else len(text)
+        parts.append(" ".join(text[at:cut].split()))
+        at = cut + 1
+    return " ".join(filter(None, parts))
+
+
+def _lines(text: str) -> Iterator[str]:
+    at = 0
+    while (cut := text.find("\n", at)) >= 0:
+        yield text[at:cut]
+        at = cut + 1
+    yield text[at:]
 
 
 def _wrap(text: str, width: int) -> Iterator[str]:
@@ -186,8 +241,9 @@ class _Reader(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.end, self.xhtml = end, xhtml
         self.base, self.based = _plain_base(url), False
-        self.page = urldefrag(self.base).url
-        self.out: list[str] = []
+        # Both ways it can come out of `_resolve`, which may drop an empty part of it.
+        self.page = {urldefrag(self.base).url, urldefrag(_resolve(self.base, "#")).url}
+        self.out = io.StringIO()  # not a list: one block can hold millions of short lines
         self.size = 0
         self.chars = 0  # of the page's own text: no markup, no addresses
         self.title: list[str] | None = None
@@ -200,6 +256,7 @@ class _Reader(HTMLParser):
         self.inline_code = 0  # open <code> tags in this block
         self.held = False  # whether any space of inline code was marked, see _HOLD
         self.lists: list[int | None] = []  # the next number, or None for bullets
+        self.around: list[str] = []  # the mark that was open where each list began
         self.code: list[str] | None = None
         self.code_opened = False  # by the tag just read
         self.tables: list[bool] = []  # whether each open table is read row by row
@@ -222,7 +279,7 @@ class _Reader(HTMLParser):
         self.line.append(self._count(text))
 
     def _write(self, text: str) -> None:
-        self.out.append(self._count(text.translate(_RESTORE) if self.held else text))
+        self.out.write(self._count(text.translate(_RESTORE) if self.held else text))
 
     def _take(self, parts: list[str]) -> str:
         """The text of `parts`, no longer counted: what is written of it counts again."""
@@ -249,21 +306,21 @@ class _Reader(HTMLParser):
         self._paragraph(self._text())
 
     def _paragraph(self, text: str) -> None:
-        lines = [" ".join(part.split()) for part in text.split("\n")]
-        lines = [part for part in lines if not _blank(part)]
-        if not lines:
-            return
         indent = "  " * min(len(self.lists), LIST_LEVELS)
-        first, self.first = self.first or indent, ""
-        wrapped: list[str] = []
-        for part in lines:
-            wrapped += _wrap(part, LINE_CHARS - len(indent) - 8)  # room for the mark
-        for more in wrapped:
-            if len(more) <= LINE_CHARS < len(first) + len(more):  # a word that fits, but not beside the mark
-                first = f"{first.rstrip()}\n" if first.strip() else ""
-            self._write(f"{first}{more}\n")
-            first = indent
-        if not self.lists:
+        first = None
+        for number, line in enumerate(_lines(text)):  # one at a time: there can be millions
+            if number % 1000 == 0:
+                _in_time(self.end)
+            if _blank(line := _one_space(line)):
+                continue
+            if first is None:
+                first, self.first = self.first or indent, ""
+            for more in _wrap(line, LINE_CHARS - len(indent) - 8):  # room for the mark
+                if len(more) <= LINE_CHARS < len(first) + len(more):  # a word that fits, but not beside the mark
+                    first = f"{first.rstrip()}\n" if first.strip() else ""
+                self._write(f"{first}{more}\n")
+                first = indent
+        if first is not None and not self.lists:
             self._write("\n")
 
     # ----- links
@@ -272,7 +329,7 @@ class _Reader(HTMLParser):
             return None
         try:
             full = _resolve(self.base, value.strip())
-            if not _LINKED.match(full) or urldefrag(full).url == self.page:
+            if not _LINKED.match(full) or urldefrag(full).url in self.page:
                 return None  # a script, inline data, or this page, whose own address may hold a secret
         except ValueError:
             return None
@@ -285,7 +342,7 @@ class _Reader(HTMLParser):
         before = "".join(self.line[start:])
         if _blank(before):
             before = before.translate(_RESTORE)
-        label = " ".join(before.replace(_EDGE, "").split())
+        label = _one_space(before.replace(_EDGE, ""))
         if address is None or not label and not closed:
             return
         lead = " " if before[:1].isspace() else ""
@@ -307,7 +364,7 @@ class _Reader(HTMLParser):
         if self.in_cell:
             self.in_cell = False
             assert self.row is not None
-            self.row.append(self._count(" ".join(self._text().split())))
+            self.row.append(self._count(_one_space(self._text())))
 
     def _end_row(self) -> None:
         self._end_cell()
@@ -367,6 +424,11 @@ class _Reader(HTMLParser):
         elif tag == "title":
             if not self.titled:  # a drawing has titles too
                 self.title, self.titled = [], True
+        elif tag in _FRAMES:
+            if self.code is None and (address := self._address(given.get("src"))) is not None:
+                self._put(f" {self._link('frame', address)} ")
+            if tag == "iframe":
+                self.dropped.append(tag)  # its text is for browsers without frames
         elif self.code is not None:
             if tag == "br":
                 self.code.append(self._count("\n"))
@@ -384,9 +446,6 @@ class _Reader(HTMLParser):
             if given.get("alt") and given["alt"].strip():
                 self.chars += len("".join(given["alt"].split()))
                 self._put(f"[image: {' '.join(given['alt'].split())}]")
-        elif tag in _FRAMES:
-            if (address := self._address(given.get("src"))) is not None:
-                self._put(f" {self._link('frame', address)} ")
         elif tag in ("tr", "td", "th", "table"):
             self._table_part(tag)
         elif tag == "option":
@@ -428,6 +487,7 @@ class _Reader(HTMLParser):
             self._break_table()
         if tag in ("ul", "ol", "menu"):
             self._flush()
+            self.around.append(self.first)
             start = given.get("start") or ""
             self.lists.append(None if tag != "ol" else int(start) if re.fullmatch(r"\d{1,6}", start) else 1)
         elif tag == "li":
@@ -460,7 +520,7 @@ class _Reader(HTMLParser):
             return
         elif self._in_drawing():
             self.handle_endtag(tag)
-        elif tag in ("script", "style", "noscript"):  # browsers ignore the slash in HTML, which the parser does not know
+        elif tag in ("script", "style", "noscript", "iframe"):  # browsers ignore the slash in HTML, which the parser does not know
             self.set_cdata_mode(tag)
 
     def handle_endtag(self, tag: str) -> None:
@@ -497,8 +557,9 @@ class _Reader(HTMLParser):
             self._write("\n")
         elif tag in ("ul", "ol", "menu"):
             self._flush()
-            self.first = ""  # an empty item marks nothing after its list
             if self.lists:
+                if self.around.pop() != self.first:
+                    self.first = ""  # an empty item marks nothing after its list
                 self.lists.pop()
                 if not self.lists:
                     self._write("\n")
@@ -529,7 +590,7 @@ class _Reader(HTMLParser):
 
     def _end_title(self) -> None:
         if self.title is not None:
-            text, self.title = " ".join(self._take(self.title).split()), None
+            text, self.title = _one_space(self._take(self.title)), None
             if text:
                 self._write("\n".join(_wrap(f"Page title: {text}", LINE_CHARS)) + "\n\n")
 
@@ -540,7 +601,7 @@ class _Reader(HTMLParser):
             return
         text, self.code = self._take(self.code), None
         if text.strip():
-            fence = "`" * max(3, 1 + max((len(run) for run in re.findall(r"`+", text)), default=0))
+            fence = "`" * max(3, 1 + max((len(run[0]) for run in re.finditer(r"`+", text)), default=0))
             end = "" if text.endswith("\n") else "\n"
             self._write(f"{self.first}{fence}\n{text}{end}{fence}\n\n")
             self.first = ""
@@ -565,14 +626,14 @@ def _pieces(reader: _Reader, data: bytes, encoding: str, end: float) -> Iterator
 
     def piece() -> bytes:
         nonlocal written
-        made = "".join(reader.out).encode("utf-8", "replace")
-        reader.out.clear()
+        made = reader.out.getvalue().encode("utf-8", "replace")
+        reader.out = io.StringIO()
         written += len(made)
         if written > TEXT_MAX_BYTES:  # one character can be four bytes
             raise FetchError(TOO_LONG)
         return made
 
-    decoder = codecs.getincrementaldecoder(encoding)("replace")
+    decoder = codecs.getincrementaldecoder(encoding)("delibra-as-browsers" if encoding in _LACKING else "replace")
     for at in range(0, len(data), FEED_CHARS):
         reader.feed(_MARKS.sub("", decoder.decode(data[at:at + FEED_CHARS])))
         if _too_large(reader.rawdata, in_tag=reader.cdata_elem is None):
@@ -607,7 +668,7 @@ def publish_text(project_root: Path, source: str, data: bytes, url: str, request
     reader = _Reader(url, end=end, xhtml=xhtml)
     # A name of its own: _PartFile removes a file that already has the part's name.
     with _PartFile(project_root, folder, f"{stem}.text.md", f"{request_id}-{uuid4().hex}") as part:
-        digest, size = _fill(part, _pieces(reader, data, page_encoding(data, charset), end), TEXT_MAX_BYTES)
+        digest, size = _fill(part, _pieces(reader, data, page_encoding(data, charset, xhtml=xhtml), end), TEXT_MAX_BYTES)
         affordable(size)
         _in_time(end)
         return PageText(Saved(f"{folder}/{part.commit()}", digest, size), reader.chars)

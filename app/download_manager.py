@@ -1406,7 +1406,7 @@ class DownloadManager:
                 try:
                     return self._browser_for(store, "browser_retry")
                 except FetchError as exc:  # the site's answer stays the reason
-                    raise FetchError(f"{record.reason}; no retry in the hidden browser: {exc.reason}") from None
+                    raise FetchError(f"{record.reason or record.type_warning}; no retry in the hidden browser: {exc.reason}") from None
 
             browser = allowed()  # in here: the pack and the settings may have changed meanwhile
             return await self.browse(

@@ -2203,8 +2203,9 @@ kept.
   sandbox and an output schema. It sees ids and URLs only, never the agent's
   purpose. It fails closed: a missing CLI, a non-zero exit, a 60 s timeout,
   output that is not the expected JSON, or a missing id refuses the request
-  ("model check unavailable"). A turn waits at most 75 s for its checks, then
-  refuses what is left. Its usage is not counted in the run.
+  ("model check unavailable"). A completed discussion turn waits at
+  most 75 s for its checks, then refuses what is left; after other turns they finish
+  in the background. Its usage is not counted in the run.
 - **Fetching.** Delibra resolves the host itself and connects only when every
   address is public (no loopback, private, link-local, CGNAT, multicast or
   reserved address), pinning the vetted address with TLS checked against the
@@ -2248,7 +2249,7 @@ kept.
 ### Document conversion
 
 Delibra converts documents to Markdown itself, so agents without a shell
-(Claude chat and discussion turns) can read them too. This replaces the
+(Claude chat, preparation and discussion turns) can read them too. This replaces the
 2026-11-13 note that converters stay with the agents' own tools in `./envs`.
 
 **Convert a project file.** On the machine running Delibra, open Files on the
