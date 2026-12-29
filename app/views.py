@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from fractions import Fraction
+from pathlib import Path
 from typing import Any
 
 from app.agent_defaults import EFFORT_LEVELS
@@ -91,11 +92,35 @@ def quota_notice(record: RoundRecord | None) -> str | None:
     )
 
 
+# Every Auto prompt repeats the run's topic (up to 100,000 characters), so a list of rounds
+# shows only the ends of a longer one. Focus and the round's file have all of it.
+LISTED_PROMPT_LIMIT = 16 * 1024
+LISTED_PROMPT_END = 4 * 1024
+
+
+def _listed_prompt(path: Path, *, whole: bool) -> dict[str, Any]:
+    if not path.exists():
+        return {"prompt": ""}
+    size = path.stat().st_size
+    if whole or size <= LISTED_PROMPT_LIMIT:
+        return {"prompt": path.read_text(encoding="utf-8")}
+    with path.open("rb") as source:
+        start = source.read(LISTED_PROMPT_END)
+        source.seek(size - LISTED_PROMPT_END)
+        end = source.read(LISTED_PROMPT_END)
+    return {
+        "prompt": start.decode("utf-8", errors="ignore"),
+        "prompt_end": end.decode("utf-8", errors="ignore"),
+        "prompt_left_out": size - 2 * LISTED_PROMPT_END,
+    }
+
+
 def round_views(
     store: ProjectStore,
     session_id: str,
     *,
     auto_numbers: dict[str, int] | None = None,
+    whole_prompt: int | None = None,
 ) -> list[dict[str, Any]]:
     if auto_numbers is None:
         auto_numbers = store.auto_number_map_for_view()
@@ -105,6 +130,7 @@ def round_views(
     known = {record.n for record in config.rounds}
     for record in sorted(config.rounds, key=lambda item: item.n):
         prompt = rounds_dir / f"round-{record.n:02d}.prompt.md"
+        system = rounds_dir / f"round-{record.n:02d}.system.md"
         output = rounds_dir / f"round-{record.n:02d}.md"
         partial = rounds_dir / f"round-{record.n:02d}.partial.md"
         auto_number = (
@@ -117,7 +143,9 @@ def round_views(
                 "n": record.n,
                 "record": record,
                 "quota_notice": quota_notice(record),
-                "prompt": prompt.read_text(encoding="utf-8") if prompt.exists() else "",
+                **_listed_prompt(prompt, whole=record.auto is None or record.n == whole_prompt),
+                # Only Auto rounds have one: the fixed rules that used to be in their prompt.
+                "system": system.read_text(encoding="utf-8") if record.auto is not None and system.exists() else "",
                 "output": (
                     output.read_text(encoding="utf-8")
                     if output.exists()

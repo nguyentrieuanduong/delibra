@@ -859,7 +859,7 @@ preparation, discussion and compaction prompts, the Code execution
 note, the Docker, skills,
 approval, 3-cycle, questions and notes notes, the download and conversion notes
 (with their manual-approval and no-shell wordings), the URL model check and the
-global instruction heading — 26 prompts in all.
+global instruction heading — 30 prompts in all.
 
 - **Where.** The global **Prompts** tab (`/settings/prompts`, this machine only)
   holds the defaults; a project's **Prompts** tab overrides any prompt for that
@@ -904,7 +904,7 @@ global instruction heading — 26 prompts in all.
 - **Who can edit.** Global prompts: this machine only. Project overrides: this
   machine, and allowed LAN clients only for the prompts that reach nothing but chat
   replies, the Pass dialog and Auto discussion runs — Pass prompt, Compact summary,
-  Chat skills note, Preparation turn and Discussion turn — and only while no agent of
+  Chat skills note, Preparation turn and Discussion turn (rules and message) — and only while no agent of
   the project has code execution: those prompts reach code-execution turns too, so
   with such an agent they are this machine's ("Only this machine can run agents with
   code execution."). Other project prompts are read-only to LAN clients.
@@ -942,6 +942,26 @@ ever, so a run you leave stopped never reminds you again.
   Do not use Clear and reset there. They open again after an update. To keep working on one in the older version, stop
   Delibra, copy the project's `.delibra` folder, and remove every `"waits": <number>` from that run's
   `.delibra/workflow-runs/run-<number>/run.json`; nothing else is lost.
+
+## What an Auto turn receives
+
+- **System prompt** (Claude) or developer message (Codex): the global instruction, the
+  agent's role, then the fixed rules for research, the verdict, disagreement, downloads,
+  questions and notes.
+- **User message:** the path of the material file, the topic with the time you asked it, and
+  the task. Agents treat the topic as your request; a later note overrides it.
+- **Material file:** everything else, untrusted and oldest first, with times in its headings:
+  earlier conversation, preparations, the compaction summary, then the discussion. When a turn
+  continues after an access request, the stopped turn's output and changed files come last;
+  your decisions are at the end of the message.
+
+Each round shows its rules under **Fixed rules** and keeps them in `round-NN.system.md`, with
+only the size and SHA-256 of the global instruction. A Preparation or Discussion prompt you
+saved before the rules moved, with `{context}` in it, still runs: it is sent in the user
+message, followed by the topic. **Reset** takes the new wording. Workflow turns keep their
+earlier layout. On Linux one command argument holds at most 128 KiB, so longer instructions
+are refused before the turn starts. In lists of rounds an Auto prompt over 16 KiB, as with a
+long topic, shows only its start and end; **Focus** and the round's file have all of it.
 
 ## Auto discussions and live timeouts
 
@@ -1259,7 +1279,11 @@ dropped the oldest entries to fit. If that snapshot exceeds
 `DELIBRA_AUTO_COMPACT_INPUT_LIMIT`, the oldest excess is retired unsummarized and
 named in the summary's `dropped_entries` with a surfaced warning — the one place
 content is deliberately discarded, and the same entries the prompt renderer
-already dropped silently. The resulting summary is mandatory in every later
+already dropped silently. A reply given since another agent last spoke is not
+dropped this way: if it does not fit, the attempt counts as failed. The one exception
+is the reply of a turn that stopped for access and is too long for the next prompt too:
+its agent goes on with the last 64 KiB. That reply, and the ones the same agent gave just
+before it, are then dropped if they do not fit, with the warning. The resulting summary is mandatory in every later
 prompt, charged before any optional entry, and fails the turn closed if it is
 missing or tampered with.
 

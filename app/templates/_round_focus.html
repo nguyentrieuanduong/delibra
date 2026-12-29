@@ -34,6 +34,12 @@
     <summary>Prompt</summary>
     <div class="round-prompt-box markdown">{{ round.prompt|md(project, 'focus') }}</div>
   </details>
+  {% if round.system|default("") %}
+  <details class="round-prompt">
+    <summary>Fixed rules</summary>
+    <div class="round-prompt-box markdown">{{ round.system|md(project, 'focus') }}</div>
+  </details>
+  {% endif %}
   <section aria-label="Output">
     <div class="round-focus-output-heading">
       <h3>Output</h3>

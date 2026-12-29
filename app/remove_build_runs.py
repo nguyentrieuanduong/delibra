@@ -173,7 +173,7 @@ def _remove_round_files(store: ProjectStore, session: SessionConfig, numbers: se
     workspace = store.workspace_dir(session.id)
     with open_project_directory(store.root, rounds.relative_to(store.root).parts) as parent:
         for n in numbers:
-            for suffix in ("md", "prompt.md", "partial.md"):
+            for suffix in ("md", "prompt.md", "partial.md", "system.md"):
                 try:
                     os.unlink(f"round-{n:02d}.{suffix}", dir_fd=parent)
                 except FileNotFoundError:

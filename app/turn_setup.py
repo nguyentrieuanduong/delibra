@@ -103,11 +103,13 @@ class RoundFiles:
     prompt: Path
     partial: Path
     output: Path
+    system: Path
 
     @classmethod
     def of(cls, rounds: Path, round_n: int) -> RoundFiles:
         stem = f"round-{round_n:02d}"
-        return cls(rounds / f"{stem}.prompt.md", rounds / f"{stem}.partial.md", rounds / f"{stem}.md")
+        return cls(rounds / f"{stem}.prompt.md", rounds / f"{stem}.partial.md", rounds / f"{stem}.md",
+                   rounds / f"{stem}.system.md")
 
 
 @dataclass(frozen=True)

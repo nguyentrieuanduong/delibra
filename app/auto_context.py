@@ -8,13 +8,13 @@ from hashlib import sha256
 from typing import Literal, Sequence
 
 from app.config import Settings
-from app.models import AutoBaselineEntry, AutoRunRecord, ContextSummaryArtifact, RoundRecord, SessionConfig
+from app.continuation import render_continuation
+from app.models import AutoBaselineEntry, AutoRunRecord, AutoTurn, ContextSummaryArtifact, RoundRecord, SessionConfig
 from app.storage import OwnershipError, ProjectStore, StorageError
 
-# Constant by design: 7e computes the post-compaction budget by rendering this
-# exact label with an empty body, before the summary that will carry it exists.
-# Provenance lives on ``AutoSummary``, which the render is digest-checked
-# against, not in the heading.
+# 7e computes the post-compaction budget by rendering this label, with a sample time and
+# an empty body, before the summary that will carry it exists. Provenance lives on
+# ``AutoSummary``, which the render is digest-checked against, not in the heading.
 AUTO_SUMMARY_LABEL = "Auto summary of retired material"
 
 
@@ -25,6 +25,15 @@ class ContextEntry:
     # The content's recorded digest. Kept out of the heading agents read (design
     # 2026-11-30: a visible digest invites re-hashing) but kept in the compaction audit.
     digest: str = ""
+    # When it happened, for a turn's timeline only: the compaction input and the audit
+    # keep the plain label, so a time never costs them an entry.
+    at: str = ""
+    # The session that wrote a discussion entry: who has read it is told from the later ones.
+    author: str = ""
+
+    @property
+    def timeline_label(self) -> str:
+        return f"{self.at} {self.label}" if self.at else self.label
 
     @property
     def audit_label(self) -> str:
@@ -38,46 +47,83 @@ def untrusted_section(label: str, content: bytes) -> bytes:
     return heading + content + b"\n"
 
 
-def render_preparation_context(topic: bytes) -> bytes:
-    """Render the independent preparation material without history or peers."""
+# As long as any time `utc_now` writes, so a budget made with it never comes out short.
+SAMPLE_TIME = "2026-01-01T00:00:00.000000Z"
+# A turn whose round record is gone; its heading says so instead of leaving the time out.
+UNDATED = "(time unknown)"
 
-    return b"# Auto preparation material\n\n" + untrusted_section("Topic", topic)
+
+class ContextTooLarge(StorageError):
+    """A turn's required material is over the limit; compaction may still make it fit."""
+
+    def __init__(self, message: str, size: int) -> None:
+        super().__init__(message)
+        self.size = size  # what the turn needs, its Skills and Guidance included
+
+
+@dataclass(frozen=True)
+class ContinuedTurn:
+    """The stopped turn that an access continuation goes on with."""
+
+    session_id: str
+    round_n: int
+    started_at: str
+    output: bytes
+    files: Sequence[str]
+
+    def section(self, *, whole: bool) -> ContextEntry:
+        text = render_continuation(self.output, list(self.files), whole=whole)
+        return ContextEntry(f"round {self.round_n}", text.strip().encode("utf-8"), at=self.started_at)
+
+
+def render_preparation_context() -> bytes:
+    """A preparation shares no history or peers, and its topic is in the message (AP-D4)."""
+
+    return b"# Auto preparation material\n\n"
 
 
 def render_discussion_context(
-    topic: bytes,
     *,
     preparations: Sequence[ContextEntry],
     baseline_entries: Sequence[ContextEntry],
     discussion_entries: Sequence[ContextEntry],
     summary: ContextEntry | None = None,
+    continued: ContextEntry | None = None,
 ) -> bytes:
-    """Render already-selected discussion material in caller-supplied stable order.
+    """Render already-selected discussion material, oldest first (AP-D2).
 
-    The summary, when present, is mandatory and sits directly after the topic:
-    it stands for everything the run has retired, so it is charged before any
-    optional entry rather than competing with them for the byte budget. The
-    default keeps every pre-Phase-7 call site byte-identical, and 7e's headroom
-    is computed through this same function so the budget cannot drift from the
-    prompt it predicts.
+    The topic is not here: it is the user's own request, and agents' text in this
+    file could imitate its heading (AP-D4). `turn_size` counts it. The summary,
+    when present, is mandatory and stands for everything the run has retired, so it
+    is charged before any optional entry. 7e's headroom is computed through this
+    same function so the budget cannot drift from the prompt it predicts.
+    `continued`, the turn this one goes on with, comes last.
     """
 
-    sections = [b"# Auto discussion material\n\n", untrusted_section("Topic", topic)]
-    if summary is not None:
-        sections.append(untrusted_section(summary.label, summary.content))
-    sections.extend(
-        untrusted_section(f"Preparation: {entry.label}", entry.content)
-        for entry in preparations
-    )
+    sections = [b"# Auto discussion material\n\n"]
     sections.extend(
         untrusted_section(f"Conversation: {entry.label}", entry.content)
         for entry in baseline_entries
     )
     sections.extend(
-        untrusted_section(f"Discussion: {entry.label}", entry.content)
+        untrusted_section(f"Preparation: {entry.timeline_label}", entry.content)
+        for entry in preparations
+    )
+    if summary is not None:
+        sections.append(untrusted_section(summary.timeline_label, summary.content))
+    sections.extend(
+        untrusted_section(f"Discussion: {entry.timeline_label}", entry.content)
         for entry in discussion_entries
     )
+    if continued is not None:
+        sections.append(untrusted_section(f"The turn you continue: {continued.timeline_label}", continued.content))
     return b"\n".join(sections)
+
+
+def turn_size(topic: bytes, rendered: bytes) -> int:
+    """What a turn's limits count: its material file and the topic in its message."""
+
+    return len(topic) + len(rendered)
 
 
 def render_compaction_context(
@@ -132,10 +178,18 @@ class AutoMaterial:
 
 
 @dataclass(frozen=True)
+class NextTurn:
+    """What the turn after a compaction carries besides the run's own material."""
+
+    continued: ContinuedTurn | None = None
+    reserve: int = 0  # the bytes of its Skills and Guidance
+
+
+@dataclass(frozen=True)
 class CompactionPlan:
     """What one compaction attempt can do, decided before any provider call."""
 
-    outcome: Literal["ready", "skipped_no_headroom", "skipped_overflow"]
+    outcome: Literal["ready", "skipped_no_headroom", "skipped_overflow", "failed"]
     max_summary: int
     rendered: bytes | None
     dropped_entries: tuple[str, ...]
@@ -321,6 +375,7 @@ class AutoContext:
         record: AutoRunRecord,
         *,
         reserve: int = 0,
+        continued: ContinuedTurn | None = None,
     ) -> bytes:
         limit = self.settings.stateless_history_limit - reserve
         if limit <= 0:
@@ -331,22 +386,33 @@ class AutoContext:
         baseline_entries = material.baseline_entries
         discussion_entries = material.discussion_entries
         summary = material.summary
+        # The continued turn appears once, last, with its files: whole while it is still an entry
+        # (then the newest one), else the end of its output, which the summary only sums up.
+        last: ContextEntry | None = None
+        if continued is not None:
+            turns = record.discussion[record.retired_discussion_count:]
+            whole = bool(turns) and (turns[-1].session_id, turns[-1].round_n) == (
+                continued.session_id, continued.round_n)
+            last = continued.section(whole=whole)
+            if whole:
+                discussion_entries = discussion_entries[:-1]
 
         mandatory = render_discussion_context(
-            topic,
             preparations=preparations,
             baseline_entries=[],
             discussion_entries=[],
             summary=summary,
+            continued=last,
         )
-        if len(mandatory) > limit:
-            raise StorageError("mandatory Auto discussion material exceeds context limit")
+        if turn_size(topic, mandatory) > limit:
+            raise ContextTooLarge(
+                "mandatory Auto discussion material exceeds context limit", reserve + turn_size(topic, mandatory))
         pool: list[tuple[str, ContextEntry]] = [
             *(('baseline', entry) for entry in baseline_entries),
             *(('discussion', entry) for entry in discussion_entries),
         ]
         selected: list[tuple[str, ContextEntry]] = []
-        newest_discussion = discussion_entries[-1] if discussion_entries else None
+        newest_discussion = discussion_entries[-1] if discussion_entries and last is None else None
         for kind, entry in reversed(pool):
             if len(selected) >= self.settings.stateless_round_limit:
                 continue
@@ -354,25 +420,26 @@ class AutoContext:
             candidate_baseline = [item for item in candidate if item in baseline_entries]
             candidate_discussion = [item for item in candidate if item in discussion_entries]
             rendered = render_discussion_context(
-                topic,
                 preparations=preparations,
                 baseline_entries=candidate_baseline,
                 discussion_entries=candidate_discussion,
                 summary=summary,
+                continued=last,
             )
-            if len(rendered) <= limit:
+            if turn_size(topic, rendered) <= limit:
                 selected.append((kind, entry))
             elif entry is newest_discussion:
-                raise StorageError("newest Auto discussion entry exceeds context limit")
+                raise ContextTooLarge(
+                    "newest Auto discussion entry exceeds context limit", reserve + turn_size(topic, rendered))
         selected.reverse()
         return render_discussion_context(
-            topic,
             preparations=preparations,
             baseline_entries=[entry for kind, entry in selected if kind == "baseline"],
             discussion_entries=[
                 entry for kind, entry in selected if kind == "discussion"
             ],
             summary=summary,
+            continued=last,
         )
 
     def material(
@@ -392,6 +459,16 @@ class AutoContext:
             record.topic,
             self.settings.request_body_limit,
         )
+        # When each turn started, for the headings: agents read the material as a timeline.
+        started = {
+            (session_id, item.n): item.started_at
+            for session_id in {turn.session_id for turn in (*record.preparations, *record.discussion)}
+            for item in store.load_session(session_id).rounds
+        }
+
+        def at(turn: AutoTurn) -> str:
+            return started.get((turn.session_id, turn.round_n)) or UNDATED
+
         preparations = [
             ContextEntry(
                 f"participant {turn.position + 1} {turn.session_id}",
@@ -402,6 +479,7 @@ class AutoContext:
                     self.settings.captured_output_limit,
                 ),
                 digest=turn.output_sha256,
+                at=at(turn),
             )
             for turn in record.preparations
         ]
@@ -450,6 +528,8 @@ class AutoContext:
                     f"cycle {turn.cycle} participant {turn.position + 1} {turn.session_id}",
                     contents,
                     digest=turn.output_sha256,
+                    at=at(turn),
+                    author=turn.session_id,
                 )
             )
         return AutoMaterial(
@@ -460,7 +540,21 @@ class AutoContext:
             summary=self._summary_entry(store, record),
         )
 
-    def _compaction_headroom(self, material: AutoMaterial) -> int:
+    def _after_compaction(self, material: AutoMaterial, body: bytes, after: NextTurn) -> int:
+        """The size of the turn that follows a compaction which adopted `body`."""
+
+        return after.reserve + turn_size(
+            material.topic,
+            render_discussion_context(
+                preparations=material.preparations,
+                baseline_entries=[],
+                discussion_entries=[],
+                summary=ContextEntry(AUTO_SUMMARY_LABEL, body, at=SAMPLE_TIME),
+                continued=after.continued.section(whole=False) if after.continued is not None else None,
+            ),
+        )
+
+    def _compaction_headroom(self, material: AutoMaterial, after: NextTurn) -> int:
         """The largest summary that still leaves a renderable next prompt.
 
         ``fixed`` is produced by the same call the next turn will make, with an
@@ -468,46 +562,47 @@ class AutoContext:
         newline is counted exactly once and the arithmetic cannot drift from the
         renderer. The model is that everything pending is summarized and
         retired, so the post-compaction prompt is topic + preparations + one
-        summary section.
+        summary section, and what `after` adds.
         """
 
-        fixed = len(
-            render_discussion_context(
-                material.topic,
-                preparations=material.preparations,
-                baseline_entries=[],
-                discussion_entries=[],
-                summary=ContextEntry(AUTO_SUMMARY_LABEL, b""),
-            )
-        )
         return min(
             self.settings.effective_auto_compact_output_limit,
-            self.settings.stateless_history_limit - fixed,
+            self.settings.stateless_history_limit - self._after_compaction(material, b"", after),
         )
 
-    def post_compaction_fits(self, material: AutoMaterial, body: bytes) -> bool:
+    def post_compaction_fits(self, material: AutoMaterial, body: bytes, after: NextTurn = NextTurn()) -> bool:
         """Whether the real post-compaction prompt fits, rendered not estimated."""
 
-        rendered = render_discussion_context(
-            material.topic,
-            preparations=material.preparations,
-            baseline_entries=[],
-            discussion_entries=[],
-            summary=ContextEntry(AUTO_SUMMARY_LABEL, body),
-        )
-        return len(rendered) <= self.settings.stateless_history_limit
+        return self._after_compaction(material, body, after) <= self.settings.stateless_history_limit
 
-    def plan_compaction(self, material: AutoMaterial) -> CompactionPlan:
+    def plan_compaction(self, material: AutoMaterial, after: NextTurn = NextTurn()) -> CompactionPlan:
         """Decide, without calling a provider, whether this compaction can work.
 
         Both skip outcomes are properties of fixed inputs -- topic, preparations
         and the previous summary, none of which another discussion turn can
         shrink -- so 7b treats them as structural and disables the policy rather
-        than re-testing them every cycle.
+        than re-testing them every cycle. What only the next turn carries (`after`)
+        may be gone at the next boundary, so having no room for it is `failed`:
+        that one tries again later.
         """
 
-        max_summary = self._compaction_headroom(material)
+        max_summary = self._compaction_headroom(material, NextTurn())
         minimum = self.settings.effective_auto_compact_min_output
+        if max_summary >= minimum:
+            left = self._compaction_headroom(material, after)
+            if left < minimum:
+                return CompactionPlan(
+                    outcome="failed",
+                    max_summary=left,
+                    rendered=None,
+                    dropped_entries=(),
+                    warning=(
+                        "no headroom for an Auto summary beside what the next turn carries "
+                        f"(a stopped turn's reply, Skills or Guidance): {max(left, 0)} bytes "
+                        f"against a {minimum}-byte minimum"
+                    ),
+                )
+            max_summary = left
         if max_summary < minimum:
             # Paying for a summary that cannot be rendered afterwards is
             # strictly worse than not compacting at all.
@@ -549,6 +644,23 @@ class AutoContext:
             *(("baseline", entry) for entry in material.baseline_entries),
             *(("discussion", entry) for entry in material.discussion_entries),
         ]
+        # What was said since another agent last spoke: nobody but its author has read it.
+        unread: list[ContextEntry] = []
+        for entry in reversed(material.discussion_entries):
+            if entry.author != material.discussion_entries[-1].author:
+                break
+            unread.append(entry)
+        if unread and after.continued is not None and self.settings.stateless_history_limit < (
+            after.reserve + turn_size(
+                material.topic,
+                render_discussion_context(
+                    preparations=material.preparations, baseline_entries=[], discussion_entries=[],
+                    summary=material.summary, continued=after.continued.section(whole=True)),
+            )
+        ):
+            # Not even the next turn can carry the stopped reply whole: its author goes on with the end
+            # of it. Keeping an earlier one would leave no summary, and end the run.
+            unread = []
         selected: list[tuple[str, ContextEntry]] = []
         dropped: list[str] = []
         for kind, entry in reversed(pending):
@@ -566,6 +678,17 @@ class AutoContext:
             )
             if len(rendered) <= limit:
                 selected = candidate
+            elif any(entry is item for item in unread):
+                return CompactionPlan(
+                    outcome="failed",
+                    max_summary=max_summary,
+                    rendered=None,
+                    dropped_entries=(),
+                    warning=(
+                        f"a reply that no other agent has read yet does not fit the {limit}-byte "
+                        "compaction input limit, so nothing was summarized or dropped"
+                    ),
+                )
             else:
                 # The one place content is deliberately discarded. These are the
                 # same oldest entries the discussion renderer already drops
@@ -619,4 +742,5 @@ class AutoContext:
                 summary,
                 self.settings.captured_output_limit,
             ),
+            at=summary.created_at,
         )

@@ -224,7 +224,7 @@ LINUX_PRIVATE_FOLDERS_NOTE = (
 )
 
 
-def _chat_instructions(config: SessionConfig, context: RunContext) -> str:
+def chat_instructions(config: SessionConfig, context: RunContext) -> str:
     text = system_instructions(config, context)
     if not platform_support.current_system().startswith("linux"):
         return text
@@ -339,7 +339,7 @@ class CodexAdapter:
             "--config",
             'shell_environment_policy.inherit="all"',
             "--config",
-            _developer_instructions_config(_chat_instructions(config, context)),
+            _developer_instructions_config(chat_instructions(config, context)),
             "--disable",
             "hooks",
             "--disable",

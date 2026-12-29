@@ -165,8 +165,8 @@ def test_continue_in_chat_sends_the_continuation_message(tmp_path) -> None:
     assert continued.status_code == 202
     prompt = (store.rounds_dir(ALPHA) / "round-02.prompt.md").read_text()
     # In chat nothing follows the decisions: the round names the work (user decision 2026-12-03).
-    assert prompt.strip() == ("Your access request R1 was decided: corpus (write): approved for this agent; "
-                              "secret (write): denied. Continue the work from your reply in round 1.")
+    assert prompt.strip() == ('Your access request R1 was decided: "corpus" (write): approved for this agent; '
+                              '"secret" (write): denied. Continue the work from your reply in round 1.')
     assert statuses(store) == ["approved_agent", "denied"]
     assert stale.status_code == 409 and stale.json()["detail"] == "Only the agent's latest reply continues."
 

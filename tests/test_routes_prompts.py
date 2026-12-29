@@ -75,12 +75,12 @@ def test_a_refused_global_prompt_pops_up_and_keeps_the_text(tmp_path) -> None:
     app, settings = make_app(tmp_path)
     with TestClient(app, base_url="http://localhost", client=LOCAL) as client:
         response = client.post("/settings/prompts/auto_discussion",
-                               data={"template": "Read it. {verdict_rules}", "action": "save"})
+                               data={"template": "Read it.", "action": "save"})
 
     assert response.status_code == 422
-    message = "Nothing was saved: Discussion turn must contain {context} exactly once"
+    message = "Nothing was saved: Discussion turn must contain {verdict_rules} exactly once"
     assert f"<div hidden data-page-alert>{escape(message)}</div>" in response.text
-    assert ">Read it. {verdict_rules}</textarea>" in response.text
+    assert ">Read it.</textarea>" in response.text
     assert not (settings.home / "prompts.json").exists()
 
 
