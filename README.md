@@ -1506,6 +1506,21 @@ a delivery: a note marked by a turn that then fails stays pending and reaches th
 agent's next turn. A call can mark only pending notes its turn can see, and a turn
 makes at most 100 calls.
 
+**Must read**, beside Send, keeps the agents' agreement from ending the run until every
+agent has read the note (it completed a turn that started with it, or marked it read). It is
+off for each new note, and a pending note in the list has the same button. The run's status
+names the agents that have not read one yet. After the last read the usual agreement check
+applies, so a run can take about one more cycle. The cycle limit, Stop, failures and pauses
+end the run as before, and the note then waits for **Continue Auto**. Switching it off, or
+deleting the note, counts when the next turn ends. For a run with a code-execution agent
+both follow the rule for sending a note (this machine, or allowed LAN clients while the
+global LAN opt-in is on), and so does deleting all notes while a must-read note of such a run
+is pending. The run a note belongs to decides, also when the project shows a later run. A page
+that shows an older state of the note is refused and refreshed. "Read" does not prove that an
+agent answered. If the agents agree while the notes cannot be read, the run pauses instead of
+ending, and its status says so. Chat notes have no such button. Starting a new Auto run retires
+earlier runs' pending notes, so it follows the same rule while such a note is pending.
+
 Each note shows one time on its title line: when it was posted or last
 edited. While no agent runs anywhere in the project (no Auto run and no chat
 reply or compaction), a pending note that no agent has received or marked

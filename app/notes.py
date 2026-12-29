@@ -86,6 +86,10 @@ class Note:
     # How many edits; only the revision counts them. An edit is allowed
     # while no agent has the note.
     edits: int = 0
+    # Agreement does not end the run while an agent has not read this note (AP2).
+    must_read: bool = False
+    # How many times `must_read` was switched; the revision and `StaleNote` use it.
+    switches: int = 0
 
     @property
     def number(self) -> int:
@@ -109,13 +113,18 @@ class Note:
             marked_by=_ids(data, "marked_by"),
             closed_at=None if data.get("closed_at") is None else _text(data, "closed_at"),
             edits=0 if data.get("edits") is None else _int(data, "edits"),
+            switches=0 if data.get("switches") is None else _int(data, "switches"),
         )
+        must_read = data.get("must_read", False)
+        if type(must_read) is not bool:
+            raise ValueError("must_read must be true or false")
+        note.must_read = must_read
         if not NOTE_ID.fullmatch(note.id):
             raise ValueError("note id is invalid")
         if note.status not in NOTE_STATUSES:
             raise ValueError("note status is invalid")
-        if note.edits < 0:
-            raise ValueError("note edits must not be negative")
+        if note.edits < 0 or note.switches < 0:
+            raise ValueError("note edits and switches must not be negative")
         return note
 
     def to_dict(self) -> dict[str, Any]:
@@ -132,6 +141,10 @@ class Note:
         # Unedited notes keep the shape they had before edits existed.
         if self.edits:
             data["edits"] = self.edits
+        if self.must_read:
+            data["must_read"] = True
+        if self.switches:
+            data["switches"] = self.switches
         return data
 
 
@@ -152,21 +165,35 @@ class NoteBook:
     def revision(self) -> int:
         """Grows with every change to any note and never shrinks, so two
         renderings of the list can be ordered: ids issued, deliveries, marks,
-        edits and closures each add one."""
+        edits, must-read switches and closures each add one."""
 
         return self.revision_base + self.next_id + sum(
             len(note.delivered_to)
             + len(note.marked_by)
             + note.edits
+            + note.switches
             + (note.status != "pending")
             for note in self.notes
         )
+
+    def stay_newer_than(self, revision: int) -> None:
+        """Notes were taken out or replaced: an open page refuses an older revision."""
+
+        self.revision_base += max(0, revision + 1 - self.revision)
 
     def pending(self, auto_run: int) -> list[Note]:
         return [
             note
             for note in self.notes
             if note.status == "pending" and note.auto_run == auto_run
+        ]
+
+    def unread_must_read(self, auto_run: int, required: Collection[str]) -> list[Note]:
+        """The run's must-read notes that some ``required`` agent has not received."""
+
+        return [
+            note for note in self.pending(auto_run)
+            if note.must_read and not set(required) <= set(note.delivered_to)
         ]
 
     @classmethod
@@ -190,6 +217,13 @@ class NoteBook:
             "notes": [note.to_dict() for note in self.notes],
             **({"revision_base": self.revision_base} if self.revision_base else {}),
         }
+
+
+class StaleNote(ConflictError):
+    """The page that asked showed an older state of the note."""
+
+    def __init__(self, note_id: str) -> None:
+        super().__init__(f"{note_id} was changed on another page. The list is now up to date: check it, then try again")
 
 
 def note_unread(note: Note) -> bool:
@@ -266,26 +300,39 @@ class NoteStore:
     def __init__(self, root: Path, *, view_path: Path | None = None) -> None:
         self.history_path = root / HISTORY_NAME
         self.view_path = view_path if view_path is not None else root / VIEW_NAME
+        self._damaged = False  # a copy that is JSON but no history was seen by `load`
 
     def load(self) -> NoteBook:
+        # A copy with an invalid field is as damaged as one that is not JSON: try the other.
+        return load_owned_json_recover(
+            self.history_path, self.history_path.parent, missing=NoteBook(), validate=self._book)
+
+    def _book(self, data: Any) -> NoteBook:
         try:
-            raw = load_owned_json_recover(self.history_path, self.history_path.parent, missing=NoteBook().to_dict())
-            return NoteBook.from_dict(raw)
-        except ValueError as exc:
-            raise StorageError(f"notes history is invalid: {exc}") from exc
+            return NoteBook.from_dict(data)
+        except (ValueError, StorageError):
+            self._damaged = True
+            raise
 
     def refresh_view(self, auto_run: int) -> NoteView:
         view = render_view(self.load(), auto_run)
         atomic_write_bytes(self.view_path, view.data)
         return view
 
-    def _save(self, book: NoteBook, auto_run: int) -> None:
+    def _write_history(self, book: NoteBook, *, pair: bool = False) -> None:
+        # A damaged copy must not become the backup, as an ordinary save would make it.
+        write = atomic_write_json_recovery_pair if pair or self._damaged else atomic_write_json
+        write(self.history_path, book.to_dict())
+        self._damaged = False
+
+    def _save(self, book: NoteBook, auto_run: int, *, holds: bool = False) -> None:
         # History first: a crash between the writes leaves a stale view,
         # which the next refresh_view rewrites, never a view the history lacks.
-        atomic_write_json(self.history_path, book.to_dict())
+        # `holds`: what holds the run changed, and a recovered backup must not undo it.
+        self._write_history(book, pair=holds)
         atomic_write_bytes(self.view_path, render_view(book, auto_run).data)
 
-    def add(self, text: str, *, auto_run: int, undelivered: bool = False) -> Note:
+    def add(self, text: str, *, auto_run: int, undelivered: bool = False, must_read: bool = False) -> Note:
         """``undelivered`` keeps a note for a run that can never read it."""
 
         text = _clean_text(text)
@@ -294,12 +341,29 @@ class NoteStore:
             raise ConflictError(
                 f"Auto {auto_run} already has {MAX_PENDING_NOTES} pending notes"
             )
-        note = Note(f"N{book.next_id}", auto_run, utc_now(), text)
+        note = Note(f"N{book.next_id}", auto_run, utc_now(), text, must_read=must_read)
         if undelivered:
             note.close("undelivered", note.posted_at)
         book.next_id += 1
         book.notes.append(note)
-        self._save(book, auto_run)
+        self._save(book, auto_run, holds=must_read)
+        return note
+
+    def set_must_read(self, note_id: str, on: bool, *, edits: int, switches: int) -> Note:
+        """Switch a pending note that is still as the page showed it (`edits`, `switches`).
+        The same click sent twice changes nothing the second time."""
+
+        book = self.load()
+        note = book.find(note_id)
+        if note.status != "pending":
+            raise ConflictError(f"{note.id} is already {note.status}")
+        repeated = note.must_read == on and note.switches == switches + 1
+        if note.edits != edits or (note.switches != switches and not repeated):
+            raise StaleNote(note.id)
+        if note.must_read != on:
+            note.must_read = on
+            note.switches += 1
+            self._save(book, note.auto_run, holds=True)
         return note
 
     def edit(self, note_id: str, text: str) -> Note:
@@ -318,21 +382,27 @@ class NoteStore:
         self._save(book, note.auto_run)
         return note
 
-    def delete(self, note_id: str) -> Note:
+    def delete(self, note_id: str, *, edits: int | None = None, switches: int | None = None) -> Note:
+        """`edits` and `switches`: the state the page showed, checked when given."""
+
         book = self.load()
         note = book.find(note_id)
         if note.status != "pending":
             raise ConflictError(f"{note.id} is already {note.status}")
+        if edits not in (None, note.edits) or switches not in (None, note.switches):
+            raise StaleNote(note.id)
         note.close("deleted", utc_now())
-        self._save(book, note.auto_run)
+        self._save(book, note.auto_run, holds=note.must_read)
         return note
 
     def clear(self) -> int:
         """Delete every note; ids are never reused (turn records cite them)."""
 
         book = self.load()
-        count = len(book.notes)
-        book.notes = []
+        count, before = len(book.notes), book.revision
+        if count:
+            book.notes = []
+            book.stay_newer_than(before)
         # Replace the backup too, or recovery could resurrect the notes.
         atomic_write_json_recovery_pair(self.history_path, book.to_dict())
         atomic_write_bytes(self.view_path, render_view(book, 0).data)
@@ -341,7 +411,10 @@ class NoteStore:
     def drop_runs(self, numbers: set[int], next_run: int, book: NoteBook | None = None) -> None:
         if book is None:
             book = self.load()
-        book.notes = [item for item in book.notes if item.auto_run not in numbers]
+        kept, before = [item for item in book.notes if item.auto_run not in numbers], book.revision
+        if len(kept) != len(book.notes):
+            book.notes = kept
+            book.stay_newer_than(before)
         atomic_write_json_recovery_pair(self.history_path, book.to_dict())
         atomic_write_bytes(self.view_path, render_view(book, next_run).data)
 
@@ -390,7 +463,7 @@ class NoteStore:
         for note in new:
             note.marked_by.append(session_id)
         if new:  # the view holds no marks, so only the history changes
-            atomic_write_json(self.history_path, book.to_dict())
+            self._write_history(book)
         return [note.id for note in found], bool(new)
 
     def abandon_before(self, auto_run: int) -> None:

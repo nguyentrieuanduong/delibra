@@ -31,6 +31,7 @@ from app.coding import (
 from app.project_git import git_reserved
 from app.code_execution import (
     CodeExecutionLocalOnly,
+    code_execution_run_held,
     CodeScope,
     guidance_entries,
     code_execution_in_effect,
@@ -47,7 +48,7 @@ from app.download_tools import DownloadTools
 from app.docker_backend import DockerController, DockerUnavailable, TurnLease, setup_owner, shown_reason
 from app.health import probe_build_version
 from app.platform_support import admission_needed, research_admission, turn_download_policy
-from app.security import CODE_EXECUTION_HERE
+from app.security import CODE_EXECUTION_HERE, HELD_RUN_HERE
 from app.access_requests import APPROVED, AccessRequest, RequestStore, continuation_prompt, turn_spool_paths
 from app.change_report import ChangeReport
 from app.code_tools import CodeTools
@@ -519,6 +520,9 @@ class AutoManager:
             if not local and any(by_id[item].code_execution for item in requested_ids):
                 # The route's check may be stale; this one holds the locks (R1-R7).
                 raise CodeExecutionLocalOnly(CODE_EXECUTION_HERE)
+            if not local and code_execution_run_held(store):
+                # A new run retires earlier runs' pending notes, as deleting them does (AP-D9).
+                raise CodeExecutionLocalOnly(HELD_RUN_HERE)
             if (
                 context_policy is not None
                 and context_policy.summarizer != "next"
@@ -1900,6 +1904,7 @@ class AutoManager:
         spool_notes = ""
         view: QuestionView | None = None
         notes_view: NoteView | None = None
+        notes_live = False
         turn_cycle: int | None = None
         spool_dir: Path | None = None
         key = None
@@ -2172,6 +2177,9 @@ class AutoManager:
                 marked, marks_warning = self._harvest_note_marks(outbox_root)
                 if note_tool is not None:
                     marked = note_tool.with_file(marked)
+                elif not notes_live and notes_view is not None:
+                    # As for the tool: a mark cannot credit a note the turn-start copy lacked.
+                    marked = [item for item in marked if item in notes_view.seen]
                 assert notes_view is not None
                 credit, note_warning = self._deliver_notes_locked(
                     store, current, participant.session_id, notes_view.seen, marked
@@ -2290,6 +2298,19 @@ class AutoManager:
         record: AutoRunRecord,
     ) -> None:
         reason = end_reason(record)
+        unreadable = False
+        final_turn = (
+            record.current_cycle >= record.max_cycles and record.next_participant >= len(record.participants) - 1
+        )
+        if reason is not None and not final_turn:  # the cycle limit wins over must-read notes
+            try:
+                if NoteStore(store.root).load().unread_must_read(
+                    record.number, {item.session_id for item in record.participants}
+                ):
+                    reason = None
+            except StorageError:
+                LOGGER.exception("Auto run %s could not check its must-read notes", record.id)
+                reason, unreadable = None, True
         if reason is not None:
             self._transition_terminal_locked(store, record, "converged", reason)
         elif record.next_participant < len(record.participants) - 1:
@@ -2306,6 +2327,11 @@ class AutoManager:
             record.current_cycle += 1
             record.next_participant = 0
             store.save_auto_run(record)
+        if unreadable:
+            # The turn is kept and the cursor moved: Continue Auto starts with the next speaker.
+            self._transition_terminal_locked(
+                store, record, "stopped", "paused: the agents agreed, but the notes could not be read"
+            )
 
     def _prepare_questions_locked(
         self, store: ProjectStore, outbox_root: Path

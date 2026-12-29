@@ -8,12 +8,14 @@ from pathlib import Path
 
 from app.coding import CodingPolicy, CodingPolicyError, normalize_network_allowlist
 from app.config import read_config_file, write_config_file
-from app.models import SessionConfig
+from app.models import AutoRunRecord, SessionConfig
+from app.notes import NoteStore
 from app.platform_support import capabilities
 from app.project_git import GitReserved, ReservedPath, git_reserved
 from app.prompts import CODE_REQUESTS, CODE_TOOLS, Prompts
 from app.storage import (
     RESERVED_SHARED_ROOTS,
+    NotFoundError,
     ProjectStore,
     StorageError,
     merge_writable_roots,
@@ -355,6 +357,26 @@ def agents_have_code_execution(store: ProjectStore, session_ids: Iterable[str]) 
     wanted = set(session_ids)
     # Workflow sessions included: a guard on one of them must see its flag.
     return any(session.code_execution for session in store.list_all_sessions() if session.id in wanted)
+
+
+def note_run(store: ProjectStore, number: int) -> AutoRunRecord | None:
+    """The run a note belongs to: Continue Auto can bring back an earlier run than the
+    latest, so the run the project shows is not always it. None when that run is gone."""
+
+    try:
+        return store.load_auto_run_reference(str(number))
+    except NotFoundError:
+        return None
+
+
+def code_execution_run_held(store: ProjectStore) -> bool:
+    """Whether a pending must-read note holds a run that has an agent with code execution.
+    Continue Auto goes on with that run, so releasing the note is steering it (AP-D9)."""
+
+    book = NoteStore(store.root).load()
+    numbers = {note.auto_run for note in book.notes if note.status == "pending" and note.must_read}
+    runs = [run for number in sorted(numbers) if (run := note_run(store, number)) is not None]
+    return agents_have_code_execution(store, {item.session_id for run in runs for item in run.participants})
 
 
 def project_has_code_execution(store: ProjectStore) -> bool:

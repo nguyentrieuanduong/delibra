@@ -226,16 +226,23 @@ textarea { min-height: 7rem; }
 .auto-notes form {
   align-items: center;
   gap: .15rem .5rem;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
   margin: 0;
 }
+/* A toggle button that keeps the checkbox's keyboard and form behaviour. */
+.note-must-read { border: 1px solid #8888; border-radius: .35rem; cursor: pointer; font-size: .8rem; line-height: 1.3; padding: .05rem .45rem; position: relative; white-space: nowrap; }
+.note-must-read[hidden] { display: none; }
+.note-must-read input { cursor: pointer; inset: 0; margin: 0; opacity: 0; position: absolute; }
+.note-must-read:has(:focus-visible) { outline: 2px solid currentColor; outline-offset: 2px; }
+.note-must-read:has(:disabled) { opacity: .5; }
+.note-must-read:has(:checked), .note-toggle[aria-pressed="true"] { background: #3b82c4; border-color: #3b82c4; color: #fff; }
 .auto-notes textarea { box-sizing: border-box; min-height: 0; resize: vertical; }
 .auto-notes .hint { font-size: .75rem; grid-column: 1 / -1; margin: 0; opacity: .7; }
 .notes-disclosure { margin-top: .35rem; }
 .notes-disclosure > summary { cursor: pointer; font-size: .85rem; }
 .auto-notes-list ul { list-style: none; margin: .25rem 0 0; max-height: 15vh; overflow: auto; padding: 0; }
 .auto-note-meta, .auto-note form { margin: 0; }
-.auto-note form { justify-items: start; }
+.auto-note form { grid-template-columns: auto; justify-items: start; }
 .auto-note-actions { align-items: center; display: flex; gap: .5rem; }
 .note-edit-dialog { box-sizing: border-box; max-width: min(40rem, 90vw); width: 100%; }
 .note-edit-dialog h2 { font-size: 1.1rem; margin: 0 0 .5rem; }
