@@ -189,7 +189,7 @@ async def test_a_stop_right_after_the_file_was_selected_keeps_its_charge(tmp_pat
         records.update(rid, state="failed")
         claimed = manager.claim_file(store.project_path, store.root, rid, "p.pdf")
         await manager.add_file(store.project.id, store.project_path, store.root, claimed, "p.pdf", "", chunks(PDF))
-    [at_the_stop] = stopped
+    at_the_stop = stopped[0]  # a download names its file again when it is settled
     records.path.write_bytes(at_the_stop)
     records.reserve("1", 500, rid)  # what a next try held when Delibra stopped
     DownloadManager(settings, {}).recover(store.root)
@@ -462,7 +462,7 @@ async def test_a_file_that_cannot_be_checked_never_displaces_the_selected_one(tm
     kept = records.get(first.id)
     assert (kept.path, kept.warning, kept.converted_path) == (first.path, first.warning, "raw/files.test/a.html.md")
     assert kept.attempts[-1]["by"] == "you" and kept.attempts[-1]["result"].startswith("Could not check")
-    assert records.load().run_bytes == charged and [p.name for p in (store.project_path / "raw/files.test").iterdir()] == ["a.html"]
+    assert records.load().run_bytes == charged and {p.name for p in (store.project_path / "raw/files.test").iterdir()} == {"a.html", "a.text.md"}
     failed = await run(manager, store, records, request(records, "http://files.test/b.docx").id)
     claimed = manager.claim_file(store.project_path, store.root, failed.id, "b.docx")
     added = await manager.add_file(store.project.id, store.project_path, store.root, claimed, "b.docx", "", chunks(damaged))
@@ -498,7 +498,8 @@ async def test_a_second_mismatch_never_displaces_the_selected_file(tmp_path: Pat
     assert [(item["by"], item["result"]) for item in kept.attempts] == [
         ("direct", "Expected a PDF, received a web page"), ("you", "Expected a PDF, received a PNG image"),
         ("you", "Expected a PDF, received a web page")]
-    assert [path.name for path in (store.project_path / "raw/files.test").iterdir()] == ["paper.html"]
+    assert {path.name for path in (store.project_path / "raw/files.test").iterdir()} == {"paper.html", "paper.text.md"}
+    assert kept.text == first.text
     assert records.load().run_bytes == charged and records.load().reservations == {}
     claimed = manager.claim_file(store.project_path, store.root, first.id, "paper.pdf")
     done = await manager.add_file(store.project.id, store.project_path, store.root, claimed, "paper.pdf", "", chunks(PDF))

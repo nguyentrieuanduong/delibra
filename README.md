@@ -2076,7 +2076,8 @@ hosts are rarely known in advance. With project settings → General →
 **Downloads** → downloads on, an agent asks Delibra to fetch a
 file instead: Delibra checks the URL, waits for your approval (by default),
 and downloads it from outside the sandbox into the project. The sandbox
-network stays closed. This works in Auto discussion turns and chat replies alike, and does not need code execution.
+network stays closed. This works in Auto preparation and discussion turns and in chat replies, and does not need code execution.
+Agents are also told to use it for a web page that their own web fetch tool could not read in full.
 
 | Setting | Values | Default |
 |---|---|---|
@@ -2087,19 +2088,22 @@ network stays closed. This works in Auto discussion turns and chat replies alike
 | Model check provider | Claude / Codex | Claude |
 | Model check model | 1–200 characters, no spaces, not starting with `-` | `haiku` |
 | Retry refused downloads in a hidden browser | on / off | off |
-| Capture full web pages | on / off | off |
+| Capture full web pages (needs the browser pack) | on / off | on |
 | Convert documents to Markdown (General → Document conversion, its own form) | on / off | on |
 
 Projects saved before 2026-11-18 with the old default (Claude + `sonnet`)
 switch to `haiku` once; a model you choose afterwards, `sonnet` included, is
 kept.
 
-- **Where the spool lives.** Discussion turns and chat replies use
+- **Where the spool lives.** Preparation and discussion turns and chat replies use
   `downloads/requests/` in the agent's own workspace, emptied at the start of
   each turn (a planted symlink is replaced, never followed). Each chat reply
   has its own 2 GB budget; an Auto run shares one 2 GB budget. Two agents'
   chat replies can run at once; each status file lists only that agent's
-  chat requests.
+  chat requests. A preparation turn's status files list only its own requests, so that
+  agents prepare independently; discussion turns list the whole run's. The download
+  folder and its `index.md` are shared by all. A preparation never waits for a manual
+  approval: the request stays in the panel, and discussion turns see its result.
 - **Agent protocol.** With **Delibra tools (MCP)** as the provider's request
   channel ([Request channel](#reaching-delibra-from-another-machine)), the
   agent calls `request_download` with `url`, `purpose`, an optional
@@ -2108,13 +2112,13 @@ kept.
   **Files**, the agent writes one new JSON file per request,
   `{"url": "...", "purpose": "...", "filename": "optional"}` (at most
   16 KiB, 64 per turn). Delibra reads each file as it lands and reports every
-  request of the run in `downloads/status.json`, one per line (id, the
+  request of the run (in a preparation turn, only its own) in `downloads/status.json`, one per line (id, the
   request file name for this turn's requests, state, reason, and for a
   download its path, sha256, size and type). Agents wait for their own
   request with a bounded `until grep -Eq '"request": "d1.json".*"state":
   "(downloaded|refused|failed)"' … || [ $SECONDS -ge 110 ]; do sleep 2;
-  done` loop, never a bare `sleep` (Claude Code blocks those). Claude chat
-  and discussion turns have no shell, so they are told to read the status file
+  done` loop, never a bare `sleep` (Claude Code blocks those). Claude chat,
+  preparation and discussion turns have no shell, so they are told to read the status file
   again later in the turn instead; a download that finishes after the turn is
   listed there in the next one. In Manual mode agents do not wait and list
   pending ids in their report.
@@ -2122,7 +2126,7 @@ kept.
   column (above the project files, so the conversation keeps its width)
   lists every request, awaiting ones first, and updates live while the page
   is open, also after the run ended. Manual requests wait for **Approve**
-  (or **Approve all**) or **Refuse**. If a completed turn leaves a request
+  (or **Approve all**) or **Refuse**. If a completed discussion turn leaves a request
   awaiting and the run's "pause on blocking questions" option is on, the run
   pauses (`paused: <agent> waiting for download approval (D1)`); a turn that
   converged the run or reached its cycle limit keeps its outcome. Approving
@@ -2166,7 +2170,7 @@ kept.
   unknown pages is a larger attack surface than the plain downloader; leave it off
   if you do not need it. When a Delibra update brings a newer browser, update the
   pack too: an older one is not used, so refused downloads wait for you as usual.
-- **Full pages (optional).** With **Capture full web pages** on and the browser pack
+- **Full pages.** With **Capture full web pages** on and the browser pack
   installed, a downloaded web page is opened in the hidden browser, scrolled to its
   end until it stops growing, and saved beside the server's file as `<name>.page.html`
   (the finished page without scripts, frames or anything that runs; links, tables and
@@ -2180,6 +2184,18 @@ kept.
   large box that scrolls by itself gets a warning.
   Measured on an M1 Pro: 20 screens took 6 to 11 s and about 400 MiB; a 4 MB page
   took about 25 s and 1.3 GiB, close to the 1.5 GiB limit.
+  The browser opens only while the project's settings can be read and have both downloads
+  and this switch on; both are checked again when the page's turn comes.
+- **Text of web pages.** Beside every downloaded web page Delibra writes
+  `<name>.text.md`: headings, paragraphs, lists, tables, code and links with full
+  addresses, in lines of at most 500 characters (code, and one longer word or address,
+  stay whole). It is made from the captured page, else from the server's file, runs
+  nothing, and is named in `status.json` as `text` with `text_chars`, the characters of
+  text without spaces, the title included; a very small number usually means that the page
+  needs JavaScript.
+  A page or text over 20 MB, or one that takes over 30 s, gets none and `text_warning`
+  says why; the page stays. It counts toward the budget. A page you add with **Add
+  file** gets none.
 - **Model check (optional).** One tool-less CLI call per batch (up to 20
   URLs arriving within 2 s; batches of one window run concurrently) in an
   empty temp dir: Claude with `--tools ""`, no settings, MCP or slash
@@ -2187,8 +2203,9 @@ kept.
   sandbox and an output schema. It sees ids and URLs only, never the agent's
   purpose. It fails closed: a missing CLI, a non-zero exit, a 60 s timeout,
   output that is not the expected JSON, or a missing id refuses the request
-  ("model check unavailable"). A turn waits at most 75 s for its checks, then
-  refuses what is left. Its usage is not counted in the run.
+  ("model check unavailable"). A completed discussion turn waits at
+  most 75 s for its checks, then refuses what is left; after other turns they finish
+  in the background. Its usage is not counted in the run.
 - **Fetching.** Delibra resolves the host itself and connects only when every
   address is public (no loopback, private, link-local, CGNAT, multicast or
   reserved address), pinning the vetted address with TLS checked against the
@@ -2232,7 +2249,7 @@ kept.
 ### Document conversion
 
 Delibra converts documents to Markdown itself, so agents without a shell
-(Claude chat and discussion turns) can read them too. This replaces the
+(Claude chat, preparation and discussion turns) can read them too. This replaces the
 2026-11-13 note that converters stay with the agents' own tools in `./envs`.
 
 **Convert a project file.** On the machine running Delibra, open Files on the

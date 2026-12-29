@@ -241,7 +241,8 @@ def test_a_level_that_contradicts_the_file_name_is_refused(store: ProjectStore) 
 
 def test_archived_settings_meet_todays_environment(store: ProjectStore) -> None:
     policy = store.coding_policy()
-    policy.downloads = DownloadPolicy(enabled=True, folder="papers", approval="automatic", model_check=True)
+    policy.downloads = DownloadPolicy(enabled=True, folder="papers", approval="automatic", model_check=True,
+                                      page_capture=False)
     store.replace_coding_policy(policy)
     archive = clear_project(store, "full", view_limit=1000)
     store = fresh(store)

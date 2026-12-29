@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 from dataclasses import dataclass
 from hashlib import sha256
 import ipaddress
@@ -112,6 +113,62 @@ FLAG_TEXT = {
     "encoded-blob": ("Part of the address looks like encoded data, which can hide project content. "
                      "Many paper and file links look like this too."),
 }
+
+
+# One way only to read a run of spaces: the header is the site's, and this runs on the event loop.
+_HEADER_CHARSET = re.compile(r";\s*charset\s*=\s*(?:[\"']\s*)?([A-Za-z0-9_:.-]{1,40})", re.IGNORECASE)
+_HEADER_MAX_CHARS = 1000
+# Only text encodings a page may name: Python also has codecs that are not one ("zlib", "unicode_escape").
+_ENCODINGS = re.compile(r"utf-?8|utf-?16(?:le|be)|big5-hkscs|gb18030|euc-jp|iso-2022-jp|koi8-[ru]|cp\d{3,4}|(?:windows-|x-cp)(\d{3,4})")
+_ISO_8859 = re.compile(r"(?:cs)?iso[-_]?8859[-_]?(\d{1,2})(?:-[ei])?(?::\d{4})?")
+_WINDOWS_FOR_ISO = {1: "cp1252", 9: "cp1254", 11: "cp874"}
+_BROWSERS_READ = {name: codec for codec, names in {  # they read the older names as the Windows encodings
+    "cp1252": "latin1 latin-1 csisolatin1 l1 cp819 ibm819 us-ascii ascii ansi_x3.4-1968",
+    "cp1254": "latin5 csisolatin5 l5",
+    "cp874": "tis-620 dos-874",
+    "cp932": "shift_jis shift-jis csshiftjis sjis x-sjis ms_kanji windows-31j ms932",
+    "cp949": "euc-kr cseuckr ks_c_5601-1987 ks_c_5601-1989 ksc_5601 ksc5601 korean",
+    "big5hkscs": "big5 cn-big5 csbig5 x-x-big5",  # the closest that Python has
+    "gb18030": "gb2312 csgb2312 gb_2312 gb_2312-80 gbk x-gbk chinese",
+    "euc_jp": "x-euc-jp cseucpkdfmtjapanese",
+    "iso2022_jp": "csiso2022jp",
+    "iso8859-2": "latin2 csisolatin2 l2",
+    "iso8859-3": "latin3 csisolatin3 l3",
+    "iso8859-4": "latin4 csisolatin4 l4",
+    "iso8859-5": "cyrillic csisolatincyrillic",
+    "iso8859-6": "arabic csisolatinarabic",
+    "iso8859-7": "greek greek8 csisolatingreek",
+    "iso8859-8": "hebrew visual logical csisolatinhebrew",
+    "iso8859-10": "latin6 csisolatin6 l6",
+    "koi8-r": "koi koi8 koi8_r cskoi8r",
+    "koi8-u": "koi8-ru",
+    "cp866": "866 ibm866 csibm866",
+    "mac-roman": "macintosh mac x-mac-roman csmacintosh",
+    "mac-cyrillic": "x-mac-cyrillic x-mac-ukrainian",
+    "utf-8": "x-unicode20utf8 unicode11utf8 unicode20utf8 unicode-1-1-utf-8",
+    "utf-16-le": "utf-16 utf16 unicode csunicode ucs-2 iso-10646-ucs-2",  # the file's own mark is read first
+}.items() for name in names.split()}
+
+
+def known_charset(name: str | None) -> str | None:
+    """The Python name of an encoding a page may use, read as browsers read it."""
+
+    plain = (name or "").strip().lower()
+    if (iso := _ISO_8859.fullmatch(plain)) is not None:
+        codec = _WINDOWS_FOR_ISO.get(int(iso[1]), f"iso8859-{int(iso[1])}")
+    elif (codec := _BROWSERS_READ.get(plain, "")) == "" and (known := _ENCODINGS.fullmatch(plain)) is not None:
+        codec = f"cp{known[1]}" if known[1] else plain
+    try:
+        return codecs.lookup(codec).name if codec else None
+    except LookupError:
+        return None
+
+
+def header_charset(media: str) -> str | None:
+    """The encoding a Content-Type header names."""
+
+    found = _HEADER_CHARSET.search(media[:_HEADER_MAX_CHARS])
+    return known_charset(found[1]) if found else None
 
 
 SAVED_NAME_MAX_CHARS = 64  # every file name Delibra writes (user decision 2026-11-16)
@@ -348,8 +405,40 @@ def is_executable(head: bytes) -> bool:
     return head.startswith(_EXECUTABLE)
 
 
+def is_xhtml(media: str) -> bool:
+    """Whether browsers read the page as XML, where a slash ends an element."""
+
+    return media.partition(";")[0].strip().lower() == "application/xhtml+xml"
+
+
 def is_page_media(media: str) -> bool:
     return media.partition(";")[0].strip().lower() in _PAGE_MEDIA
+
+
+def _opening(head: bytes) -> bytes:
+    return head[:1024].removeprefix(b"\xef\xbb\xbf").lstrip().lower()
+
+
+def _opens_page(start: bytes) -> bool:
+    return start.startswith(b"<") and (
+        b"<!doctype html" in start or b"<html" in start or _HTML_OPENING.match(start) is not None)
+
+
+def _has_markup(sample: bytes, media: str) -> bool:
+    return is_page_media(media) and b"\x00" not in sample and _HTML_TAG.search(sample.lower()) is not None
+
+
+def _utf16_start(head: bytes, media: str) -> bytes | None:
+    """The first characters in UTF-8, when the file's own mark or the site says it is UTF-16."""
+
+    named = "utf-16" if head.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else header_charset(media)
+    if named is None or not named.startswith("utf-16"):
+        return None
+    return head[:8192].decode(named, "replace").encode("utf-8", "replace")
+
+
+def _is_page(sample: bytes, media: str) -> bool:
+    return _opens_page(_opening(sample)) or _has_markup(sample, media)
 
 
 def detect_type(head: bytes, media: str = "") -> str:
@@ -361,8 +450,10 @@ def detect_type(head: bytes, media: str = "") -> str:
             return name
     if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
         return "webp"
-    start = head[:1024].removeprefix(b"\xef\xbb\xbf").lstrip().lower()
-    if start.startswith(b"<") and (b"<!doctype html" in start or b"<html" in start or _HTML_OPENING.match(start)):
+    if (wide := _utf16_start(head, media)) is not None and _is_page(wide, media):
+        return "html"
+    start = _opening(head)
+    if _opens_page(start):
         return "html"  # before the PDF mark: a page may show one
     if _PDF_HEADER.match(head[:1024]):
         return "pdf"
@@ -375,8 +466,7 @@ def detect_type(head: bytes, media: str = "") -> str:
         text = exc.start >= len(sample) - 3 and b"\x00" not in sample
     if not text and not start.startswith(b"<") and _PDF_LINE.search(head[:1024]):
         return "pdf"  # after a header Delibra does not know, but the rest is no text
-    if (is_page_media(media) and b"\x00" not in sample
-            and _HTML_TAG.search(sample.lower())):
+    if _has_markup(sample, media):
         return "html"
     return "text" if text else "binary"
 
@@ -496,7 +586,7 @@ def downloads_prompt(
         # One shell word whatever the agent name holds (a plain path renders exactly as before).
         wait = DOWNLOAD_WAIT_LOOP.format(pattern=wait_pattern("d1.json"), status=shlex.quote(status_path.as_posix()))
     else:
-        # Claude chat and discussion turns have no shell (design Part A).
+        # Claude chat, preparation and discussion turns have no shell (design Part A).
         wait = prompts.render("downloads_reread")
     return " " + prompts.render(
         "downloads",

@@ -441,7 +441,8 @@ async def test_a_part_that_scrolls_by_itself_is_reported(tmp_path: Path, style: 
 
 
 DONE = HEAD.encode() + b"<p>done</p>"
-PAGE = len(HEAD) + 15  # what a page of Capturing costs
+PAGE = len(HEAD) + 15 + len("finished\n\n")  # what a page of Capturing and its text cost
+TEXT = len("s\n\n")  # the text of the server's page
 
 
 def saved_source(tmp_path: Path, leaf: str) -> str:
@@ -572,7 +573,7 @@ async def test_a_page_is_captured_only_when_wanted(tmp_path: Path, monkeypatch, 
         assert '"incomplete": "the page is longer than 100 screens"' in status and "page.mhtml" in status
         assert records.load().run_bytes == {"1": 14 + PAGE + 15}
     else:
-        assert record.capture is None and len(list((store.project_path / "raw/files.test").iterdir())) == 1
+        assert record.capture is None and len(list((store.project_path / "raw/files.test").iterdir())) == 2  # and its text
         assert ("The full page could not be captured: the page took too long" in status) is (case == "failed")
     assert records.load().reservations == {}
 

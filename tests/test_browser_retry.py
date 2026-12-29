@@ -67,6 +67,47 @@ async def test_no_browser_without_the_setting_or_the_pack(tmp_path: Path, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("capture", [True, False])
+@pytest.mark.parametrize("change", ["downloads off", "switch off", "unreadable", "no pack", None])
+async def test_settings_changed_while_the_browser_is_set_up_still_count(
+    tmp_path: Path, pack, monkeypatch, capture: bool, change: str | None
+) -> None:
+    from app import browser_fetch
+
+    store, records, settings = project_with(tmp_path, page_capture=capture, browser_retry=not capture)
+    launched, really = [], browser_fetch.JobProxy.__aenter__
+
+    async def enter(self):
+        proxy = await really(self)
+        if change == "unreadable":
+            (store.root / "manifest.json").write_text("{")
+        elif change == "no pack":
+            monkeypatch.setattr(browser_env, "installed", lambda home: None)
+        elif change is not None:
+            policy = store.coding_policy()
+            off = change == "switch off"
+            policy.downloads = DownloadPolicy(enabled=off, folder="raw", page_capture=capture and not off,
+                                              browser_retry=not capture and not off)
+            store.replace_coding_policy(policy)
+        return proxy
+
+    async def launch(*args, **kwargs):
+        launched.append(args)
+        raise FetchError("no browser in this test")
+
+    monkeypatch.setattr(browser_fetch.JobProxy, "__aenter__", enter)
+    monkeypatch.setattr(browser_fetch.asyncio, "create_subprocess_exec", launch)
+    page = b"<html><p>s</html>"
+    manager = DownloadManager(settings, {}, fetcher=server_fetcher({"/page.html": (200 if capture else 403, {}, page)}))
+    record = await run(manager, store, records, request(records, "http://files.test/page.html").id)
+    assert len(launched) == (change is None)
+    assert record.state == ("downloaded" if capture else "failed")
+    assert records.load().reservations == {}
+    kept = len(page) + record.text["size"] if capture else 0
+    assert records.load().run_bytes.get("1", 0) == kept
+
+
+@pytest.mark.asyncio
 async def test_a_stop_during_the_browser_try_refunds_only_that_try(tmp_path: Path, pack) -> None:
     store, records, settings = project_with(tmp_path, browser_retry=True)
     seen: list[bytes] = []
@@ -218,4 +259,48 @@ async def test_no_page_opens_while_the_pack_changes(tmp_path: Path, pack, monkey
         assert records.get(rid).browser_retry_used and browser.calls == []
         monkeypatch.setattr(browser_env, "installed", lambda home: None)  # removed meanwhile
     await manager.idle()
-    assert browser.calls == [] and records.get(rid).reason == "the browser pack is not installed"
+    assert browser.calls == [] and records.get(rid).reason == "HTTP 403; no retry in the hidden browser: the browser pack is not installed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["retry off", "downloads off", "unreadable"])
+async def test_a_retry_that_waits_obeys_the_settings_saved_meanwhile(tmp_path: Path, pack, change: str) -> None:
+    store, records, settings = project_with(tmp_path, browser_retry=True)
+    browser = FakeBrowser(tmp_path, PDF)
+    manager = DownloadManager(settings, {}, browse=browser, fetcher=server_fetcher({"/p.pdf": (403, {}, b"")}))
+    rid = request(records, "http://files.test/p.pdf").id
+    async with manager.changing_browser():
+        manager._enqueue(store.project.id, store.project_path, records, rid)
+        async with asyncio.timeout(10):
+            while not records.get(rid).browser_retry_used:
+                await asyncio.sleep(0.01)
+        if change == "unreadable":
+            (store.root / "manifest.json").write_text("null")
+        else:
+            policy = store.coding_policy()
+            policy.downloads = DownloadPolicy(enabled=change == "retry off", folder="raw", browser_retry=change != "retry off")
+            store.replace_coding_policy(policy)
+    await manager.idle()
+    assert browser.calls == [] and records.get(rid).state == "failed"
+    assert records.get(rid).reason == (
+        "HTTP 403; no retry in the hidden browser: it is switched off, or the project's settings cannot be read")
+
+
+@pytest.mark.asyncio
+async def test_a_retry_that_may_not_run_names_what_the_site_sent(tmp_path: Path, pack) -> None:
+    store, records, settings = project_with(tmp_path, browser_retry=True, page_capture=False)
+    page = b"<!doctype html><html><p>Please log in</p></html>"
+    manager = DownloadManager(settings, {}, browse=FakeBrowser(tmp_path, PDF), fetcher=server_fetcher({"/p.pdf": (200, {}, page)}))
+    rid = request(records, "http://files.test/p.pdf").id
+    async with manager.changing_browser():
+        manager._enqueue(store.project.id, store.project_path, records, rid)
+        async with asyncio.timeout(10):
+            while not records.get(rid).browser_retry_used:
+                await asyncio.sleep(0.01)
+        policy = store.coding_policy()
+        policy.downloads = DownloadPolicy(enabled=True, folder="raw", browser_retry=False)
+        store.replace_coding_policy(policy)
+    await manager.idle()
+    record = records.get(rid)
+    assert record.state == "downloaded" and record.reason is None
+    assert "Expected a PDF, received a web page; no retry in the hidden browser: it is switched off" in str(record.attempts[-1])

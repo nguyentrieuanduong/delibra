@@ -48,7 +48,7 @@ from app.download_rules import (
 )
 from app.events import EventHub
 from app.notices import Notices, never_raises
-from app import page_capture
+from app import page_capture, page_text
 from app.health import probe_build_version
 from app.platform_support import admission_needed, research_admission
 from app.download_store import (
@@ -76,6 +76,7 @@ UNREADABLE_WARNING = "download records are unreadable; download requests were no
 NOT_CONVERTIBLE = "not a convertible project file"
 CANCELLED = "cancelled by the user"
 UNEXPECTED = "unexpected error"
+SWITCHED_OFF = "it is switched off, or the project's settings cannot be read"
 CAPTURE_STOPPED = "The full page was not captured: Delibra stopped before it was finished"
 REUSED = "reused"
 # A Cancel waits this long for the record to say so; the panel's stream shows a later end.
@@ -97,6 +98,22 @@ def clear_request_spools(temp_root: Path) -> None:
             clear_spool(temp_root, directory, spool, extra_names=(STATUS_NAME,))
         except Exception:
             LOGGER.warning("could not clear the %s spool", directory, exc_info=True)
+
+
+def remove_earlier_requests(temp_root: Path) -> None:
+    """Before a preparation: no request or status file of an earlier turn, whatever is enabled now.
+    Raises when one could not be removed, because it may list what the other agents looked for.
+    Makes no folder that was not there."""
+
+    for directory, spool in ((DOWNLOADS_DIR, DOWNLOAD_SPOOL), (CONVERT_DIR, CONVERT_SPOOL)):
+        try:
+            try:
+                os.lstat(temp_root / directory)
+            except FileNotFoundError:
+                continue  # any other error does not say that there is none
+            clear_spool(temp_root, directory, spool, extra_names=(STATUS_NAME,))
+        except (OSError, OutboxError) as exc:
+            raise StorageError(f"The {directory} folder of an earlier turn could not be cleared: {exc}") from exc
 
 
 def stray_request_warnings(temp_root: Path) -> list[str]:
@@ -273,6 +290,8 @@ class DownloadTurn:
     prompts_loader: Callable[[], Prompts] = field(default=lambda: BUILT_IN)
     # MCP step 2: "mcp" turns take requests through Delibra's tools; no spool is read.
     channel: Literal["files", "mcp"] = "files"
+    # A preparation turn is independent: its status files list only its own requests (WP3).
+    own_only: bool = False
 
     @property
     def spool(self) -> Path:
@@ -286,6 +305,16 @@ class DownloadTurn:
 class _RunBudget:
     def __init__(self, store: DownloadStore, budget_key: str, rid: str, lock: asyncio.Lock) -> None:
         self.store, self.budget_key, self.rid, self.lock = store, budget_key, rid, lock
+        # Held for bytes that came from the network, which stay charged whatever is kept of them.
+        # None until Delibra begins to save files of its own (a captured page, a text).
+        self.received: int | None = None
+
+    def measure_received(self) -> int:
+        """Once: after a failure, what could not be given back yet must not count as received."""
+
+        if self.received is None:
+            self.received = self.store.held(self.rid)
+        return self.received
 
     async def reserve(self, amount: int) -> int:
         async with self.lock:
@@ -294,6 +323,16 @@ class _RunBudget:
     async def release(self, amount: int) -> None:
         async with self.lock:
             self.store.release(self.budget_key, amount, self.rid)
+
+    async def give_back(self, received: int) -> None:
+        """Make room again for what comes next: hold only `received` bytes. The last write settles
+        the charge whether this could be saved or not."""
+
+        try:
+            async with self.lock:
+                self.store.release(self.budget_key, self.store.held(self.rid) - received, self.rid)
+        except (OSError, StorageError):
+            LOGGER.warning("the bytes of %s could not be given back yet", self.rid, exc_info=True)
 
 
 class _UploadBudget(_RunBudget):
@@ -320,6 +359,7 @@ class DownloadManager:
         self.settings = settings
         self.browse = browse
         self._browser_slot = asyncio.Semaphore(1)  # one page at a time across Delibra (B2)
+        self._text_slot = asyncio.Semaphore(1)  # one page's text at a time: a 20 MB page can use 0.5 GB
         self._adding: set[JobKey] = set()  # records a user's file is being added to
         # The page channel (`GET /events`) this manager wakes on every change.
         self.events = events or EventHub()
@@ -434,9 +474,12 @@ class DownloadManager:
 
     @staticmethod
     def _turn_owns(turn: DownloadTurn, record: DownloadRecord | ConversionRecord) -> bool:
-        """Auto turns list their run's records; a chat turn lists its agent's chat records."""
+        """Auto turns list their run's records, a preparation turn only its own; a chat turn lists
+        its agent's chat records."""
 
         if isinstance(record, ConversionRecord) and record.manual:
+            return False
+        if turn.own_only and (record.agent, record.round_n) != (turn.session_id, turn.round_n):
             return False
         if turn.auto_run:
             return record.auto_run == turn.auto_run
@@ -1122,16 +1165,22 @@ class DownloadManager:
                 if retry and not record.browser_retry_used and self._browser_on(store, "browser_retry"):
                     store.update(rid, browser_retry_used=True)  # first: a restart never repeats it
                     record, _ = await self._try(
-                        store, rid, "browser", self._browser_fetch(project_root, record, budget))
+                        store, rid, "browser", self._browser_fetch(project_root, store, record, budget))
                     capture = False  # one job in the hidden browser at most
                 else:
                     capture = self._capture_wanted(store, record)
             if capture:
                 # Outside the download slots: pages wait for the one browser, other downloads do not.
                 record = await self._capture(project_root, store, record, budget)
-            record = self._settled(store, record)
+            text = {}
+            if record.path is not None and record.detected_type == "html" and record.capture is None:
+                budget.measure_received()
+                text = await self._text_copy(  # a captured page has its own already
+                    project_root, record, partial(_saved_page, project_root, record), budget)
+            record = await self._settle_download(project_root, store, record, text, budget.received)
         finally:
-            store.finish_reservation(rid)  # S2: nothing stays held once the fetch ended
+            # S2: nothing stays held once the fetch ended. If this cannot be saved, the restart gives it all back.
+            store.finish_reservation(rid, budget_key=record.budget_key, charge=budget.received)
         self._refresh(project_id, project_root, store, record)
         if record.state == "failed":
             self._failed(project_id, "download", rid)
@@ -1162,14 +1211,95 @@ class DownloadManager:
         return (store.update(rid, attempts=record.tried(by, result.type_warning or "saved"), **_selected(result)),
                 result.type_warning is not None and result.detected_type == "html")
 
+    async def _settle_download(self, project_root: Path, store: DownloadStore, record: DownloadRecord,
+                               text: dict[str, Any], received: int | None) -> DownloadRecord:
+        """The end of a download. When it cannot be saved, one more try without the text, so that a
+        short fault does not leave the page "downloading" until a restart."""
+
+        try:
+            return self._settled(store, record, text, received)
+        except Exception:
+            LOGGER.warning("the end of download %s could not be saved", record.id, exc_info=True)
+        now = store.get(record.id)  # unreadable: the text stays, or a record could name a missing file
+        if now.state != "downloading":  # it did reach the disk
+            return now
+        if text.get("text") is not None:
+            await self._drop_text(project_root, text)
+            text = {"text": None, "text_warning": "No text copy: it could not be saved"}
+        try:
+            return self._settled(store, record, text, received)
+        except Exception:
+            if (now := store.get(record.id)).state == "downloading":
+                raise
+            return now
+
     @staticmethod
-    def _settled(store: DownloadStore, record: DownloadRecord) -> DownloadRecord:
+    def _settled(store: DownloadStore, record: DownloadRecord, text: dict[str, Any], received: int | None) -> DownloadRecord:
+        if record.state == "downloaded":  # a captured page is saved together with its end
+            return record
         if record.path is None:
             return store.update(record.id, state="failed")
-        return store.update(record.id, state="downloaded", reason=None)
+        # One write: naming the file settles its charge, so a restart never refunds a text that was kept.
+        return store.update(record.id, state="downloaded", reason=None, path=record.path, **text,
+                            charge=None if received is None else received + _text_size(text))
+
+    def _browser_for(self, store: DownloadStore, setting: str) -> Browser:
+        """The pack to open a page with now. Raises when there is none or the settings do not allow it."""
+
+        browser = browser_env.installed(self.settings.home)
+        if browser is None:
+            raise FetchError("the browser pack is not installed")
+        if not self._browser_on(store, setting):
+            raise FetchError(SWITCHED_OFF)
+        return browser
 
     def _browser_on(self, store: DownloadStore, setting: str) -> bool:
-        return browser_env.installed(self.settings.home) is not None and getattr(_downloads_policy(store.root), setting)
+        """Whether the project's settings, as saved now, let the hidden browser open a page."""
+
+        policy = _downloads_policy(store.root)
+        return (policy is not None and policy.enabled and getattr(policy, setting)
+                and browser_env.installed(self.settings.home) is not None)
+
+    async def _text_copy(self, project_root: Path, record: DownloadRecord, read: Callable[[], tuple[bytes, str, str | None, bool]],
+                         budget: "_RunBudget") -> dict[str, Any]:
+        """The record's text fields. `read` gives the page's bytes, address, encoding and whether it is XHTML. A text
+        that cannot be made only warns; the page stays the result. What it reserved is charged, or
+        given back, by the write that ends the download."""
+
+        loop = asyncio.get_running_loop()
+
+        async def charge(amount: int) -> None:
+            if await budget.reserve(amount) < amount:
+                raise FetchError("run download budget exhausted")
+
+        def make() -> page_text.PageText:
+            data, url, charset, xhtml = read()
+            source = record.path
+            assert source is not None
+            return page_text.publish_text(
+                project_root, source, data, url, record.id, charset=charset, xhtml=xhtml,
+                affordable=lambda amount: asyncio.run_coroutine_threadsafe(charge(amount), loop).result())
+
+        async with self._text_slot:
+            making = asyncio.create_task(asyncio.to_thread(make))
+            try:
+                return {"text": (await asyncio.shield(making)).to_dict(), "text_warning": None}
+            except (FetchError, OSError, StorageError) as exc:
+                reason = exc.reason if isinstance(exc, FetchError) else "it could not be saved"
+            except Exception:
+                LOGGER.exception("the text copy of %s could not be made", record.id)
+                reason = UNEXPECTED
+            except BaseException:
+                [made] = await asyncio.gather(making, return_exceptions=True)
+                if isinstance(made, page_text.PageText):
+                    await asyncio.to_thread(page_capture.discard, project_root, made.file)
+                raise
+        return {"text": None, "text_warning": f"No text copy: {reason}"}
+
+    async def _drop_text(self, project_root: Path, text: dict[str, Any]) -> None:
+        if (made := text.get("text")) is not None:
+            await asyncio.to_thread(page_capture.discard, project_root,
+                                    page_capture.Saved(made["path"], made["sha256"], made["size"]))
 
     def _capture_wanted(self, store: DownloadStore, record: DownloadRecord) -> bool:
         return (record.path is not None and record.detected_type == "html" and record.warning is None
@@ -1184,12 +1314,11 @@ class DownloadManager:
         loop = asyncio.get_running_loop()
 
         async def save(found: BrowserResult) -> DownloadRecord:
-            reserved = 0
+            text: dict[str, Any] = {}
+            received = budget.measure_received()
 
             async def charge(amount: int) -> None:
-                nonlocal reserved
-                reserved = await budget.reserve(amount)
-                if reserved < amount:
+                if await budget.reserve(amount) < amount:
                     raise FetchError("run download budget exhausted")
 
             def affordable(amount: int) -> None:
@@ -1201,9 +1330,8 @@ class DownloadManager:
             ))
             try:
                 page = await asyncio.shield(publishing)
-                unused = reserved - page.html.size - (page.copy.size if page.copy else 0)
-                await budget.release(unused)  # a copy that was paid for and then could not be saved
-                reserved -= unused
+                kept = received + page.html.size + (page.copy.size if page.copy else 0)
+                await budget.give_back(kept)  # a copy that was paid for and then could not be saved
                 problem = page.copy_problem or found.copy_problem
                 notes = [f"The .mhtml copy could not be saved: {problem}"] if problem else []
                 if found.boxed:
@@ -1211,33 +1339,37 @@ class DownloadManager:
                 same = await asyncio.to_thread(page_capture.unchanged, project_root, source)
                 if not same:
                     notes.append("The server's file was changed or moved during the capture, so it is not linked here")
+                # From the browser's own file: the saved page no longer says what its links are relative to.
+                text = await self._text_copy(project_root, record, lambda: (_page_bytes(found.path), found.url, "utf-8", False), budget)
+                # One write: the page, its text, their charge and the end. A stop before its conversion offers it again.
                 return store.update(
-                    record.id, path=page.html.path, sha256=page.html.sha256, size=page.html.size, detected_type="html",
+                    record.id, state="downloaded", reason=None, convert_state="queued" if record.convert else None,
+                    path=page.html.path, sha256=page.html.sha256, size=page.html.size, detected_type="html",
                     final_url=found.url, capture={
                         "source": source.to_dict() if same else None, "copy": page.copy.to_dict() if page.copy else None,
                         "incomplete": found.incomplete,
                     },
-                    capture_warning="; ".join(notes) or None,
+                    capture_warning="; ".join(notes) or None, **text, charge=kept + _text_size(text),
                 )
             except BaseException:
                 [made] = await asyncio.gather(publishing, return_exceptions=True)
                 if isinstance(made, page_capture.CapturedPage):
                     # The write may have reached the disk. If that cannot be told, this raises and the files stay.
-                    if (kept := self._recorded(store, record.id, made.html)) is not None:
-                        return kept
+                    if (saved := self._recorded(store, record.id, made.html)) is not None:
+                        return saved
                     await asyncio.to_thread(page_capture.discard, project_root, made.html, made.copy)
-                await budget.release(reserved)
+                await self._drop_text(project_root, text)
+                await budget.give_back(received)
                 raise
 
         try:
             async with self._browser_slot:
-                browser = browser_env.installed(self.settings.home)  # in here: the pack may have changed meanwhile
-                if browser is None:
-                    raise FetchError("the browser pack is not installed")
+                allowed = partial(self._browser_for, store, "page_capture")
+                browser = allowed()  # in here: the pack and the settings may have changed meanwhile
                 return await self.browse(
                     browser, record.url, vetted=self.fetcher.vetted, check_first=not record.overridden,
                     filename=record.filename, expect_file=False, budget=budget,
-                    scratch=self.settings.home / "browser-tmp", use=save, capture=True,
+                    scratch=self.settings.home / "browser-tmp", use=save, capture=True, recheck=allowed,
                 )
         except (FetchError, OSError, StorageError) as exc:
             reason = exc.reason if isinstance(exc, FetchError) else "it could not be saved"
@@ -1246,7 +1378,8 @@ class DownloadManager:
             reason = UNEXPECTED
         return store.update(record.id, capture_warning=f"The full page could not be captured: {reason}")
 
-    async def _browser_fetch(self, project_root: Path, record: DownloadRecord, budget: "_RunBudget") -> FetchResult:
+    async def _browser_fetch(self, project_root: Path, store: DownloadStore, record: DownloadRecord,
+                             budget: "_RunBudget") -> FetchResult:
         expected = record.promised
 
         async def save(found: BrowserResult) -> FetchResult:
@@ -1268,13 +1401,18 @@ class DownloadManager:
             )
 
         async with self._browser_slot:
-            browser = browser_env.installed(self.settings.home)  # in here: the pack may have changed meanwhile
-            if browser is None:
-                raise FetchError("the browser pack is not installed")
+
+            def allowed() -> Browser:
+                try:
+                    return self._browser_for(store, "browser_retry")
+                except FetchError as exc:  # the site's answer stays the reason
+                    raise FetchError(f"{record.reason or record.type_warning}; no retry in the hidden browser: {exc.reason}") from None
+
+            browser = allowed()  # in here: the pack and the settings may have changed meanwhile
             return await self.browse(
                 browser, record.url, vetted=self.fetcher.vetted, check_first=not record.overridden,
                 filename=record.filename, expect_file=expected is not None, budget=budget,
-                scratch=self.settings.home / "browser-tmp", use=save,
+                scratch=self.settings.home / "browser-tmp", use=save, recheck=allowed,
             )
 
     def browsing(self) -> bool:
@@ -1632,17 +1770,41 @@ def _selected(result: FetchResult) -> dict[str, Any]:
         "path": result.path, "sha256": result.sha256, "size": result.size, "detected_type": result.detected_type,
         "final_url": result.final_url, "expected": result.expected, "type_warning": result.type_warning, "converted_path": None,
         "convert_state": None, "convert_reason": None, "convert_source_sha256": None,
-        "capture": None, "capture_warning": None,
+        "capture": None, "capture_warning": None, "charset": result.charset, "xhtml": result.xhtml,
+        "text": None, "text_warning": None,
     }
 
 
-def _downloads_policy(store_root: Path) -> DownloadPolicy:
-    """The project's saved download settings now, which may differ from the turn's."""
+def _text_size(text: dict[str, Any]) -> int:
+    return text["text"]["size"] if text.get("text") is not None else 0
+
+
+def _page_bytes(path: Path | int) -> bytes:
+    """A page to make text from, at most HTML_MAX_BYTES and one more. Closes a descriptor it was given."""
+
+    with open(path, "rb") as handle:
+        return handle.read(page_text.HTML_MAX_BYTES + 1)
+
+
+def _saved_page(project_root: Path, record: DownloadRecord) -> tuple[bytes, str, str | None, bool]:
+    """The server's own file, if it is still what was downloaded."""
+
+    assert record.path is not None
+    data = _page_bytes(open_project_file(project_root, record.path))
+    if len(data) <= page_text.HTML_MAX_BYTES and hashlib.sha256(data).hexdigest() != record.sha256:
+        raise FetchError("the page was changed meanwhile")
+    return data, record.final_url or record.url, record.charset, record.xhtml
+
+
+def _downloads_policy(store_root: Path) -> DownloadPolicy | None:
+    """The project's saved download settings now, which may differ from the turn's; None when they
+    cannot be read, which allows nothing: the defaults would allow page capture (WP-D3)."""
 
     try:
-        return CodingPolicy.from_manifest(json.loads((store_root / "manifest.json").read_text("utf-8"))).downloads
+        manifest = json.loads((store_root / "manifest.json").read_text("utf-8"))
+        return CodingPolicy.from_manifest(manifest).downloads if isinstance(manifest, dict) else None
     except (OSError, ValueError):
-        return DownloadPolicy()  # unreadable: nothing optional runs
+        return None
 
 
 class _Uncharged:
