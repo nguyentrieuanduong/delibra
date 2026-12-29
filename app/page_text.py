@@ -1,0 +1,545 @@
+"""A web page as plain Markdown text that an agent can read in parts (WP1).
+
+A page's HTML can hold hundreds of thousands of characters on one line, and most of them are
+markup. The text file beside it keeps the headings, paragraphs, lists, tables, code and links.
+Nothing of the page runs, and the text stays untrusted material like the page itself.
+"""
+
+from __future__ import annotations
+
+import codecs
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from html.parser import HTMLParser
+import re
+import time
+from pathlib import Path, PurePosixPath
+from urllib.parse import quote, urldefrag, urljoin, urlsplit, urlunsplit
+from uuid import uuid4
+
+from app.download_fetch import FetchError, _PartFile
+from app.download_rules import DOWNLOAD_NAME_MAX_CHARS, header_charset, known_charset, safe_name
+from app.page_capture import Saved, _fill, _too_large
+
+HTML_MAX_BYTES = 20 * 1024 * 1024
+TEXT_MAX_BYTES = 20 * 1024 * 1024  # links can be far longer than what the page says
+TEXT_SECONDS = 30  # a captured page's text is made while the one browser slot is held
+LINE_CHARS = 500
+LIST_LEVELS = 10  # deeper lists are not indented further
+FEED_CHARS = 256 * 1024
+TOO_LONG = "it is over the 20 MB limit"
+
+_DROPPED = frozenset({"script", "style", "noscript", "template"})
+_HEADINGS = {f"h{level}": "#" * level + " " for level in range(1, 7)}
+_BLOCKS = frozenset(
+    "address article aside blockquote body caption center dd details dialog div dl dt fieldset figcaption figure "
+    "footer form header hgroup hr legend main menu nav ol optgroup p section summary ul".split())
+_BREAK_A_CELL = frozenset({"table", "pre", "ul", "ol", *_HEADINGS})  # a page laid out with a table
+_FRAMES = frozenset({"iframe", "frame", "embed"})
+_LINKED = re.compile(r"(?:https?|ftp|mailto):", re.IGNORECASE)
+_CODE = frozenset({"code", "kbd", "samp", "tt"})
+_DRAWINGS = frozenset({"svg", "math"})  # only in here does the slash of <style/> end it
+# Marks of its own while a block is open, never in a page's text (see _pieces) or in the file:
+_EDGE = "\0"  # where a link begins or ends: a line may be cut there
+_HOLD = str.maketrans(" \t\xa0", "\1\2\3")  # spaces of inline code, which stay as they are
+_RESTORE = str.maketrans("\1\2\3", " \t\xa0")
+_MARKS = re.compile("[\0-\3]")
+_BREAK = re.compile("[ \0\1\2]")
+_SPACES = re.compile(r"\s+")
+
+
+class _MetaCharset(HTMLParser):
+    """The first encoding a <meta> names. Comments and scripts are not tags, so what they hold does not count."""
+
+    found: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag != "meta" or self.found is not None:
+            return
+        given = dict(reversed(attrs))
+        if given.get("charset"):
+            self.found = known_charset(given["charset"])
+        elif (given.get("http-equiv") or "").strip().lower() == "content-type":
+            self.found = header_charset(given.get("content") or "")
+
+
+def page_encoding(data: bytes, charset: str | None) -> str:
+    """As browsers decide: the file's own mark, the header, the page's <meta>, then a guess."""
+
+    if data.startswith(codecs.BOM_UTF8):
+        return "utf-8-sig"
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return "utf-16"
+    if charset is not None:
+        return charset
+    meta = _MetaCharset()
+    meta.feed(data[:4096].decode("latin-1"))
+    if meta.found is not None:
+        return "utf-8" if meta.found.startswith("utf-16") else meta.found  # it was read as ASCII, so it is not UTF-16
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "cp1252"
+    return "utf-8"
+
+
+def _wrap(text: str, width: int) -> Iterator[str]:
+    """`text`, whose words are one space apart, in lines of at most `width` characters, cut at a space, else
+    at the edge of a link, else after a space in code, which is kept. A longer word stays whole."""
+
+    at = 0
+    while at < len(text):
+        cut = len(text)
+        if cut - at > width:
+            cut = text.rfind(" ", at + 1, at + width + 1)
+            if cut < 0:
+                cut = text.rfind(_EDGE, at + 1, at + width + 1)
+            if cut < 0:
+                cut = max(text.rfind("\1", at + 1, at + width), text.rfind("\2", at + 1, at + width))
+            if cut < 0:
+                cut = found.start() if (found := _BREAK.search(text, at + width)) else len(text)
+        kept = text[cut:cut + 1] if text[cut:cut + 1] in ("\1", "\2") else ""
+        if line := text[at:cut].replace(_EDGE, "").strip() + kept:
+            yield line
+        at = cut + 1
+
+
+def _blank(text: str) -> bool:
+    text = text.strip()
+    return not text or text[0] < "\4" and not text.translate(_RESTORE).replace(_EDGE, "").strip()
+
+
+def _plain_path(path: str) -> str:
+    """`path` without its "." and ".." parts. Empty parts stay: they are part of the address."""
+
+    parts: list[str] = []
+    for part in path.split("/")[1:]:
+        if part == "..":
+            del parts[-1:]
+        elif part != ".":
+            parts.append(part)
+    if path.endswith(("/.", "/..")):
+        parts.append("")
+    return "/" + "/".join(parts)
+
+
+def _resolve(base: str, link: str) -> str:
+    """`link` as a complete address, as browsers make it: `urljoin` drops the empty parts of a path ("a//b")."""
+
+    here, given = urlsplit(base), urlsplit(link)
+    if "/." in here.path and here.scheme in ("http", "https"):
+        here = here._replace(path=_plain_path(here.path))
+    full = urljoin(urlunsplit(here), link)
+    if (here.scheme not in ("http", "https") or given.scheme not in ("", here.scheme) or given.netloc or not given.path
+            or "//" not in here.path + given.path):
+        return full
+    path = given.path if given.path.startswith("/") else here.path.rpartition("/")[0] + "/" + given.path
+    return urlunsplit((here.scheme, here.netloc, _plain_path(path), given.query, given.fragment))
+
+
+class _Reader(HTMLParser):
+    """Collects the page's text as Markdown in `out`. `size` counts every character once, written or
+    still in the unfinished block, so one block cannot grow past the limit unseen."""
+
+    def __init__(self, url: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self.base, self.based = url, False
+        self.page = urldefrag(url).url
+        self.out: list[str] = []
+        self.size = 0
+        self.chars = 0  # of the page's own text: no markup, no addresses
+        self.title: list[str] | None = None
+        self.titled = False
+        self.dropped: list[str] = []
+        self.drawings: list[str] = []  # open <svg>, <math>, and the HTML inside one
+        self.line: list[str] = []  # the open block
+        self.first = ""  # what its first line starts with: a heading's or a list item's mark
+        self.links: list[tuple[int, str | None]] = []  # where in `line` each open link began
+        self.inline_code = 0  # open <code> tags in this block
+        self.held = False  # whether any space of inline code was marked, see _HOLD
+        self.lists: list[int | None] = []  # the next number, or None for bullets
+        self.code: list[str] | None = None
+        self.code_opened = False  # by the tag just read
+        self.tables: list[bool] = []  # whether each open table is read row by row
+        self.row: list[str] | None = None
+        self.in_cell = False
+        self.header = False  # the next row is its table's first
+
+    # ----- what is kept
+    @staticmethod
+    def _len(text: str) -> int:
+        return len(text) - text.count(_EDGE)  # which is not written
+
+    def _count(self, text: str) -> str:
+        self.size += self._len(text)
+        if self.size > TEXT_MAX_BYTES:
+            raise FetchError(TOO_LONG)
+        return text
+
+    def _put(self, text: str) -> None:
+        self.line.append(self._count(text))
+
+    def _write(self, text: str) -> None:
+        self.out.append(self._count(text.translate(_RESTORE) if self.held else text))
+
+    def _take(self, parts: list[str]) -> str:
+        """The text of `parts`, no longer counted: what is written of it counts again."""
+
+        text = "".join(parts)
+        self.size -= self._len(text)
+        return text
+
+    def _text(self) -> str:
+        """The open block's text. A link that has none yet goes on to the next block: it may hold a heading."""
+
+        waiting = [(0, address) for start, address in self.links if _blank("".join(self.line[start:]))]
+        while self.links:
+            self._end_link(closed=False)
+        text, self.line, self.links, self.inline_code = self._take(self.line), [], waiting, 0
+        return text
+
+    def _flush(self) -> None:
+        """End the open block. Inside a table cell, a block is only a space."""
+
+        if self.in_cell:
+            self._put(" ")
+            return
+        self._paragraph(self._text())
+
+    def _paragraph(self, text: str) -> None:
+        lines = [" ".join(part.split()) for part in text.split("\n")]
+        lines = [part for part in lines if not _blank(part)]
+        if not lines:
+            return
+        indent = "  " * min(len(self.lists), LIST_LEVELS)
+        first, self.first = self.first or indent, ""
+        wrapped: list[str] = []
+        for part in lines:
+            wrapped += _wrap(part, LINE_CHARS - len(indent) - 8)  # room for the mark
+        for more in wrapped:
+            if len(more) <= LINE_CHARS < len(first) + len(more):  # a word that fits, but not beside the mark
+                first = f"{first.rstrip()}\n" if first.strip() else ""
+            self._write(f"{first}{more}\n")
+            first = indent
+        if not self.lists:
+            self._write("\n")
+
+    # ----- links
+    def _address(self, value: str | None) -> str | None:
+        if not value:
+            return None
+        try:
+            full = _resolve(self.base, value.strip())
+            if not _LINKED.match(full) or urldefrag(full).url == self.page and "#" in full:
+                return None  # a script, inline data, or a place on this page
+        except ValueError:
+            return None
+        return re.sub(r"[\s()<>]", lambda found: quote(found[0]), full)
+
+    def _end_link(self, *, closed: bool = True) -> None:
+        """A link that is `closed` and got no text in any block, such as a picture, keeps its bare address."""
+
+        start, address = self.links.pop()
+        before = "".join(self.line[start:])
+        if _blank(before):
+            before = before.translate(_RESTORE)
+        label = " ".join(before.replace(_EDGE, "").split())
+        if address is None or not label and not closed:
+            return
+        lead = " " if before[:1].isspace() else ""
+        tail = " " if before[-1:].isspace() else ""
+        del self.line[start:]
+        self.size -= self._len(before)
+        self._put(f"{lead}{self._link(label, address)}{tail}")
+
+    @staticmethod
+    def _link(label: str, address: str) -> str:
+        """Markdown for a link. An address too long to share a line with the end of its label stands alone."""
+
+        if len(label.rpartition(" ")[2]) + len(address) + 3 > LINE_CHARS - 2 * LIST_LEVELS - 8:
+            return f"{_EDGE}[{label}] {address} " if label else f" {address} "
+        return f"{_EDGE}[{label}]({address}){_EDGE}" if label else f"{_EDGE}<{address}>{_EDGE}"
+
+    # ----- tables
+    def _end_cell(self) -> None:
+        if self.in_cell:
+            self.in_cell = False
+            assert self.row is not None
+            self.row.append(self._count(" ".join(self._text().split())))
+
+    def _end_row(self) -> None:
+        self._end_cell()
+        row, self.row = self.row, None
+        if not row or not any(row):
+            return
+        self._take(row)
+        cells = [cell.replace(_EDGE, "").replace("|", "\\|") for cell in row]
+        # The row, and the line of dashes that may follow it.
+        if max(sum(map(len, cells)) + 3 * len(cells), 4 * len(cells)) + 1 > LINE_CHARS:
+            for cell in row:  # one line would be too long to read in parts
+                self._paragraph(cell)
+            self.header = True
+            return
+        self._write("| " + " | ".join(cells) + " |\n")
+        if self.header:
+            self._write("|" + "---|" * len(cells) + "\n")
+            self.header = False
+
+    def _break_table(self) -> None:
+        """This table only lays out the page: read its cells as ordinary blocks from here on."""
+
+        if self.row is None:
+            return
+        self._end_cell()
+        row, self.row = self.row, None
+        self.tables[-1] = False
+        self._take(row)
+        for cell in row:
+            self._paragraph(cell)
+
+    # ----- the parser's events
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self.dropped:
+            if tag == self.dropped[-1]:
+                self.dropped.append(tag)
+            return
+        self.code_opened = False
+        given = dict(reversed(attrs))  # of a repeated one, browsers take the first
+        if tag in _DRAWINGS or tag == "foreignobject" and self.drawings:
+            self.drawings.append(tag)
+        elif self._in_drawing() and (tag in _BLOCKS or tag in _HEADINGS or tag in ("li", "pre", "table")):
+            self.drawings.clear()  # browsers end a drawing here
+        if tag in _DROPPED:
+            if tag != "template" or given.get("shadowrootmode") != "open":  # the inside of a web component is text
+                self.dropped.append(tag)
+        elif tag == "base":
+            if not self.based and "href" in given:  # an empty one counts too
+                self.based = True
+                try:
+                    self.base = _resolve(self.base, (given["href"] or "").strip())
+                except ValueError:
+                    pass
+        elif tag == "title":
+            if not self.titled:  # a drawing has titles too
+                self.title, self.titled = [], True
+        elif self.code is not None:
+            if tag == "br":
+                self.code.append(self._count("\n"))
+        elif tag == "a":
+            if self.links:
+                self._end_link()
+            self.links.append((len(self.line), None if self.inline_code else self._address(given.get("href"))))
+        elif tag in _CODE:
+            self.inline_code += 1
+        elif tag == "br":
+            self._put(" " if self.in_cell else "\n")
+        elif tag == "img":
+            if given.get("alt") and given["alt"].strip():
+                self.chars += len("".join(given["alt"].split()))
+                self._put(f"[image: {' '.join(given['alt'].split())}]")
+        elif tag in _FRAMES:
+            if (address := self._address(given.get("src"))) is not None:
+                self._put(f" {self._link('frame', address)} ")
+        elif tag in ("tr", "td", "th", "table"):
+            self._table_part(tag)
+        elif tag == "option":
+            self._put(" ")
+        else:
+            self._start_block(tag, given)
+
+    def _in_drawing(self) -> bool:
+        return bool(self.drawings) and self.drawings[-1] in _DRAWINGS
+
+    def _table_part(self, tag: str) -> None:
+        if tag == "table":
+            self._break_table()
+            self._flush()
+            self.tables.append(True)
+            self.header = True
+        elif not self.tables or not self.tables[-1]:
+            self._flush()
+        elif tag == "tr":
+            self._end_row()
+            self._flush()
+            self.row = []
+        else:
+            if self.row is None:
+                self._flush()
+                self.row = []
+            self._end_cell()
+            self.in_cell = True
+
+    def _start_block(self, tag: str, given: dict[str, str | None]) -> None:
+        if tag in _BREAK_A_CELL and self.in_cell:
+            self._break_table()
+        if tag in ("ul", "ol", "menu"):
+            self._flush()
+            start = given.get("start") or ""
+            self.lists.append(None if tag != "ol" else int(start) if re.fullmatch(r"\d{1,6}", start) else 1)
+        elif tag == "li":
+            self._flush()
+            indent = "  " * (min(max(len(self.lists), 1), LIST_LEVELS) - 1)
+            number = self.lists[-1] if self.lists else None
+            self.first = f"{indent}- " if number is None else f"{indent}{number}. "
+            if number is not None:
+                self.lists[-1] = number + 1
+        elif tag == "pre":
+            self._flush()
+            self.code, self.code_opened = [], True
+        elif tag in _HEADINGS:
+            self._flush()
+            self.first = _HEADINGS[tag]
+        elif tag in _BLOCKS:
+            self._flush()
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        outside = not self.dropped
+        self.handle_starttag(tag, attrs)
+        if not outside:
+            return
+        if self._in_drawing():
+            self.handle_endtag(tag)
+        elif tag in ("script", "style"):  # browsers ignore the slash in HTML, which the parser does not know
+            self.set_cdata_mode(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.dropped:
+            if tag == self.dropped[-1]:
+                self.dropped.pop()
+        elif tag in self.drawings:
+            del self.drawings[len(self.drawings) - 1 - self.drawings[::-1].index(tag):]
+        elif tag == "title":
+            self._end_title()
+        elif tag == "pre":
+            self._end_code()
+        elif self.code is not None:
+            return
+        elif tag == "a":
+            if self.links:
+                self._end_link()
+        elif tag in _CODE:
+            self.inline_code = max(0, self.inline_code - 1)
+        elif tag in ("td", "th"):
+            if self.in_cell:
+                self._end_cell()
+            else:
+                self._flush()
+        elif tag == "tr":
+            self._end_row()
+        elif tag == "table":
+            self._end_row()
+            self._flush()
+            if self.tables:
+                self.tables.pop()
+            self._write("\n")
+        elif tag in ("ul", "ol", "menu"):
+            self._flush()
+            if self.lists:
+                self.lists.pop()
+                if not self.lists:
+                    self._write("\n")
+        elif tag in _BLOCKS or tag in _HEADINGS or tag == "li":
+            self._flush()
+            if not self.in_cell:
+                self.first = ""  # an empty heading marks nothing
+
+    def handle_data(self, data: str) -> None:
+        if self.dropped:
+            return
+        self.chars += len("".join(data.split()))
+        if self.title is not None:
+            self.title.append(self._count(data))
+        elif self.code is not None:
+            if self.code_opened:  # browsers skip the line end right after <pre>
+                self.code_opened = False
+                data = data.removeprefix("\r").removeprefix("\n")
+            self.code.append(self._count(data))
+        elif self.inline_code:
+            self.held = True
+            self._put(data.replace("\r\n", "\n").translate(_HOLD))
+        else:
+            self._put(_SPACES.sub(" ", data))  # as it is written, so that indentation is not counted
+
+    def _end_title(self) -> None:
+        if self.title is not None:
+            text, self.title = " ".join(self._take(self.title).split()), None
+            if text:
+                self._write("\n".join(_wrap(f"Page title: {text}", LINE_CHARS)) + "\n\n")
+
+    def _end_code(self) -> None:
+        """Code keeps its lines, blank ones too: wrapping would change it."""
+
+        if self.code is None:
+            return
+        text, self.code = self._take(self.code), None
+        if text.strip():
+            fence = "`" * max(3, 1 + max((len(run) for run in re.findall(r"`+", text)), default=0))
+            end = "" if text.endswith("\n") else "\n"
+            self._write(f"{self.first}{fence}\n{text}{end}{fence}\n\n")
+            self.first = ""
+
+    def finish(self) -> None:
+        self.close()
+        self._end_title()
+        self._end_code()
+        self._end_row()
+        while self.links:  # never closed
+            self._end_link()
+        self._flush()
+
+
+def _in_time(end: float) -> None:
+    if time.monotonic() > end:
+        raise FetchError("it took too long")
+
+
+def _pieces(reader: _Reader, data: bytes, encoding: str, end: float) -> Iterator[bytes]:
+    written = 0
+
+    def piece() -> bytes:
+        nonlocal written
+        made = "".join(reader.out).encode("utf-8", "replace")
+        reader.out.clear()
+        written += len(made)
+        if written > TEXT_MAX_BYTES:  # one character can be four bytes
+            raise FetchError(TOO_LONG)
+        return made
+
+    decoder = codecs.getincrementaldecoder(encoding)("replace")
+    for at in range(0, len(data), FEED_CHARS):
+        reader.feed(_MARKS.sub("", decoder.decode(data[at:at + FEED_CHARS])))
+        if _too_large(reader.rawdata, in_tag=reader.cdata_elem is None):
+            raise FetchError("one part of the page is too large")
+        _in_time(end)
+        yield piece()
+    reader.feed(decoder.decode(b"", True))
+    reader.finish()
+    yield piece()
+
+
+@dataclass(frozen=True)
+class PageText:
+    file: Saved
+    chars: int
+
+    def to_dict(self) -> dict[str, object]:
+        return {**self.file.to_dict(), "chars": self.chars}
+
+
+def publish_text(project_root: Path, source: str, data: bytes, url: str, request_id: str, *, charset: str | None,
+                 affordable: Callable[[int], None]) -> PageText:
+    """Save `<name>.text.md` beside the page `source`. No existing file is replaced, and nothing is
+    left behind on failure. `affordable(bytes)` raises when the run budget has no room for it."""
+
+    if len(data) > HTML_MAX_BYTES:
+        raise FetchError("the page is over the 20 MB limit for a text copy")
+    folder, _, leaf = source.rpartition("/")
+    stem = leaf[: -len(PurePosixPath(leaf).suffix)] if PurePosixPath(leaf).suffix.lower() in (".html", ".htm") else leaf
+    stem = safe_name(stem, max_chars=DOWNLOAD_NAME_MAX_CHARS - len(".text.md"))
+    reader, end = _Reader(url), time.monotonic() + TEXT_SECONDS
+    # A name of its own: _PartFile removes a file that already has the part's name.
+    with _PartFile(project_root, folder, f"{stem}.text.md", f"{request_id}-{uuid4().hex}") as part:
+        digest, size = _fill(part, _pieces(reader, data, page_encoding(data, charset), end), TEXT_MAX_BYTES)
+        affordable(size)
+        _in_time(end)
+        return PageText(Saved(f"{folder}/{part.commit()}", digest, size), reader.chars)

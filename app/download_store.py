@@ -23,6 +23,7 @@ from app.storage import (
 STORE_FORMAT = "delibra-downloads/1"
 STATUS_FORMAT = "delibra-downloads-status/1"
 RUN_MAX_BYTES = 2 * 1024**3
+TEXT_STOPPED = "No text copy: Delibra stopped before it was finished"
 STATES = frozenset({"checking", "awaiting", "queued", "downloading", "downloaded", "failed", "refused"})
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 _EPOCH = re.compile(r"[0-9a-f]{0,32}")
@@ -35,6 +36,10 @@ def _is_capture(value: Any) -> bool:
     files = (value["source"], value["copy"])
     return isinstance(value["incomplete"], str | None) and all(
         file is None or (isinstance(file, dict) and isinstance(file.get("path"), str)) for file in files)
+
+
+def _is_text(value: Any) -> bool:
+    return isinstance(value, dict) and isinstance(value.get("path"), str) and type(value.get("chars")) is int
 
 
 @dataclass
@@ -78,6 +83,10 @@ class DownloadRecord:
     # A captured page: {"source": file or None, "copy": file or None, "incomplete": reason or None}.
     capture: dict[str, Any] | None = None
     capture_warning: str | None = None
+    charset: str | None = None  # the encoding the site named; None: the page itself says it
+    # A web page's text copy: {"path", "sha256", "size", "chars"}, or None and why there is none.
+    text: dict[str, Any] | None = None
+    text_warning: str | None = None
 
     @property
     def warning(self) -> str | None:
@@ -134,6 +143,8 @@ class DownloadRecord:
             raise StorageError(f"download {record.id} has an unknown state")
         if record.capture is not None and not _is_capture(record.capture):
             raise StorageError(f"download {record.id} has a malformed capture")
+        if record.text is not None and not _is_text(record.text):
+            raise StorageError(f"download {record.id} has a malformed text copy")
         return record
 
 
@@ -148,6 +159,14 @@ class DownloadBook:
     # Random, set when the file is first written: a recreated file restarts
     # revisions at 1, and the panel tells the two files apart by this.
     epoch: str = ""
+
+
+def _close(book: DownloadBook, key: str, rid: str, charge: int | None) -> None:
+    """End what `rid` holds: all of it stays charged, or only `charge` bytes."""
+
+    held = book.reservations.pop(rid, 0)
+    if charge is not None and held > charge:
+        book.run_bytes[key] = max(0, book.run_bytes.get(key, 0) - (held - charge))
 
 
 class DownloadStore:
@@ -218,15 +237,16 @@ class DownloadStore:
                 return record
         raise StorageError(f"Unknown download {rid}")
 
-    def update(self, rid: str, **changes: Any) -> DownloadRecord:
+    def update(self, rid: str, *, charge: int | None = None, **changes: Any) -> DownloadRecord:
         """Selecting a file also closes its reservation, in the same write: the file and its charge
-        are saved together, and what a later try holds is that try's alone (DL1-11)."""
+        are saved together, and what a later try holds is that try's alone (DL1-11). `charge` is what
+        stays charged of what `rid` holds; the rest goes back to the run (review 4)."""
 
         book = self.load()
-        if changes.get("path") is not None:
-            book.reservations.pop(rid, None)
         for index, record in enumerate(book.requests):
             if record.id == rid:
+                if changes.get("path") is not None:
+                    _close(book, record.budget_key, rid, charge)
                 updated = replace(record, **changes, updated_at=utc_now())
                 book.requests[index] = updated
                 self._save(book)
@@ -275,11 +295,15 @@ class DownloadStore:
         book.reservations[rid] = max(0, book.reservations.get(rid, 0) - amount)
         self._save(book)
 
-    def finish_reservation(self, rid: str) -> None:
-        """The fetch ended: what it still holds stays charged (bytes it received)."""
+    def held(self, rid: str) -> int:
+        return self.load().reservations.get(rid, 0)
+
+    def finish_reservation(self, rid: str, *, budget_key: str = "", charge: int | None = None) -> None:
+        """The fetch ended: what it still holds stays charged (bytes it received), or only `charge` of it."""
 
         book = self.load()
-        if book.reservations.pop(rid, None) is not None:
+        if rid in book.reservations:
+            _close(book, budget_key, rid, charge)
             self._save(book)
 
     def recover(self) -> int:
@@ -299,6 +323,8 @@ class DownloadStore:
             if record.state == "downloading" and record.path is not None:
                 # Stopped during a second try: the file already selected stays the result.
                 kept = replace(record, state="downloaded", reason=None)
+                if kept.detected_type == "html" and kept.text is None and kept.text_warning is None:
+                    kept = replace(kept, text_warning=TEXT_STOPPED)
                 if kept.convert and kept.convert_state is None:  # it never began: offer it again
                     kept = replace(kept, convert_state="failed", convert_reason="interrupted by restart")
                 book.requests[index] = kept
@@ -385,6 +411,10 @@ def render_status(records: list[DownloadRecord], requests: dict[str, str] | None
                             incomplete=r.capture["incomplete"])
             if r.capture_warning is not None:
                 item.update(capture_warning=r.capture_warning)
+            if r.text is not None:
+                item.update(text=r.text["path"], text_chars=r.text["chars"])
+            if r.text_warning is not None:
+                item.update(text_warning=r.text_warning)
             if r.convert_state is not None:
                 item.update(converted=r.converted_path, convert_state=r.convert_state,
                             convert_reason=agent_conversion_reason(r.convert_reason))

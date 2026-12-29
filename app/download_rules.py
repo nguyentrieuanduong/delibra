@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 from dataclasses import dataclass
 from hashlib import sha256
 import ipaddress
@@ -112,6 +113,35 @@ FLAG_TEXT = {
     "encoded-blob": ("Part of the address looks like encoded data, which can hide project content. "
                      "Many paper and file links look like this too."),
 }
+
+
+_HEADER_CHARSET = re.compile(r";\s*charset\s*=\s*[\"']?\s*([A-Za-z0-9_:.-]{1,40})", re.IGNORECASE)
+# Only text encodings a page may name: Python also has codecs that are not one ("zlib", "unicode_escape").
+_ENCODINGS = re.compile(
+    r"utf-?8|utf-?16(?:le|be)?|iso-?8859-\d{1,2}|latin-?1|us-ascii|ascii|windows-\d{3,4}|cp\d{3,4}|gb2312|gbk|gb18030|"
+    r"big5|big5-hkscs|euc-(?:jp|kr)|shift[_-]jis|iso-2022-jp|koi8-[ru]|tis-620")
+_BROWSERS_READ = {"iso-8859-1": "cp1252", "iso8859-1": "cp1252", "latin1": "cp1252", "latin-1": "cp1252",
+                  "us-ascii": "cp1252", "ascii": "cp1252", "gb2312": "gb18030", "gbk": "gb18030",
+                  "utf-16": "utf-16-le", "utf16": "utf-16-le"}  # the file's own mark is read first
+
+
+def known_charset(name: str | None) -> str | None:
+    """The Python name of an encoding a page may use, read as browsers read it."""
+
+    plain = (name or "").strip().lower()
+    if not _ENCODINGS.fullmatch(plain):
+        return None
+    try:
+        return codecs.lookup(_BROWSERS_READ.get(plain, plain)).name
+    except LookupError:
+        return None
+
+
+def header_charset(media: str) -> str | None:
+    """The encoding a Content-Type header names."""
+
+    found = _HEADER_CHARSET.search(media)
+    return known_charset(found[1]) if found else None
 
 
 SAVED_NAME_MAX_CHARS = 64  # every file name Delibra writes (user decision 2026-11-16)
@@ -352,6 +382,32 @@ def is_page_media(media: str) -> bool:
     return media.partition(";")[0].strip().lower() in _PAGE_MEDIA
 
 
+def _opening(head: bytes) -> bytes:
+    return head[:1024].removeprefix(b"\xef\xbb\xbf").lstrip().lower()
+
+
+def _opens_page(start: bytes) -> bool:
+    return start.startswith(b"<") and (
+        b"<!doctype html" in start or b"<html" in start or _HTML_OPENING.match(start) is not None)
+
+
+def _has_markup(sample: bytes, media: str) -> bool:
+    return is_page_media(media) and b"\x00" not in sample and _HTML_TAG.search(sample.lower()) is not None
+
+
+def _utf16_start(head: bytes, media: str) -> bytes | None:
+    """The first characters in UTF-8, when the file's own mark or the site says it is UTF-16."""
+
+    named = "utf-16" if head.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else header_charset(media)
+    if named is None or not named.startswith("utf-16"):
+        return None
+    return head[:8192].decode(named, "replace").encode("utf-8", "replace")
+
+
+def _is_page(sample: bytes, media: str) -> bool:
+    return _opens_page(_opening(sample)) or _has_markup(sample, media)
+
+
 def detect_type(head: bytes, media: str = "") -> str:
     """What the first bytes are. `media` is the site's Content-Type: with markup it makes a page,
     but it never outweighs a file's own signature (DL1-14)."""
@@ -361,8 +417,10 @@ def detect_type(head: bytes, media: str = "") -> str:
             return name
     if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
         return "webp"
-    start = head[:1024].removeprefix(b"\xef\xbb\xbf").lstrip().lower()
-    if start.startswith(b"<") and (b"<!doctype html" in start or b"<html" in start or _HTML_OPENING.match(start)):
+    if (wide := _utf16_start(head, media)) is not None and _is_page(wide, media):
+        return "html"
+    start = _opening(head)
+    if _opens_page(start):
         return "html"  # before the PDF mark: a page may show one
     if _PDF_HEADER.match(head[:1024]):
         return "pdf"
@@ -375,8 +433,7 @@ def detect_type(head: bytes, media: str = "") -> str:
         text = exc.start >= len(sample) - 3 and b"\x00" not in sample
     if not text and not start.startswith(b"<") and _PDF_LINE.search(head[:1024]):
         return "pdf"  # after a header Delibra does not know, but the rest is no text
-    if (is_page_media(media) and b"\x00" not in sample
-            and _HTML_TAG.search(sample.lower())):
+    if _has_markup(sample, media):
         return "html"
     return "text" if text else "binary"
 

@@ -2180,6 +2180,16 @@ kept.
   large box that scrolls by itself gets a warning.
   Measured on an M1 Pro: 20 screens took 6 to 11 s and about 400 MiB; a 4 MB page
   took about 25 s and 1.3 GiB, close to the 1.5 GiB limit.
+- **Text of web pages.** Beside every downloaded web page Delibra writes
+  `<name>.text.md`: headings, paragraphs, lists, tables, code and links with full
+  addresses, in lines of at most 500 characters (code, and one longer word or address,
+  stay whole). It is made from the captured page, else from the server's file, runs
+  nothing, and is named in `status.json` as `text` with `text_chars`, the characters of
+  text without spaces, the title included; a very small number usually means that the page
+  needs JavaScript.
+  A page or text over 20 MB, or one that takes over 30 s, gets none and `text_warning`
+  says why; the page stays. It counts toward the budget. A page you add with **Add
+  file** gets none.
 - **Model check (optional).** One tool-less CLI call per batch (up to 20
   URLs arriving within 2 s; batches of one window run concurrently) in an
   empty temp dir: Claude with `--tools ""`, no settings, MCP or slash
