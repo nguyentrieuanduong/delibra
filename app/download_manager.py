@@ -76,6 +76,7 @@ UNREADABLE_WARNING = "download records are unreadable; download requests were no
 NOT_CONVERTIBLE = "not a convertible project file"
 CANCELLED = "cancelled by the user"
 UNEXPECTED = "unexpected error"
+SWITCHED_OFF = "it is switched off, or the project's settings cannot be read"
 CAPTURE_STOPPED = "The full page was not captured: Delibra stopped before it was finished"
 REUSED = "reused"
 # A Cancel waits this long for the record to say so; the panel's stream shows a later end.
@@ -1143,7 +1144,7 @@ class DownloadManager:
                 if retry and not record.browser_retry_used and self._browser_on(store, "browser_retry"):
                     store.update(rid, browser_retry_used=True)  # first: a restart never repeats it
                     record, _ = await self._try(
-                        store, rid, "browser", self._browser_fetch(project_root, record, budget))
+                        store, rid, "browser", self._browser_fetch(project_root, store, record, budget))
                     capture = False  # one job in the hidden browser at most
                 else:
                     capture = self._capture_wanted(store, record)
@@ -1221,8 +1222,22 @@ class DownloadManager:
         return store.update(record.id, state="downloaded", reason=None, path=record.path, **text,
                             charge=None if received is None else received + _text_size(text))
 
+    def _browser_for(self, store: DownloadStore, setting: str) -> Browser:
+        """The pack to open a page with now. Raises when there is none or the settings do not allow it."""
+
+        browser = browser_env.installed(self.settings.home)
+        if browser is None:
+            raise FetchError("the browser pack is not installed")
+        if not self._browser_on(store, setting):
+            raise FetchError(SWITCHED_OFF)
+        return browser
+
     def _browser_on(self, store: DownloadStore, setting: str) -> bool:
-        return browser_env.installed(self.settings.home) is not None and getattr(_downloads_policy(store.root), setting)
+        """Whether the project's settings, as saved now, let the hidden browser open a page."""
+
+        policy = _downloads_policy(store.root)
+        return (policy is not None and policy.enabled and getattr(policy, setting)
+                and browser_env.installed(self.settings.home) is not None)
 
     async def _text_copy(self, project_root: Path, record: DownloadRecord, read: Callable[[], tuple[bytes, str, str | None]],
                          budget: "_RunBudget") -> dict[str, Any]:
@@ -1328,13 +1343,12 @@ class DownloadManager:
 
         try:
             async with self._browser_slot:
-                browser = browser_env.installed(self.settings.home)  # in here: the pack may have changed meanwhile
-                if browser is None:
-                    raise FetchError("the browser pack is not installed")
+                allowed = partial(self._browser_for, store, "page_capture")
+                browser = allowed()  # in here: the pack and the settings may have changed meanwhile
                 return await self.browse(
                     browser, record.url, vetted=self.fetcher.vetted, check_first=not record.overridden,
                     filename=record.filename, expect_file=False, budget=budget,
-                    scratch=self.settings.home / "browser-tmp", use=save, capture=True,
+                    scratch=self.settings.home / "browser-tmp", use=save, capture=True, recheck=allowed,
                 )
         except (FetchError, OSError, StorageError) as exc:
             reason = exc.reason if isinstance(exc, FetchError) else "it could not be saved"
@@ -1343,7 +1357,8 @@ class DownloadManager:
             reason = UNEXPECTED
         return store.update(record.id, capture_warning=f"The full page could not be captured: {reason}")
 
-    async def _browser_fetch(self, project_root: Path, record: DownloadRecord, budget: "_RunBudget") -> FetchResult:
+    async def _browser_fetch(self, project_root: Path, store: DownloadStore, record: DownloadRecord,
+                             budget: "_RunBudget") -> FetchResult:
         expected = record.promised
 
         async def save(found: BrowserResult) -> FetchResult:
@@ -1365,13 +1380,12 @@ class DownloadManager:
             )
 
         async with self._browser_slot:
-            browser = browser_env.installed(self.settings.home)  # in here: the pack may have changed meanwhile
-            if browser is None:
-                raise FetchError("the browser pack is not installed")
+            allowed = partial(self._browser_for, store, "browser_retry")
+            browser = allowed()  # in here: the pack and the settings may have changed meanwhile
             return await self.browse(
                 browser, record.url, vetted=self.fetcher.vetted, check_first=not record.overridden,
                 filename=record.filename, expect_file=expected is not None, budget=budget,
-                scratch=self.settings.home / "browser-tmp", use=save,
+                scratch=self.settings.home / "browser-tmp", use=save, recheck=allowed,
             )
 
     def browsing(self) -> bool:
@@ -1754,13 +1768,15 @@ def _saved_page(project_root: Path, record: DownloadRecord) -> tuple[bytes, str,
     return data, record.final_url or record.url, record.charset
 
 
-def _downloads_policy(store_root: Path) -> DownloadPolicy:
-    """The project's saved download settings now, which may differ from the turn's."""
+def _downloads_policy(store_root: Path) -> DownloadPolicy | None:
+    """The project's saved download settings now, which may differ from the turn's; None when they
+    cannot be read, which allows nothing: the defaults would allow page capture (WP-D3)."""
 
     try:
-        return CodingPolicy.from_manifest(json.loads((store_root / "manifest.json").read_text("utf-8"))).downloads
+        manifest = json.loads((store_root / "manifest.json").read_text("utf-8"))
+        return CodingPolicy.from_manifest(manifest).downloads if isinstance(manifest, dict) else None
     except (OSError, ValueError):
-        return DownloadPolicy()  # unreadable: nothing optional runs
+        return None
 
 
 class _Uncharged:

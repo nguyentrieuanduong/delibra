@@ -158,8 +158,10 @@ async def browse(
     browser: Browser, url: str, *, vetted: Callable[[str, int], Awaitable[tuple[str, int]]], check_first: bool,
     filename: str | None, expect_file: bool, budget: Budget, scratch: Path,
     use: Callable[[BrowserResult], Awaitable[object]], seconds: int = PAGE_SECONDS, capture: bool = False,
+    recheck: Callable[[], object] = lambda: None,
 ) -> object:
-    """Open `url`, hand the file it gave to `use`, and leave no process or file behind."""
+    """Open `url`, hand the file it gave to `use`, and leave no process or file behind. `recheck` runs
+    just before the browser starts, after every wait, and raises when it may not start any more."""
 
     scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="browser-", dir=scratch))
@@ -173,6 +175,7 @@ async def browse(
                 job = {"url": url, "expect_file": expect_file, "directory": str(directory), "seconds": seconds,
                        "settle": SETTLE_SECONDS, "file_limit": FILE_MAX_BYTES + 1024 ** 2, "capture": capture,
                        "port": proxy.port, "username": proxy.username, "password": proxy.password}
+                recheck()  # nothing waits between here and the start of the browser in _run
                 result = await _run(browser, job, rules, proxy, directory, seconds + GRACE_SECONDS)
                 if not capture and not rules.gave(str(result["url"])):
                     raise FetchError("the browser received a file from an address Delibra did not check")

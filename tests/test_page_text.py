@@ -13,6 +13,7 @@ import pytest
 
 from app import browser_env, page_text
 from app.browser_fetch import Browser, BrowserResult
+from app.coding import DownloadPolicy
 from app.download_fetch import FetchError
 from app.download_manager import DownloadManager
 from app.download_rules import header_charset, known_charset
@@ -709,3 +710,51 @@ def test_records_from_before_and_malformed_ones(tmp_path: Path) -> None:
     records.path.write_text(json.dumps(data))
     with pytest.raises(StorageError):
         records.load()
+
+
+# ----- when the hidden browser may open (WP-D3)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["default", "omitted", "off", "downloads off", "unreadable", "null", "[]", "no pack",
+                                  "off while waiting", "downloads off while waiting", "unreadable while waiting"])
+async def test_the_browser_opens_only_when_the_saved_settings_say_so(tmp_path: Path, monkeypatch, case: str) -> None:
+    monkeypatch.setattr(browser_env, "installed",
+                        lambda home: None if case == "no pack" else Browser(Path("/x"), Path("/x")))
+    store, records, settings = project_with(tmp_path)
+    manifest = store.root / "manifest.json"
+
+    def change() -> None:
+        saved = json.loads(manifest.read_text())
+        downloads = next(part["downloads"] for part in (saved, *saved.values())
+                         if isinstance(part, dict) and "downloads" in part)
+        if case == "omitted":
+            del downloads["page_capture"]
+        elif case.startswith("off"):
+            downloads["page_capture"] = False
+        elif case.startswith("downloads off"):
+            downloads["enabled"] = False
+        manifest.write_text("{" if case.startswith("unreadable") else case if case in ("null", "[]") else json.dumps(saved))
+
+    browser = Finished(tmp_path)
+    manager = DownloadManager(settings, {}, browse=browser,
+                              fetcher=server_fetcher({"/page.html": (200, {}, b"<html><p>s</html>")}))
+    rid = request(records, "http://files.test/page.html").id
+    if case.endswith("while waiting"):
+        async with manager.changing_browser():
+            manager._enqueue(store.project.id, store.project_path, records, rid)
+            async with asyncio.timeout(10):
+                while records.get(rid).capture_warning is None:  # it waits for the browser now
+                    await asyncio.sleep(0.01)
+            change()
+        await manager.idle()
+        assert "it is switched off, or the project's settings cannot be read" in records.get(rid).capture_warning
+    else:
+        if case not in ("default", "no pack"):
+            change()
+        await run(manager, store, records, rid)
+    record = records.get(rid)
+    assert browser.calls == (case in ("default", "omitted")) and record.state == "downloaded" and record.text
+
+
+def test_capture_is_on_and_retry_off_until_changed() -> None:
+    assert DownloadPolicy().page_capture and not DownloadPolicy().browser_retry
+    assert DownloadPolicy.from_dict({"page_capture": False}).page_capture is False

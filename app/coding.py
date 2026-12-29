@@ -780,7 +780,7 @@ class DownloadPolicy:
     check_model: str = "haiku"
     convert: bool = True  # Markdown copies of documents (design 2026-11-15, Part B)
     browser_retry: bool = False  # one try in a hidden browser when a site refuses (DL1.3)
-    page_capture: bool = False  # open web pages in a hidden browser and save them complete (DL2)
+    page_capture: bool = True  # open web pages in a hidden browser and save them complete (DL2, WP-D3)
 
     @classmethod
     def from_dict(cls, data: object) -> "DownloadPolicy":

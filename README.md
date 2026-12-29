@@ -2087,7 +2087,7 @@ network stays closed. This works in Auto discussion turns and chat replies alike
 | Model check provider | Claude / Codex | Claude |
 | Model check model | 1–200 characters, no spaces, not starting with `-` | `haiku` |
 | Retry refused downloads in a hidden browser | on / off | off |
-| Capture full web pages | on / off | off |
+| Capture full web pages (needs the browser pack) | on / off | on |
 | Convert documents to Markdown (General → Document conversion, its own form) | on / off | on |
 
 Projects saved before 2026-11-18 with the old default (Claude + `sonnet`)
@@ -2166,7 +2166,7 @@ kept.
   unknown pages is a larger attack surface than the plain downloader; leave it off
   if you do not need it. When a Delibra update brings a newer browser, update the
   pack too: an older one is not used, so refused downloads wait for you as usual.
-- **Full pages (optional).** With **Capture full web pages** on and the browser pack
+- **Full pages.** With **Capture full web pages** on and the browser pack
   installed, a downloaded web page is opened in the hidden browser, scrolled to its
   end until it stops growing, and saved beside the server's file as `<name>.page.html`
   (the finished page without scripts, frames or anything that runs; links, tables and
@@ -2180,6 +2180,8 @@ kept.
   large box that scrolls by itself gets a warning.
   Measured on an M1 Pro: 20 screens took 6 to 11 s and about 400 MiB; a 4 MB page
   took about 25 s and 1.3 GiB, close to the 1.5 GiB limit.
+  The browser opens only while the project's settings can be read and have both downloads
+  and this switch on; both are checked again when the page's turn comes.
 - **Text of web pages.** Beside every downloaded web page Delibra writes
   `<name>.text.md`: headings, paragraphs, lists, tables, code and links with full
   addresses, in lines of at most 500 characters (code, and one longer word or address,
