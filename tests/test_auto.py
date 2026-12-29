@@ -9,6 +9,7 @@ from functools import partial
 from hashlib import sha256
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import shlex
@@ -7692,3 +7693,287 @@ async def test_a_turn_start_copy_limits_what_a_tools_turn_can_mark(tmp_path: Pat
     assert terminal.discussion[1].notes_marked == ["N1"]
     assert [(note.id, note.marked_by, note.delivered_to) for note in notes.load().notes] == [
         ("N1", [session_ids[1]], [session_ids[1]]), ("N2", [], [])]
+
+
+# ------------------------------------------------------------------ downloads in preparation turns (WP3)
+def _status(store: ProjectStore, session_id: str, kind: str = "downloads") -> list[dict]:
+    return json.loads((store.workspace_dir(session_id) / kind / "status.json").read_text())["requests"]
+
+
+async def _prepared_run(manager, project_id, session_ids):
+    created = await manager.create(project_id, topic="Research topic", participant_ids=session_ids,
+                                   agreement_policy="all_agree", max_cycles=1, preparation_enabled=True)
+    return await wait_for_auto_terminal(manager, project_id, created.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent", ["fake-mcp", "fake"])
+async def test_each_preparation_sees_only_its_own_requests_and_discussion_sees_all(
+    tmp_path, mcp_service, mcp_for_fake, monkeypatch, agent: str
+) -> None:
+    from app.convert_store import ConversionStore
+
+    monkeypatch.setattr("app.converter_env.ready", lambda: True)  # offered whatever this machine has
+
+    def asks(n: int) -> PlannedOutput:  # both agents name their requests the same
+        url, path = f"https://arxiv.org/pdf/{n}", f"notes{n}.exe"
+        if agent == "fake":
+            return PlannedOutput("prep", downloads=(request_file(url),), shell=(
+                f"mkdir -p convert/requests && echo '{json.dumps({'path': path})}' > convert/requests/c1.json"))
+        return PlannedOutput("prep", mcp_calls=(
+            {"__tool": "request_download", "request_id": "r1", "url": url, "purpose": "p"},
+            {"__tool": "request_conversion", "request_id": "r2", "path": path}))
+
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path,
+        [asks(1), asks(2), PlannedOutput("one", mcp_calls=()), PlannedOutput("two", mcp_calls=())],
+        agents=(agent, agent), mcp=mcp_service)
+    enable_downloads(store, approval="automatic", convert=True)
+    fetcher = BudgetStubFetcher()
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=fetcher)
+    seen: dict[int, list[list[str]]] = {}
+    ended: list[list[list[str]]] = []
+    real_end = manager.downloads.end_turn
+
+    def views(session_id: str) -> list[list[str]]:
+        return [[item["id"] for item in _status(store, session_id, kind)] for kind in ("downloads", "convert")]
+
+    def end_turn(turn):
+        if manager.downloads._turns.get((turn.project_id, turn.session_id)) is turn:
+            manager.downloads._refresh(turn.project_id, turn.project_root, DownloadStore(turn.store_root))
+            ended.append(views(turn.session_id))
+        real_end(turn)
+
+    manager.downloads.end_turn = end_turn
+    factory.on_call = lambda index: seen.__setitem__(index, views(session_ids[index % 2]))
+    terminal = await _prepared_run(manager, project_id, session_ids)
+    await manager.downloads.idle()
+
+    records = DownloadStore(store.root).load().requests
+    assert [(r.id, r.agent, r.cycle, r.auto_run) for r in records] == [
+        ("D1", session_ids[0], None, terminal.number), ("D2", session_ids[1], None, terminal.number)]
+    assert [r.id for r in ConversionStore(store.root).load()] == ["C1", "C2"]
+    assert seen[0] == seen[1] == [[], []]  # the second does not learn what the first looked for
+    assert ended[:2] == [[["D1"], ["C1"]], [["D2"], ["C2"]]]
+    assert seen[2] == seen[3] == [["D1", "D2"], ["C1", "C2"]]
+    assert fetcher.keys == {str(terminal.number)}  # one run budget
+    for call in factory.calls[:2]:
+        prompt = str(call["prompt"])
+        note = "downloads/requests/" if agent == "fake" else "request_download tool"
+        assert note in call["system"] and note not in call["message"]  # with the other fixed rules (AP-D1)
+        if agent == "fake":
+            assert "downloads/requests/" in prompt and "mcp" not in call
+        else:
+            assert "request_download tool" in prompt and "downloads/requests/" not in prompt
+            assert call["mcp"].tools == ("request_download", "request_conversion")
+        # Still no questions and no notes.
+        assert "ask_user" not in prompt and "questions/" not in prompt and "mark_notes_read" not in prompt
+    assert [turn.warning for turn in terminal.preparations] == [None, None]
+    assert manager.downloads._turns == {} and mcp_service._turns == {}
+
+
+@pytest.mark.asyncio
+async def test_a_manual_request_waits_in_the_panel_and_its_result_reaches_the_discussion(tmp_path) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("prep one", downloads=(request_file("https://arxiv.org/pdf/1"),)),
+                   PlannedOutput("prep two"), PlannedOutput("one"), PlannedOutput("two")])
+    enable_downloads(store)
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+    states: dict[int, list[tuple[str, str]]] = {}
+
+    def on_call(index: int) -> None:
+        states[index] = [(item["id"], item["state"]) for item in _status(store, session_ids[index % 2])]
+        if index == 1:  # approved while the next agent prepares
+            manager.downloads.approve(store.project_path, store.root, "D1", project_id)
+
+    factory.on_call = on_call
+    terminal = await _prepared_run(manager, project_id, session_ids)
+    assert terminal.status == "limit_reached" and factory.created == 4  # never paused
+    assert states[1] == [] and states[2] == [("D1", "downloaded")]
+    assert "Approval is manual: do not wait for it" in str(factory.calls[0]["prompt"])
+
+
+@pytest.mark.asyncio
+async def test_a_preparation_without_downloads_is_told_exactly_what_it_was(tmp_path, mcp_service, mcp_for_fake) -> None:
+    from app.auto import auto_turn_text
+
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("p1"), PlannedOutput("p2"), PlannedOutput("one", mcp_calls=()), PlannedOutput("two")],
+        agents=("fake-mcp", "fake"), mcp=mcp_service)
+    policy = store.coding_policy()
+    policy.downloads = DownloadPolicy(enabled=False, convert=False)
+    store.replace_coding_policy(policy)
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+    folder, before = store.workspace_dir(session_ids[0]) / "downloads", []
+    factory.on_call = lambda index: before.append(folder.exists())
+    terminal = await _prepared_run(manager, project_id, session_ids)
+    first, was = factory.calls[0], auto_turn_text(
+        "preparation", "inputs/round-01/auto-context.md", "Research topic", terminal.created_at)
+    assert (first["message"], first["system"], "mcp" in first) == (was.message, was.rules, False)
+    assert before[:2] == [False, False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["failed", "stopped", "never started"])
+async def test_every_end_of_a_preparation_closes_its_requests(
+    tmp_path, mcp_service, mcp_for_fake, monkeypatch, end: str
+) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("p1", mcp_calls=(
+            {"__tool": "request_download", "request_id": "r1", "url": "https://arxiv.org/pdf/1", "purpose": "p"},),
+            provider_error=end == "failed", sleep=end == "stopped")],
+        agents=("fake-mcp", "fake"), mcp=mcp_service, run_timeout=10)
+    enable_downloads(store, approval="automatic", convert=True)
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+    begun, real_begin = [], manager.downloads.begin_turn
+    monkeypatch.setattr(manager.downloads, "begin_turn", lambda turn: begun.append(turn) or real_begin(turn))
+    if end == "never started":
+        async def refuse(*args, **kwargs):
+            raise StorageError("could not start")
+
+        monkeypatch.setattr(manager.runner, "start_auto_locked", refuse)
+    created = await manager.create(project_id, topic="t", participant_ids=session_ids, agreement_policy="all_agree",
+                                   max_cycles=1, preparation_enabled=True)
+    if end == "stopped":
+        async with asyncio.timeout(10):
+            while not begun or not factory.calls:
+                await asyncio.sleep(0.02)
+        await manager.stop(project_id, created.id)
+    with contextlib.suppress(Exception):
+        await wait_for_auto_terminal(manager, project_id, created.id)
+    await manager.downloads.idle()
+    assert begun and begun[0].own_only and begun[0].watch is None
+    assert manager.downloads._turns == {} and mcp_service._turns == {}
+    if end == "failed":
+        assert DownloadStore(store.root).get("D1").state == "downloaded"  # what it asked for is kept
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preparation", [True, False])
+@pytest.mark.parametrize("change", ["manual", "off"])
+async def test_a_turn_starts_with_the_download_settings_saved_last(tmp_path, monkeypatch, preparation: bool, change: str) -> None:
+    ask = PlannedOutput("asks", downloads=(request_file("https://arxiv.org/pdf/1"),))
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [ask, PlannedOutput("two"), PlannedOutput("three"), PlannedOutput("four")])
+    enable_downloads(store, approval="automatic")
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+    really = manager._choose_channel
+
+    async def choose(agent: str):  # the user saves while Delibra asks the CLI for its version
+        policy = store.coding_policy()
+        policy.downloads = replace(policy.downloads, **({"approval": "manual"} if change == "manual" else {"enabled": False}))
+        store.replace_coding_policy(policy)
+        return await really(agent)
+
+    monkeypatch.setattr(manager, "_choose_channel", choose)
+    created = await manager.create(project_id, topic="t", participant_ids=session_ids, agreement_policy="all_agree",
+                                   max_cycles=1, preparation_enabled=preparation)
+    await wait_for_auto_terminal(manager, project_id, created.id)
+    await manager.downloads.idle()
+    assert [r.state for r in DownloadStore(store.root).load().requests] == (["awaiting"] if change == "manual" else [])
+    assert ("Approval is manual" in str(factory.calls[0]["prompt"])) == (change == "manual")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("downloads", "convert"), [(True, False), (False, True), (False, False)])
+async def test_a_preparation_finds_no_earlier_status_file(tmp_path, monkeypatch, downloads: bool, convert: bool) -> None:
+    monkeypatch.setattr("app.converter_env.ready", lambda: True)
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("p1"), PlannedOutput("p2"), PlannedOutput("one"), PlannedOutput("two")])
+    policy = store.coding_policy()
+    policy.downloads = DownloadPolicy(enabled=downloads, convert=convert)
+    store.replace_coding_policy(policy)
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+    workspace, seen = store.workspace_dir(session_ids[0]), []
+    for kind in ("downloads", "convert"):
+        (workspace / kind / "requests").mkdir(parents=True)
+        (workspace / kind / "status.json").write_text('{"requests": [{"id": "OLD"}]}')
+        (workspace / kind / "requests" / "old.json").write_text("{}")
+    factory.on_call = lambda index: seen.append([
+        path.read_text() for kind in ("downloads", "convert") for path in (workspace / kind).rglob("*.json")])
+    await _prepared_run(manager, project_id, session_ids)
+    assert len(seen[0]) == downloads + convert and "OLD" not in "".join(seen[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent", ["fake-mcp", "fake"])
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("kind", ["downloads", "convert"])
+async def test_a_preparation_does_not_start_beside_an_earlier_status_file(
+    tmp_path, mcp_service, mcp_for_fake, monkeypatch, agent: str, enabled: bool, kind: str
+) -> None:
+    from app import questions
+
+    monkeypatch.setattr("app.converter_env.ready", lambda: True)
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("p1")], agents=(agent, agent), mcp=mcp_service)
+    policy = store.coding_policy()
+    policy.downloads = DownloadPolicy(enabled=enabled, convert=enabled)
+    store.replace_coding_policy(policy)
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+    status = store.workspace_dir(session_ids[0]) / kind / "status.json"
+    status.parent.mkdir(parents=True)
+    status.write_text('{"requests": [{"id": "OLD"}]}')
+    really = questions._remove_entry
+
+    def refuse(descriptor: int, name: str) -> None:
+        if name == "status.json" and os.path.samestat(os.fstat(descriptor), status.parent.stat()):
+            raise PermissionError(13, "Permission denied", name)
+        really(descriptor, name)
+
+    monkeypatch.setattr(questions, "_remove_entry", refuse)
+    terminal = await _prepared_run(manager, project_id, session_ids)
+    assert terminal.status == "error" and f"{kind} folder of an earlier turn could not be cleared" in (terminal.terminal_reason or "")
+    assert factory.created == 0 and store.load_session(session_ids[0]).rounds == []
+    assert manager.downloads._turns == {} and mcp_service._turns == {}
+    assert list(store.auto_run_dir(terminal.id).glob(".turn-context-*")) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("kind", ["downloads", "convert"])
+async def test_a_preparation_does_not_start_when_an_earlier_folder_cannot_be_looked_up(
+    tmp_path, monkeypatch, enabled: bool, kind: str
+) -> None:
+    """An error is not "there is none": the folder may be there, with another agent's requests in it."""
+
+    monkeypatch.setattr("app.converter_env.ready", lambda: True)
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(tmp_path, [PlannedOutput("p1")])
+    policy = store.coding_policy()
+    policy.downloads = DownloadPolicy(enabled=enabled, convert=enabled)
+    store.replace_coding_policy(policy)
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+    folder = store.workspace_dir(session_ids[0]) / kind
+    folder.mkdir(parents=True)
+    (folder / "status.json").write_text('{"requests": [{"id": "OLD"}]}')
+    really, failed = os.lstat, []
+
+    def lstat(path, **options):
+        if not failed and os.fspath(path) == str(folder):
+            failed.append(path)
+            raise OSError(5, "Input/output error", str(path))
+        return really(path, **options)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    terminal = await _prepared_run(manager, project_id, session_ids)
+    assert failed and factory.created == 0 and store.load_session(session_ids[0]).rounds == []
+    assert terminal.status == "error" and f"{kind} folder of an earlier turn could not be cleared" in (terminal.terminal_reason or "")
+    assert manager.downloads._turns == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preparation", [True, False])
+async def test_a_turn_that_ends_while_it_is_set_up_leaves_no_context_file(tmp_path, monkeypatch, preparation: bool) -> None:
+    manager, _factory, project_id, session_ids, store = auto_manager_fixture(tmp_path, [])
+    enable_downloads(store)
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+
+    async def refuse(agent: str):
+        raise StorageError("no version")
+
+    monkeypatch.setattr(manager, "_choose_channel", refuse)
+    created = await manager.create(project_id, topic="t", participant_ids=session_ids, agreement_policy="all_agree",
+                                   max_cycles=1, preparation_enabled=preparation)
+    with contextlib.suppress(Exception):
+        await wait_for_auto_terminal(manager, project_id, created.id)
+    assert list(store.auto_run_dir(created.id).glob(".turn-context-*")) == []

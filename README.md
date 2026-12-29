@@ -2076,7 +2076,7 @@ hosts are rarely known in advance. With project settings → General →
 **Downloads** → downloads on, an agent asks Delibra to fetch a
 file instead: Delibra checks the URL, waits for your approval (by default),
 and downloads it from outside the sandbox into the project. The sandbox
-network stays closed. This works in Auto discussion turns and chat replies alike, and does not need code execution.
+network stays closed. This works in Auto preparation and discussion turns and in chat replies, and does not need code execution.
 Agents are also told to use it for a web page that their own web fetch tool could not read in full.
 
 | Setting | Values | Default |
@@ -2095,12 +2095,15 @@ Projects saved before 2026-11-18 with the old default (Claude + `sonnet`)
 switch to `haiku` once; a model you choose afterwards, `sonnet` included, is
 kept.
 
-- **Where the spool lives.** Discussion turns and chat replies use
+- **Where the spool lives.** Preparation and discussion turns and chat replies use
   `downloads/requests/` in the agent's own workspace, emptied at the start of
   each turn (a planted symlink is replaced, never followed). Each chat reply
   has its own 2 GB budget; an Auto run shares one 2 GB budget. Two agents'
   chat replies can run at once; each status file lists only that agent's
-  chat requests.
+  chat requests. A preparation turn's status files list only its own requests, so that
+  agents prepare independently; discussion turns list the whole run's. The download
+  folder and its `index.md` are shared by all. A preparation never waits for a manual
+  approval: the request stays in the panel, and discussion turns see its result.
 - **Agent protocol.** With **Delibra tools (MCP)** as the provider's request
   channel ([Request channel](#reaching-delibra-from-another-machine)), the
   agent calls `request_download` with `url`, `purpose`, an optional
@@ -2109,7 +2112,7 @@ kept.
   **Files**, the agent writes one new JSON file per request,
   `{"url": "...", "purpose": "...", "filename": "optional"}` (at most
   16 KiB, 64 per turn). Delibra reads each file as it lands and reports every
-  request of the run in `downloads/status.json`, one per line (id, the
+  request of the run (in a preparation turn, only its own) in `downloads/status.json`, one per line (id, the
   request file name for this turn's requests, state, reason, and for a
   download its path, sha256, size and type). Agents wait for their own
   request with a bounded `until grep -Eq '"request": "d1.json".*"state":
@@ -2123,7 +2126,7 @@ kept.
   column (above the project files, so the conversation keeps its width)
   lists every request, awaiting ones first, and updates live while the page
   is open, also after the run ended. Manual requests wait for **Approve**
-  (or **Approve all**) or **Refuse**. If a completed turn leaves a request
+  (or **Approve all**) or **Refuse**. If a completed discussion turn leaves a request
   awaiting and the run's "pause on blocking questions" option is on, the run
   pauses (`paused: <agent> waiting for download approval (D1)`); a turn that
   converged the run or reached its cycle limit keeps its outcome. Approving

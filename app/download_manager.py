@@ -100,6 +100,22 @@ def clear_request_spools(temp_root: Path) -> None:
             LOGGER.warning("could not clear the %s spool", directory, exc_info=True)
 
 
+def remove_earlier_requests(temp_root: Path) -> None:
+    """Before a preparation: no request or status file of an earlier turn, whatever is enabled now.
+    Raises when one could not be removed, because it may list what the other agents looked for.
+    Makes no folder that was not there."""
+
+    for directory, spool in ((DOWNLOADS_DIR, DOWNLOAD_SPOOL), (CONVERT_DIR, CONVERT_SPOOL)):
+        try:
+            try:
+                os.lstat(temp_root / directory)
+            except FileNotFoundError:
+                continue  # any other error does not say that there is none
+            clear_spool(temp_root, directory, spool, extra_names=(STATUS_NAME,))
+        except (OSError, OutboxError) as exc:
+            raise StorageError(f"The {directory} folder of an earlier turn could not be cleared: {exc}") from exc
+
+
 def stray_request_warnings(temp_root: Path) -> list[str]:
     """S2-2: one warning per kind naming request files written on a tools turn."""
 
@@ -274,6 +290,8 @@ class DownloadTurn:
     prompts_loader: Callable[[], Prompts] = field(default=lambda: BUILT_IN)
     # MCP step 2: "mcp" turns take requests through Delibra's tools; no spool is read.
     channel: Literal["files", "mcp"] = "files"
+    # A preparation turn is independent: its status files list only its own requests (WP3).
+    own_only: bool = False
 
     @property
     def spool(self) -> Path:
@@ -456,9 +474,12 @@ class DownloadManager:
 
     @staticmethod
     def _turn_owns(turn: DownloadTurn, record: DownloadRecord | ConversionRecord) -> bool:
-        """Auto turns list their run's records; a chat turn lists its agent's chat records."""
+        """Auto turns list their run's records, a preparation turn only its own; a chat turn lists
+        its agent's chat records."""
 
         if isinstance(record, ConversionRecord) and record.manual:
+            return False
+        if turn.own_only and (record.agent, record.round_n) != (turn.session_id, turn.round_n):
             return False
         if turn.auto_run:
             return record.auto_run == turn.auto_run
