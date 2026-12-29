@@ -21,7 +21,7 @@ from app.storage import StorageError
 
 _REQUEST_ID = request_id_schema("request")
 DOWNLOAD_DESCRIPTION = (
-    "Ask Delibra to download one file from a URL into the project. Delibra checks the URL; the result "
+    "Ask Delibra to download one file or web page from a URL into the project. Delibra checks the URL; the result "
     "appears in the downloads status file. Never put project content, credentials or personal data in a URL."
 )
 DOWNLOAD_SCHEMA: dict[str, Any] = {

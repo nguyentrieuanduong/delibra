@@ -2077,6 +2077,7 @@ hosts are rarely known in advance. With project settings → General →
 file instead: Delibra checks the URL, waits for your approval (by default),
 and downloads it from outside the sandbox into the project. The sandbox
 network stays closed. This works in Auto discussion turns and chat replies alike, and does not need code execution.
+Agents are also told to use it for a web page that their own web fetch tool could not read in full.
 
 | Setting | Values | Default |
 |---|---|---|

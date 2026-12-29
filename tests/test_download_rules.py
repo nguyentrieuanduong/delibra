@@ -331,10 +331,17 @@ def _notes(tool: bool = False) -> dict[str, str]:
 def test_the_files_notes_render_exactly_as_before() -> None:
     # MCP step 2 (R8): moving the file-only sentence into {request_file} changes no byte. The one
     # later change (follow-up): the wait loop quotes a status path that needs it, as the tool loops do.
+    # The note also covers web pages the agent's own fetch could not read, and their text copy (WP2).
     fixture = Path(__file__).parent / "fixtures" / "prompts" / "files-notes-before-mcp-step2.json"
     expected = {
         key: note.replace(" /w/a b/downloads/status.json ||", " '/w/a b/downloads/status.json' ||")
                  .replace(" /w/a b/convert/status.json ||", " '/w/a b/convert/status.json' ||")
+                 .replace("from a host not on your network allowlist, write", "from a host not on your network "
+                          "allowlist, or to get a web page or document that your web fetch tool returned cut off, "
+                          "empty or unreadable, was refused (such as HTTP 403) or did not get at all, write")
+                 .replace("Never put project content", "For a web page, read the file named in `text` when there "
+                          "is one. Check `incomplete` and the warnings: if the text is missing or incomplete, read "
+                          "`source` or `path`, and report what you still could not read. Never put project content")
         for key, note in json.loads(fixture.read_text(encoding="utf-8")).items()
     }
     assert _notes() == expected
