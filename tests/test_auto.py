@@ -7977,3 +7977,109 @@ async def test_a_turn_that_ends_while_it_is_set_up_leaves_no_context_file(tmp_pa
     with contextlib.suppress(Exception):
         await wait_for_auto_terminal(manager, project_id, created.id)
     assert list(store.auto_run_dir(created.id).glob(".turn-context-*")) == []
+
+
+@pytest.mark.asyncio
+async def test_a_preparation_that_is_run_again_lists_only_its_new_requests(tmp_path) -> None:
+    ask = (request_file("https://arxiv.org/pdf/1"),)
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("p1", downloads=ask, provider_error=True), PlannedOutput("p1", downloads=ask),
+                   PlannedOutput("p2"), PlannedOutput("one"), PlannedOutput("two")])
+    enable_downloads(store, approval="automatic")
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+    ended, really = [], manager.downloads.end_turn
+
+    def end_turn(turn):
+        if (turn.project_id, turn.session_id) in manager.downloads._turns:
+            manager.downloads._refresh(turn.project_id, turn.project_root, DownloadStore(turn.store_root))
+            ended.append([item["id"] for item in _status(store, turn.session_id)])
+        really(turn)
+
+    manager.downloads.end_turn = end_turn
+    failed = await _prepared_run(manager, project_id, session_ids)
+    assert failed.status == "error" and not failed.preparations
+    await manager.resume(project_id, failed.id, max_cycles=1, turn_timeout_seconds=30)
+    await wait_for_auto_terminal(manager, project_id, failed.id)
+    assert ended[:3] == [["D1"], ["D2"], []] and ended[3] == ["D1", "D2"]
+
+
+@pytest.mark.asyncio
+async def test_a_preparation_keeps_the_warnings_of_its_requests(tmp_path) -> None:
+    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("p1", downloads=(("bad.json", "[]"),)), PlannedOutput("p2"),
+                   PlannedOutput("one"), PlannedOutput("two")])
+    enable_downloads(store)
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+    terminal = await _prepared_run(manager, project_id, session_ids)
+    assert "download request bad.json refused" in terminal.preparations[0].warning
+    assert terminal.preparations[1].warning is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["files", "listener"])
+async def test_a_preparation_uses_files_when_the_tools_go_while_it_waits(
+    tmp_path, mcp_service, mcp_for_fake, monkeypatch, change: str
+) -> None:
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("p1"), PlannedOutput("p2"), PlannedOutput("one"), PlannedOutput("two")],
+        agents=("fake-mcp", "fake"), mcp=mcp_service)
+    enable_downloads(store)
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+    channels, really = {"fake-mcp": "mcp"}, manager._choose_channel
+    monkeypatch.setattr("app.request_channels.read_request_channels", lambda home: channels)
+
+    async def choose(agent: str):
+        chosen = await really(agent)
+        if agent == "fake-mcp" and chosen.channel == "mcp":
+            if change == "files":
+                channels["fake-mcp"] = "files"
+            else:
+                await mcp_service.stop()
+        return chosen
+
+    monkeypatch.setattr(manager, "_choose_channel", choose)
+    terminal = await _prepared_run(manager, project_id, session_ids)
+    assert "mcp" not in factory.calls[0] and "downloads/requests/" in factory.calls[0]["system"]
+    assert (terminal.preparations[0].warning is not None) == (change == "listener")
+
+
+@pytest.mark.asyncio
+async def test_a_preparations_tools_wait_for_the_cli_to_start_cleanly(tmp_path, mcp_service, mcp_for_fake, monkeypatch) -> None:
+    from app.providers import traits
+
+    manager, _factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("p1", mcp_calls=()), PlannedOutput("p2")], agents=("fake-mcp", "fake"), mcp=mcp_service)
+    enable_downloads(store)
+    manager.downloads = DownloadManager(manager.settings, {}, fetcher=StubFetcher())
+    asked, really = [], mcp_service.register
+    monkeypatch.setattr(mcp_service, "register", lambda **given: asked.append(given["verify_init"]) or really(**given))
+    monkeypatch.setattr("app.auto.traits", lambda agent: replace(traits(agent), checks_tools_start=True))
+    await _prepared_run(manager, project_id, session_ids)
+    assert asked[0] is True
+
+
+@pytest.mark.asyncio
+async def test_a_preparation_does_not_wait_for_the_model_check(tmp_path) -> None:
+    release, started = asyncio.Event(), asyncio.Event()
+
+    async def check(provider, command, model, items, scratch, *, prompts):
+        started.set()
+        await release.wait()
+        return {rid: ("allow", None) for rid, _ in items}
+
+    manager, factory, project_id, session_ids, store = auto_manager_fixture(
+        tmp_path, [PlannedOutput("p1", downloads=(request_file("https://arxiv.org/pdf/1"),)), PlannedOutput("p2", sleep=True)],
+        run_timeout=20)
+    enable_downloads(store, approval="automatic", model_check=True)
+    manager.downloads = DownloadManager(manager.settings, {"claude": "claude"}, fetcher=StubFetcher(), model_check=check)
+    created = await manager.create(project_id, topic="t", participant_ids=session_ids, agreement_policy="all_agree",
+                                   max_cycles=1, preparation_enabled=True)
+    async with asyncio.timeout(10):
+        await started.wait()
+        while len(factory.calls) < 2:  # the next agent starts meanwhile
+            await asyncio.sleep(0.02)
+    assert DownloadStore(store.root).get("D1").state == "checking"
+    await manager.stop(project_id, created.id)
+    release.set()
+    await manager.downloads.idle()
+    assert DownloadStore(store.root).get("D1").state == "downloaded"

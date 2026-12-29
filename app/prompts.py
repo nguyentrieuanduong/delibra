@@ -622,7 +622,7 @@ _SPECS = (
                variants=(("Turns with a shell", _DOWNLOAD_LOOP_SAMPLE),
                          ("Turns with a shell, Delibra tools", _DOWNLOAD_TOOL_LOOP_SAMPLE),
                          ("Manual approval", "the Downloads: manual approval prompt"),
-                         ("Claude chat and discussion turns (no shell)", "the Downloads: no shell prompt"))),
+                         ("Claude chat, preparation and discussion turns (no shell)", "the Downloads: no shell prompt"))),
         ),
         untrusted_warning=True,
         effect="new_session",  # in the chat system part (design 2026-11-19)
@@ -634,7 +634,7 @@ _SPECS = (
     ),
     PromptSpec(
         "downloads_reread", "Downloads: no shell", "Downloads and conversion",
-        "Claude chat and discussion turns with downloads on", _DOWNLOAD_REREAD,
+        "Claude chat, preparation and discussion turns with downloads on", _DOWNLOAD_REREAD,
         effect="new_session",  # in the chat system part (design 2026-11-19)
     ),
     PromptSpec(
@@ -656,14 +656,14 @@ _SPECS = (
             _p("wait", "how to wait for a result", locked=True, sample=_CONVERT_LOOP_SAMPLE,
                variants=(("Turns with a shell", _CONVERT_LOOP_SAMPLE),
                          ("Turns with a shell, Delibra tools", _CONVERT_TOOL_LOOP_SAMPLE),
-                         ("Claude chat and discussion turns (no shell)", "the Conversion: no shell prompt"))),
+                         ("Claude chat, preparation and discussion turns (no shell)", "the Conversion: no shell prompt"))),
         ),
         untrusted_warning=True,
         effect="new_session",  # in the chat system part (design 2026-11-19)
     ),
     PromptSpec(
         "convert_reread", "Conversion: no shell", "Downloads and conversion",
-        "Claude chat and discussion turns with conversion on", _CONVERT_REREAD,
+        "Claude chat, preparation and discussion turns with conversion on", _CONVERT_REREAD,
         effect="new_session",  # in the chat system part (design 2026-11-19)
     ),
     PromptSpec(

@@ -2117,8 +2117,8 @@ kept.
   download its path, sha256, size and type). Agents wait for their own
   request with a bounded `until grep -Eq '"request": "d1.json".*"state":
   "(downloaded|refused|failed)"' … || [ $SECONDS -ge 110 ]; do sleep 2;
-  done` loop, never a bare `sleep` (Claude Code blocks those). Claude chat
-  and discussion turns have no shell, so they are told to read the status file
+  done` loop, never a bare `sleep` (Claude Code blocks those). Claude chat,
+  preparation and discussion turns have no shell, so they are told to read the status file
   again later in the turn instead; a download that finishes after the turn is
   listed there in the next one. In Manual mode agents do not wait and list
   pending ids in their report.

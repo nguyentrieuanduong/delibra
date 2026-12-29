@@ -1208,16 +1208,8 @@ class AutoManager:
                             ))
                         round_n = store.allocate_round(participant.session_id)
                         if download_policy is not None and self.downloads is not None:
-                            download_turn = DownloadTurn(
-                                project_id=record.project_id, project_root=store.project_path,
-                                store_root=store.root, temp_dir=outbox_root,
-                                auto_run=record.number, cycle=None, round_n=round_n,
-                                agent=participant.session_id, agent_name=participant.name,
-                                session_id=participant.session_id, policy=download_policy,
-                                convert=download_policy.convert, channel=channel.channel,
-                                prompts_loader=partial(load_prompts, self.settings.home, store),
-                                own_only=True,
-                            )
+                            download_turn = self._download_turn(
+                                store, record, participant, round_n, download_policy, channel.channel, cycle=None, own_only=True)
                             if channel.channel == "mcp":
                                 assert self.mcp is not None
                                 # Downloads and conversions only: a preparation asks and marks nothing.
@@ -1291,8 +1283,7 @@ class AutoManager:
                 await mcp_turn.close()  # no-op when the runner already closed it at CLI exit
                 assert self.mcp is not None
                 self.mcp.forget(mcp_turn)
-        if download_turn is not None and result.status == "complete":
-            await self.downloads.settle(download_turn)
+        # No wait for the model checks: a preparation never pauses, and they finish in the background.
         async with self.locks.project_sessions(record.project_id, [participant.session_id]):
             current = store.load_auto_run(record.id)
             if current.stop_requested:
@@ -2047,15 +2038,8 @@ class AutoManager:
                         round_n = store.allocate_round(participant.session_id)
                         if download_policy is not None and self.downloads is not None:
                             # R9: begun before the CLI starts, so no tool call precedes its turn.
-                            download_turn = DownloadTurn(
-                                project_id=record.project_id, project_root=store.project_path,
-                                store_root=store.root, temp_dir=outbox_root,
-                                auto_run=record.number, cycle=turn_cycle, round_n=round_n,
-                                agent=participant.session_id, agent_name=participant.name,
-                                session_id=participant.session_id, policy=download_policy,
-                                convert=download_policy.convert, channel=channel.channel,
-                                prompts_loader=partial(load_prompts, self.settings.home, store),
-                            )
+                            download_turn = self._download_turn(
+                                store, record, participant, round_n, download_policy, channel.channel, cycle=turn_cycle)
                         if channel.channel == "mcp":
                             assert self.mcp is not None
                             question_tool = QuestionTool(
@@ -2665,6 +2649,18 @@ class AutoManager:
             "stopped",
             f"paused: {participant.name} waiting for download approval ({', '.join(awaiting)})",
             notice=None,
+        )
+
+    def _download_turn(
+        self, store: ProjectStore, record: AutoRunRecord, participant: AutoParticipant, round_n: int,
+        policy: DownloadPolicy, channel: Literal["files", "mcp"], *, cycle: int | None, own_only: bool = False,
+    ) -> DownloadTurn:
+        return DownloadTurn(
+            project_id=record.project_id, project_root=store.project_path, store_root=store.root,
+            temp_dir=store.workspace_dir(participant.session_id), auto_run=record.number, cycle=cycle, round_n=round_n,
+            agent=participant.session_id, agent_name=participant.name, session_id=participant.session_id,
+            policy=policy, convert=policy.convert, channel=channel,
+            prompts_loader=partial(load_prompts, self.settings.home, store), own_only=own_only,
         )
 
     async def _choose_channel(self, agent: str) -> request_channels.ChannelChoice:
