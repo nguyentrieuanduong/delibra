@@ -49,6 +49,7 @@ _RESTORE = str.maketrans("\1\2\3", " \t\xa0")
 _MARKS = re.compile("[\0-\x08\x0e-\x1f\x7f]")  # and the other control characters, which say nothing
 _BREAK = re.compile("[ \0\1\2]")
 _SPACES = re.compile(r"\s+")
+_SPACE = re.compile(r"\s")
 WORDS_CHARS = 64 * 1024  # text is split into words this many characters at a time
 _TAG_NAME = re.compile(r"<[^ \t\n\r\f/>]+")
 _ATTRIBUTE = re.compile(  # not \s: a wide or no-break space is part of a name or an address
@@ -83,16 +84,19 @@ def _as_browsers(error: UnicodeError) -> tuple[str, int]:
 
     assert isinstance(error, UnicodeDecodeError)
     pair, big5 = error.object[error.start:error.start + 2], error.encoding.startswith("big5")
-    if len(pair) == 2 and (big5 or all(0x21 <= byte & 0x7F <= 0x7E for byte in pair) and pair[0] & 0x80 == pair[1] & 0x80):
-        if not big5:  # from its row and place to Shift_JIS
-            row, place = (pair[0] & 0x7F) - 0x21, (pair[1] & 0x7F) - 0x21
-            low = place + (0x9F if row % 2 else 0x40 + (place >= 63))
-            pair = bytes((row // 2 + (0x81 if row < 62 else 0xC1), low))
-        try:
-            return pair.decode("cp950" if big5 else "cp932"), error.start + 2
-        except UnicodeDecodeError:
-            pass
-    return "\ufffd", error.end
+    if big5:
+        whole = len(pair) == 2 and 0x81 <= pair[0] <= 0xFE and 0xA1 <= pair[1] <= 0xFE
+    else:
+        high = 0x80 if error.encoding == "euc_jp" else 0  # ISO-2022-JP writes the same codes without the high bit
+        whole = len(pair) == 2 and all(high + 0x21 <= byte <= high + 0x7E for byte in pair)
+    if not whole:
+        return "\ufffd", error.end
+    if not big5:  # from its row and place to Shift_JIS
+        row, place = pair[0] - high - 0x21, pair[1] - high - 0x21
+        low = place + (0x9F if row % 2 else 0x40 + (place >= 63))
+        pair = bytes((row // 2 + (0x81 if row < 62 else 0xC1), low))
+    read = pair.decode("cp950" if big5 else "cp932", "replace")
+    return "\ufffd" if "\ufffd" in read else read, error.start + 2
 
 
 codecs.register_error("delibra-as-browsers", _as_browsers)
@@ -128,7 +132,7 @@ def _one_space(text: str) -> str:
         return " ".join(text.split())
     parts, at = [], 0
     while at < len(text):
-        gap = _SPACES.search(text, at + WORDS_CHARS)
+        gap = _SPACE.search(text, at + WORDS_CHARS)  # one: a run can be as long as the page
         cut = gap.start() if gap is not None else len(text)
         parts.append(" ".join(text[at:cut].split()))
         at = cut + 1
@@ -235,7 +239,7 @@ class _Reader(HTMLParser):
     checks the time: what one costs can grow with the page."""
 
     # Raw text up to its end tag, as in browsers that run scripts: bad markup in it ends there too.
-    CDATA_CONTENT_ELEMENTS = (*HTMLParser.CDATA_CONTENT_ELEMENTS, "noscript")
+    CDATA_CONTENT_ELEMENTS = (*HTMLParser.CDATA_CONTENT_ELEMENTS, "noscript", "iframe")
 
     def __init__(self, url: str, *, end: float, xhtml: bool) -> None:
         super().__init__(convert_charrefs=True)

@@ -345,6 +345,11 @@ def test_encodings_are_read_as_browsers_read_them(tmp_path: Path, names, codec: 
     ("x-euc-jp", "\u6771\u4eac".encode("euc_jp") + b"\xff.", "\u6771\u4eac\ufffd."),
     ("iso-2022-jp", b"\x1b$B\x2d\x21" + "\u6771".encode("euc_jp").translate(bytes(b & 127 for b in range(256))) + b"\x1b(B ok", "\u2460\u6771 ok"),
     ("big5", b"\xa3\xe1" + "\u4e2d".encode("big5") + b"\xff", "\u20ac\u4e2d\ufffd"),
+    # A pair that nobody knows takes no byte of the next character, nor of a tag.
+    ("euc-jp", b"\xa9\xa1" + "\u6771\u4eac\u90fd".encode("euc_jp"), "\ufffd\u6771\u4eac\u90fd"),
+    ("big5", b"\x87\xa1" + "\u4e2d\u6587".encode("big5"), "\ufffd\u4e2d\u6587"),
+    ("euc-jp", b"\xa9<b>x", "\ufffdx"), ("big5", b"\x87<b>x", "\ufffdx"),
+    ("iso-2022-jp", b"ab\xad\xa1cd", "ab\ufffd\ufffdcd"),  # no Japanese without its mark
 ])
 def test_characters_that_python_does_not_know_are_read_as_browsers_do(tmp_path: Path, name: str, data: bytes, text: str) -> None:
     assert copy(tmp_path, b"<p>" + data, charset=known_charset(name))[0].strip() == text
@@ -379,6 +384,14 @@ def test_what_no_browser_shows_of_a_frame_is_left_out(tmp_path: Path, page: str,
 def test_nothing_inside_noscript_takes_the_rest_of_the_page(tmp_path: Path, inside: str) -> None:
     text, _ = copy(tmp_path, f"<p>before</p><noscript>{inside}</noscript><h1>Main</h1><p>all the words")
     assert text == "before\n\n# Main\n\nall the words\n\n"
+
+
+@pytest.mark.parametrize("inside", ['<iframe src="/b">', "<!--", "<script>", '<img src="x>', ""])
+def test_nothing_inside_a_frame_takes_the_rest_of_the_page(tmp_path: Path, inside: str) -> None:
+    text, _ = copy(tmp_path, f'<iframe src="/a">{inside}</iframe><h1>Main</h1>words')
+    assert text == "[frame](http://files.test/a)\n\n# Main\n\nwords\n\n"
+    # Some versions of Python's parser read a frame's inside as tags: 3.13.9 does.
+    assert {"iframe", "noscript"} <= set(page_text._Reader.CDATA_CONTENT_ELEMENTS)
 
 
 def test_in_an_xhtml_page_a_slash_ends_an_element(tmp_path: Path) -> None:
@@ -423,6 +436,12 @@ def test_the_time_limit_holds_inside_one_block(tmp_path: Path, monkeypatch) -> N
     with pytest.raises(FetchError, match="too long"):
         copy(tmp_path, "<code>" + "ab\n" * 5_000_000)
     assert time.monotonic() - began < 6
+
+
+def test_a_long_run_of_white_space_is_read_at_once(tmp_path: Path) -> None:
+    began = time.monotonic()
+    text, _ = copy(tmp_path, "<table><tr><td><a href=/q><code>x" + "\r" * 12_000_000 + "y")
+    assert "x y" in text and time.monotonic() - began < 3
 
 
 PEAK = """
