@@ -68,12 +68,13 @@ def modified_files_since(
     return sorted(found)
 
 
-def render_continuation(output: bytes, files: list[str]) -> str:
-    """The continued turn's output tail and the project files it changed."""
+def render_continuation(output: bytes, files: list[str], *, whole: bool = False) -> str:
+    """The continued turn's output (its tail unless `whole`) and the project files it changed."""
 
     listing = "\n".join(f"- {item}" for item in files) or "- none"
-    tail = output[-CONTINUATION_OUTPUT_LIMIT:].decode("utf-8", errors="replace")
+    tail = output if whole else output[-CONTINUATION_OUTPUT_LIMIT:]
+    note = "" if whole else f" (its last {CONTINUATION_OUTPUT_LIMIT // 1024} KiB at most)"
     return (
-        f"\n\nOutput of that turn (its last {CONTINUATION_OUTPUT_LIMIT // 1024} KiB at most):\n\n{tail}"
+        f"\n\nOutput of that turn{note}:\n\n{tail.decode('utf-8', errors='replace')}"
         f"\n\nProject files modified during that turn:\n{listing}\n"
     )

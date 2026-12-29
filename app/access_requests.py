@@ -25,7 +25,6 @@ from app.code_execution import (
     sensitive_name,
 )
 from app.coding import CodingPolicyError, normalize_network_allowlist, private_resolution_warnings, system_resolve
-from app.continuation import render_continuation
 from app.models import SessionConfig
 from app.project_git import GitReserved, git_reserved
 from app.prompts import Prompts
@@ -695,10 +694,19 @@ DECISION_LABELS = {
 }
 
 
+def _one_line(text: str) -> str:
+    """Line breaks and other unprintable characters written as escapes."""
+
+    return "".join(char if char.isprintable() else json.dumps(char)[1:-1] for char in text)
+
+
 def _decisions(requests: Sequence[AccessRequest]) -> tuple[str, str]:
+    """A target is the agent's own text in a message the agent trusts: quoted and on one
+    line, it cannot pass for a heading or a request of the user."""
+
     decisions = "; ".join(
-        f"{item.target} ({item.kind}): "
-        + (item.note if item.status.startswith("auto_") and item.note else DECISION_LABELS[item.status])
+        f"{_one_line(json.dumps(item.target, ensure_ascii=False))} ({item.kind}): "
+        + (_one_line(item.note) if item.status.startswith("auto_") and item.note else DECISION_LABELS[item.status])
         for request in requests for item in request.items
     )
     return ", ".join(request.id for request in requests), decisions
@@ -721,11 +729,11 @@ def chat_continuation_prompt(prompts: Prompts, request: AccessRequest) -> str:
     return prompts.render("access_continue_chat", request_id=ids, decisions=decisions, round=str(request.round))
 
 
-def continuation_prompt(prompts: Prompts, requests: Sequence[AccessRequest], output: bytes, files: list[str]) -> str:
-    """An Auto continuation turn: the decisions, then the continued turn's output
-    tail and changed files."""
+def continuation_prompt(prompts: Prompts, requests: Sequence[AccessRequest]) -> str:
+    """An Auto continuation turn: the decisions. The continued turn's output and changed
+    files are agents' text, so they stay in the material file (AP1)."""
 
-    return decisions_prompt(prompts, requests) + render_continuation(output, files)
+    return decisions_prompt(prompts, requests)
 
 
 @dataclass(frozen=True)

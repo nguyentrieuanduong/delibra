@@ -75,7 +75,17 @@
 <details class="round-prompt">
   <summary>Prompt</summary>
   <div class="round-prompt-box markdown">{{ round.prompt|md(project, markdown_link_target) }}</div>
+  {% if round.prompt_left_out|default(0) %}
+  <p class="hint">{{ round.prompt_left_out|human_size }} left out here. Focus on this round in the chat shows the whole prompt.</p>
+  <div class="round-prompt-box markdown">{{ round.prompt_end|md(project, markdown_link_target) }}</div>
+  {% endif %}
 </details>
+{% if round.system|default("") %}
+<details class="round-prompt">
+  <summary>Fixed rules</summary>
+  <div class="round-prompt-box markdown">{{ round.system|md(project, markdown_link_target) }}</div>
+</details>
+{% endif %}
 <div class="markdown output">{{ round.output|md(project, markdown_link_target) }}</div>
 {% if round.commits|default(none) %}{% include "_round_commits.html" %}{% endif %}
 {% if round.changes|default(none) %}{% include "_round_changes.html" %}{% endif %}

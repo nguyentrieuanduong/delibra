@@ -19,7 +19,7 @@ import shlex
 import shutil
 import signal
 import time
-from typing import TYPE_CHECKING, Any, Callable, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Protocol, Sequence
 from uuid import uuid4
 
 from app.agents.base import (
@@ -31,9 +31,12 @@ from app.agents.base import (
     McpLaunch,
     RunContext,
     build_command_environment,
+    global_text,
+    system_instructions,
     shell_only_environment,
 )
 from app.security import CODE_EXECUTION_HERE
+from app.agents.codex import chat_instructions
 from app.agents.errors import CODEX_AUTH_MARKERS, classify_text, fold_categories
 from app.auto import docker_note
 from app.auto_agreement import parse_auto_verdict
@@ -105,7 +108,8 @@ from app.code_execution import (
 from app.health import probe_build_version
 from app.providers import traits
 from app.platform_support import (
-    admission_needed, docker_refusal, private_folders_unguarded, research_admission, turn_download_policy,
+    admission_needed, current_system, docker_refusal, private_folders_unguarded, research_admission,
+    turn_download_policy,
 )
 from app.storage import (
     CodexRolloutState,
@@ -352,6 +356,38 @@ class AutoRunRequest:
     mcp_turn: McpTurn | None = None
     # MCP step 4: its access and commit tools, opened by the runner; None when they use files.
     code_tools: CodeTools | None = None
+    # The turn's fixed rules, for the system prompt (AP1).
+    system_rules: str = ""
+
+
+# Linux: one argument, its ending NUL included (MAX_ARG_STRLEN).
+LINUX_ARGUMENT_BYTES = 128 * 1024
+
+
+def check_arguments(argv: Sequence[str]) -> None:
+    """Refuse a system text the CLI could not be started with, as it is finally encoded."""
+
+    if current_system().startswith("linux") and any(
+        len(os.fsencode(item)) + 1 > LINUX_ARGUMENT_BYTES for item in argv
+    ):
+        raise StorageError(
+            "The agent's instructions are too long to start its CLI on Linux (128 KiB); "
+            "shorten the global instruction, the role instructions or the changed prompts")
+
+
+def system_record(config: SessionConfig, context: RunContext) -> str:
+    """An Auto turn's system text, for its round. The global instruction is this machine's
+    alone, and rounds are shown to LAN clients: only its size and digest are kept."""
+
+    text = global_text(context).encode("utf-8")
+    first = (
+        f"Global instruction: {len(text)} bytes, sha256 {sha256(text).hexdigest()} (its text is not kept here)"
+        if text else "Global instruction: none"
+    )
+    # The adapter's own text, without the global instruction.
+    build = chat_instructions if config.agent == "codex" and context.coding is None else system_instructions
+    rest = build(config, replace(context, global_instruction=""))
+    return "\n\n".join(part for part in (first, rest) if part) + "\n"
 
 
 def _files_allowed(active: ActiveRun) -> bool:
@@ -1037,7 +1073,8 @@ class RunManager:
                 else None
             ),
             coding=coding_context,
-            system_note=plan.system_note,
+            system_note=plan.system_note if request.auto is None else request.auto.system_rules,
+            system_once=request.auto is not None,
             global_instruction=global_instruction,
             prompts=prompts,
             mcp=McpLaunch(mcp_turn.url, tuple(mcp_turn.tools)) if mcp_turn is not None else None,
@@ -1045,6 +1082,7 @@ class RunManager:
         try:
             adapter = self.adapter_factory(config)
             command = self._resolved(adapter.build_command(config, context))
+            check_arguments(command.argv)
         except Exception:
             self._cleanup_input_root(staged.root)
             raise
@@ -1057,7 +1095,9 @@ class RunManager:
             coding_warnings=coding_context.warnings if coding_context is not None else (),
             timeout=timeout,
         )
-        self._save_new_round(store, config, record, key, files, staged, auto_record)
+        self._save_new_round(
+            store, config, record, key, files, staged, auto_record,
+            system=system_record(config, context) if request.auto is not None else None)
 
         loop = asyncio.get_running_loop()
         started_monotonic = loop.time()
@@ -1471,13 +1511,15 @@ class RunManager:
 
     def _save_new_round(
         self, store: ProjectStore, config: SessionConfig, record: RoundRecord, key: RunKey, files: RoundFiles,
-        staged: StagedInputs, auto_record: AutoRunRecord | None,
+        staged: StagedInputs, auto_record: AutoRunRecord | None, *, system: str | None = None,
     ) -> None:
         """Save the round, and the Auto run that waits for it; a failure takes both back."""
 
         auto_state_persisted = False
         try:
             atomic_write_text(files.prompt, staged.prompt)
+            if system is not None:
+                atomic_write_text(files.system, system)
             atomic_write_text(files.partial, "")
             if auto_record is not None:
                 auto_record.active_key = key
@@ -1498,6 +1540,7 @@ class RunManager:
                 except Exception:
                     LOGGER.exception("Failed to roll back Auto state for %s", key)
             files.prompt.unlink(missing_ok=True)
+            files.system.unlink(missing_ok=True)
             files.partial.unlink(missing_ok=True)
             self._cleanup_input_root(staged.root)
             raise

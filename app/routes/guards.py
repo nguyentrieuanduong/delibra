@@ -12,6 +12,7 @@ from fastapi import Request
 
 from app.code_execution import (
     agents_have_code_execution,
+    code_execution_run_held,
     lan_code_execution_allowed,
     project_has_code_execution,
 )
@@ -52,6 +53,13 @@ def require_local_for_agents(request: Request, store: ProjectStore, session_ids:
 
 def require_local_for_run(request: Request, store: ProjectStore, record: AutoRunRecord) -> None:
     require_local_for_agents(request, store, (item.session_id for item in record.participants))
+
+
+def require_local_for_holds(request: Request, store: ProjectStore) -> None:
+    """Before all notes are deleted. This machine may always do it, so it needs no run to be readable."""
+
+    if not code_execution_allowed_here(request):
+        _require(request, code_execution_run_held(store))
 
 
 def require_local_for_workflow(request: Request, store: ProjectStore, run: WorkflowRun) -> None:

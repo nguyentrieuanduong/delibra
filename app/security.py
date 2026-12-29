@@ -115,6 +115,8 @@ def is_loopback_client(request: Request) -> bool:
 
 CODING_ONLY_HERE = "Only this machine may change code execution settings"
 CODE_EXECUTION_HERE = "Only this machine can run agents with code execution."
+HELD_RUN_HERE = ("An earlier Auto run has agents with code execution and a pending must-read note, which a new run "
+                 "would retire. Only this machine can start one now.")
 # Prompts that reach build runs, downloads or the model check (PromptSpec.lan_editable).
 PROMPT_ONLY_HERE = "Only this machine can change this prompt"
 

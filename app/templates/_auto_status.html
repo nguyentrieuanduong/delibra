@@ -17,7 +17,7 @@
   <span id="question-{{ question.id }}-outcome" class="question-outcome" hx-swap-oob="true">From {{ question.turn_outcome }} turn</span>
 {% endfor %}
 {% if auto_notes|default(none) is not none %}
-  {% with notes=auto_notes.notes, note_counts=auto_notes.note_counts, note_marked=auto_notes.note_marked, note_participants=auto_notes.note_participants, notes_revision=auto_notes.notes_revision, notes_waiting=auto_notes.notes_waiting, notes_edit_open=auto_notes.notes_edit_open, notes_oob=true %}
+  {% with notes=auto_notes.notes, note_counts=auto_notes.note_counts, note_marked=auto_notes.note_marked, note_participants=auto_notes.note_participants, notes_revision=auto_notes.notes_revision, notes_waiting=auto_notes.notes_waiting, notes_edit_open=auto_notes.notes_edit_open, notes_auto_id=auto_notes.notes_auto_id, notes_oob=true %}
     {% include "_auto_notes_list.html" %}
   {% endwith %}
 {% endif %}
@@ -55,6 +55,18 @@
         {% for item in undelivered_notes %}{{ item.id }}{% if item.missing %} (not yet to {{ item.missing|join(', ') }}){% endif %}{% if not loop.last %}; {% endif %}{% endfor %}.
       </p>
       <p>Continue Auto delivers them; starting a new Auto run marks them undelivered.</p>
+    </div>
+  {% endif %}
+  {% if notes_unreadable|default(false) %}
+    <p class="auto-notes-unreadable notice" role="status">The notes cannot be read, so sending, changing and deleting them is off. Repair <code>.delibra/notes-history.json</code> or its <code>.bak</code> copy, then reload this page.</p>
+  {% endif %}
+  {% if auto_active and must_read_waiting|default([]) %}
+    <div class="auto-must-read-notes notice" role="status">
+      <p>
+        <strong>Must read:</strong>
+        {% for item in must_read_waiting %}{{ item.id }} (not yet by {{ item.missing|join(', ') }}){% if not loop.last %}; {% endif %}{% endfor %}.
+        Agreement does not end the run until then; the cycle limit does.
+      </p>
     </div>
   {% endif %}
   <p>

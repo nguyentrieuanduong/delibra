@@ -188,6 +188,8 @@ class RunContext:
     # Delibra's per-turn instructions for chat turns (skills, notes). Sent on
     # the system channel, so the recorded user prompt stays what was typed.
     system_note: str = ""
+    # Auto turns: a stateless prompt does not repeat the system text (AP1).
+    system_once: bool = False
     # The user's global instruction (Settings), read for this turn; "" when
     # unset or the project switched it off. Sent on the system channel.
     global_instruction: str = ""
@@ -197,8 +199,14 @@ class RunContext:
     mcp: McpLaunch | None = None
 
 
+def global_text(context: RunContext) -> str:
+    """The global instruction as it is sent."""
+
+    return context.global_instruction.rstrip()
+
+
 def _global_section(context: RunContext) -> str:
-    text = context.global_instruction.rstrip()
+    text = global_text(context)
     return f"{context.prompts.render('global_header')}\n{text}" if text else ""
 
 

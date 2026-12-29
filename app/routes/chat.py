@@ -301,7 +301,7 @@ async def round_focus(
     focused = next(
         (
             item
-            for item in round_views(store, session_id)
+            for item in round_views(store, session_id, whole_prompt=round_n)
             if item["n"] == round_n and item["record"] is not None
         ),
         None,

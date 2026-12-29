@@ -470,6 +470,10 @@ def auto_status_context(
         ),
         "auto_notes_open": notes["notes_open"],
         "auto_notes": notes,
+        # Apart from `auto_notes`: the full page passes no `auto_notes`, which would add the
+        # out-of-band list beside the one it already has.
+        "must_read_waiting": notes["must_read_waiting"],
+        "notes_unreadable": notes["notes_unreadable"],
         "undelivered_notes": (
             undelivered_notes(store, record)
             if record.status in TERMINAL_AUTO_STATUSES

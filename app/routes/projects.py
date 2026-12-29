@@ -48,7 +48,7 @@ from app.code_execution import (
     project_code_reason,
     project_has_code_execution,
 )
-from app.routes.guards import code_local_only, require_local_for_project
+from app.routes.guards import code_local_only, require_local_for_holds, require_local_for_project
 from app.coding_env import ENV_TOOL_CHOICES, EnvTool, prepare_env, server_environment
 from app.docker_backend import DockerInUse, DockerUnavailable, instance_name
 from app.download_store import written_folders
@@ -567,6 +567,8 @@ async def reset_project(request: Request, project_id: str, scope: str = Form(...
             else:
                 # Context first: it has the strictest checks (every agent idle), so a
                 # refusal happens before any store is written.
+                if scope in {"notes", "all"}:
+                    require_local_for_holds(request, store)
                 if scope in {"context", "all"}:
                     request.app.state.manager.clear_contexts_locked(store, resolved_project_id)
                 if scope in {"questions", "all"}:

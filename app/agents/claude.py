@@ -505,7 +505,9 @@ class ClaudeAdapter:
         )
         return context.prompts.render(
             "stateless_claude",
-            role_instructions=system_instructions(config, context),
+            role_instructions=(
+                "They are in your system prompt." if context.system_once else system_instructions(config, context)
+            ),
             history=history or "- none",
             source=source,
             user_prompt=context.user_prompt,

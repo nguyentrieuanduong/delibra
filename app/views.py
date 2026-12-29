@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from fractions import Fraction
+from pathlib import Path
 from typing import Any
 
 from app.agent_defaults import EFFORT_LEVELS
@@ -17,7 +18,7 @@ from app.models import (
     TurnUsage,
     total_turn_usage,
 )
-from app.notes import NOTE_MAX_CHARS, NoteStore, chat_note_store
+from app.notes import NOTE_MAX_CHARS, NoteBook, NoteStore, chat_note_store
 from app.storage import (
     NotFoundError,
     ProjectStore,
@@ -91,11 +92,35 @@ def quota_notice(record: RoundRecord | None) -> str | None:
     )
 
 
+# Every Auto prompt repeats the run's topic (up to 100,000 characters), so a list of rounds
+# shows only the ends of a longer one. Focus and the round's file have all of it.
+LISTED_PROMPT_LIMIT = 16 * 1024
+LISTED_PROMPT_END = 4 * 1024
+
+
+def _listed_prompt(path: Path, *, whole: bool) -> dict[str, Any]:
+    if not path.exists():
+        return {"prompt": ""}
+    size = path.stat().st_size
+    if whole or size <= LISTED_PROMPT_LIMIT:
+        return {"prompt": path.read_text(encoding="utf-8")}
+    with path.open("rb") as source:
+        start = source.read(LISTED_PROMPT_END)
+        source.seek(size - LISTED_PROMPT_END)
+        end = source.read(LISTED_PROMPT_END)
+    return {
+        "prompt": start.decode("utf-8", errors="ignore"),
+        "prompt_end": end.decode("utf-8", errors="ignore"),
+        "prompt_left_out": size - 2 * LISTED_PROMPT_END,
+    }
+
+
 def round_views(
     store: ProjectStore,
     session_id: str,
     *,
     auto_numbers: dict[str, int] | None = None,
+    whole_prompt: int | None = None,
 ) -> list[dict[str, Any]]:
     if auto_numbers is None:
         auto_numbers = store.auto_number_map_for_view()
@@ -105,6 +130,7 @@ def round_views(
     known = {record.n for record in config.rounds}
     for record in sorted(config.rounds, key=lambda item: item.n):
         prompt = rounds_dir / f"round-{record.n:02d}.prompt.md"
+        system = rounds_dir / f"round-{record.n:02d}.system.md"
         output = rounds_dir / f"round-{record.n:02d}.md"
         partial = rounds_dir / f"round-{record.n:02d}.partial.md"
         auto_number = (
@@ -117,7 +143,9 @@ def round_views(
                 "n": record.n,
                 "record": record,
                 "quota_notice": quota_notice(record),
-                "prompt": prompt.read_text(encoding="utf-8") if prompt.exists() else "",
+                **_listed_prompt(prompt, whole=record.auto is None or record.n == whole_prompt),
+                # Only Auto rounds have one: the fixed rules that used to be in their prompt.
+                "system": system.read_text(encoding="utf-8") if record.auto is not None and system.exists() else "",
                 "output": (
                     output.read_text(encoding="utf-8")
                     if output.exists()
@@ -420,10 +448,21 @@ def accepts_notes(record: AutoRunRecord | None) -> bool:
 
 
 
+def _readable_notes(store: ProjectStore) -> NoteBook | None:
+    """None when neither copy can be read: a page must still show the run, and why it paused."""
+
+    try:
+        return NoteStore(store.root).load()
+    except StorageError:
+        return None
+
+
 def auto_notes_context(store: ProjectStore, record: AutoRunRecord | None) -> dict[str, Any]:
     """The notes box and list for the run the Auto panel shows."""
 
-    book = NoteStore(store.root).load()
+    book = _readable_notes(store)
+    unreadable = book is None
+    book = book or NoteBook()
     names: dict[str, str] = {}
     if record is None or record.number is None:
         notes, available = [], set()
@@ -443,8 +482,17 @@ def auto_notes_context(store: ProjectStore, record: AutoRunRecord | None) -> dic
             for note in notes
         },
         "note_participants": len(available),
+        "must_read_waiting": [
+            {
+                "id": note.id,
+                "missing": [names[item] for item in names if item not in note.delivered_to],
+            }
+            for note in reversed(notes)
+            if note.status == "pending" and note.must_read and not available <= set(note.delivered_to)
+        ],
         "notes_revision": book.revision,
-        "notes_open": accepts_notes(record),
+        "notes_open": accepts_notes(record) and not unreadable,
+        "notes_unreadable": unreadable,
         "notes_auto_id": record.id if record is not None else "",
         # Pending notes of an ended run reach agents only on Continue Auto.
         "notes_waiting": record is not None and record.status in TERMINAL_AUTO_STATUSES,
@@ -459,8 +507,11 @@ def undelivered_notes(store: ProjectStore, record: AutoRunRecord | None) -> list
     if record is None or record.number is None:
         return []
     waiting = record.participants
+    book = _readable_notes(store)
+    if book is None:
+        return []  # the run's status says the notes cannot be read
     pending = sorted(
-        NoteStore(store.root).load().pending(record.number), key=lambda note: note.number
+        book.pending(record.number), key=lambda note: note.number
     )
     return [
         {

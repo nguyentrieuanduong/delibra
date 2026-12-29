@@ -823,8 +823,7 @@ def _merge(store: ProjectStore, staged: ProjectStore, level: str) -> None:
 def _merge_notes(target: NoteStore, live: NoteBook) -> None:
     book = target.load()
     book.next_id = max(book.next_id, live.next_id)
-    # An open page refuses an older revision: the restored list must be newer.
-    book.revision_base += max(0, live.revision + 1 - book.revision)
+    book.stay_newer_than(live.revision)
     atomic_write_json_recovery_pair(target.history_path, book.to_dict())
 
 

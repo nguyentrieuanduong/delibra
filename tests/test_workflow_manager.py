@@ -546,7 +546,7 @@ async def test_a_chat_starts_a_new_cli_session_when_access_is_taken_away(bench: 
         await bench.until_task("a", "chat")
     calls = bench.factory.calls
     assert b"HELLO" in calls[1]["material"] and "conversation so far" in calls[1]["prompt"]
-    assert calls[2]["prompt"].startswith("NEXT\n\nFrom Delibra, about this turn:")  # and that one goes on
+    assert calls[2]["message"].startswith("NEXT\n\nFrom Delibra, about this turn:")  # and that one goes on
 
 
 async def test_missing_folders_are_no_longer_created_once_the_user_says_so(bench: Bench) -> None:
