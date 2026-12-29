@@ -623,3 +623,12 @@ def test_the_list_is_read_with_and_without_a_prefix() -> None:
         xmlns = f"xmlns{prefix and ':ct'}"
         listed = f'<{prefix}Types {xmlns}="u"><{prefix}Override PartName="/A.xml" ContentType="T"/></{prefix}Types>'
         assert rules._content_types(listed.encode()) == [("Override", "a.xml", "t")]
+
+
+def test_a_long_header_is_read_at_once() -> None:
+    began = time.monotonic()
+    for media in ("text/html;charset=" + " " * 90_000 + "!", "text/html" + ";" * 90_000, "text/html;charset" + " " * 90_000,
+                  "text/html;charset='" + " " * 90_000 + "!"):
+        assert rules.header_charset(media) is None and rules.detect_type(b"<p>x</p>", media) == "html"
+    assert time.monotonic() - began < 1
+    assert rules.header_charset("text/html; charset = ' utf-8'") == "utf-8"

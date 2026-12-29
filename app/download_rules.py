@@ -115,21 +115,30 @@ FLAG_TEXT = {
 }
 
 
-_HEADER_CHARSET = re.compile(r";\s*charset\s*=\s*[\"']?\s*([A-Za-z0-9_:.-]{1,40})", re.IGNORECASE)
+# One way only to read a run of spaces: the header is the site's, and this runs on the event loop.
+_HEADER_CHARSET = re.compile(r";\s*charset\s*=\s*(?:[\"']\s*)?([A-Za-z0-9_:.-]{1,40})", re.IGNORECASE)
+_HEADER_MAX_CHARS = 1000
 # Only text encodings a page may name: Python also has codecs that are not one ("zlib", "unicode_escape").
 _ENCODINGS = re.compile(
     r"utf-?8|utf-?16(?:le|be)?|iso-?8859-\d{1,2}|latin-?1|us-ascii|ascii|windows-\d{3,4}|cp\d{3,4}|gb2312|gbk|gb18030|"
     r"big5|big5-hkscs|euc-(?:jp|kr)|shift[_-]jis|iso-2022-jp|koi8-[ru]|tis-620")
-_BROWSERS_READ = {"iso-8859-1": "cp1252", "iso8859-1": "cp1252", "latin1": "cp1252", "latin-1": "cp1252",
-                  "us-ascii": "cp1252", "ascii": "cp1252", "gb2312": "gb18030", "gbk": "gb18030",
-                  "utf-16": "utf-16-le", "utf16": "utf-16-le"}  # the file's own mark is read first
+_BROWSERS_READ = {name: codec for codec, names in {  # they read the older names as the Windows encodings
+    "cp1252": "iso-8859-1 iso8859-1 latin1 latin-1 us-ascii ascii",
+    "cp1254": "iso-8859-9 iso8859-9 latin5",
+    "cp874": "iso-8859-11 iso8859-11 tis-620 windows-874",
+    "cp932": "shift_jis shift-jis sjis x-sjis windows-31j ms932",
+    "cp949": "euc-kr ks_c_5601-1987 ks_c_5601-1989 ksc5601 korean windows-949",
+    "big5hkscs": "big5 big5-hkscs cn-big5 x-x-big5",  # the closest that Python has
+    "gb18030": "gb2312 gb_2312-80 gbk x-gbk chinese",
+    "utf-16-le": "utf-16 utf16",  # the file's own mark is read first
+}.items() for name in names.split()}
 
 
 def known_charset(name: str | None) -> str | None:
     """The Python name of an encoding a page may use, read as browsers read it."""
 
     plain = (name or "").strip().lower()
-    if not _ENCODINGS.fullmatch(plain):
+    if plain not in _BROWSERS_READ and not _ENCODINGS.fullmatch(plain):
         return None
     try:
         return codecs.lookup(_BROWSERS_READ.get(plain, plain)).name
@@ -140,7 +149,7 @@ def known_charset(name: str | None) -> str | None:
 def header_charset(media: str) -> str | None:
     """The encoding a Content-Type header names."""
 
-    found = _HEADER_CHARSET.search(media)
+    found = _HEADER_CHARSET.search(media[:_HEADER_MAX_CHARS])
     return known_charset(found[1]) if found else None
 
 
@@ -378,6 +387,12 @@ def is_executable(head: bytes) -> bool:
     return head.startswith(_EXECUTABLE)
 
 
+def is_xhtml(media: str) -> bool:
+    """Whether browsers read the page as XML, where a slash ends an element."""
+
+    return media.partition(";")[0].strip().lower() == "application/xhtml+xml"
+
+
 def is_page_media(media: str) -> bool:
     return media.partition(";")[0].strip().lower() in _PAGE_MEDIA
 
@@ -553,7 +568,7 @@ def downloads_prompt(
         # One shell word whatever the agent name holds (a plain path renders exactly as before).
         wait = DOWNLOAD_WAIT_LOOP.format(pattern=wait_pattern("d1.json"), status=shlex.quote(status_path.as_posix()))
     else:
-        # Claude chat and discussion turns have no shell (design Part A).
+        # Claude chat, preparation and discussion turns have no shell (design Part A).
         wait = prompts.render("downloads_reread")
     return " " + prompts.render(
         "downloads",

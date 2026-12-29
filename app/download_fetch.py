@@ -21,7 +21,7 @@ import httpx
 
 from app.download_rules import (
     DOWNLOAD_NAME_MAX_CHARS, TypeCheck, check_type, detect_type, expected_type, header_charset, is_executable,
-    is_page_media, is_public_address, refused_extension, safe_host, safe_name, sanitize_filename, url_flags,
+    is_page_media, is_public_address, is_xhtml, refused_extension, safe_host, safe_name, sanitize_filename, url_flags,
 )
 from app.security import ADD_FILE_MAX_BYTES
 from app.storage import StorageError, ensure_project_subdirectory, open_project_directory, writable_root_parts
@@ -64,6 +64,7 @@ class FetchResult:
     type_warning: str | None = None
     expected: str | None = None  # what the link and its redirects promised
     charset: str | None = None  # the encoding the site named for a page
+    xhtml: bool = False  # the site named the page XHTML
 
 
 async def system_resolve(host: str, port: int) -> list[tuple[str, int]]:
@@ -321,7 +322,7 @@ async def save_chunks(chunks: AsyncIterable[bytes], final_url: str, project_root
         if reserved > written:
             await budget.release(reserved - written)
     return FetchResult(final_url, f"{folder}/{saved}", digest.hexdigest(), written, detected, check.warning, expected,
-                       header_charset(media))
+                       header_charset(media), is_xhtml(media))
 
 
 def remove_saved(project_root: Path, path: str, digest: str) -> None:

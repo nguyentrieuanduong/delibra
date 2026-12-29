@@ -259,7 +259,7 @@ async def test_no_page_opens_while_the_pack_changes(tmp_path: Path, pack, monkey
         assert records.get(rid).browser_retry_used and browser.calls == []
         monkeypatch.setattr(browser_env, "installed", lambda home: None)  # removed meanwhile
     await manager.idle()
-    assert browser.calls == [] and records.get(rid).reason == "the browser pack is not installed"
+    assert browser.calls == [] and records.get(rid).reason == "HTTP 403; no retry in the hidden browser: the browser pack is not installed"
 
 
 @pytest.mark.asyncio
@@ -282,4 +282,5 @@ async def test_a_retry_that_waits_obeys_the_settings_saved_meanwhile(tmp_path: P
             store.replace_coding_policy(policy)
     await manager.idle()
     assert browser.calls == [] and records.get(rid).state == "failed"
-    assert records.get(rid).reason == "it is switched off, or the project's settings cannot be read"
+    assert records.get(rid).reason == (
+        "HTTP 403; no retry in the hidden browser: it is switched off, or the project's settings cannot be read")

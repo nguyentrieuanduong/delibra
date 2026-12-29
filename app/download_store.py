@@ -84,6 +84,7 @@ class DownloadRecord:
     capture: dict[str, Any] | None = None
     capture_warning: str | None = None
     charset: str | None = None  # the encoding the site named; None: the page itself says it
+    xhtml: bool = False  # the site named the page XHTML
     # A web page's text copy: {"path", "sha256", "size", "chars"}, or None and why there is none.
     text: dict[str, Any] | None = None
     text_warning: str | None = None

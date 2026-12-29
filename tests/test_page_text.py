@@ -6,6 +6,7 @@ import asyncio
 import json
 from pathlib import Path
 import re
+import threading
 import time
 from types import SimpleNamespace
 
@@ -289,6 +290,149 @@ def test_names_keep_the_limit_and_no_file_is_replaced(tmp_path: Path) -> None:
     first, second = (copy(tmp_path, "<p>x</p>", leaf=leaf)[1].file.path for _ in range(2))
     assert first != second and all(len(Path(path).name) <= 64 for path in (first, second))
     assert (tmp_path / "raw/a.text.md").read_text() == "the user's"
+
+
+# ----- review 5: found by this branch's own reviews
+@pytest.mark.parametrize(("page", "link"), [
+    # As browsers read an address: a name without ";" before "=", a letter or a digit is no character.
+    ('<a href="/s?id=1&section=2&region=vn&param=3&timestamp=4&current=6">x</a>',
+     "/s?id=1&section=2&region=vn&param=3&timestamp=4&current=6"),
+    ("<a href='/s?a=1&copy=2&lt=3&notify=4&copy2'>x</a>", "/s?a=1&copy=2&lt=3&notify=4&copy2"),
+    ("<a class=big href=/s?a=1&copy=2 >x</a>", "/s?a=1&copy=2"),
+    ('<a href="/s?a=1&amp;b=2&#38;c=3&#x26;d=4&amp">x</a>', "/s?a=1&b=2&c=3&d=4&"),
+    ('<a title="a > b" href="/s?q=1&reg=2" href="/no">x</a>', "/s?q=1&reg=2"),
+    ('<base href="/m/?a=1&copy=2"><a href="">x</a><a href="i">x</a>', "/m/i"),
+])
+def test_an_address_keeps_its_plain_ampersands(tmp_path: Path, page: str, link: str) -> None:
+    assert copy(tmp_path, page)[0].endswith(f"[x](http://files.test{link})\n\n")
+
+
+def test_an_image_description_and_a_frame_are_read_as_browsers_do(tmp_path: Path) -> None:
+    text, _ = copy(tmp_path, '<img alt="R&D &copy; 1 &copy=2"><iframe src="/f?a=1&copy=2"></iframe>')
+    assert text == "[image: R&D \xa9 1 &copy=2] [frame](http://files.test/f?a=1&copy=2)\n\n"
+
+
+@pytest.mark.parametrize(("names", "codec", "text"), [
+    (("shift_jis", "Shift-JIS", "sjis", "x-sjis", "windows-31j"), "cp932", "\u7b2c\u2460\u7ae0 \u3231\u9ad9\u5cf6\u5c4b"),
+    (("euc-kr", "ks_c_5601-1987", "windows-949"), "cp949", "\ub620\ubc29\uac01\ud558 \ud3b2\uc2dc"),
+    (("big5", "big5-hkscs"), "big5hkscs", "\u88cf\u6052\u7881 \u2460"),
+    (("iso-8859-9", "latin5"), "cp1254", "\u201c\u015feker\u201d \u2013"),
+    (("tis-620", "iso-8859-11", "windows-874"), "cp874", "\u201c\u0e44\u0e17\u0e22\u201d"),
+    (("gb2312", "gbk", "x-gbk"), "gb18030", "\u9555\u20ac\u4e02"),
+    (("us-ascii", "latin-1", "latin1", "iso-8859-1"), "cp1252", "caf\xe9 \u201cq\u201d"),
+])
+def test_encodings_are_read_as_browsers_read_them(tmp_path: Path, names, codec: str, text: str) -> None:
+    for name in names:
+        assert copy(tmp_path, text.encode(codec), charset=header_charset(f"text/html; charset={name}"))[0].strip() == text
+        assert copy(tmp_path, f'<meta charset="{name}">'.encode() + text.encode(codec))[0].strip() == text
+
+
+@pytest.mark.parametrize("inside", ['<iframe src="/gtm">', "<noscript>", '<img src="x>', "<style>", "<!--", ""])
+def test_nothing_inside_noscript_takes_the_rest_of_the_page(tmp_path: Path, inside: str) -> None:
+    text, _ = copy(tmp_path, f"<p>before</p><noscript>{inside}</noscript><h1>Main</h1><p>all the words")
+    assert text == "before\n\n# Main\n\nall the words\n\n"
+
+
+def test_in_an_xhtml_page_a_slash_ends_an_element(tmp_path: Path) -> None:
+    page = (b'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>T</title><script src="a.js"/><style/></head>'
+            b'<body><noscript/><template><template/>gone</template><h2/><p>words <a href="/g"/>stay</p></body></html>')
+    (tmp_path / "raw").mkdir()
+    made = publish_text(tmp_path, "raw/a.xhtml", page, URL, "D1", charset=None, affordable=lambda n: None, xhtml=True)
+    assert (tmp_path / made.file.path).read_text() == "Page title: T\n\nwords <http://files.test/g>stay\n\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("media", "found"), [("application/xhtml+xml; charset=utf-8", True), ("text/html", False)])
+async def test_only_the_site_says_that_a_page_is_xhtml(tmp_path: Path, media: str, found: bool) -> None:
+    store, records, settings = project_with(tmp_path)
+    page = b'<html xmlns="http://www.w3.org/1999/xhtml"><head><script src="a.js"/></head><body><p>words</p></body></html>'
+    manager = DownloadManager(settings, {}, fetcher=server_fetcher({"/a": (200, {"Content-Type": media}, page)}))
+    record = await run(manager, store, records, request(records, "http://files.test/a").id)
+    assert ("words" in (store.project_path / record.text["path"]).read_text()) == found == record.xhtml
+
+
+HOSTILE = {
+    "drawings": "<svg>" * 60_000 + "</b></math>" * 60_000,
+    "long base": '<base href="/' + "./" * 150_000 + '">' + "<a href=x:>" * 23_000,
+    "long page parts": '<base href="/' + ".a/" * 80_000 + '">' + "<a href=x:>" * 23_000,
+}
+
+
+@pytest.mark.parametrize("page", HOSTILE.values(), ids=HOSTILE)
+def test_the_time_limit_holds_inside_one_piece_of_the_page(tmp_path: Path, monkeypatch, page: str) -> None:
+    monkeypatch.setattr(page_text, "TEXT_SECONDS", 1)
+    began = time.monotonic()
+    try:
+        copy(tmp_path, page)
+    except FetchError as exc:
+        assert "too long" in exc.reason and list((tmp_path / "raw").iterdir()) == []
+    assert time.monotonic() - began < 4
+
+
+@pytest.mark.parametrize(("page", "code"), [
+    ("<pre><div>line1</div><div>line2</div></pre>", "line1\nline2\n"),
+    ("<pre><code><p>a = 1</p><p>b = 2</p></code></pre>", "a = 1\nb = 2\n"),
+    ("<pre><div>a\n</div><div>\n</div><div>b<br></div></pre>", "a\n\nb\n"),
+    ("<pre>a<div>b</div>c</pre>", "a\nb\nc\n"),
+    ("<pre><table><tr><td>a</td></tr><tr><td>b</td></tr></table></pre>", "a\nb\n"),
+    ("<pre><ul><li>a<li>b</ul></pre>", "a\nb\n"), ("<pre><span>a</span> <b>b</b></pre>", "a b\n"),
+])
+def test_blocks_inside_code_are_lines(tmp_path: Path, page: str, code: str) -> None:
+    assert copy(tmp_path, page)[0] == f"```\n{code}```\n\n"
+
+
+@pytest.mark.parametrize(("page", "text"), [
+    ("<ol><li><div class=icon></div>Install</li><li>Run</li></ol>", "1. Install\n2. Run\n\n"),
+    ("<h2><div></div>Prices</h2>", "## Prices\n\n"),
+    ("<ul><li><h3></h3>one<li><h3>Two</h3>three</ul>", "- one\n- ### Two\n  three\n\n"),
+    ("<h2><img></h2><p>x", "x\n\n"), ("<ul><li></li></ul><p>x", "\nx\n\n"), ("<ul><li></ul><p>x", "\nx\n\n"),
+])
+def test_an_empty_block_does_not_take_a_mark(tmp_path: Path, page: str, text: str) -> None:
+    assert copy(tmp_path, page)[0] == text
+
+
+def test_the_parts_of_a_page_stand_apart(tmp_path: Path) -> None:
+    for tag in ("section", "article", "dt", "dd", "blockquote", "header", "footer", "figcaption", "address"):
+        assert copy(tmp_path, f"<{tag}>one</{tag}><{tag}>two</{tag}>")[0] == "one\n\ntwo\n\n", tag
+    text, _ = copy(tmp_path, '<x-a><template shadowrootmode="open"><p>inside</p></template></x-a><embed src="/e"><frame src="/f">')
+    assert text == "inside\n\n[frame](http://files.test/e) [frame](http://files.test/f)\n\n"
+
+
+def test_control_characters_are_left_out(tmp_path: Path) -> None:
+    assert copy(tmp_path, "<p>a\x1b[31mb\x07\x7f\tc")[0] == "a[31mb c\n\n"
+
+
+def test_credentials_in_the_pages_address_are_never_written(tmp_path: Path) -> None:
+    text, _ = copy(tmp_path, '<a href="b.html">x</a> <a href=" ">y</a> <a href="?p=2">z</a> <a href="#t">t</a> <a href="//o.test/">o</a>'
+                             '<iframe src=""></iframe>', url="https://alice:pw123@example.com:8443/d/a?key=SECRETQ")
+    assert text == "[x](https://example.com:8443/d/b.html) y [z](https://example.com:8443/d/a?p=2) t [o](https://o.test/)\n\n"
+
+
+@pytest.mark.asyncio
+async def test_one_text_is_made_at_a_time(tmp_path: Path, monkeypatch) -> None:
+    store, records, settings = project_with(tmp_path)
+    page = (200, {"Content-Type": "text/html"}, b"<html><p>x</html>")
+    manager = DownloadManager(settings, {}, fetcher=server_fetcher({f"/{n}": page for n in range(3)}))
+    now, most, really, lock = 0, 0, page_text.publish_text, threading.Lock()
+
+    def publish_text(*args, **options):
+        nonlocal now, most
+        with lock:
+            now += 1
+            most = max(most, now)
+        time.sleep(0.1)
+        try:
+            return really(*args, **options)
+        finally:
+            with lock:
+                now -= 1
+
+    monkeypatch.setattr(page_text, "publish_text", publish_text)
+    ids = [request(records, f"http://files.test/{n}").id for n in range(3)]
+    for rid in ids:
+        manager._enqueue(store.project.id, store.project_path, records, rid)
+    await manager.idle()
+    assert most == 1 and all(records.get(rid).text for rid in ids)
 
 
 # ----- in a download

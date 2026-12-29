@@ -1260,9 +1260,9 @@ class DownloadManager:
         return (policy is not None and policy.enabled and getattr(policy, setting)
                 and browser_env.installed(self.settings.home) is not None)
 
-    async def _text_copy(self, project_root: Path, record: DownloadRecord, read: Callable[[], tuple[bytes, str, str | None]],
+    async def _text_copy(self, project_root: Path, record: DownloadRecord, read: Callable[[], tuple[bytes, str, str | None, bool]],
                          budget: "_RunBudget") -> dict[str, Any]:
-        """The record's text fields. `read` gives the page's bytes, address and encoding. A text
+        """The record's text fields. `read` gives the page's bytes, address, encoding and whether it is XHTML. A text
         that cannot be made only warns; the page stays the result. What it reserved is charged, or
         given back, by the write that ends the download."""
 
@@ -1273,11 +1273,11 @@ class DownloadManager:
                 raise FetchError("run download budget exhausted")
 
         def make() -> page_text.PageText:
-            data, url, charset = read()
+            data, url, charset, xhtml = read()
             source = record.path
             assert source is not None
             return page_text.publish_text(
-                project_root, source, data, url, record.id, charset=charset,
+                project_root, source, data, url, record.id, charset=charset, xhtml=xhtml,
                 affordable=lambda amount: asyncio.run_coroutine_threadsafe(charge(amount), loop).result())
 
         async with self._text_slot:
@@ -1340,7 +1340,7 @@ class DownloadManager:
                 if not same:
                     notes.append("The server's file was changed or moved during the capture, so it is not linked here")
                 # From the browser's own file: the saved page no longer says what its links are relative to.
-                text = await self._text_copy(project_root, record, lambda: (_page_bytes(found.path), found.url, "utf-8"), budget)
+                text = await self._text_copy(project_root, record, lambda: (_page_bytes(found.path), found.url, "utf-8", False), budget)
                 # One write: the page, its text, their charge and the end. A stop before its conversion offers it again.
                 return store.update(
                     record.id, state="downloaded", reason=None, convert_state="queued" if record.convert else None,
@@ -1401,7 +1401,13 @@ class DownloadManager:
             )
 
         async with self._browser_slot:
-            allowed = partial(self._browser_for, store, "browser_retry")
+
+            def allowed() -> Browser:
+                try:
+                    return self._browser_for(store, "browser_retry")
+                except FetchError as exc:  # the site's answer stays the reason
+                    raise FetchError(f"{record.reason}; no retry in the hidden browser: {exc.reason}") from None
+
             browser = allowed()  # in here: the pack and the settings may have changed meanwhile
             return await self.browse(
                 browser, record.url, vetted=self.fetcher.vetted, check_first=not record.overridden,
@@ -1764,7 +1770,8 @@ def _selected(result: FetchResult) -> dict[str, Any]:
         "path": result.path, "sha256": result.sha256, "size": result.size, "detected_type": result.detected_type,
         "final_url": result.final_url, "expected": result.expected, "type_warning": result.type_warning, "converted_path": None,
         "convert_state": None, "convert_reason": None, "convert_source_sha256": None,
-        "capture": None, "capture_warning": None, "charset": result.charset, "text": None, "text_warning": None,
+        "capture": None, "capture_warning": None, "charset": result.charset, "xhtml": result.xhtml,
+        "text": None, "text_warning": None,
     }
 
 
@@ -1779,14 +1786,14 @@ def _page_bytes(path: Path | int) -> bytes:
         return handle.read(page_text.HTML_MAX_BYTES + 1)
 
 
-def _saved_page(project_root: Path, record: DownloadRecord) -> tuple[bytes, str, str | None]:
+def _saved_page(project_root: Path, record: DownloadRecord) -> tuple[bytes, str, str | None, bool]:
     """The server's own file, if it is still what was downloaded."""
 
     assert record.path is not None
     data = _page_bytes(open_project_file(project_root, record.path))
     if len(data) <= page_text.HTML_MAX_BYTES and hashlib.sha256(data).hexdigest() != record.sha256:
         raise FetchError("the page was changed meanwhile")
-    return data, record.final_url or record.url, record.charset
+    return data, record.final_url or record.url, record.charset, record.xhtml
 
 
 def _downloads_policy(store_root: Path) -> DownloadPolicy | None:

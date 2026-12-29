@@ -10,6 +10,8 @@ from __future__ import annotations
 import codecs
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from html import unescape
+from html.entities import html5
 from html.parser import HTMLParser
 import re
 import time
@@ -43,9 +45,12 @@ _DRAWINGS = frozenset({"svg", "math"})  # only in here does the slash of <style/
 _EDGE = "\0"  # where a link begins or ends: a line may be cut there
 _HOLD = str.maketrans(" \t\xa0", "\1\2\3")  # spaces of inline code, which stay as they are
 _RESTORE = str.maketrans("\1\2\3", " \t\xa0")
-_MARKS = re.compile("[\0-\3]")
+_MARKS = re.compile("[\0-\x08\x0b\x0e-\x1f\x7f]")  # and the other control characters, which say nothing
 _BREAK = re.compile("[ \0\1\2]")
 _SPACES = re.compile(r"\s+")
+_TAG_NAME = re.compile(r"<[^\s/>]+")
+_ATTRIBUTE = re.compile(r"""[\s/]*([^\s/>][^\s/=>]*)(?:\s*=\s*("[^"]*"|'[^']*'|(?!["'])[^\s>]*))?""")
+_CHARACTER = re.compile(r"&(?:#(?:[0-9]+|[xX][0-9a-fA-F]+);?|([a-zA-Z][a-zA-Z0-9]*)(;|=)?)")
 
 
 class _MetaCharset(HTMLParser):
@@ -123,13 +128,45 @@ def _plain_path(path: str) -> str:
     return "/" + "/".join(parts)
 
 
+def _plain_base(url: str) -> str:
+    """`url` to resolve links against: its path as browsers read it, and never a user name or
+    password, which every link of the page would repeat."""
+
+    here = urlsplit(url)
+    if here.scheme not in ("http", "https"):
+        return url
+    path = _plain_path(here.path) if "/." in here.path else here.path
+    return urlunsplit(here._replace(netloc=here.netloc.rpartition("@")[2], path=path))
+
+
+def _character(found: re.Match[str]) -> str:
+    name, end = found.groups()
+    if name is None:
+        return unescape(found[0])
+    return html5.get(name + ";", found[0]) if end == ";" else html5.get(name, found[0]) if end is None else found[0]
+
+
+def _attributes(tag: str) -> list[tuple[str, str | None]]:
+    """The attributes of a start tag. As in browsers, "&copy=1" or "&section=2" in an address is no
+    character: only a name with its ";", or one that nothing follows, is. The parser decodes them all."""
+
+    start = _TAG_NAME.match(tag)
+    at, given = start.end() if start is not None else len(tag), []
+    while (found := _ATTRIBUTE.match(tag, at)) is not None:
+        name, value = found.groups()
+        if value is not None:
+            value = _CHARACTER.sub(_character, value[1:-1] if value[:1] in ("'", '"') else value)
+        given.append((name.lower(), value))
+        at = found.end()
+    return given
+
+
 def _resolve(base: str, link: str) -> str:
-    """`link` as a complete address, as browsers make it: `urljoin` drops the empty parts of a path ("a//b")."""
+    """`link` as a complete address, as browsers make it: `urljoin` drops the empty parts of a path ("a//b").
+    `base` comes from `_plain_base`."""
 
     here, given = urlsplit(base), urlsplit(link)
-    if "/." in here.path and here.scheme in ("http", "https"):
-        here = here._replace(path=_plain_path(here.path))
-    full = urljoin(urlunsplit(here), link)
+    full = urljoin(base, link)
     if (here.scheme not in ("http", "https") or given.scheme not in ("", here.scheme) or given.netloc or not given.path
             or "//" not in here.path + given.path):
         return full
@@ -139,12 +176,17 @@ def _resolve(base: str, link: str) -> str:
 
 class _Reader(HTMLParser):
     """Collects the page's text as Markdown in `out`. `size` counts every character once, written or
-    still in the unfinished block, so one block cannot grow past the limit unseen."""
+    still in the unfinished block, so one block cannot grow past the limit unseen. Every event
+    checks the time: what one costs can grow with the page."""
 
-    def __init__(self, url: str) -> None:
+    # Raw text up to its end tag, as in browsers that run scripts: bad markup in it ends there too.
+    CDATA_CONTENT_ELEMENTS = (*HTMLParser.CDATA_CONTENT_ELEMENTS, "noscript")
+
+    def __init__(self, url: str, *, end: float, xhtml: bool) -> None:
         super().__init__(convert_charrefs=True)
-        self.base, self.based = url, False
-        self.page = urldefrag(url).url
+        self.end, self.xhtml = end, xhtml
+        self.base, self.based = _plain_base(url), False
+        self.page = urldefrag(self.base).url
         self.out: list[str] = []
         self.size = 0
         self.chars = 0  # of the page's own text: no markup, no addresses
@@ -230,8 +272,8 @@ class _Reader(HTMLParser):
             return None
         try:
             full = _resolve(self.base, value.strip())
-            if not _LINKED.match(full) or urldefrag(full).url == self.page and "#" in full:
-                return None  # a script, inline data, or a place on this page
+            if not _LINKED.match(full) or urldefrag(full).url == self.page:
+                return None  # a script, inline data, or this page, whose own address may hold a secret
         except ValueError:
             return None
         return re.sub(r"[\s()<>]", lambda found: quote(found[0]), full)
@@ -299,11 +341,14 @@ class _Reader(HTMLParser):
 
     # ----- the parser's events
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        _in_time(self.end)
         if self.dropped:
             if tag == self.dropped[-1]:
                 self.dropped.append(tag)
             return
         self.code_opened = False
+        if "&" in (written := self.get_starttag_text() or ""):
+            attrs = _attributes(written)
         given = dict(reversed(attrs))  # of a repeated one, browsers take the first
         if tag in _DRAWINGS or tag == "foreignobject" and self.drawings:
             self.drawings.append(tag)
@@ -316,7 +361,7 @@ class _Reader(HTMLParser):
             if not self.based and "href" in given:  # an empty one counts too
                 self.based = True
                 try:
-                    self.base = _resolve(self.base, (given["href"] or "").strip())
+                    self.base = _plain_base(_resolve(self.base, (given["href"] or "").strip()))
                 except ValueError:
                     pass
         elif tag == "title":
@@ -325,6 +370,8 @@ class _Reader(HTMLParser):
         elif self.code is not None:
             if tag == "br":
                 self.code.append(self._count("\n"))
+            else:
+                self._code_line(tag)
         elif tag == "a":
             if self.links:
                 self._end_link()
@@ -346,6 +393,13 @@ class _Reader(HTMLParser):
             self._put(" ")
         else:
             self._start_block(tag, given)
+
+    def _code_line(self, tag: str) -> None:
+        """A block inside code, such as one <div> for each line, begins and ends on a line of its own."""
+
+        if tag in _BLOCKS or tag in _HEADINGS or tag in ("li", "tr", "table"):
+            if next(filter(None, reversed(self.code)), "\n")[-1] != "\n":
+                self.code.append(self._count("\n"))
 
     def _in_drawing(self) -> bool:
         return bool(self.drawings) and self.drawings[-1] in _DRAWINGS
@@ -388,32 +442,41 @@ class _Reader(HTMLParser):
             self.code, self.code_opened = [], True
         elif tag in _HEADINGS:
             self._flush()
-            self.first = _HEADINGS[tag]
+            self.first = self._no_heading() + _HEADINGS[tag]
         elif tag in _BLOCKS:
             self._flush()
+
+    def _no_heading(self) -> str:
+        """The mark of the open block without a heading's: a heading can stand in a list item."""
+
+        return re.sub("#+ $", "", self.first)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         outside = not self.dropped
         self.handle_starttag(tag, attrs)
-        if not outside:
-            return
-        if self._in_drawing():
+        if self.xhtml:
             self.handle_endtag(tag)
-        elif tag in ("script", "style"):  # browsers ignore the slash in HTML, which the parser does not know
+        elif not outside:
+            return
+        elif self._in_drawing():
+            self.handle_endtag(tag)
+        elif tag in ("script", "style", "noscript"):  # browsers ignore the slash in HTML, which the parser does not know
             self.set_cdata_mode(tag)
 
     def handle_endtag(self, tag: str) -> None:
+        _in_time(self.end)
         if self.dropped:
             if tag == self.dropped[-1]:
                 self.dropped.pop()
-        elif tag in self.drawings:
-            del self.drawings[len(self.drawings) - 1 - self.drawings[::-1].index(tag):]
+        elif (tag in _DRAWINGS or tag == "foreignobject") and tag in self.drawings:
+            while self.drawings.pop() != tag:
+                pass
         elif tag == "title":
             self._end_title()
         elif tag == "pre":
             self._end_code()
         elif self.code is not None:
-            return
+            self._code_line(tag)
         elif tag == "a":
             if self.links:
                 self._end_link()
@@ -434,16 +497,20 @@ class _Reader(HTMLParser):
             self._write("\n")
         elif tag in ("ul", "ol", "menu"):
             self._flush()
+            self.first = ""  # an empty item marks nothing after its list
             if self.lists:
                 self.lists.pop()
                 if not self.lists:
                     self._write("\n")
         elif tag in _BLOCKS or tag in _HEADINGS or tag == "li":
             self._flush()
-            if not self.in_cell:
-                self.first = ""  # an empty heading marks nothing
+            if tag == "li" and not self.in_cell:
+                self.first = ""  # an empty item marks nothing
+            elif tag in _HEADINGS:
+                self.first = self._no_heading()
 
     def handle_data(self, data: str) -> None:
+        _in_time(self.end)
         if self.dropped:
             return
         self.chars += len("".join(data.split()))
@@ -527,7 +594,7 @@ class PageText:
 
 
 def publish_text(project_root: Path, source: str, data: bytes, url: str, request_id: str, *, charset: str | None,
-                 affordable: Callable[[int], None]) -> PageText:
+                 affordable: Callable[[int], None], xhtml: bool = False) -> PageText:
     """Save `<name>.text.md` beside the page `source`. No existing file is replaced, and nothing is
     left behind on failure. `affordable(bytes)` raises when the run budget has no room for it."""
 
@@ -536,7 +603,8 @@ def publish_text(project_root: Path, source: str, data: bytes, url: str, request
     folder, _, leaf = source.rpartition("/")
     stem = leaf[: -len(PurePosixPath(leaf).suffix)] if PurePosixPath(leaf).suffix.lower() in (".html", ".htm") else leaf
     stem = safe_name(stem, max_chars=DOWNLOAD_NAME_MAX_CHARS - len(".text.md"))
-    reader, end = _Reader(url), time.monotonic() + TEXT_SECONDS
+    end = time.monotonic() + TEXT_SECONDS
+    reader = _Reader(url, end=end, xhtml=xhtml)
     # A name of its own: _PartFile removes a file that already has the part's name.
     with _PartFile(project_root, folder, f"{stem}.text.md", f"{request_id}-{uuid4().hex}") as part:
         digest, size = _fill(part, _pieces(reader, data, page_encoding(data, charset), end), TEXT_MAX_BYTES)
