@@ -155,7 +155,14 @@ def normalized_url(url: str) -> str:
 
 
 def resolve_host(host: str, port: int) -> list[str]:
-    return list(dict.fromkeys(str(item[4][0]) for item in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)))
+    """IPv6 only without an IPv4 address. Asked for both, macOS waits 5 seconds for the IPv6 address of a .local name that
+    /etc/hosts gives just an IPv4 one. Plain HTTP goes to an address found here, so one that isn't asked for is never used."""
+
+    try:
+        found = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    except socket.gaierror:
+        found = socket.getaddrinfo(host, port, socket.AF_INET6, socket.SOCK_STREAM)
+    return list(dict.fromkeys(str(item[4][0]) for item in found))
 
 
 def destination(url: str, private_http: bool, resolve: Resolver = resolve_host) -> Destination:

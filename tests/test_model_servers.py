@@ -5,6 +5,7 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import socket
 import ssl
 import subprocess
 import sys
@@ -295,3 +296,25 @@ def test_a_damaged_list_of_servers_is_never_replaced(tmp_path: Path) -> None:
     with pytest.raises(ms.ModelServerError, match="is not an object"):
         ms.save_server(tmp_path, ms.ModelServer(ms.new_id(), "Home", "http://127.0.0.1:8080/v1", "m"))
     assert ms.read_config_file(tmp_path)[ms.CONFIG_KEY] == [{"name": "by hand"}]
+
+
+def test_an_ipv4_address_is_used_without_waiting_for_ipv6(monkeypatch) -> None:
+    # With only an IPv4 line in /etc/hosts, macOS looks 5 seconds for the IPv6 address of a .local name.
+    known = {("box.local", socket.AF_INET): ["192.168.1.10"],
+             ("six.local", socket.AF_INET6): ["fd00::1"], ("open.example", socket.AF_INET): ["192.168.1.12", "8.8.8.8"]}
+    asked = []
+
+    def lookup(host: str, port: int, family: int = 0, type: int = 0) -> list[tuple]:
+        asked.append((host, family))
+        if (host, family) not in known:
+            raise socket.gaierror(socket.EAI_NONAME, "not known")
+        return [(family, type, 6, "", (address, port)) for address in known[host, family]]
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    assert destination("http://box.local:8080/v1", True).url == "http://192.168.1.10:8080/v1"
+    assert asked == [("box.local", socket.AF_INET)]
+    assert destination("http://six.local:8080/v1", True).url == "http://[fd00::1]:8080/v1"  # none in IPv4
+    with pytest.raises(ModelServerError, match="only to this machine or a private network"):
+        destination("http://open.example/v1", True)  # every IPv4 address counts
+    with pytest.raises(ms.NameNotFound):
+        destination("http://gone.local/v1", True)
