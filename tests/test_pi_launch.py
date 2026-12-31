@@ -69,3 +69,23 @@ def test_a_writer_that_ignores_the_stop_does_not_hold_the_next_launch(tmp_path: 
 
     over, after = asyncio.run(both())
     assert "more than 1 MB" in over.stopped and after.out == "next\n" and gone(tmp_path / "pid")
+
+
+def test_a_process_that_ends_just_as_it_is_stopped_is_no_error(tmp_path: Path, monkeypatch) -> None:
+    # macOS refuses a signal to a group with nothing left but a process that ended and wasn't collected yet.
+    collect = os.waitpid
+
+    def late(pid: int, options: int) -> tuple[int, int]:
+        time.sleep(2.0)
+        return collect(pid, options)
+
+    monkeypatch.setattr(os, "waitpid", late)
+
+    async def one() -> pi_launch.Ran:
+        before = len(os.listdir("/dev/fd"))
+        ran = await run_launch(launch_of(tmp_path, "print('done')"), tmp_path, "", 1.0)
+        await asyncio.sleep(0.05)
+        assert len(os.listdir("/dev/fd")) <= before  # the clean-up went on to its end
+        return ran
+
+    assert "within 1 seconds" in asyncio.run(one()).stopped

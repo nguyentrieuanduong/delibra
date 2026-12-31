@@ -72,7 +72,8 @@ async def run_launch(launch: Launch, cwd: Path, prompt: str, seconds: float) -> 
         rest = asyncio.gather(discard(process.stdout), discard(process.stderr), return_exceptions=True)
         for number in (signal.SIGTERM, signal.SIGKILL):
             if process.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
+                # macOS answers EPERM when all that is left is a process that ended and wasn't collected yet.
+                with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(process.pid, number)
                 with contextlib.suppress(TimeoutError):
                     async with asyncio.timeout(GRACE_SECONDS):
