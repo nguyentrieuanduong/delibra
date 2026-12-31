@@ -16,7 +16,7 @@ import shutil
 from typing import Any
 from uuid import uuid4
 
-from app.agents.pi import PiOutcome, PiReader, pi_arguments
+from app.agents.pi import PiOutcome, PiReader, pi_arguments, writable
 from app.model_servers import ModelServer, ModelServerError, limits_of, locate, server_ids
 from app.pi_check import Step, sandbox_check
 from app.pi_launch import run_launch
@@ -238,8 +238,8 @@ def read_record(records: Records, server: ModelServer, versions: str, model: str
     if value is None:
         return None
     try:
-        steps = tuple(Step(str(item["name"]), item["ok"] is True, str(item["detail"])) for item in value["steps"])
-        record = TestRecord(*(str(value[name]) for name in ("model", "fingerprint", "versions", "system", "at")), steps)
+        steps = tuple(Step(writable(str(item["name"])), item["ok"] is True, writable(str(item["detail"]))) for item in value["steps"])
+        record = TestRecord(*(writable(str(value[name])) for name in ("model", "fingerprint", "versions", "system", "at")), steps)
     except (KeyError, TypeError):
         return None
     return record if current(record, server, versions, model) else None

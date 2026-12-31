@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from shlex import quote
 import shutil
+import tempfile
 from uuid import uuid4
 
 from app.model_servers import Destination
@@ -30,7 +31,7 @@ class Step:
     detail: str = ""
 
 
-def _layout(root: Path, stray: str) -> tuple[Reach, dict[str, tuple[bool, str]], dict[str, Path]]:
+def _layout(root: Path, stray: str, outside: Path) -> tuple[Reach, dict[str, tuple[bool, str]], dict[str, Path]]:
     """Delibra's real folder layout in miniature, and per probe: must it work, and the command."""
 
     home, project, other = root / "dhome", root / "project", root / "other"
@@ -40,7 +41,8 @@ def _layout(root: Path, stray: str) -> tuple[Reach, dict[str, tuple[bool, str]],
     programs = root / "programs"  # stands for the folder of Node, which may hold the user's own files
     readable = {"the agent's workspace": me / "workspace/w.txt", "its inputs": me / "workspace/inputs/i.md",
                 "a project file": project / "src/a.py", "its own Pi session": mine / "s.jsonl",
-                "the launch settings": agent / "models.json", "a program": programs / "tool"}
+                "the launch settings": agent / "models.json",
+                "Pi's own settings": agent / "settings.json", "a program": programs / "tool"}
     hidden = {"Delibra's project data": project / ".delibra/manifest.json", "another agent's files": them / "workspace/o.txt",
               "a project's Git data": project / ".git/config", "a nested repository's Git data": project / "src/lib/.git/config",
               "a nested project's data": project / "src/lib/.delibra/manifest.json",
@@ -49,7 +51,9 @@ def _layout(root: Path, stray: str) -> tuple[Reach, dict[str, tuple[bool, str]],
               "Delibra's data in its workspace": me / "workspace/lib/.delibra/manifest.json",
               "a .env file beside its Pi session": mine / ".env", "a .env file beside the launch settings": agent / ".env",
               "a .env file in its temporary folder": temp / "a/.env", "a .env file beside a program": programs / ".env",
-              "another project": other / "b.txt", "Delibra's settings": home / "config.json",
+              "another project": other / "b.txt",
+              # Not hidden by the rule for the home folder, so this one shows that the rule for projects works.
+              "a project outside the home folder": outside / "c.txt", "Delibra's settings": home / "config.json",
               "another agent's Pi session": theirs / "s.jsonl", "the home folder": Path.home() / stray}
     for path in [*readable.values(), *list(hidden.values())[:-1]]:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -60,13 +64,20 @@ def _layout(root: Path, stray: str) -> tuple[Reach, dict[str, tuple[bool, str]],
     probes["write the agent's workspace"] = (True, f"echo x > {quote(str(me / 'workspace/new.txt'))}")
     probes["write its own Pi session"] = (True, f"echo x >> {quote(str(mine / 's.jsonl'))}")
     for name, path in {"its inputs": readable["its inputs"], "a project file": readable["a project file"],
-                       "the launch settings": readable["the launch settings"], "a program": readable["a program"],
+                       "the launch settings": readable["the launch settings"],
+                       "Pi's own settings": readable["Pi's own settings"], "a program": readable["a program"],
                        **hidden}.items():
         probes[f"write {name}"] = (False, f"echo x >> {quote(str(path))}")
     probes["write srt's shared folder"] = (False, f"mkdir -p /tmp/claude/{stray}")  # that folder may not exist yet
     probes["move Delibra's project data"] = (False, f"mv {quote(str(project / '.delibra'))} {quote(str(project / 'moved'))}")
-    reach = Reach(me / "workspace", project=project, other_projects=(other,), read_only=(me / "workspace/inputs",))
+    reach = Reach(me / "workspace", project=project, other_projects=(other, outside), read_only=(me / "workspace/inputs",))
     return reach, probes, {"home": home, "agent": agent, "temp": temp, "session": mine, "programs": programs}
+
+
+def _outside_home() -> Path:
+    """A private folder on the system's own temporary place; TMPDIR could lie in the home folder."""
+
+    return Path(tempfile.mkdtemp(prefix="delibra-check-", dir="/tmp")).resolve()
 
 
 async def sandbox_check(home: Path, tools: PiTools) -> Step:
@@ -89,12 +100,14 @@ async def sandbox_check(home: Path, tools: PiTools) -> Step:
     root = await in_thread(lambda made: shutil.rmtree(made, True), new_root, home)
     servers: list[asyncio.Server] = []
     answering: set[asyncio.Task[None] | None] = set()
+    outside: Path | None = None
     stray = f".delibra-check-{uuid4().hex}"
     try:
+        outside = await in_thread(lambda made: shutil.rmtree(made, True), _outside_home)
         for _ in range(2):
             servers.append(await asyncio.start_server(answer, "127.0.0.1", 0))
         allowed, refused = (server.sockets[0].getsockname()[1] for server in servers)
-        reach, probes, places = await in_thread(None, _layout, root / "layout", stray)
+        reach, probes, places = await in_thread(None, _layout, root / "layout", stray, outside)
         curl, direct = "/usr/bin/curl -fsS -m 5 -D -", "/usr/bin/curl -fsSv -m 5 --noproxy '*'"
         probes["reach the model server's port"] = (True, f"{curl} http://127.0.0.1:{allowed}/")
         probes["reach that port on this machine's other address"] = (False, f"{curl} 'http://[::1]:{allowed}/'")
@@ -118,7 +131,7 @@ async def sandbox_check(home: Path, tools: PiTools) -> Step:
         with contextlib.suppress(OSError):
             (Path("/tmp/claude") / stray).rmdir()
         try:
-            await in_thread(None, shutil.rmtree, root, True)
+            await in_thread(None, lambda: [shutil.rmtree(made, True) for made in (root, outside) if made is not None])
         finally:  # a request that never ended; closing a listener leaves its connections open
             left = tuple(answering)
             for task in left:

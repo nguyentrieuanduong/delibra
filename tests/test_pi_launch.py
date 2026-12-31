@@ -3,7 +3,11 @@ from __future__ import annotations
 import asyncio
 import os
 from pathlib import Path
+import signal
+import subprocess
 import time
+
+import pytest
 
 from app import pi_launch, pi_sandbox
 from app.pi_launch import run_launch
@@ -89,3 +93,61 @@ def test_a_process_that_ends_just_as_it_is_stopped_is_no_error(tmp_path: Path, m
         return ran
 
     assert "within 1 seconds" in asyncio.run(one()).stopped
+
+
+def test_cancelling_during_the_clean_up_does_not_cut_it_short(tmp_path: Path) -> None:
+    pid = tmp_path / "pid"
+    stubborn = ("import os,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                f"open({str(pid)!r},'w').write(str(os.getpid())); time.sleep(60)")
+
+    async def cancelled() -> None:
+        task = asyncio.create_task(run_launch(launch_of(tmp_path, stubborn), tmp_path, "", 1.0))
+        await asyncio.sleep(1.3)  # its time is over, and it ignores the first request to stop
+        for _ in range(3):
+            task.cancel()
+            await asyncio.sleep(0.05)
+        assert not task.done()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert gone(pid)
+
+    asyncio.run(cancelled())
+
+
+def test_a_loop_that_closes_during_the_clean_up_leaves_no_process(tmp_path: Path) -> None:
+    pid = tmp_path / "pid"
+    stubborn = ("import os,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                f"open({str(pid)!r},'w').write(str(os.getpid())); time.sleep(60)")
+
+    async def abandoned() -> asyncio.Task:
+        task = asyncio.create_task(run_launch(launch_of(tmp_path, stubborn), tmp_path, "", 1.0))
+        await asyncio.sleep(1.3)
+        return task  # and asyncio.run cancels everything that is left
+
+    asyncio.run(abandoned())
+    assert gone(pid)
+
+
+def test_a_launch_that_takes_too_much_memory_is_stopped(tmp_path: Path, monkeypatch) -> None:
+    # A server can send one line without an end: Pi keeps it all and prints nothing.
+    monkeypatch.setattr(pi_launch, "MEMORY_MAX", 100 * 1024 ** 2)
+    pid = tmp_path / "pid"
+    hungry = (f"import os,subprocess,sys,time; open({str(pid)!r},'w').write(str(os.getpid())); "
+              "subprocess.run([sys.executable, '-c', 'import time; kept = bytes(range(256)) * 700_000; time.sleep(60)'])")
+    started = time.monotonic()
+    ran = asyncio.run(run_launch(launch_of(tmp_path, hungry), tmp_path, "", 30.0))
+    assert ran.code is None and ran.stopped == "Pi used more than 100 MB of memory, so it was stopped"
+    assert time.monotonic() - started < 15 and gone(pid)
+
+
+def test_a_start_ends_the_launch_a_killed_delibra_left(tmp_path: Path) -> None:
+    launches = [launch_of(tmp_path, "import time; time.sleep(60)") for _ in range(2)]
+    left, unrelated = (subprocess.Popen(launch.argv, env=launch.env, start_new_session=True) for launch in launches)
+    try:
+        launches[1].root.rename(tmp_path / "elsewhere")  # not among the launch folders: not Delibra's to end
+        pi_sandbox.sweep(tmp_path)
+        assert left.wait(5) == -signal.SIGKILL and not launches[0].root.exists() and unrelated.poll() is None
+    finally:
+        for process in (left, unrelated):
+            process.kill()
+            process.wait()

@@ -46,6 +46,7 @@ def test_an_error_before_a_successful_retry_does_not_count() -> None:
     ([answer(), SETTLED, {"type": "turn_start"}, SETTLED], 0, "", "Pi ended without an answer"),  # not the turn before
     ([SETTLED, answer()], 0, "", "Pi ended before its work was complete"),
     ([answer("Hel", "error", errorMessage="\x00\x07"), SETTLED], 0, "", "The model server reported an error"),
+    ([answer("Hel", "error", errorMessage="near \ud83d"), SETTLED], 0, "", "near ?"),  # half an emoji can't be shown
     ([answer("Hel", "length"), SETTLED], 0, "", "The answer reached the output limit"),
     ([answer("", "stop"), SETTLED], 0, "", "Pi returned an empty answer"),
     ([answer("Hi", "toolUse"), SETTLED], 0, "", "Pi ended without an answer"),

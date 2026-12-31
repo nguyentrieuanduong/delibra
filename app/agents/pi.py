@@ -45,7 +45,13 @@ def _count(container: Any, key: str) -> int | None:
 
 
 def _clean(text: str) -> str:
-    return "".join(char for char in text[:ERROR_MAX] if char >= " " or char == "\n").strip()
+    return writable("".join(char for char in text[:ERROR_MAX] if char >= " " or char == "\n")).strip()
+
+
+def writable(text: str) -> str:
+    """JSON may hold half an emoji (a lone surrogate), which no page or file can: it becomes "?"."""
+
+    return text.encode("utf-8", "replace").decode("utf-8")
 
 
 class PiReader:

@@ -20,6 +20,9 @@ from typing import ParamSpec, TypeVar
 import unicodedata
 from uuid import uuid4
 
+import psutil
+
+from app.health import kill_leftovers
 from app.model_servers import Destination, Limits, ModelServer
 from app.storage import StorageError, atomic_write_bytes, ensure_owned_directory
 
@@ -38,6 +41,7 @@ NO_PROXY = ""
 GLOB = frozenset("*?[]{}\\")
 # Pi keeps locks and an empty login file beside these, so its folder stays writable for the launch.
 AGENT_FILES = ("models.json", "settings.json")
+POLICY_FILE = "policy.json"
 LAUNCH_NAME = re.compile(r"(test-)?[0-9a-f]{32}\Z")
 PRIVATE_NAMES = (".delibra", ".git", ".env", ".env.*")
 
@@ -265,18 +269,36 @@ def launches_dir(home: Path) -> Path:
     return folder
 
 
+def _end_launch(root: Path) -> None:
+    """Its first process names the random folder in its command and leads the group of all the others."""
+
+    rules = str(root / POLICY_FILE)
+    for process in psutil.process_iter(["cmdline"]):
+        if rules in (process.info["cmdline"] or ()):
+            kill_leftovers(process.pid)
+
+
 def sweep(home: Path) -> None:
-    """At startup: what a killed Delibra left. No launch outlives the process that made it. Only launch folders
-    go, and only when no folder on the way to them is a link."""
+    """At startup: what a killed Delibra left. A launch may still run, without anyone to limit it, so it is ended first.
+    Only launch folders go, and only when no folder on the way to them is a link."""
 
     if not (home / "providers" / "pi" / "launches").is_dir():
         return
     try:
         for left in launches_dir(home.resolve()).iterdir():
             if LAUNCH_NAME.match(left.name) and left.is_dir() and not left.is_symlink():
+                _end_launch(left)
                 shutil.rmtree(left, ignore_errors=True)
     except (StorageError, OSError) as exc:
         LOGGER.warning("Old Pi launch folders were not removed: %s", exc)
+
+
+async def settled(work: asyncio.Task[T]) -> None:
+    """After `work` has ended, also when the caller is cancelled meanwhile, any number of times."""
+
+    while not work.done():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait({work})
 
 
 async def in_thread(undo: Callable[[T], object] | None, func: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
@@ -286,9 +308,7 @@ async def in_thread(undo: Callable[[T], object] | None, func: Callable[P, T], *a
     try:
         return await asyncio.shield(work)
     except asyncio.CancelledError:
-        while not work.done():
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.wait({work})
+        await settled(work)
         if not work.cancelled() and work.exception() is None and undo is not None:
             undo(work.result())
         raise
@@ -331,8 +351,8 @@ def new_root(home: Path, prefix: str = "", folders: Sequence[str] = ("tmp",)) ->
 def wrapped(root: Path, tools: PiTools, rules: dict[str, object], command: Sequence[str]) -> Launch:
     """`command` inside srt. The environment is built here, so nothing private is inherited."""
 
-    _write(root / "policy.json", rules)
-    argv = (str(tools.node), str(tools.srt), "--settings", str(root / "policy.json"), "--", "/usr/bin/env",
+    _write(root / POLICY_FILE, rules)
+    argv = (str(tools.node), str(tools.srt), "--settings", str(root / POLICY_FILE), "--", "/usr/bin/env",
             f"NO_PROXY={NO_PROXY}", f"no_proxy={NO_PROXY}", *command)
     env = {
         "PATH": tools.path, "HOME": str(Path.home()), "LANG": "en_US.UTF-8", "CLAUDE_CODE_TMPDIR": str(root / "tmp"),

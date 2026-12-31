@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import os
 from pathlib import Path
 import shutil
@@ -23,6 +24,8 @@ def test_the_check_fails_without_a_sandbox_and_with_one_that_blocks_everything(t
     monkeypatch.setenv("HOME", str(tmp_path / "me"))
     for name in ("OTHER_HOST", "OTHER_ADDRESS"):
         monkeypatch.setattr(pi_check, name, "http://127.0.0.1:1/")  # tests stay off the network
+    made, real = [], pi_check._outside_home
+    monkeypatch.setattr(pi_check, "_outside_home", lambda: made.append(real()) or made[-1])
     open_step = asyncio.run(sandbox_check(tmp_path, fake_tools(tmp_path)))
     assert not open_step.ok and "could read Delibra's project data" in open_step.detail
     assert list((tmp_path / "me").iterdir()) == []  # what got through is removed
@@ -34,6 +37,7 @@ def test_the_check_fails_without_a_sandbox_and_with_one_that_blocks_everything(t
     dead = asyncio.run(sandbox_check(tmp_path, fake_tools(tmp_path / "c", "raise SystemExit('no profile')")))
     assert not dead.ok and "no profile" in dead.detail
     assert list((tmp_path / "providers/pi/launches").iterdir()) == []
+    assert len(made) == 4 and not any(folder.exists() for folder in made)
 
 
 @pytest.mark.parametrize(("command", "verdict"), [
@@ -113,6 +117,29 @@ def test_a_proxy_that_compares_only_the_host_fails_the_check(home: Path, monkeyp
     assert not step.ok and step.detail == "Pi could reach another local port"
 
 
+@real_sandbox
+def test_a_missing_rule_for_other_projects_fails_the_check(home: Path, monkeypatch) -> None:
+    # The rule for the home folder hides most projects by itself, but not one on another disk or beside it.
+    def forgetful(reach: Reach, **kwargs) -> dict:
+        return policy(replace(reach, other_projects=()), **kwargs)
+
+    monkeypatch.setattr(pi_check, "policy", forgetful)
+    step = asyncio.run(sandbox_check(home, find_tools()))
+    assert not step.ok and step.detail == "Pi could read a project outside the home folder"
+
+
+@real_sandbox
+def test_a_missing_rule_for_the_launch_settings_fails_the_check(home: Path, monkeypatch) -> None:
+    def forgetful(*args, **kwargs) -> dict:
+        rules = policy(*args, **kwargs)
+        rules["filesystem"]["denyWrite"] = [path for path in rules["filesystem"]["denyWrite"] if not path.endswith("/settings.json")]
+        return rules
+
+    monkeypatch.setattr(pi_check, "policy", forgetful)
+    step = asyncio.run(sandbox_check(home, find_tools()))
+    assert not step.ok and step.detail == "Pi could write Pi's own settings"
+
+
 @pytest.mark.parametrize("cancelled", [False, True])
 def test_an_unfinished_request_does_not_outlive_the_check(tmp_path: Path, monkeypatch, cancelled: bool) -> None:
     async def check() -> None:
@@ -144,7 +171,7 @@ def test_an_unfinished_request_does_not_outlive_the_check(tmp_path: Path, monkey
     asyncio.run(check())
 
 
-@pytest.mark.parametrize("held", ["new_root", "_layout"])
+@pytest.mark.parametrize("held", ["new_root", "_outside_home", "_layout"])
 def test_a_cancelled_check_leaves_no_folder(tmp_path: Path, monkeypatch, held: str) -> None:
     # Cancelled while a thread still makes files: it ends first, then they are removed.
 
@@ -163,6 +190,10 @@ def test_a_cancelled_check_leaves_no_folder(tmp_path: Path, monkeypatch, held: s
         with pytest.raises(asyncio.CancelledError):
             await task
 
+    made, make = [], pi_check._outside_home
+    monkeypatch.setattr(pi_check, "_outside_home", lambda: made.append(make()) or made[-1])
+    real = getattr(pi_check, held)
     monkeypatch.setattr(pi_check, held, slow)
     asyncio.run(cancel())
+    assert not any(folder.exists() for folder in made)
     assert list((tmp_path / "providers/pi/launches").iterdir()) == []

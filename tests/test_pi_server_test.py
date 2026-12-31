@@ -279,3 +279,9 @@ def test_no_result_is_dropped_while_the_servers_cannot_be_read(tmp_path: Path, c
     (tmp_path / "config.json").write_text(config)
     save_record(tmp_path, SERVER.id, record_of())
     assert len(read_records(tmp_path)) == 2
+
+
+def test_a_saved_text_that_cannot_be_shown_does_not_break_the_page(tmp_path: Path) -> None:
+    save_record(tmp_path, SERVER.id, Record(SERVER.model, pi_server_test.fingerprint(SERVER), "", pi_server_test.system_version(), "2026-12-31T00:00:00Z",
+                                            (Step("Answer", False, "near \ud83d"),)))
+    assert read_record(read_records(tmp_path), SERVER, "").steps[0].detail == "near ?"

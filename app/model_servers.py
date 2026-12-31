@@ -315,8 +315,10 @@ def server_ids(home: Path) -> frozenset[str]:
 def save_server(home: Path, server: ModelServer) -> ModelServer:
     server = checked(server)
     data = read_config_file(home)
-    raw = data.get(CONFIG_KEY)
-    raw = dict(raw) if isinstance(raw, dict) else {}
+    raw = data.get(CONFIG_KEY, {})
+    if not isinstance(raw, dict):  # the user's own text; saving would replace it
+        raise ModelServerError("model_servers in config.json is not an object; correct or remove it first")
+    raw = dict(raw)
     if server.id not in raw and len(raw) >= SERVERS_MAX:
         raise ModelServerError(f"At most {SERVERS_MAX} model servers can be saved")
     others = [item for key, item in read_servers(home)[0].items() if key != server.id]

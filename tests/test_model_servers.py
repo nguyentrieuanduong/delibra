@@ -288,3 +288,10 @@ def test_a_lookup_gives_its_place_back(monkeypatch) -> None:
         return {(await ms.locate("http://box.local/v1", True)).host for _ in range(5)}
 
     assert asyncio.run(several()) == {"192.168.1.10"}
+
+
+def test_a_damaged_list_of_servers_is_never_replaced(tmp_path: Path) -> None:
+    ms.write_config_file(tmp_path, {ms.CONFIG_KEY: [{"name": "by hand"}]})
+    with pytest.raises(ms.ModelServerError, match="is not an object"):
+        ms.save_server(tmp_path, ms.ModelServer(ms.new_id(), "Home", "http://127.0.0.1:8080/v1", "m"))
+    assert ms.read_config_file(tmp_path)[ms.CONFIG_KEY] == [{"name": "by hand"}]
