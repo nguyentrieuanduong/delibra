@@ -608,3 +608,12 @@ label.workflow-branches { align-items: center; display: flex; flex-wrap: wrap; g
 #usage-area.notice-blink::after { position: absolute; }
 @media (prefers-color-scheme: dark) { .notice-blink::after { background: rgb(255 255 255 / .15); } }
 @media (prefers-reduced-motion: reduce) { .notice-blink::after { animation: none; opacity: .6; } }
+
+/* Settings, Agents: model servers. */
+.model-server { border: 1px solid #8884; border-radius: .35rem; margin: .75rem 0; padding: .5rem .75rem; }
+.model-server h3 { margin: 0; }
+.model-server ul { list-style: none; margin: .25rem 0; overflow-wrap: anywhere; padding: 0; }
+.model-server .inline-form { margin: .5rem 0 0; }
+[aria-labelledby="model-servers-heading"] form > button { justify-self: start; }
+.model-server form, [aria-labelledby="model-servers-heading"] details { position: relative; }
+.enter-saves { clip-path: inset(50%); height: 1px; overflow: hidden; padding: 0; position: absolute; width: 1px; }

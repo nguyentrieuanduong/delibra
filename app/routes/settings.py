@@ -300,6 +300,8 @@ def _settings_page(
     request_channel_typed: dict[str, str] | None = None,
     workflow_pools_typed: dict[str, str] | None = None,
     workflow_name_typed: str = "",
+    model_server_typed: dict[str, object] | None = None,
+    model_server_note: str = "",
 ):
     if rows is None:
         # The Instruction tab carries the presets form: every rendering of it, a refused
@@ -348,6 +350,7 @@ def _settings_page(
             **(prompts_view or {}),
             **(library_context(request.app.state.settings.home, workflow_pools_typed) if tab == "workflows" else {}),
             **(_code_roots_context(request.app.state.settings.home, code_roots_typed) if tab == "agents" else {}),
+            **(_model_servers_context(request, model_server_typed, model_server_note) if tab == "agents" else {}),
             **(_browser_context(request) if tab == "access" else {}),
             **(_notifications_context(request) if tab == "notifications" else {}),
             "docker_orphans": _docker_orphans(request) if tab == "agents" else [],
@@ -366,6 +369,12 @@ def _settings_page(
             "settings_tabs": GLOBAL_TABS,
         },
     )
+
+
+def _model_servers_context(request: Request, typed: dict[str, object] | None, note: str) -> dict[str, object]:
+    from app.routes.model_servers import context  # that module renders this page
+
+    return context(request, typed, note)
 
 
 def _with_picks(
