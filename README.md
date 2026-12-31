@@ -943,6 +943,29 @@ ever, so a run you leave stopped never reminds you again.
   Delibra, copy the project's `.delibra` folder, and remove every `"waits": <number>` from that run's
   `.delibra/workflow-runs/run-<number>/run.json`; nothing else is lost.
 
+## Model servers for Pi (in preparation)
+
+Settings → Agents → **Model servers** holds your own servers with an OpenAI-compatible API, such as llama.cpp. They are for
+agents that run on [Pi](https://docs.earendil.com/pi/latest) inside Anthropic's
+[sandbox runtime](https://github.com/anthropics/sandbox-runtime) (`srt`), on macOS. This version sets up and tests a server;
+Pi can't be chosen for an agent yet.
+
+```sh
+brew install pi-coding-agent ripgrep fd
+npm install -g --ignore-scripts @anthropic-ai/sandbox-runtime@0.0.84
+```
+
+Homebrew's `srt` is a different program, and Delibra refuses it. Start Delibra from a terminal where `node`, `srt` and `pi` are found.
+Install Node, `srt` and Pi outside your projects: Delibra refuses programs that a project's agents could change.
+
+- **Address:** HTTPS, or plain HTTP to this machine or a private network (10/8, 172.16/12, 192.168/16, fc00::/7). Plain HTTP to a public address
+  is refused. On a private network it sends prompts, history and documents in readable form; you can switch it off per server. For plain HTTP, Delibra
+  connects to the IP address it checked, so a proxy that tells sites apart by name needs HTTPS.
+- **Read model and context from server** fills the form from `/models`. The other values have defaults for one user's server at home, and each can be changed.
+- **Test server** checks the file and network rules of the sandbox without the model, then asks the model to find, read and write a file and to continue
+  a chat. A pass counts only for the tested model, settings and versions of Pi, `srt` and macOS. A server that is off can be tested too.
+- Delibra uses its own Pi settings under `$DELIBRA_HOME/providers/pi`, never your `~/.pi`. API keys aren't supported.
+
 ## What an Auto turn receives
 
 - **System prompt** (Claude) or developer message (Codex): the global instruction, the

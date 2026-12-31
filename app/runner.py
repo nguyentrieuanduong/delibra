@@ -105,7 +105,7 @@ from app.code_execution import (
     guidance_note,
     render_code_execution_note,
 )
-from app.health import probe_build_version
+from app.health import kill_leftovers, probe_build_version
 from app.providers import traits
 from app.platform_support import (
     admission_needed, current_system, docker_refusal, private_folders_unguarded, research_admission,
@@ -1634,7 +1634,7 @@ class RunManager:
             if process is not None:
                 await self._terminate(active)
                 if active.shell:
-                    self._kill_leftovers(process.pid)
+                    kill_leftovers(process.pid)
             for watch in (active.access_watch, active.commit_watch):
                 if watch is not None:
                     # Cancelled, not drained: a harvest waits for the project
@@ -2184,26 +2184,12 @@ class RunManager:
         if active.stopping is not None:
             await asyncio.gather(active.stopping, return_exceptions=True)
         if active.shell:
-            self._kill_leftovers(process.pid)
+            kill_leftovers(process.pid)
         if active.mcp_turn is not None:
             # No call after the CLI exits; a started one finishes and is recorded first. No
             # lock is held here, so a started call that holds the project lock can finish.
             await active.mcp_turn.close()
         await self._finalize(active, returncode)
-
-    @staticmethod
-    def _kill_leftovers(pgid: int) -> None:
-        """Kill whatever the turn's shell left in the CLI's process group.
-
-        The group outlives its reaped leader only while members remain, so the
-        id cannot belong to another group then; with none left this is a no-op.
-        A command that started its own session (setsid) escapes it (README).
-        """
-
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
 
     async def _wait_for_process_or_deadline(
         self,

@@ -1,0 +1,14 @@
+<div class="model-server-test" id="test-{{ row.server.id }}"
+  {%- if row.testing %} hx-get="/settings/model-servers/{{ row.server.id }}/test?polling=1" hx-trigger="every 2s" hx-swap="outerHTML"
+  {%- else %} hx-get="/settings/model-servers/{{ row.server.id }}/test" hx-trigger="model-server-test from:body" hx-swap="outerHTML"{% endif %}>
+  {% if row.testing %}
+    <p role="status">Testing… A server that first loads its model can take a few minutes.</p>
+  {% elif row.record is none %}
+    <p class="hint">Not tested with these settings.</p>
+  {% else %}
+    <p><strong>{{ "Test passed" if row.record.passed else "Test failed" }}</strong> · {{ row.record.model }}{% if row.record.versions %} · {{ row.record.versions }}{% endif %} · {{ row.record.at|utc_stamp }}</p>
+    <ul>{% for step in row.record.steps %}<li>{{ "✓" if step.ok else "✗" }} {{ step.name }}: {{ step.detail }}</li>{% endfor %}</ul>
+  {% endif %}
+  {% if row.test_problem and not row.testing %}<p class="warning">{{ row.test_problem }}</p>{% endif %}
+  {% if not row.testing %}<button type="button" data-refusal-popup hx-post="/settings/model-servers/{{ row.server.id }}/test" hx-target="#test-{{ row.server.id }}" hx-swap="outerHTML"{% if row.test_busy %} disabled{% endif %}>Test server</button>{% endif %}
+</div>

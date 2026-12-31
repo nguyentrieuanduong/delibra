@@ -143,7 +143,7 @@ def require_loopback_client(
         raise HTTPException(status_code=403, detail=reason)
 
 
-def _within(address: Address | None, networks: tuple[Network, ...]) -> bool:
+def within_networks(address: Address | None, networks: tuple[Network, ...]) -> bool:
     return address is not None and any(
         address.version == network.version and address in network
         for network in networks
@@ -341,7 +341,7 @@ def _client_allowed(policy: AccessPolicy, scope: Scope) -> bool:
         return True
     # A transport with no IP peer cannot be shown to be inside the range, so
     # a configured restriction fails closed rather than waving it through.
-    return _within(address, policy.allowed_client_networks)
+    return within_networks(address, policy.allowed_client_networks)
 
 
 def _host_allowed(policy: AccessPolicy, value: str) -> bool:
@@ -362,7 +362,7 @@ def _host_allowed(policy: AccessPolicy, value: str) -> bool:
         return True
     # A range matches the literal a browser sent, never a name that would
     # resolve into it: this check reads the header and resolves nothing.
-    return _within(address, policy.allowed_host_networks)
+    return within_networks(address, policy.allowed_host_networks)
 
 
 class LocalSecurityMiddleware:

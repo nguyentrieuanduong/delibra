@@ -1,0 +1,45 @@
+{% macro server_form(values, limits=none) %}
+{% set choices = model_server_choices %}
+<form method="post" action="/settings/model-servers#model-servers-heading">
+  <input type="hidden" name="id" value="{{ values.id }}">
+  {# Enter presses the first button of a form: it must save. Not display: none, which Safari would pass over. #}
+  <button type="submit" name="action" value="save" class="enter-saves" tabindex="-1" aria-hidden="true">Save server</button>
+  <label>Name <input name="name" value="{{ values.name }}" maxlength="40" required></label>
+  <label>Address <input name="url" value="{{ values.url }}" maxlength="500" placeholder="http://192.168.1.10:8080/v1" required></label>
+  <label class="auto-choice"><input type="checkbox" name="private_http"{% if values.private_http %} checked{% endif %}> Allow plain HTTP on a private network</label>
+  <p class="hint">Plain HTTP sends prompts, history and documents in readable form. Use it only on a network you trust.</p>
+  <button type="submit" name="action" value="read" formnovalidate>Read model and context from server</button>
+  <label>Default model <input name="model" value="{{ values.model }}" maxlength="200"></label>
+  <label>Context size (tokens) <input name="context" value="{{ values.context }}" inputmode="numeric" maxlength="12"></label>
+  <details>
+    <summary>More settings</summary>
+    <label>Output limit (tokens) <input name="output" value="{{ values.output or '' }}" inputmode="numeric" maxlength="12" placeholder="{{ limits.output if limits else 'automatic' }}"></label>
+    <label>Space kept free before Pi shortens a chat (tokens) <input name="reserve" value="{{ values.reserve or '' }}" inputmode="numeric" maxlength="12" placeholder="{{ limits.reserve if limits else 'automatic' }}"></label>
+    <label>Thinking format <select name="thinking">{% for key, label in choices.thinking.items() %}<option value="{{ key }}"{% if key == values.thinking %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+    <label>Parallel turns (1–{{ choices.parallel_max }}) <input name="parallel" value="{{ values.parallel }}" inputmode="numeric" maxlength="2"></label>
+    <label>Quota <select name="quota">{% for key, label in choices.quota.items() %}<option value="{{ key }}"{% if key == values.quota %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+    <label>When the address changes <select name="on_change">{% for key, label in choices.on_change.items() %}<option value="{{ key }}"{% if key == values.on_change %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+    <label>Retries (0–{{ choices.retries_max }}) <input name="retries" value="{{ values.retries }}" inputmode="numeric" maxlength="1"></label>
+    <label>Turn time limit (seconds, at most {{ '{:,}'.format(choices.timeout_max) }}; empty: Delibra's own) <input name="timeout" value="{{ values.timeout or '' }}" inputmode="numeric" maxlength="5"></label>
+  </details>
+  <label class="auto-choice"><input type="checkbox" name="enabled"{% if values.enabled %} checked{% endif %}> Enabled</label>
+  <button type="submit" name="action" value="save">Save server</button>
+</form>
+{% endmacro %}
+<section aria-labelledby="model-servers-heading" class="global-settings">
+  <h2 id="model-servers-heading">Model servers</h2>
+  <p class="hint">Your own servers with an OpenAI-compatible API, such as llama.cpp, for agents that run on Pi inside Anthropic's sandbox runtime (srt). You can set up and test a server now; choosing Pi for an agent comes with the next version.</p>
+  {% if platform().os_name != "macOS" %}<p class="hint platform-unavailable">Pi agents: not available on {{ platform().os_name }} yet.</p>{% endif %}
+  {% for problem in model_server_problems %}<p class="warning">{{ problem }}</p>{% endfor %}
+  {% if model_server_note %}<p role="status">{{ model_server_note }}</p>{% endif %}
+  {% for row in model_server_rows %}
+    <article class="model-server">
+      <h3>{{ row.server.name }}{% if not row.server.enabled %} (off){% endif %}</h3>
+      <p>{{ row.server.model }} · {{ row.server.url }} · context {{ "{:,}".format(row.limits.context) }}, output {{ "{:,}".format(row.limits.output) }}{% if row.parallel != row.server.parallel %} · {{ row.parallel }} parallel: another entry for this address has a lower limit{% endif %}{% if row.timeout_cut %} · turn time limit {{ "{:,}".format(row.timeout_cut) }} s, Delibra's longest turn{% endif %}</p>
+      {% include "_model_server_test.html" %}
+      <details{% if row.open %} open{% endif %}><summary>Edit</summary>{{ server_form(row["values"], row.limits) }}</details>
+      <form method="post" action="/settings/model-servers/{{ row.server.id }}/remove" class="inline-form" onsubmit="return confirm({{ ('Remove model server ' ~ row.server.name ~ '?')|tojson|forceescape }})"><button type="submit">Remove</button></form>
+    </article>
+  {% endfor %}
+  <details{% if model_server_open or not model_server_rows %} open{% endif %}><summary>Add a server</summary>{{ server_form(model_server_new["values"]) }}</details>
+</section>

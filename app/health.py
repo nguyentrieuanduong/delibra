@@ -60,6 +60,20 @@ async def terminate_process_group(process: asyncio.subprocess.Process) -> None:
     await process.wait()
 
 
+def kill_leftovers(pgid: int) -> None:
+    """Kill whatever a finished leader left in its process group.
+
+    The group outlives its reaped leader only while members remain, so the
+    id cannot belong to another group then; with none left this is a no-op.
+    A command that started its own session (setsid) escapes it (README).
+    """
+
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 async def probe_provider(
     name: str,
     executable: str,

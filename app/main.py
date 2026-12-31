@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from app import converter_env, converter_install, platform_support
+from app import converter_env, converter_install, pi_sandbox, platform_support
 from app.agent_defaults import defaults_json, read_agent_defaults
 from app.agents.claude import ClaudeAdapter
 from app.agents.codex import CodexAdapter
@@ -52,6 +52,7 @@ from app.routes.projects import render_index
 from app.routes.projects import router as projects_router
 from app.routes.notes import router as notes_router
 from app.routes.picker import router as picker_router
+from app.routes.model_servers import install as install_model_servers, router as model_servers_router
 from app.routes.settings import router as settings_router
 from app.routes.conversions import router as conversions_router
 from app.routes.downloads import router as downloads_router
@@ -297,6 +298,7 @@ def create_app(
             docker_controller = docker_controller_override or DockerController(app_settings)
             await converter_env.probe_main_env()
             converter_env.cleanup(app_settings.home)
+            await asyncio.to_thread(pi_sandbox.sweep, app_settings.home)
             converter_install.mark_interrupted(app_settings.home)
             mark_interrupted(app_settings.home)  # a models download cut by the last stop
             download_manager = DownloadManager(app_settings, commands, events=events)
@@ -455,6 +457,7 @@ def create_app(
                     browser_task.cancel()
                     await asyncio.gather(browser_task, return_exceptions=True)
                     app.state.browser_pack_task = None
+                await app.state.model_server_test.stop()
                 pack_task = app.state.converter_pack_task
                 if pack_task is not None:
                     await app.state.converter_pack_job.cancel(shutdown=True)
@@ -533,6 +536,7 @@ def create_app(
     app.state.health = []
     app.state.coding_env_tasks = {}
     app.state.browser_pack_task = app.state.browser_pack_error = None
+    install_model_servers(app)
     app.state.coding_docker_tasks = {}
     app.state.docker_controller = None
     app.state.image_service = ImageService(
@@ -559,6 +563,7 @@ def create_app(
     app.include_router(events_router)
     app.include_router(conversions_router)
     app.include_router(notes_router)
+    app.include_router(model_servers_router)
     app.include_router(settings_router)
     app.include_router(picker_router)
 
