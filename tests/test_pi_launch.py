@@ -95,15 +95,23 @@ def test_a_process_that_ends_just_as_it_is_stopped_is_no_error(tmp_path: Path, m
     assert "within 1 seconds" in asyncio.run(one()).stopped
 
 
-def test_cancelling_during_the_clean_up_does_not_cut_it_short(tmp_path: Path) -> None:
-    pid = tmp_path / "pid"
-    stubborn = ("import os,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                f"open({str(pid)!r},'w').write(str(os.getpid())); time.sleep(60)")
+async def ignoring_the_stop(tmp_path: Path) -> tuple[asyncio.Task, Path]:
+    """A launch under way, whose process won't end when it is asked to."""
 
+    pid = tmp_path / "pid"
+    code = ("import os,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"open({str(tmp_path / 'new')!r},'w').write(str(os.getpid())); os.rename({str(tmp_path / 'new')!r}, {str(pid)!r}); time.sleep(60)")
+    task = asyncio.create_task(run_launch(launch_of(tmp_path, code), tmp_path, "", 30.0))
+    async with asyncio.timeout(20):
+        while not pid.exists():
+            await asyncio.sleep(0.02)
+    return task, pid
+
+
+def test_cancelling_during_the_clean_up_does_not_cut_it_short(tmp_path: Path) -> None:
     async def cancelled() -> None:
-        task = asyncio.create_task(run_launch(launch_of(tmp_path, stubborn), tmp_path, "", 1.0))
-        await asyncio.sleep(1.3)  # its time is over, and it ignores the first request to stop
-        for _ in range(3):
+        task, pid = await ignoring_the_stop(tmp_path)
+        for _ in range(4):
             task.cancel()
             await asyncio.sleep(0.05)
         assert not task.done()
@@ -114,18 +122,16 @@ def test_cancelling_during_the_clean_up_does_not_cut_it_short(tmp_path: Path) ->
     asyncio.run(cancelled())
 
 
-def test_a_loop_that_closes_during_the_clean_up_leaves_no_process(tmp_path: Path) -> None:
-    pid = tmp_path / "pid"
-    stubborn = ("import os,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                f"open({str(pid)!r},'w').write(str(os.getpid())); time.sleep(60)")
+@pytest.mark.parametrize("steps", range(6))
+def test_a_loop_that_closes_during_the_clean_up_leaves_no_process(tmp_path: Path, steps: int) -> None:
+    async def abandoned() -> Path:
+        task, pid = await ignoring_the_stop(tmp_path)
+        task.cancel()
+        for _ in range(steps):
+            await asyncio.sleep(0)
+        return pid  # and asyncio.run cancels everything that is left
 
-    async def abandoned() -> asyncio.Task:
-        task = asyncio.create_task(run_launch(launch_of(tmp_path, stubborn), tmp_path, "", 1.0))
-        await asyncio.sleep(1.3)
-        return task  # and asyncio.run cancels everything that is left
-
-    asyncio.run(abandoned())
-    assert gone(pid)
+    assert gone(asyncio.run(abandoned()))
 
 
 def test_a_launch_that_takes_too_much_memory_is_stopped(tmp_path: Path, monkeypatch) -> None:

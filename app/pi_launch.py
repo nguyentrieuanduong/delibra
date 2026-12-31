@@ -91,17 +91,15 @@ async def run_launch(launch: Launch, cwd: Path, prompt: str, seconds: float) -> 
         process.stdin.close()
         # Read on while it is stopped: a pipe closes only once it has been read to its end.
         rest = asyncio.gather(discard(process.stdout), discard(process.stderr), return_exceptions=True)
-        try:
-            for number in (signal.SIGTERM, signal.SIGKILL):
-                if process.returncode is None:
-                    # macOS answers EPERM when all that is left is a process that ended and wasn't collected yet.
-                    with contextlib.suppress(ProcessLookupError, PermissionError):
-                        os.killpg(process.pid, number)
-                    with contextlib.suppress(TimeoutError):
-                        async with asyncio.timeout(GRACE_SECONDS):
-                            await ended()
-        finally:  # also when the event loop closes meanwhile
-            kill_leftovers(process.pid)
+        for number in (signal.SIGTERM, signal.SIGKILL):
+            if process.returncode is None:
+                # macOS answers EPERM when all that is left is a process that ended and wasn't collected yet.
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(process.pid, number)
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(GRACE_SECONDS):
+                        await ended()
+        kill_leftovers(process.pid)
         with contextlib.suppress(TimeoutError):  # only a child that left the group can still hold them
             async with asyncio.timeout(GRACE_SECONDS):
                 await rest
@@ -123,3 +121,5 @@ async def run_launch(launch: Launch, cwd: Path, prompt: str, seconds: float) -> 
         except asyncio.CancelledError:  # the caller removes the folder next, so nothing may still run
             await settled(ending)
             raise
+        finally:  # a closing event loop cancels `ending` too, perhaps before its first step
+            kill_leftovers(process.pid)
