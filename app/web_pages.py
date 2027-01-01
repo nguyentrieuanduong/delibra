@@ -20,9 +20,9 @@ import httpx
 
 from app.agents.pi import writable
 from app.config import read_web_pages_first
-from app.download_fetch import HEAD_BYTES, Fetcher, FetchError, HomeNetwork
+from app.download_fetch import HEAD_BYTES, Fetcher, FetchError, HomeNetwork, refuse_layers
 from app.download_rules import file_kind, header_charset, is_xhtml, one_line, url_flags
-from app.page_text import Deadline, read_text
+from app.page_text import Deadline, decode_text, read_text
 from app.pi_sandbox import settled
 
 EXA_URL = "https://mcp.exa.ai/mcp"
@@ -48,14 +48,16 @@ SEAM_CHARS = 1_000  # so much of the part before is asked for again, to see that
 OTHER_PART = "the search service gave another part of the page than it was asked for"
 NO_FIT = ("what Exa gives now does not fit the part before, so its copy of this page has probably changed; to read the present one, "
           "open the address again without page and offset")
-_SEPARATOR = re.compile(r"\n+---\n+(?=Title: )")
+# These see up to EXA_ANSWER_MAX of text while all of Delibra waits, so none may begin with a repetition.
+_SEPARATOR = re.compile(r"\n---\n+(?=Title: )")
 _LINE_END = re.compile(r"\r\n|\r|\n")  # of an event: JSON may hold the other characters that str.splitlines() ends a line at
 # What Exa puts before the text, in every part: the title, the address, and the date and author when it knows them. And what
 # it puts after a part, when the page has more than one.
 _HEAD = re.compile(r"\A(?:#[^\n]*\n)?URL: [^\n]*\n(?:(?:Published|Author): [^\n]*\n)*(?:\n|\Z)")
-_SHOWING = re.compile(r"\n\n\[Showing characters (\d+) to (\d+)\. ([^\]]*)\]\s*\Z")
+_SHOWING_START = "\n\n[Showing characters "
+_SHOWING = re.compile(r"\n\n\[Showing characters ([0-9]{1,9}) to ([0-9]{1,9})\. ([^\]]*)\]\s*\Z")
 _WAIT = re.compile(r"[0-9]{1,9}")
-_TEXT_TYPES = frozenset({"application/json", "application/xml", "application/javascript", "application/x-yaml"})
+_TEXT_TYPES = frozenset({"application/json", "application/xml", "application/javascript", "application/yaml", "application/x-yaml"})
 _PAGE_TYPES = frozenset({"text/html", "application/xhtml+xml"})
 
 
@@ -131,14 +133,14 @@ class Exa:
 
     async def search(self, query: str) -> str:
         found = await self._call("web_search_exa", {"query": query, "numResults": RESULTS})
-        return "\n\n---\n\n".join(map(_shortened, _SEPARATOR.split(found.strip())[:RESULTS]))
+        return "\n\n---\n\n".join(map(_shortened, map(str.strip, _SEPARATOR.split(found.strip())[:RESULTS])))
 
     async def page(self, url: str, offset: int = 0) -> Part:
         """The text from `offset` on. Places count as in JavaScript: an emoji is two."""
 
         given = await self._call("web_fetch_exa", {"urls": [url], "maxCharacters": EXA_PAGE_CHARS, "offset": offset})
         head = found.end() if (found := _HEAD.match(given)) is not None else 0
-        shown = _SHOWING.search(given)
+        shown = _SHOWING.match(given, max(0, given.rfind(_SHOWING_START)))
         if shown is None and not offset:
             return Part(given[:head], given[head:], None)
         text = given[head:shown.start() if shown is not None else None]
@@ -174,6 +176,10 @@ class Exa:
                 return None
             if response.status_code != 200:
                 raise WebError(f"the search service answered HTTP {response.status_code}")
+            try:
+                refuse_layers(response)
+            except FetchError as exc:
+                raise WebError(f"the search service's answer could not be read: {exc.reason}") from exc
             body = bytearray()
             async for chunk in response.aiter_bytes():
                 body += chunk
@@ -240,10 +246,10 @@ class Web:
             return await self._exa.search(query) or "Nothing was found."
 
     async def page(self, url: str) -> Page:
+        if len(url) > URL_MAX_CHARS:  # first: the patterns below take seconds for a very long one
+            raise WebError(f"this address is refused: it is over {URL_MAX_CHARS:,} characters")
         if flags := url_flags(url):
             raise WebError(f"this address is refused: {', '.join(flags)}")
-        if len(url) > URL_MAX_CHARS:
-            raise WebError(f"this address is refused: it is over {URL_MAX_CHARS:,} characters")
         async with self._reading:
             parts, clock = urlsplit(url), asyncio.get_running_loop().time
             until = clock() + PAGE_SECONDS
@@ -305,7 +311,7 @@ class Web:
                 async with self._converting:
                     text = await _converted(found.data, found.final_url, charset, is_xhtml(found.media))
             elif kind.startswith("text/") or kind in _TEXT_TYPES or kind.endswith(("+json", "+xml")):
-                text = found.data.decode(charset or "utf-8", "replace")
+                text = decode_text(found.data, charset, xml=kind.endswith(("/xml", "+xml")))
             else:
                 raise FetchError(f"not a text page ({kind or 'no type given'}); ask Delibra to download it")
         except FetchError as exc:

@@ -178,6 +178,30 @@ async def test_a_bad_answer_of_the_search_service_has_a_reason(fake: FakeWeb, tm
         await fake.web(tmp_path).search("one")
 
 
+async def test_an_answer_packed_twice_is_refused_unread(fake: FakeWeb, tmp_path: Path, monkeypatch) -> None:
+    import gzip
+    monkeypatch.setattr(web_pages, "_result", lambda _body: pytest.fail("it was unpacked"))
+    fake.exa_body, fake.exa_headers = gzip.compress(gzip.compress(b"data: {}\n\n")), {"Content-Encoding": "gzip, gzip"}
+    with pytest.raises(WebError, match="could not be read: the answer is compressed more than once"):
+        await fake.web(tmp_path).search("x")
+
+
+@pytest.mark.parametrize(("tool", "text"), [
+    ("search", "\n" * 100_000), ("search", "\n\n---\n\n" * 20_000), ("page", "\n\n[Showing characters 1 to 2. " * 7_000)], ids=["line ends", "separators", "footers"])
+async def test_a_strange_answer_does_not_hold_up_delibra(fake: FakeWeb, tmp_path: Path, tool: str, text: str) -> None:
+    fake.exa = lambda *_: said("a" + text + "b")
+    exa = fake.web(tmp_path)._exa
+    started = time.process_time()
+    await (exa.search("x") if tool == "search" else exa.page("http://site.test/a"))
+    assert time.process_time() - started < 1.5  # it was 4 s and more, in which nothing else ran
+
+
+async def test_a_page_that_ends_like_exas_footer_with_an_absurd_number_is_just_text(fake: FakeWeb, tmp_path: Path) -> None:
+    text = f"{LONG}\n\n[Showing characters 0 to {'9' * 5_000}. x]"
+    fake.exa = lambda *_: short_copy(text)
+    assert (await fake.web(tmp_path)._exa.page("http://site.test/a")).text == text
+
+
 async def test_half_an_emoji_in_an_answer_can_still_be_sent_on(fake: FakeWeb, tmp_path: Path) -> None:
     fake.exa = lambda *_: said("Title: A\ud83d B")  # JSON may hold it, a page or a reply can't
     assert (await fake.web(tmp_path).search("one")).encode("utf-8") == b"Title: A? B"
@@ -252,6 +276,26 @@ async def test_a_redirect_into_the_home_network_is_not_followed(fake: FakeWeb, t
         with pytest.raises(WebError, match="redirect refused"):
             await fake.web(tmp_path).page("http://site.test/a")
     assert fake.asked == [] and set(fake.visited) == {"site.test/a"}  # Exa is not asked for it either
+
+
+@pytest.mark.parametrize("target", ["http://router.test:8080/", "http://user@router.test/", "http://router.test/?q=" + "a b " * 300,
+                                    "http://router.test/" + "a/" * 1_000])
+async def test_a_redirect_into_the_home_network_is_one_whatever_else_is_wrong_with_it(fake: FakeWeb, tmp_path: Path, target: str) -> None:
+    fake.addresses["router.test"] = "192.168.1.1"
+    fake.page("site.test/a", "", status=302, Location=target)
+    with pytest.raises(WebError, match="non-public"):
+        await fake.web(tmp_path).page("http://site.test/a")
+    assert fake.asked == [] and fake.visited == ["site.test/a"]
+
+
+async def test_a_far_too_long_address_is_refused_before_anything_looks_at_it(fake: FakeWeb, tmp_path: Path, monkeypatch) -> None:
+    def looked_at(_url: str) -> list[str]:
+        raise AssertionError("its patterns take seconds for 64,000 characters, and all of Delibra waits")
+
+    monkeypatch.setattr(web_pages, "url_flags", looked_at)
+    answer, failed = await ask(turn(WebTurn(fake.web(tmp_path))), 1, "web_fetch", url="https://example.com/" + "a" * 64_000)
+    assert failed and "over 2,000 characters" in answer["error"] and fake.asked == fake.visited == []
+    assert web_tools.FETCH_SCHEMA["properties"]["url"]["maxLength"] == web_pages.URL_MAX_CHARS
 
 
 @pytest.mark.parametrize(("target", "reason"), [
@@ -379,6 +423,37 @@ async def test_text_in_an_old_encoding_is_still_text(fake: FakeWeb, tmp_path: Pa
     fake.sites["site.test/a"] = (200, {"Content-Type": "text/plain; charset=shift_jis"}, ("日本語の文。" * 50).encode("shift_jis"))
     page = await fake.web(tmp_path).page("http://site.test/a")
     assert page.read_by == THIS_MAC and page.text.startswith("日本語")
+
+
+OLD = "Các câu: café déjà vu. " * 20
+RUSSIAN = '<?xml version="1.0" encoding="windows-1251"?>\n<rss><title>' + "Новости дня. " * 30 + "</title></rss>"
+
+
+@pytest.mark.parametrize(("kind", "sent", "given"), [
+    ("application/rss+xml", RUSSIAN.encode("cp1251"), RUSSIAN), ("text/xml", RUSSIAN.encode("cp1251"), RUSSIAN),
+    ("text/plain", ("café déjà vu. " * 30).encode("latin-1"), "café déjà vu. " * 30),
+    ("text/plain", OLD.encode("utf-16"), OLD), ("text/plain", OLD.encode("utf-8-sig"), OLD), ("text/plain; charset=utf-8", OLD.encode("utf-8-sig"), OLD),
+    # What a text only quotes says nothing about the text itself.
+    ("text/plain", ('<meta charset="windows-1251"> ' + OLD).encode(), '<meta charset="windows-1251"> ' + OLD),
+    ("text/markdown", (RUSSIAN + OLD).encode(), RUSSIAN + OLD),
+    ("text/plain; charset=euc-jp", ("日本語の文。" * 50).encode("euc-jp") + b"\xad\xa1", "日本語の文。" * 50 + "①")])
+async def test_text_is_read_in_its_own_encoding(fake: FakeWeb, tmp_path: Path, kind: str, sent: bytes, given: str) -> None:
+    fake.sites["site.test/a"] = (200, {"Content-Type": kind}, sent)
+    assert (await fake.web(tmp_path).page("http://site.test/a")).text == given and fake.asked == []
+
+
+async def test_yaml_is_text(fake: FakeWeb, tmp_path: Path) -> None:
+    fake.page("site.test/a", "key: value\n" * 50, "application/yaml")
+    assert (await fake.web(tmp_path).page("http://site.test/a")).read_by == THIS_MAC
+
+
+@pytest.mark.parametrize(("body", "start"), [
+    ("Prices rose 5<footer>x</footer>7 percent", "Prices rose 5\n\n7 percent\n"), ("<div>Hello<nav>m</nav>World</div>", "Hello\n\nWorld\n"),
+    ("<ul><li>alpha<nav>m</nav>beta</li></ul>", "- alpha\n  beta\n"), ("<pre>one<nav>m</nav>two</pre>", "```\none\ntwo\n```\n"),
+    ("<table><tr><td>a<nav>m</nav>c</td><td>d</td></tr></table>", "| a c | d |\n")])
+async def test_text_around_a_menu_is_not_glued_together(body: str, start: str) -> None:
+    text = read_text(f"{body}<p>{LONG}</p>".encode(), "https://site.test/", charset=None, xhtml=False, end=Deadline(10))
+    assert text.startswith(start), text[:80]
 
 
 async def test_a_page_over_the_limit_is_refused(fake: FakeWeb, tmp_path: Path, monkeypatch) -> None:
@@ -689,6 +764,20 @@ async def test_a_turn_has_a_limited_number_of_calls(fake: FakeWeb, tmp_path: Pat
     made = turn(WebTurn(fake.web(tmp_path)))
     results = [await ask(made, number, "web_search", query="x") for number in range(SEARCHES_MAX + 1)]
     assert [failed for _, failed in results] == [False] * SEARCHES_MAX + [True] and "used all" in results[-1][0]["error"]
+
+
+async def test_one_turn_cannot_take_all_places_of_the_listener(fake: FakeWeb, tmp_path: Path) -> None:
+    fake.hold.clear()
+    web = WebTurn(fake.web(tmp_path))
+    made = turn(web)
+    open_calls = [asyncio.create_task(ask(made, number, "web_search", query="x")) for number in range(web_tools.CALLS_AT_ONCE)]
+    async with asyncio.timeout(10):
+        while len(web._work) < web_tools.CALLS_AT_ONCE:
+            await asyncio.sleep(0.01)
+        answer, failed = await ask(made, 99, "web_fetch", url="http://site.test/a")
+        assert failed and "wait for them" in answer["error"] and web._left["web_fetch"] == web_tools.PAGES_MAX  # it counts as none
+        fake.hold.set()
+        assert [failed for _, failed in await asyncio.gather(*open_calls)] == [False] * web_tools.CALLS_AT_ONCE
 
 
 async def test_searches_go_one_at_a_time_and_end_with_the_turn(fake: FakeWeb, tmp_path: Path) -> None:

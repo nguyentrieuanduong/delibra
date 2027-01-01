@@ -38,7 +38,7 @@
         <textarea name="role_instructions" maxlength="20000"></textarea>
       </label>
       {{ writable_roots_field("Additional writable roots", "", coding_local, false) }}
-      {{ web_access_field(false) }}
+      {{ web_access_field(false, 'claude') }}
       {{ code_execution_field(false, coding_local, none) }}
       <button type="submit">Create agent</button>
     </form>

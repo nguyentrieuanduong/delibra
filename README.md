@@ -962,8 +962,8 @@ Install Node, `srt` and Pi outside your projects: Delibra refuses programs that 
   is refused. On a private network it sends prompts, history and documents in readable form; you can switch it off per server. For plain HTTP, Delibra
   connects to the IP address it checked, so a proxy that tells sites apart by name needs HTTPS.
 - **Read model and context from server** fills the form from `/models`. The other values have defaults for one user's server at home, and each can be changed.
-- **Test server** checks the file and network rules of the sandbox without the model, then asks the model to find, read and write a file and to continue
-  a chat. A pass counts only for the tested model, settings and versions of Pi, `srt` and macOS. A server that is off can be tested too.
+- **Test server** checks the file and network rules of the sandbox without the model, then asks the model to find, read and write a file, to continue
+  a chat and, for **Web access**, to use its web tools on a made-up page. A pass counts only for the tested model, settings and versions of Pi, `srt` and macOS. A server that is off can be tested too.
 - **What a Pi agent can do.** It reads the project and writes its own workspace and the writable roots. It has no shell and no code
   execution yet, and it asks for downloads and marks notes through files. A writable root that is the whole project, or that
   holds another registered project, is refused: choose folders inside the project without one. In a project that lies inside

@@ -107,23 +107,46 @@ def page_encoding(data: bytes, charset: str | None, *, xhtml: bool = False) -> s
     """As browsers decide: the file's own mark, the header, the page's <meta>, its XML line, then a guess.
     For XHTML the XML line comes first."""
 
-    if data.startswith(codecs.BOM_UTF8):
-        return "utf-8-sig"
-    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        return "utf-16"
-    if charset is not None:
-        return charset
+    if (known := _marked(data) or charset) is not None:
+        return known
     meta = _MetaCharset()
     meta.feed(data[:4096].decode("latin-1"))
+    declared = _xml_charset(data)
+    return _named_or_guessed(data, declared or meta.found if xhtml else meta.found or declared)
+
+
+def decode_text(data: bytes, charset: str | None, *, xml: bool) -> str:
+    """A text that is no web page: a <meta> in it is only something it quotes, and so is an XML line unless it is XML."""
+
+    encoding = _marked(data) or charset or _named_or_guessed(data, _xml_charset(data) if xml else None)
+    return data.decode(encoding, _unreadable(encoding))
+
+
+def _marked(data: bytes) -> str | None:
+    if data.startswith(codecs.BOM_UTF8):
+        return "utf-8-sig"
+    return "utf-16" if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else None
+
+
+def _xml_charset(data: bytes) -> str | None:
     line = _XML_ENCODING.match(data[:1024])
-    declared = known_charset(line[1].decode("ascii")) if line is not None else None
-    if (named := declared or meta.found if xhtml else meta.found or declared) is not None:
+    return known_charset(line[1].decode("ascii")) if line is not None else None
+
+
+def _named_or_guessed(data: bytes, named: str | None) -> str:
+    if named is not None:
         return "utf-8" if named.startswith("utf-16") else named  # it was read as ASCII, so it is not UTF-16
     try:
         data.decode("utf-8")
     except UnicodeDecodeError:
         return "cp1252"
     return "utf-8"
+
+
+def _unreadable(encoding: str) -> str:
+    """What the decoder does with bytes it does not know."""
+
+    return "delibra-as-browsers" if encoding in _LACKING else "replace"
 
 
 def _one_space(text: str) -> str:
@@ -421,6 +444,10 @@ class _Reader(HTMLParser):
             if tag != "template" or given.get("shadowrootmode") != "open":  # the inside of a web component is text
                 self.dropped.append(tag)
         elif tag in self.skip:
+            if self.code is not None:  # the text before it and after it stay apart
+                self._code_line(tag)
+            else:
+                self._flush()
             self.dropped.append(tag)
         elif tag == "base":
             if not self.based and "href" in given:  # an empty one counts too
@@ -651,7 +678,7 @@ def _pieces(reader: _Reader, data: bytes, encoding: str, end: Deadline) -> Itera
             raise FetchError(TOO_LONG)
         return made
 
-    decoder = codecs.getincrementaldecoder(encoding)("delibra-as-browsers" if encoding in _LACKING else "replace")
+    decoder = codecs.getincrementaldecoder(encoding)(_unreadable(encoding))
     for at in range(0, len(data), FEED_CHARS):
         reader.feed(_MARKS.sub("", decoder.decode(data[at:at + FEED_CHARS])))
         if _too_large(reader.rawdata, in_tag=reader.cdata_elem is None):

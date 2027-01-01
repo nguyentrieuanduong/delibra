@@ -180,7 +180,7 @@ def test_a_restored_copy_holds_no_access(store: ProjectStore) -> None:
 
     archive = clear_project(store, "history", view_limit=1000)
     _change_copy(archive, code_execution=True, code_grants=["corpus", "../outside"], code_hosts=["not a host"],
-                 writable_roots=["../elsewhere"], create_missing_writable_roots=True)
+                 writable_roots=["../elsewhere"], create_missing_writable_roots=True, web_access=True)
 
     bring_back(fresh(store), archive.name)
 
@@ -189,6 +189,7 @@ def test_a_restored_copy_holds_no_access(store: ProjectStore) -> None:
         copy = json.loads(saved.read_text(encoding="utf-8"))
         assert (copy["code_execution"], copy["code_grants"], copy["code_hosts"], copy["writable_roots"],
                 copy["create_missing_writable_roots"]) == (False, [], [], [], False)
+        assert "web_access" not in copy
 
 
 def test_a_copy_without_its_run_is_left_out(store: ProjectStore) -> None:

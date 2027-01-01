@@ -12,13 +12,13 @@ from typing import Any
 
 from app.mcp_endpoint import Tool, ToolError, request_id_schema, tool_fields
 from app.pi_sandbox import settled
-from app.web_pages import PAGE_MAX_CHARS, QUERY_MAX_CHARS, Page, Web, WebError, fit, json_bytes
+from app.web_pages import PAGE_MAX_CHARS, QUERY_MAX_CHARS, URL_MAX_CHARS, Page, Web, WebError, fit, json_bytes
 
 SEARCH, FETCH = "web_search", "web_fetch"
-WEB_TOOLS = (SEARCH, FETCH)
 PART_CHARS = 8_000  # small contexts are common
 ANSWER_BYTES = 20_000  # as JSON; Pi cuts the middle out of an answer over 20,480
 SEARCHES_MAX, PAGES_MAX = 30, 60
+CALLS_AT_ONCE = 6  # a call that waits keeps one of the 32 places of the listener, which all agents share
 READS_MAX = 5  # parts of a page that Exa is asked for in one call
 KEPT_PAGES, KEPT_BYTES = 8, 16 * 1024 * 1024  # in memory; the page read last stays whatever its size
 NO_FURTHER = f"Delibra reads no further than about {PAGE_MAX_CHARS:,} characters into a page"
@@ -31,7 +31,7 @@ SEARCH_SCHEMA = {
 }
 FETCH_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["request_id", "url"],
-    "properties": {"request_id": _ID, "url": {"type": "string", "description": "A public http or https address."},
+    "properties": {"request_id": _ID, "url": {"type": "string", "maxLength": URL_MAX_CHARS, "description": "A public http or https address."},
                    "offset": {"type": "integer", "minimum": 0, "description": "Where to read on: next_offset of the part before."},
                    "page": {"type": "string", "description": "To read on: page of the part before."}},
 }
@@ -84,6 +84,8 @@ class WebTurn:
                 raise ToolError("the turn has ended")
             if not self._left[name]:
                 raise ToolError(f"this turn has used all its {name} calls; go on with what you have")
+            if len(self._work) >= CALLS_AT_ONCE:
+                raise ToolError(f"{CALLS_AT_ONCE} web calls of this turn are still open; wait for them, then ask again")
             self._left[name] -= 1
             task = asyncio.ensure_future(work(fields))
             self._work.add(task)

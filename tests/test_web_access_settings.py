@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 
 from fastapi.testclient import TestClient
 import pytest
@@ -39,6 +40,21 @@ def test_the_switch_is_saved_for_pi_only(tmp_path: Path, monkeypatch) -> None:
                            ("auto/setup", '<span class="hint">web access</span>')):
             assert said in client.get(f"/projects/P/{page}").text, page
         assert edit(agent="claude", model="opus", effort="max", web_access_shown="1", web_access="true") is False
+
+
+def test_the_box_is_hidden_by_the_server_for_other_types(tmp_path: Path, monkeypatch) -> None:
+    """Chat puts a new sidebar in place after every choice of an agent, and no script runs over its forms then."""
+
+    app = make(tmp_path, monkeypatch, HOME)
+    with local(app) as client:
+        _, create = agents(client, tmp_path)
+        create()
+        answer = client.post("/projects/P/sessions", headers={"HX-Request": "true"}, data={
+            "name": "C", "agent": "claude", "model": "", "effort": "high"}).text
+        # A new agent is Claude at first, then the cards of C and of the Pi agent.
+        assert sorted(re.findall(r"<div data-pi-only[^>]*>", answer)) == ["<div data-pi-only hidden>"] * 2 + ["<div data-pi-only>"]
+        page = client.get("/projects/P/settings/agents").text
+        assert sorted(re.findall(r"<div data-pi-only[^>]*>", page)) == ["<div data-pi-only hidden>"] * 2 + ["<div data-pi-only>"]
 
 
 @pytest.mark.parametrize("off", [{"web_access_shown": "1"}, {"web_access_shown": "1", "web_access": "false"},

@@ -185,7 +185,7 @@ class _PartFile:
             self._context.__exit__(None, None, None)
 
 
-def _refuse_layers(response: httpx.Response) -> None:
+def refuse_layers(response: httpx.Response) -> None:
     """httpx unpacks every layer in memory before any limit here sees it; one layer it unpacks piece by piece."""
 
     layers = response.headers.get_list("content-encoding", split_commas=True)
@@ -282,6 +282,18 @@ class Fetcher:
                 raise FetchError("redirect refused: its address is malformed") from exc
             raise FetchError(f"connection failed: {type(exc).__name__}") from exc
 
+    async def _refusal(self, url: str, reason: str) -> FetchError:
+        """For an address that is not asked. One in the home network is refused as that, whatever else is wrong with it."""
+
+        parts = urlsplit(url)
+        try:
+            await self.vetted((parts.hostname or "").lower(), parts.port or (443 if parts.scheme == "https" else 80))
+        except HomeNetwork as exc:
+            return exc
+        except FetchError:
+            pass
+        return FetchError(reason)
+
     async def read(self, url: str, *, limit: int, longest: int, seconds: float) -> WebPage:
         """A page of at most `limit` bytes, with redirects to addresses of at most `longest` characters, under the rules of a download: every hop is checked, nothing is saved."""
 
@@ -291,8 +303,8 @@ class Fetcher:
                     headers={"User-Agent": USER_AGENT}) as client:
                 for hop in range(MAX_REDIRECTS + 1):
                     if flags := url_flags(url):
-                        refusal = HomeNetwork if {"host", "scheme"} & {*flags} else FetchError
-                        raise refusal(("redirect refused: " if hop else "refused: ") + ", ".join(flags))
+                        reason = ("redirect refused: " if hop else "refused: ") + ", ".join(flags)
+                        raise HomeNetwork(reason) if {"host", "scheme"} & {*flags} else await self._refusal(url, reason)
                     response = await self._open(client, url, {})
                     try:
                         if response.status_code in _REDIRECTS:
@@ -304,11 +316,11 @@ class Fetcher:
                             except ValueError:
                                 raise FetchError("redirect refused: its address is malformed") from None
                             if len(url) > longest:
-                                raise FetchError(f"redirect refused: its address is over {longest:,} characters")
+                                raise await self._refusal(url, f"redirect refused: its address is over {longest:,} characters")
                             continue
                         if response.status_code != 200:
                             raise FetchError(f"HTTP {response.status_code}", status=response.status_code)
-                        _refuse_layers(response)
+                        refuse_layers(response)
                         data = bytearray()
                         async for chunk in response.aiter_bytes(CHUNK):
                             data += chunk
@@ -326,7 +338,7 @@ class Fetcher:
     async def _save(self, response: httpx.Response, final_url: str, project_root: Path,
                     folder: str, name: str, request_id: str, budget: Budget,
                     expected: str | None = None) -> FetchResult:
-        _refuse_layers(response)
+        refuse_layers(response)
         # Some sites label a .gz file itself as gzip-encoded: unpacking it would save another file.
         # A packed web page is still unpacked, so that it is named and reported as one.
         as_sent = (expected == "gzip" and not is_page_media(response.headers.get("content-type", ""))
