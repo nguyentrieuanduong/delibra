@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
-from app.agents.pi import PiReader, pi_arguments
+from app.agents.base import RunContext
+from app.agents.pi import PiAdapter, PiReader, pi_arguments
+from app.models import SessionConfig
 
 
 def answer(text: str = "Hello", reason: str = "stop", **more: object) -> dict:
@@ -90,3 +93,54 @@ def test_a_turn_has_no_shell_and_loads_nothing_of_the_users() -> None:
     assert argv[argv.index("--tools") + 1] == "read,grep,find,ls,edit,write"
     assert {"--no-approve", "--offline", "-ne", "-ns", "-np", "-nc"} <= set(argv)
     assert "--session-id" not in pi_arguments(thinking="low")
+
+
+# --- As a turn's adapter ------------------------------------------------------------------------
+
+def config(**more: object) -> SessionConfig:
+    return SessionConfig(**{"id": "a" * 32, "name": "Me", "agent": "pi", "model": "", "effort": "low", "role_instructions": "ROLE",
+                            "cli_session_id": None, "status": "idle", "created_at": "2026-12-31T00:00:00Z", **more})
+
+
+def context(**more: object) -> RunContext:
+    return RunContext(**{"user_prompt": "Hi", "resume_id": None, "resume_strategy": "native", "staged_history": [],
+                         "staged_source": None, "system_note": "NOTE", **more})
+
+
+def option(argv: list[str], name: str) -> str | None:
+    return argv[argv.index(name) + 1] if name in argv else None
+
+
+def test_a_chat_goes_on_in_its_session_with_the_instructions_of_today() -> None:
+    first = PiAdapter().build_command(config(), context())
+    made = option(first.argv, "--session-id")
+    assert made is not None and first.stdin == "Hi" and option(first.argv, "--append-system-prompt") == "ROLE\n\nNOTE"
+    again = PiAdapter().build_command(config(effort="high"), context(resume_id=made, system_note="NEW"))
+    assert (option(again.argv, "--session-id"), option(again.argv, "--thinking")) == (made, "high")
+    assert option(again.argv, "--append-system-prompt") == "ROLE\n\nNEW"
+    with pytest.raises(ValueError):
+        PiAdapter().build_command(config(effort="max"), context())
+
+
+def test_a_turn_from_the_saved_history_names_its_files_and_says_the_instructions_once() -> None:
+    command = PiAdapter().build_command(config(), context(
+        resume_strategy="stateless", staged_history=[Path("inputs/round-02/history/round-01.md")]))
+    assert "inputs/round-02/history/round-01.md" in command.stdin and "ROLE" not in command.stdin
+
+
+def test_the_session_id_is_returned_only_when_the_session_is_kept() -> None:
+    line = json.dumps({"type": "session", "id": "x"})
+    for kept in (True, False):
+        adapter = PiAdapter()
+        argv = adapter.build_command(config(), context(keep_session=kept)).argv
+        assert (option(argv, "--session-id") is not None) is kept
+        assert [event.cli_session_id for event in adapter.parse_line(line)] == ([option(argv, "--session-id")] if kept else [])
+
+
+def test_the_end_of_the_process_decides_what_the_turn_gave() -> None:
+    adapter = PiAdapter()
+    for event in (answer("Done"), SETTLED):
+        adapter.parse_line(json.dumps(event))
+    assert adapter.final_text() == ""  # nothing counts before Pi has ended
+    assert adapter.finished(0, "").error is None and adapter.final_text() == "Done"
+    assert adapter.finished(1, "boom").error == "boom" and adapter.final_text() == ""

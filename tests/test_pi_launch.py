@@ -157,3 +157,34 @@ def test_a_start_ends_the_launch_a_killed_delibra_left(tmp_path: Path) -> None:
         for process in (left, unrelated):
             process.kill()
             process.wait()
+
+
+async def guarded(tmp_path: Path, code: str, reasons: list[str]) -> tuple[int | None, bytes]:
+    """As a turn does: it reads the output itself, and `guard` runs beside it."""
+
+    launch = launch_of(tmp_path, code)
+    process = await asyncio.create_subprocess_exec(*launch.argv, env=launch.env, stdout=asyncio.subprocess.PIPE, start_new_session=True)
+
+    async def stop(reason: str) -> None:
+        reasons.append(reason)
+        os.killpg(process.pid, signal.SIGKILL)
+
+    guard = asyncio.create_task(pi_launch.guard(process, stop))
+    async with asyncio.timeout(10):
+        out = await process.stdout.read()
+        await asyncio.gather(guard, process.wait())
+    return process.returncode, out
+
+
+def test_a_turn_ends_although_a_child_still_holds_its_output(tmp_path: Path) -> None:
+    pid, reasons = tmp_path / "pid", []
+    code, out = asyncio.run(guarded(tmp_path, "import subprocess,sys; print('done', flush=True); "
+        f'open({str(pid)!r},"w").write(str(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]).pid))', reasons))
+    assert (code, out, reasons) == (0, b"done\n", []) and gone(pid)
+
+
+def test_a_turn_is_stopped_above_the_memory_limit(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(pi_launch, "MEMORY_MAX", 1024 ** 2)
+    reasons: list[str] = []
+    code, _ = asyncio.run(guarded(tmp_path, "import time; time.sleep(60)", reasons))
+    assert code == -signal.SIGKILL and reasons == ["Pi used more than 1 MB of memory, so it was stopped"]

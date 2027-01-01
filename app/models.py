@@ -18,7 +18,7 @@ AUTO_FORMAT = "delibra-auto/1"
 # Every numerator Phase 0 proved, named at the point of use so a later gate can
 # change one provider's source without silently reinterpreting stored data.
 NUMERATOR_SOURCES = frozenset(
-    {"claude_final_assistant", "codex_last_token_usage"}
+    {"claude_final_assistant", "codex_last_token_usage", "pi_last_answer"}
 )
 
 

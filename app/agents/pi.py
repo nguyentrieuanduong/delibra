@@ -5,18 +5,31 @@ Pi exits 0 after a failed answer, so success is decided here and never by the ex
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from typing import Any
+from uuid import uuid4
 
-from app.agents.base import AgentEvent
-from app.models import TurnUsage
+from app.agents.base import AgentEvent, Command, RunContext, stateless_prompt, system_instructions
+from app.models import SessionConfig, TurnUsage
 
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh")
 # No shell (P-D6): Pi and its commands share one network policy.
 RESEARCH_TOOLS = ("read", "grep", "find", "ls", "edit", "write")
 ERROR_MAX = 2_000
 MALFORMED = "Pi emitted malformed JSON"
+
+
+# Small contexts are common on a home server, and the prompts name files that can be larger. Nothing is left out for
+# that: Pi reads a file in parts and shortens its own conversation, but the model has to know.
+TURN_NOTE = (
+    "You have no shell and no web search. Your tools are {tools}. Your context holds about {context:,} tokens, prompt and "
+    "answer included. Search a large file with grep, or read it in parts with the offset and limit of the read tool, and "
+    "note what matters before you read on.")
+
+
+def turn_note(context: int) -> str:
+    return TURN_NOTE.format(tools=", ".join(RESEARCH_TOOLS), context=context)
 
 
 def pi_arguments(*, thinking: str, system: str = "", session_id: str | None = None) -> list[str]:
@@ -95,6 +108,8 @@ class PiReader:
                 self._tools.add(event["toolName"])
         elif kind == "auto_retry_start":
             return [AgentEvent("progress", "The model server failed; trying again")]
+        elif kind == "compaction_start":
+            return [AgentEvent("progress", "Shortening the conversation to fit the model's context")]
         elif kind == "agent_settled":
             self._settled = event.get("aborted") is not False
         return []
@@ -144,3 +159,41 @@ class PiReader:
         if reason != "stop":
             return "Pi ended without an answer"
         return None if text.strip() else "Pi returned an empty answer"
+
+
+class PiAdapter:
+    """One turn. Its command holds Pi's own options only: `app/pi_turns.py` adds the sandbox, the server and the folders
+    when the server has a place."""
+
+    EFFORT_LEVELS = list(THINKING_LEVELS)
+    # The model and the thinking level are options of every launch, and a session holds none of them.
+    RESUME_AFTER_CONFIG_CHANGE = True
+
+    def __init__(self) -> None:
+        self._reader = PiReader()
+        self._session_id: str | None = None
+        self._outcome = PiOutcome()
+
+    def build_command(self, config: SessionConfig, context: RunContext) -> Command:
+        if config.effort not in self.EFFORT_LEVELS:
+            raise ValueError(f"unsupported Pi thinking level: {config.effort}")
+        self._session_id = (context.resume_id or str(uuid4())) if context.keep_session else None
+        # Unlike the other CLIs, Pi reads the system text on every turn of a chat, so it is never repeated in the prompt.
+        prompt = (stateless_prompt(config, replace(context, system_once=True))
+                  if context.resume_strategy == "stateless" else context.user_prompt)
+        return Command(pi_arguments(thinking=config.effort, system=system_instructions(config, context),
+                                    session_id=self._session_id), prompt)
+
+    def parse_line(self, line: str) -> list[AgentEvent]:
+        # Pi names a session also when it keeps none, so the id is Delibra's own.
+        return [event if event.kind != "init" else replace(event, cli_session_id=self._session_id)
+                for event in self._reader.feed(line) if event.kind != "init" or self._session_id is not None]
+
+    def finished(self, exit_code: int | None, stderr: str) -> PiOutcome:
+        """The process has ended; only now is it known whether the turn succeeded."""
+
+        self._outcome = self._reader.outcome(exit_code, stderr)
+        return self._outcome
+
+    def final_text(self) -> str:
+        return self._outcome.text
