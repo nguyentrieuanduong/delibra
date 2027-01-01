@@ -21,6 +21,13 @@ def places(limits: dict[str, int]) -> Places:
     return Places(lambda url: limits.get(url, 1))
 
 
+async def settle() -> None:
+    """Lets every task go as far as it can. Steps of the loop, not time: a busy machine can hold it up."""
+
+    for _ in range(50):
+        await asyncio.sleep(0)
+
+
 def test_turns_of_one_address_run_in_the_order_they_came() -> None:
     async def scenario() -> None:
         limits, seen = {"a": 1}, []
@@ -35,14 +42,14 @@ def test_turns_of_one_address_run_in_the_order_they_came() -> None:
         first, second, third, other = (asyncio.Event() for _ in range(4))
         tasks = [asyncio.create_task(turn(*item)) for item in (
             ("1", "a", first), ("2", "a", second), ("3", "a", third), ("other server", "b", other))]
-        await asyncio.sleep(0.01)
+        await settle()
         assert sorted(seen) == ["1", "2 waits behind 1", "3 waits behind 2", "other server"]
         first.set()
-        await asyncio.sleep(0.01)
+        await settle()
         assert seen[4:] == ["2"]
         limits["a"] = 2
         line.recheck()  # the setting was raised
-        await asyncio.sleep(0.01)
+        await settle()
         assert seen[5:] == ["3"]
         for event in (second, third, other):
             event.set()
