@@ -1,5 +1,5 @@
 {% from "_path_picker_macros.html" import code_execution_field, writable_roots_field %}
-{% from "_form_macros.html" import effort_options %}
+{% from "_form_macros.html" import agent_options, effort_options %}
 <aside
   id="agent-sidebar"
   aria-label="Agents"
@@ -25,8 +25,7 @@
       </label>
       <label>Agent
         <select name="agent" required data-agent-select>
-          <option value="claude">Claude</option>
-          <option value="codex">Codex</option>
+          {{ agent_options('claude') }}
         </select>
       </label>
       {% set new_default = agent_defaults()['claude'] %}<label>Model <input name="model" maxlength="200" value="{{ new_default.model }}" placeholder="CLI default"></label>

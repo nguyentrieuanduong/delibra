@@ -1,5 +1,5 @@
 {% from "_path_picker_macros.html" import code_execution_field, writable_roots_field %}
-{% from "_form_macros.html" import effort_options, takes_effect %}
+{% from "_form_macros.html" import agent_options, effort_options, takes_effect %}
 <article
   class="agent-card{% if agent_view.selected %} selected{% endif %}"
   data-session-id="{{ agent_view.session.id }}"
@@ -18,14 +18,14 @@
           {% if agent_view.selected %}aria-current="true"{% endif %}
         >{{ agent.name }}</a>
       </h3>
-      <p class="agent-card-model">{{ agent.model|model_label }} · {{ agent.effort }}{% if agent.code_execution %} · code execution{% endif %}{% if sandbox_off(agent.agent) %} · <span class="warning">Sandbox off (config.json)</span>{% endif %}</p>
+      <p class="agent-card-model">{{ agent.model|model_label(agent.agent, agent.server) }} · {{ agent.effort }}{% if agent.code_execution %} · code execution{% endif %}{% if sandbox_off(agent.agent) %} · <span class="warning">Sandbox off (config.json)</span>{% endif %}</p>
     </div>
     {% with agent_card_oob=false %}{% include "_agent_status.html" %}{% endwith %}
   </div>
   {# Collapsed on render; app.js reopens what the reader opened (user, 2026-11-13). #}
   <details class="agent-details">
     <summary>Agent information</summary>
-    <p>{{ agent.agent }} · {{ agent.model|model_label }} · {{ agent.effort }}</p>
+    <p>{{ agent.agent }} · {{ agent.model|model_label(agent.agent, agent.server) }} · {{ agent.effort }}</p>
     <section class="agent-role" aria-label="Role instructions">
       <h4>Role instructions</h4>
       {% if agent.role_instructions %}
@@ -109,8 +109,7 @@
         {% if not agent.rounds %}
           <label>Agent
             <select name="agent" data-agent-select>
-              <option value="claude"{% if agent.agent == 'claude' %} selected{% endif %}>Claude</option>
-              <option value="codex"{% if agent.agent == 'codex' %} selected{% endif %}>Codex</option>
+              {{ agent_options(agent_choice(agent.agent, agent.server)) }}
             </select>
           </label>
         {% else %}

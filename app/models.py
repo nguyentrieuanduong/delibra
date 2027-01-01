@@ -1404,6 +1404,10 @@ class SessionConfig:
     cli_session_channel: str | None = None
     # Set only on a workflow task's session; absent (None) on every project agent.
     workflow: WorkflowSession | None = None
+    # Pi only: the id of its model server, and the address its chat may be sent to. Set by the first turn, a run it
+    # takes part in, or the user's "Continue here". Not in other agents' files.
+    server: str = ""
+    server_url: str = ""
 
     def __post_init__(self) -> None:
         if type(self.round_floor) is not int or self.round_floor < 0:
@@ -1455,6 +1459,8 @@ class SessionConfig:
             workflow=(
                 WorkflowSession.from_dict(data["workflow"]) if data.get("workflow") is not None else None
             ),
+            server=str(data.get("server", "")),
+            server_url=str(data.get("server_url", "")),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1472,6 +1478,9 @@ class SessionConfig:
         )
         if self.workflow is None:
             del result["workflow"]  # agents' files stay as they were
+        for name in ("server", "server_url"):
+            if not result[name]:
+                del result[name]
         return result
 
 

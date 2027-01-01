@@ -12,13 +12,15 @@ from app.agent_defaults import (
 
 def test_without_a_saved_value_the_built_in_defaults_apply(tmp_path) -> None:
     assert read_agent_defaults(tmp_path) == BUILT_IN_AGENT_DEFAULTS
-    assert BUILT_IN_AGENT_DEFAULTS == {"claude": AgentDefault("opus", "high"), "codex": AgentDefault("", "high")}
+    assert BUILT_IN_AGENT_DEFAULTS == {"claude": AgentDefault("opus", "high"), "codex": AgentDefault("", "high"),
+                                       "pi": AgentDefault("", "medium")}
 
 
 def test_saved_defaults_round_trip_and_keep_other_settings(tmp_path) -> None:
     (tmp_path / "config.json").write_text(json.dumps({"allowed_hosts": ["a.test"]}))
     save_agent_defaults(tmp_path, {"claude": AgentDefault("sonnet", "max"), "codex": AgentDefault("gpt-5.5", "low")})
-    assert read_agent_defaults(tmp_path) == {"claude": AgentDefault("sonnet", "max"), "codex": AgentDefault("gpt-5.5", "low")}
+    assert read_agent_defaults(tmp_path) == {"claude": AgentDefault("sonnet", "max"), "codex": AgentDefault("gpt-5.5", "low"),
+                                             "pi": BUILT_IN_AGENT_DEFAULTS["pi"]}
     assert json.loads((tmp_path / "config.json").read_text())["allowed_hosts"] == ["a.test"]
 
 

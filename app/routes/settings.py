@@ -858,6 +858,8 @@ async def save_agent_default_settings(request: Request):
         agent: AgentDefault(str(form.get(f"model_{agent}", "")), str(form.get(f"effort_{agent}", "")))
         for agent in EFFORT_LEVELS
     }
+    if "effort_pi" not in form:  # a page opened before Pi was there
+        typed["pi"] = read_agent_defaults(request.app.state.settings.home)["pi"]
     async with request.app.state.global_settings_lock:
         settings = request.app.state.settings
         try:

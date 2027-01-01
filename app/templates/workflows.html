@@ -30,7 +30,7 @@
           <label>{{ role }}
             <select name="agent_{{ loop.index0 }}" required>
               <option value="">Choose an agent</option>
-              {% for agent in agents %}<option value="{{ agent.id }}"{% if agent.id == selected %} selected{% endif %}>{{ agent.name }} · {{ agent.agent }} · {{ agent.model|model_label }} · {{ agent.effort }}{% if agent.code_execution %} · code execution{% endif %}</option>{% endfor %}
+              {% for agent in agents %}<option value="{{ agent.id }}"{% if agent.id == selected %} selected{% endif %}>{{ agent.name }} · {{ agent.agent }} · {{ agent.model|model_label(agent.agent, agent.server) }} · {{ agent.effort }}{% if agent.code_execution %} · code execution{% endif %}</option>{% endfor %}
             </select>
           </label>
         {% endfor %}

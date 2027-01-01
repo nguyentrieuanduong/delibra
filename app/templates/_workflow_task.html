@@ -3,7 +3,7 @@
 {% set work = task.id ~ "-" ~ task.attempt %}
 <article class="workflow-task" id="task-{{ task.id }}" data-state="{{ task.state }}">
   <h3>{{ task.name }}{% if task.parts %}: {{ task.parts[-1].item.title }}{% endif %} <span class="workflow-state">{{ task.status }}{% if task.cycles and task.turns %} · cycle {{ task.cycles }}{% endif %}{% if task.attempt > 1 %} · version {{ task.attempt }}{% endif %}</span></h3>
-  <p class="hint">{{ task.mode }} · {% for item in task.agents %}{{ item.role }}: {{ item.agent.name }} ({{ item.agent.agent }}, {{ item.agent.model|model_label }}, {{ item.agent.effort }}){% if not loop.last %} · {% endif %}{% endfor %}</p>
+  <p class="hint">{{ task.mode }} · {% for item in task.agents %}{{ item.role }}: {{ item.agent.name }} ({{ item.agent.agent }}, {{ item.agent.model|model_label(item.agent.agent) }}, {{ item.agent.effort }}){% if not loop.last %} · {% endif %}{% endfor %}</p>
   {% if task.reason %}<p class="notice" role="status">{{ task.reason }}</p>{% endif %}
   {% if task.focus %}<p class="workflow-text"><strong>To look at now:</strong> {{ task.focus.question }}</p>{% endif %}
   {% if task.copied %}<p class="hint">Done before this path branched off: <a href="#{{ task.copied.anchor }}">see the result there</a>{% if task.copied.attempt > 1 %} (version {{ task.copied.attempt }}){% endif %}.</p>{% endif %}

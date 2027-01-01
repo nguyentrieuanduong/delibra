@@ -371,7 +371,7 @@ async def research_admission(provider: str, cli_version: str | None, *, purpose:
 
 
 def _label(provider: str) -> str:
-    return "Claude" if provider == "claude" else "Codex" if provider == "codex" else provider
+    return {"claude": "Claude", "codex": "Codex", "pi": "Pi"}.get(provider, provider)
 
 
 async def linux_research_admission(

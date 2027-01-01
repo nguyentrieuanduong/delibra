@@ -10,6 +10,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 
 from app import restore
 from app.models import Project
+from app.pi_turns import known_servers
 from app.project_routing import request_project
 from app.restore_gate import closed_response
 from app.routes.projects import render_project_settings, sentence
@@ -28,7 +29,8 @@ async def preview_archive(request: Request, project_id: str, name: str, level: s
     project = request_project(request, project_id)
     # Counted until its thread ends, also when the page is closed: it reads what a restore replaces.
     shown = await request.app.state.restore_gate.read(
-        project.id, asyncio.to_thread(restore.preview, ProjectStore(project), name, level))
+        project.id, asyncio.to_thread(
+            restore.preview, ProjectStore(project), name, level, servers=known_servers(request.app.state.settings.home)))
     return request.app.state.templates.TemplateResponse(
         request=request, name="_archive_preview.html", context={"project": project, "preview": shown},
     )
@@ -66,7 +68,8 @@ async def _restore_closed(app, project: Project, name: str, level: str, token: s
         store = ProjectStore(project)
         app.state.manager.require_all_quiescent_locked(store, project.id)
         prepared = await asyncio.to_thread(
-            restore.prepare, store, name, level, token, accept_unknown=accept_unknown
+            restore.prepare, store, name, level, token, accept_unknown=accept_unknown,
+            servers=known_servers(app.state.settings.home),
         )
         await asyncio.to_thread(restore.swap, prepared)
         try:

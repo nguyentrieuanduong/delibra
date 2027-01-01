@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from app import converter_env, converter_install, pi_sandbox, platform_support
+from app import converter_env, converter_install, pi_sandbox, pi_turns, platform_support
 from app.agent_defaults import defaults_json, read_agent_defaults
 from app.agents.claude import ClaudeAdapter
 from app.agents.codex import CodexAdapter
@@ -236,7 +236,9 @@ def create_app(
     # New agents start from their type's default (Settings → Agents); empty = CLI default.
     templates.env.globals["agent_defaults"] = lambda: read_agent_defaults(app_settings.home)
     templates.env.globals["agent_defaults_json"] = lambda: defaults_json(read_agent_defaults(app_settings.home))
-    templates.env.filters["model_label"] = lambda model: model or "CLI default"
+    templates.env.filters["model_label"] = functools.partial(pi_turns.model_label, app_settings.home)
+    templates.env.globals["pi_choices"] = functools.partial(pi_turns.pi_choices, app_settings.home)
+    templates.env.globals["agent_choice"] = pi_turns.agent_choice
     templates.env.globals["static_url"] = static_url
     # Ubuntu U1: a callable, so each render reads the OS (tests switch it).
     templates.env.globals["converter_sentence"] = converter_sentence

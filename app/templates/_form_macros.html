@@ -1,3 +1,11 @@
+{#- `choice`: "claude", "codex" or "pi:<server id>". One entry per model server, so no form needs a second list. #}
+{% macro agent_options(choice) -%}
+  <option value="claude"{% if choice == 'claude' %} selected{% endif %}>Claude</option>
+  <option value="codex"{% if choice == 'codex' %} selected{% endif %}>Codex</option>
+  {% for value, label in pi_choices(choice) %}<option value="{{ value }}"{% if choice == value %} selected{% endif %}>{{ label }}</option>
+  {% endfor %}
+{%- endmacro %}
+
 {% macro effort_options(effort_levels, active_provider, selected_effort) -%}
   {% for provider, levels in effort_levels.items() %}
     <optgroup label="{{ provider|title }}" data-effort-agent="{{ provider }}"{% if provider != active_provider %} disabled{% endif %}>

@@ -17,6 +17,7 @@ import pytest
 from app import restore
 from app.coding import CodingEnvState, DownloadPolicy
 from app.models import RoundRecord, SessionConfig
+from app.model_servers import ModelServer
 from app.notes import NoteStore, chat_note_store
 from app.project_reset import clear_project
 from app.questions import ProposedQuestion, QuestionStore
@@ -152,6 +153,33 @@ def test_a_changed_provider_or_reused_name_needs_the_agents_level(store: Project
     assert snapshot(store) == before
     run(store, archive.name, "agents")
     assert snapshot(store)["agents"]["Alpha"][0] == ALPHA
+
+
+def test_a_history_restore_keeps_a_pi_agent_on_its_model_server(store: ProjectStore) -> None:
+    home, away = (ModelServer(f"server-{letter * 32}", name, f"http://127.0.0.1:{port}/v1", "m")
+                  for letter, name, port in (("a", "Home", 1), ("b", "Away", 2)))
+    servers = {home.id: home, away.id: away}
+
+    def use(server: ModelServer, url: str) -> None:
+        session = store.load_session(ALPHA)
+        session.agent, session.server, session.server_url = "pi", server.id, url
+        store.save_session(session)
+
+    use(home, "http://127.0.0.1:9/v1")
+    archive = clear_project(store, "history", view_limit=1000)
+    use(away, "")
+    shown = restore.preview(store, archive.name, servers=servers)
+    said = "Alpha used pi on Home (http://127.0.0.1:9/v1) in the archive and uses pi on Away (http://127.0.0.1:2/v1) now"
+    assert shown.conflicts == (said,)
+    with pytest.raises(ConflictError, match="uses pi on Away"):
+        restore.prepare(store, archive.name, "history", shown.token, servers=servers)
+    whole = restore.preview(store, archive.name, "agents", servers=servers)
+    assert whole.changed == ["Alpha (pi on Away (http://127.0.0.1:2/v1)) becomes Alpha (pi on Home (http://127.0.0.1:9/v1))"]
+    assert "Alpha: sends its work to http://127.0.0.1:9/v1" in whole.permissions
+    use(home, "http://127.0.0.1:1/v1")
+    run(store, archive.name, "history")
+    # The restored chat went to that address; a turn compares it with the server's present one.
+    assert store.load_session(ALPHA).server_url == "http://127.0.0.1:9/v1"
 
 
 def test_undo_after_an_agent_known_only_by_its_recovery_copy(store: ProjectStore) -> None:

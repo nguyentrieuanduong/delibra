@@ -39,7 +39,7 @@ class ChannelChoice:
 
 
 def label(provider: str) -> str:
-    return {"claude": "Claude", "codex": "Codex"}.get(provider, provider)
+    return {"claude": "Claude", "codex": "Codex", "pi": "Pi"}.get(provider, provider)
 
 
 def host_key(host: Host | None = None) -> str | None:

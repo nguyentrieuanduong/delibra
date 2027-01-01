@@ -27,6 +27,10 @@ class ProviderTraits:
     usage_from_home: bool = False
     # Research turns have a shell too, not only turns with code execution.
     research_shell: bool = False
+    # It runs on a model server of the user's, inside a sandbox that Delibra writes for each launch: a turn waits for a
+    # place on that server, and starts only with a passed test. It repeats failed requests itself, and it has no quota
+    # or login, so none of its errors is repeated by Delibra or stops a run for quota.
+    model_server: bool = False
 
 
 PROVIDERS: Mapping[str, ProviderTraits] = MappingProxyType({
@@ -38,6 +42,7 @@ PROVIDERS: Mapping[str, ProviderTraits] = MappingProxyType({
         shell_env_file=True,
     ),
     "codex": ProviderTraits(own_home=True, usage_from_home=True, research_shell=True),
+    "pi": ProviderTraits(model_server=True),
 })
 _NO_TRAITS = ProviderTraits()
 

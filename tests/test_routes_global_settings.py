@@ -626,6 +626,7 @@ def test_agent_defaults_save_and_return_to_the_agents_tab(tmp_path) -> None:
     assert (saved.status_code, saved.headers["location"]) == (303, "/settings/agents")
     assert config(tmp_path)["agent_defaults"] == {
         "claude": {"model": "sonnet", "effort": "max"}, "codex": {"model": "", "effort": "low"},
+        "pi": {"model": "", "effort": "medium"},  # the form of a page from before Pi has no such field
     }
     assert 'name="model_claude" value="sonnet"' in page
 

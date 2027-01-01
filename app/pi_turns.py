@@ -6,6 +6,51 @@ import asyncio
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
+
+from app import platform_support
+from app.model_servers import ModelServer, read_servers
+
+REMOVED = "removed server"
+
+
+def known_servers(home: Path) -> dict[str, ModelServer]:
+    """For pages: a damaged config.json shows as no servers here, and says why in Settings."""
+
+    try:
+        return read_servers(home)[0]
+    except ValueError:
+        return {}
+
+
+def split_choice(choice: str) -> tuple[str, str]:
+    """What an agent form sends: "claude", or "pi:<server id>"."""
+
+    agent, _, server = choice.partition(":")
+    return agent, server
+
+
+def agent_choice(agent: str, server: str) -> str:
+    return f"{agent}:{server}" if server else agent
+
+
+def pi_choices(home: Path, selected: str) -> list[tuple[str, str]]:
+    """The entries for Pi in an agent form's list. The saved one stays, also when its server is gone."""
+
+    here = platform_support.capabilities().os_name == "macOS"
+    choices = {agent_choice("pi", item.id): f"Pi · {item.name}" for item in known_servers(home).values()} if here else {}
+    if split_choice(selected)[0] == "pi":
+        choices.setdefault(selected, f"Pi · {REMOVED}")
+    return list(choices.items())
+
+
+def model_label(home: Path, model: str, agent: str = "", server: str = "") -> str:
+    if agent != "pi":
+        return model or "CLI default"
+    if not server:  # what a run kept of an agent
+        return model or "the server's model"
+    known = known_servers(home).get(server)
+    return f"{known.name} · {model or known.model}" if known is not None else " · ".join(filter(None, (REMOVED, model)))
 
 
 class Unwanted(Exception):

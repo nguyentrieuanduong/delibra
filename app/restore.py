@@ -9,7 +9,7 @@ all of this off the event loop.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import file_digest, sha256
@@ -21,6 +21,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
+from types import MappingProxyType
 from typing import Any, BinaryIO
 import unicodedata
 from uuid import uuid4
@@ -31,8 +32,10 @@ from app.archive import ARCHIVE_DIRNAME, COMMENT_FORMAT, write_archive
 from app.bounded_zip import ZipListTooLong, open_zip, read_entry
 from app.code_execution import folder_conflict
 from app.coding import CodingPolicy
+from app.model_servers import ModelServer
 from app.models import Project, SessionConfig
 from app.notes import NoteBook, NoteStore, chat_note_store
+from app.pi_turns import REMOVED
 from app.project_reset import CLEAR_SCOPES, reset_sources
 from app.questions import QuestionStore
 from app.remove_build_runs import remove_build_runs
@@ -44,6 +47,7 @@ from app.workflow_runs import FOLDER, RUN_FOLDER, WorkflowRunStore, settle_resto
 
 LOGGER = logging.getLogger(__name__)
 RESTORE_DIR = ".restore"
+NO_SERVERS: Mapping[str, ModelServer] = MappingProxyType({})
 JOURNAL = "journal.json"
 JOURNAL_VERSION = 1
 DONE = "done"  # the replaced data, once the restore is checked and may be cleaned up
@@ -474,7 +478,17 @@ def _contents(archive: zipfile.ZipFile, entries: list[zipfile.ZipInfo], store: P
     )
 
 
-def conflicts(store: ProjectStore, contents: Contents, level: str) -> list[str]:
+def _uses(session: SessionConfig, servers: Mapping[str, ModelServer]) -> str:
+    """Its program, and for Pi also the model server with the address its work goes to."""
+
+    if not session.server:
+        return session.agent
+    server = servers.get(session.server)
+    url = session.server_url or (server.url if server is not None else "")
+    return f"{session.agent} on {server.name if server is not None else REMOVED}{f' ({url})' if url else ''}"
+
+
+def conflicts(store: ProjectStore, contents: Contents, level: str, servers: Mapping[str, ModelServer]) -> list[str]:
     """Why this level cannot be restored over the current project."""
 
     if level == "full" and contents.manifest is not None:
@@ -489,8 +503,8 @@ def conflicts(store: ProjectStore, contents: Contents, level: str) -> list[str]:
     for old in contents.sessions:
         same = by_id.get(old.id)
         named = by_name.get(old.name.casefold())
-        if same is not None and same.agent != old.agent:
-            found.append(f"{old.name} used {old.agent} in the archive and uses {same.agent} now")
+        if same is not None and (same.agent, same.server) != (old.agent, old.server):
+            found.append(f"{old.name} used {_uses(old, servers)} in the archive and uses {_uses(same, servers)} now")
         elif same is None and named is not None:
             found.append(f"Another agent is now named {named.name} ({named.agent})")
     return found
@@ -560,6 +574,8 @@ def live_state(store: ProjectStore, level: str) -> tuple[str, int, int]:
 
 def _agent_permissions(session: SessionConfig) -> list[str]:
     found = []
+    if session.server_url:
+        found.append(f"{session.name}: sends its work to {session.server_url}")
     if session.code_execution:
         found.append(f"{session.name}: code execution on")
     for label, values in (("may write to", session.writable_roots), ("approved paths", session.code_grants),
@@ -626,6 +642,7 @@ class Preview:
     token: str
     now: Counts
     permissions: tuple[str, ...]
+    servers: Mapping[str, ModelServer]
 
     @property
     def archived(self) -> Counts:
@@ -659,12 +676,12 @@ class Preview:
 
     @property
     def changed(self) -> list[str]:
-        """The same agents with another provider or name in the archive; the History level refuses these."""
+        """The same agents with another provider, model server or name in the archive."""
 
         now = {session.id: session for session in self.current}
-        return sorted(f"{now[old.id].name} ({now[old.id].agent}) becomes {old.name} ({old.agent})"
+        return sorted(f"{now[old.id].name} ({_uses(now[old.id], self.servers)}) becomes {old.name} ({_uses(old, self.servers)})"
                       for old in self.contents.sessions
-                      if old.id in now and (now[old.id].agent, now[old.id].name) != (old.agent, old.name))
+                      if old.id in now and any(getattr(now[old.id], key) != getattr(old, key) for key in ("agent", "server", "name")))
 
 
 def _distinct(one: str, other: str) -> str:
@@ -719,7 +736,7 @@ def _chat_notes(store: ProjectStore, session: SessionConfig) -> int:
             "also keeps them in a zip") from exc
 
 
-def preview(store: ProjectStore, name: str, level: str | None = None) -> Preview:
+def preview(store: ProjectStore, name: str, level: str | None = None, *, servers: Mapping[str, ModelServer] = NO_SERVERS) -> Preview:
     info, handle = _open(store.root, name)
     with handle:
         level = level or info.level
@@ -733,7 +750,7 @@ def preview(store: ProjectStore, name: str, level: str | None = None) -> Preview
         try:
             access = tuple(permissions(contents, level, current))
             "".join(access).encode()  # half a character pair in the JSON cannot be shown
-            refused = tuple(conflicts(store, contents, level))
+            refused = tuple(conflicts(store, contents, level, servers))
         except ValueError as exc:
             raise ArchiveRefused("The archive holds unreadable project settings") from exc
         now = Counts(
@@ -748,7 +765,7 @@ def preview(store: ProjectStore, name: str, level: str | None = None) -> Preview
             raise ConflictError("The project changed while it was read; preview it again")
         return Preview(
             info, level, contents, refused, current, backup_level,
-            _token(digest, store.project.id, level, fingerprint), now, access,
+            _token(digest, store.project.id, level, fingerprint), now, access, servers,
         )
 
 
@@ -898,7 +915,8 @@ def _save_current(store: ProjectStore, level: str, trial: Path) -> Path:
 _UNREADABLE = (KeyError, TypeError, ValueError, RecursionError, zipfile.BadZipFile, EOFError, OSError)
 
 
-def prepare(store: ProjectStore, name: str, level: str, token: str, *, accept_unknown: bool = False) -> Prepared:
+def prepare(store: ProjectStore, name: str, level: str, token: str, *, accept_unknown: bool = False,
+            servers: Mapping[str, ModelServer] = NO_SERVERS) -> Prepared:
     """Everything slow, off the event loop. Any failure leaves the live data untouched."""
 
     store.require_auto_inactive()
@@ -922,7 +940,7 @@ def prepare(store: ProjectStore, name: str, level: str, token: str, *, accept_un
             archive, entries, contents = _read(store, handle, info, level)
             if not contents.project_known and not accept_unknown:
                 raise ConflictError("This archive does not say which project it came from; confirm it first")
-            found = conflicts(store, contents, level)
+            found = conflicts(store, contents, level, servers)
             if found:
                 raise ConflictError("; ".join(found))
             listed = {path.name for path in (store.session_dir(s.id) for s in store.list_all_sessions())}
