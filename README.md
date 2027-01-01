@@ -964,10 +964,30 @@ Install Node, `srt` and Pi outside your projects: Delibra refuses programs that 
 - **Read model and context from server** fills the form from `/models`. The other values have defaults for one user's server at home, and each can be changed.
 - **Test server** checks the file and network rules of the sandbox without the model, then asks the model to find, read and write a file and to continue
   a chat. A pass counts only for the tested model, settings and versions of Pi, `srt` and macOS. A server that is off can be tested too.
-- **What a Pi agent can do.** It reads the project and writes its own workspace and the writable roots. It has no shell, no web search and no code
+- **What a Pi agent can do.** It reads the project and writes its own workspace and the writable roots. It has no shell and no code
   execution yet, and it asks for downloads and marks notes through files. A writable root that is the whole project, or that
   holds another registered project, is refused: choose folders inside the project without one. In a project that lies inside
   another one, Pi can write that inner project's files only.
+- **Web access** is off until you tick it on a Pi agent; it then holds in Chat, Auto and workflows. The agent gets two tools that Delibra runs for it,
+  so Pi's sandbox still reaches only the model server and Delibra's tools. It needs the **Test server** step "Web tools". After this update, or when
+  only that step fails, a turn runs without web access and says so, until you test the server again. After an upgrade of Pi or `srt` the whole test has to
+  pass again before Pi runs at all, as before.
+  - *Search* uses Exa's free MCP server without a key. Only the search text is sent, but the model writes it, so it can hold details of your
+    project, and Exa's privacy policy allows training on it. Exa sometimes refuses searches that come quickly; Delibra waits up to 12 seconds and tries again.
+    Its free limit also ends for the day at some number it does not publish, for all programs in your network together. The agent is then told how long
+    that lasts, and can still read the pages this Mac can open.
+  - *Pages* are read by this Mac first, then by Exa, or the other way round: **Settings → Agents → Web pages for Pi**. The second is asked when the
+    first can't read a page or finds under 200 characters of text, blanks not counted. So with this Mac first, Exa gets the addresses of such pages only;
+    with Exa first, it gets every address. Exa opens some pages that refuse this Mac, but gives a stored copy that may be weeks old. The agent is told
+    who read a page. Exa gives a long page in pieces and names no version: Delibra compares them where they meet and stops when they don't fit, but a
+    change elsewhere between two pieces can go unnoticed. The agent is told that too.
+  - *What stays on disk.* Delibra keeps pages in memory until the turn ends. Pi writes what it searched and read into its own file of the chat, like everything
+    else in it (`$DELIBRA_HOME/providers/pi/sessions`), so that the chat can go on. Auto's preparation and summaries leave no such file.
+  - Addresses inside your network are refused and never sent to Exa. When this Mac reads a page, each redirect is checked too, and one into your network
+    ends the request. When Exa reads it, Exa follows the redirects from its own network: Delibra sees only the text, but no such request reaches yours.
+  - This Mac reads no PDFs here, and no pages that need a login or JavaScript. Exa often has a stored text of a PDF; for the file itself the agent can ask
+    for a download.
+  - A page can try to mislead the agent. It is told not to follow such text, but check what matters. A turn may search 30 times and read 60 times.
 - **Waiting.** A server gets as many turns at once as you set, one by default, counted over all projects and all entries with the same address. Other
   turns wait in the order they came. A waiting turn shows as running, can be cancelled, and its time limit starts when it gets its place. If the
   server's model or context size, the agent's folders or Pi's file of the chat change meanwhile, the turn ends and asks you to send it again. In a
