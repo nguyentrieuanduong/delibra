@@ -54,6 +54,19 @@ class Budget(Protocol):
     async def release(self, amount: int) -> None: ...
 
 
+class HomeNetwork(FetchError):
+    """The address, or a redirect, leads to something that is not public. Nobody else is asked for it either."""
+
+
+@dataclass(frozen=True)
+class WebPage:
+    """A page read into memory, for an agent and not for a file."""
+
+    final_url: str
+    data: bytes
+    media: str  # its Content-Type
+
+
 @dataclass(frozen=True)
 class FetchResult:
     final_url: str
@@ -172,6 +185,14 @@ class _PartFile:
             self._context.__exit__(None, None, None)
 
 
+def _refuse_layers(response: httpx.Response) -> None:
+    """httpx unpacks every layer in memory before any limit here sees it; one layer it unpacks piece by piece."""
+
+    layers = response.headers.get_list("content-encoding", split_commas=True)
+    if len([layer for layer in layers if layer.strip().lower() not in ("", "identity")]) > 1:
+        raise FetchError("the answer is compressed more than once")
+
+
 class Fetcher:
     def __init__(self, resolve: Resolver = system_resolve,
                  address_allowed: Callable[[str], bool] = is_public_address) -> None:
@@ -187,7 +208,7 @@ class Fetcher:
         if not pairs:
             raise FetchError("could not resolve the host")
         if not all(self._allowed(address) for address, _ in pairs):
-            raise FetchError("the host resolves to a non-public address")
+            raise HomeNetwork("the host resolves to a non-public address")
         return pairs[0]
 
     async def fetch(self, url: str, *, check_first: bool, project_root: Path, folder: str,
@@ -220,21 +241,8 @@ class Fetcher:
                 extension = refused_extension(filename, current)
                 if extension is not None:  # before every hop, on the name it would be saved as
                     raise FetchError(f"executable file type refused (.{extension})")
-                parts = urlsplit(current)
-                host = (parts.hostname or "").lower()
-                https = parts.scheme == "https"
-                address, port = await self.vetted(host, parts.port or (443 if https else 80))
-                shown = f"[{address}]" if ":" in address else address
-                target = f"{parts.scheme}://{shown}:{port}{parts.path or '/'}" + (f"?{parts.query}" if parts.query else "")
-                request = client.build_request(
-                    "GET", target, headers={"Host": host} | ({"Accept-Encoding": "identity"} if expected == "gzip" else {}),
-                    extensions={"sni_hostname": host} if https else {},
-                )
-                client.cookies.clear()  # no cookie follows a redirect to another host
-                try:
-                    response = await client.send(request, stream=True)
-                except httpx.HTTPError as exc:
-                    raise FetchError(f"connection failed: {type(exc).__name__}") from exc
+                host = (urlsplit(current).hostname or "").lower()
+                response = await self._open(client, current, {"Accept-Encoding": "identity"} if expected == "gzip" else {})
                 try:
                     if response.status_code in _REDIRECTS:
                         location = response.headers.get("location")
@@ -255,13 +263,70 @@ class Fetcher:
                     await response.aclose()
             raise FetchError("too many redirects")
 
+    async def _open(self, client: httpx.AsyncClient, url: str, headers: dict[str, str]) -> httpx.Response:
+        """One request, to the address that was checked. The caller closes the answer."""
+
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        https = parts.scheme == "https"
+        address, port = await self.vetted(host, parts.port or (443 if https else 80))
+        shown = f"[{address}]" if ":" in address else address
+        target = f"{parts.scheme}://{shown}:{port}{parts.path or '/'}" + (f"?{parts.query}" if parts.query else "")
+        request = client.build_request(
+            "GET", target, headers={"Host": host} | headers, extensions={"sni_hostname": host} if https else {})
+        client.cookies.clear()  # no cookie follows a redirect to another host
+        try:
+            return await client.send(request, stream=True)
+        except httpx.HTTPError as exc:
+            if "location header" in str(exc):  # httpx reads it too, before anyone follows it
+                raise FetchError("redirect refused: its address is malformed") from exc
+            raise FetchError(f"connection failed: {type(exc).__name__}") from exc
+
+    async def read(self, url: str, *, limit: int, longest: int, seconds: float) -> WebPage:
+        """A page of at most `limit` bytes, with redirects to addresses of at most `longest` characters, under the rules of a download: every hop is checked, nothing is saved."""
+
+        try:
+            async with asyncio.timeout(seconds), httpx.AsyncClient(
+                    trust_env=False, follow_redirects=False, timeout=httpx.Timeout(seconds, connect=CONNECT_TIMEOUT),
+                    headers={"User-Agent": USER_AGENT}) as client:
+                for hop in range(MAX_REDIRECTS + 1):
+                    if flags := url_flags(url):
+                        refusal = HomeNetwork if {"host", "scheme"} & {*flags} else FetchError
+                        raise refusal(("redirect refused: " if hop else "refused: ") + ", ".join(flags))
+                    response = await self._open(client, url, {})
+                    try:
+                        if response.status_code in _REDIRECTS:
+                            if not (location := response.headers.get("location")):
+                                raise FetchError("redirect without a Location")
+                            try:
+                                url = urljoin(url, location)
+                                urlsplit(url).port  # noqa: B018 - it says whether the address can be read
+                            except ValueError:
+                                raise FetchError("redirect refused: its address is malformed") from None
+                            if len(url) > longest:
+                                raise FetchError(f"redirect refused: its address is over {longest:,} characters")
+                            continue
+                        if response.status_code != 200:
+                            raise FetchError(f"HTTP {response.status_code}", status=response.status_code)
+                        _refuse_layers(response)
+                        data = bytearray()
+                        async for chunk in response.aiter_bytes(CHUNK):
+                            data += chunk
+                            if len(data) > limit:
+                                raise FetchError(f"the page is over the {limit // 1024 ** 2} MB limit")
+                        return WebPage(url, bytes(data), response.headers.get("content-type", ""))
+                    finally:
+                        await response.aclose()
+                raise FetchError("too many redirects")
+        except TimeoutError as exc:
+            raise FetchError("the page took too long") from exc
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:  # an address may still be one that httpx can't use
+            raise FetchError(f"reading failed: {type(exc).__name__}") from exc
+
     async def _save(self, response: httpx.Response, final_url: str, project_root: Path,
                     folder: str, name: str, request_id: str, budget: Budget,
                     expected: str | None = None) -> FetchResult:
-        # httpx unpacks every layer in memory before any limit here sees it; one layer it unpacks piece by piece.
-        layers = response.headers.get_list("content-encoding", split_commas=True)
-        if len([layer for layer in layers if layer.strip().lower() not in ("", "identity")]) > 1:
-            raise FetchError("the answer is compressed more than once")
+        _refuse_layers(response)
         # Some sites label a .gz file itself as gzip-encoded: unpacking it would save another file.
         # A packed web page is still unpacked, so that it is named and reported as one.
         as_sent = (expected == "gzip" and not is_page_media(response.headers.get("content-type", ""))

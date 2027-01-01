@@ -33,6 +33,7 @@ FEED_CHARS = 256 * 1024
 TOO_LONG = "it is over the 20 MB limit"
 
 _DROPPED = frozenset({"script", "style", "noscript", "template"})
+MENUS = frozenset({"nav", "footer"})  # not "aside": documentation keeps its notes and warnings there
 _HEADINGS = {f"h{level}": "#" * level + " " for level in range(1, 7)}
 _BLOCKS = frozenset(
     "address article aside blockquote body caption center dd details dialog div dl dt fieldset figcaption figure "
@@ -241,8 +242,9 @@ class _Reader(HTMLParser):
     # Raw text up to its end tag, as in browsers that run scripts: bad markup in it ends there too.
     CDATA_CONTENT_ELEMENTS = (*HTMLParser.CDATA_CONTENT_ELEMENTS, "noscript", "iframe")
 
-    def __init__(self, url: str, *, end: float, xhtml: bool) -> None:
+    def __init__(self, url: str, *, end: Deadline, xhtml: bool, skip: frozenset[str] = frozenset()) -> None:
         super().__init__(convert_charrefs=True)
+        self.skip = skip  # parts of the page to leave out
         self.end, self.xhtml = end, xhtml
         self.base, self.based = _plain_base(url), False
         # Both ways it can come out of `_resolve`, which may drop an empty part of it.
@@ -418,6 +420,8 @@ class _Reader(HTMLParser):
         if tag in _DROPPED:
             if tag != "template" or given.get("shadowrootmode") != "open":  # the inside of a web component is text
                 self.dropped.append(tag)
+        elif tag in self.skip:
+            self.dropped.append(tag)
         elif tag == "base":
             if not self.based and "href" in given:  # an empty one counts too
                 self.based = True
@@ -620,12 +624,22 @@ class _Reader(HTMLParser):
         self._flush()
 
 
-def _in_time(end: float) -> None:
-    if time.monotonic() > end:
+class Deadline:
+    """When the work on a page has to end. It works in a thread, which only it can stop."""
+
+    def __init__(self, seconds: float) -> None:
+        self.at = time.monotonic() + seconds
+
+    def stop(self) -> None:
+        self.at = 0.0
+
+
+def _in_time(end: Deadline) -> None:
+    if time.monotonic() > end.at:
         raise FetchError("it took too long")
 
 
-def _pieces(reader: _Reader, data: bytes, encoding: str, end: float) -> Iterator[bytes]:
+def _pieces(reader: _Reader, data: bytes, encoding: str, end: Deadline) -> Iterator[bytes]:
     written = 0
 
     def piece() -> bytes:
@@ -649,6 +663,21 @@ def _pieces(reader: _Reader, data: bytes, encoding: str, end: float) -> Iterator
     yield piece()
 
 
+def read_text(data: bytes, url: str, *, charset: str | None, xhtml: bool, end: Deadline) -> str:
+    """The page's text for an agent, without its menus and footer. Blocking."""
+
+    encoding = page_encoding(data, charset, xhtml=xhtml)
+
+    def text(skip: frozenset[str]) -> tuple[str, bool]:
+        reader = _Reader(url, end=end, xhtml=xhtml, skip=skip)
+        made = b"".join(_pieces(reader, data, encoding, end)).decode("utf-8").strip()
+        # A part that was never closed would hide the rest of the page, and some pages are nothing but links.
+        return made, not reader.dropped and reader.chars >= 200
+
+    made, whole = text(MENUS)
+    return made if whole else text(frozenset())[0]
+
+
 @dataclass(frozen=True)
 class PageText:
     file: Saved
@@ -668,7 +697,7 @@ def publish_text(project_root: Path, source: str, data: bytes, url: str, request
     folder, _, leaf = source.rpartition("/")
     stem = leaf[: -len(PurePosixPath(leaf).suffix)] if PurePosixPath(leaf).suffix.lower() in (".html", ".htm") else leaf
     stem = safe_name(stem, max_chars=DOWNLOAD_NAME_MAX_CHARS - len(".text.md"))
-    end = time.monotonic() + TEXT_SECONDS
+    end = Deadline(TEXT_SECONDS)
     reader = _Reader(url, end=end, xhtml=xhtml)
     # A name of its own: _PartFile removes a file that already has the part's name.
     with _PartFile(project_root, folder, f"{stem}.text.md", f"{request_id}-{uuid4().hex}") as part:

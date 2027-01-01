@@ -471,6 +471,19 @@ def detect_type(head: bytes, media: str = "") -> str:
     return "text" if text else "binary"
 
 
+def one_line(query: str) -> str:
+    """A web search as it is sent, and shown: blanks and line ends are single spaces, other control characters are left out."""
+
+    return " ".join("".join(char for char in query if char >= " " or char.isspace()).split())
+
+
+def file_kind(head: bytes, media: str = "") -> str | None:
+    """Which known file this is, whatever the site calls it; None for a page, text, or bytes nobody can name."""
+
+    found = detect_type(head, media)
+    return None if found in ("html", "text", "binary") else _TYPE_NAMES[found]
+
+
 def expected_type(filename: str | None, url: str = "", *hops: str) -> str | None:
     """What the link promises: the agent's file name, else the address, else the first redirect
     that names a judged type; None when unsure."""
