@@ -31,7 +31,7 @@ from app.coding import (
     preset_guidance_lists,
     private_resolution_warnings,
 )
-from app import browser_env, converter_env, converter_formats as cf
+from app import browser_env, converter_env, converter_formats as cf, pi_sessions
 from app.converter_models import models_state
 from app.image_view import human_size
 from app.project_git import default_git_exclude, ensure_local_excludes
@@ -459,6 +459,7 @@ async def _unregister_project(request: Request, project_id: str):
         claim = secrets.token_hex(8) if vm is not None else None
         request.app.state.registry.unregister(resolved_project_id, vm_claim=claim)
         request.app.state.notices.forget(resolved_project_id)
+        await asyncio.to_thread(pi_sessions.forget, request.app.state.settings.home, project=resolved_project_id)
     if vm is not None:
         log_other_vm(resolved_project_id, docker.lima_instance if docker else None, vm)
         deleted = False
@@ -553,6 +554,8 @@ async def reset_project(request: Request, project_id: str, scope: str = Form(...
                     scope,
                     view_limit=request.app.state.settings.auto_questions_view_limit,
                 )
+                await asyncio.to_thread(
+                    pi_sessions.forget, request.app.state.settings.home, project=resolved_project_id)
                 if vm is not None:
                     deleting = utc_now()
                     # Read after the reset: its idle time is the default again.

@@ -99,6 +99,7 @@ def render_timeout_controls(request: Request, key: RunKey) -> HTMLResponse:
             "maximum_addition_seconds": maximum_addition_seconds,
             "maximum_addition_minutes": min(240, maximum_addition_seconds // 60),
             "timeout_active": active,
+            "waiting": manager.waiting(key),
             "auto_scope_available": auto_record is not None,
             "auto_future_timeout_seconds": (
                 auto_record.future_turn_timeout_seconds

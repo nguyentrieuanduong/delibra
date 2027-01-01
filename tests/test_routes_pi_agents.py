@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
+import re
 
+import pytest
 from fastapi.testclient import TestClient
 
-from app import platform_support
+from app import pi_sessions, platform_support
 from app.config import Settings
 from app.main import create_app
 from app.model_servers import ModelServer, remove_server, save_server
 from app.models import SessionConfig
-from app.storage import ProjectStore
+from app.storage import ProjectStore, StorageError
 
 HOME = ModelServer("server-" + "a" * 32, "Home", "http://127.0.0.1:9/v1", "qwen", context=32_768)
 AWAY = ModelServer("server-" + "b" * 32, "Away", "http://127.0.0.1:10/v1", "glm", context=32_768)
@@ -126,3 +129,85 @@ def test_the_default_thinking_level_for_new_pi_agents_can_be_changed(tmp_path: P
         agents(client, tmp_path)
         assert "&#34;pi&#34;: {&#34;effort&#34;: &#34;off&#34;" in client.get("/projects/P/chat").text.replace(
             "{&#34;model&#34;: &#34;&#34;, &#34;effort&#34;: &#34;off&#34;", "{&#34;effort&#34;: &#34;off&#34;")
+
+
+def test_a_removed_agent_project_or_server_takes_pis_chats_with_it(tmp_path: Path, monkeypatch) -> None:
+    app = make(tmp_path, monkeypatch, HOME, AWAY)
+    home = tmp_path / "home"
+
+    def chat(server: ModelServer, project: str, agent: str, session: str = "3d7bd495-e947-44ff-8c58-676b9d4b2ace") -> Path:
+        file = pi_sessions.folder(home, server.id, project, agent) / f"2026_{session}.jsonl"
+        file.write_text("{}")
+        return file
+
+    with local(app) as client:
+        store, create = agents(client, tmp_path)
+        assert create().status_code == create(name="You").status_code == create(name="They").status_code == 303
+        project = store.project.id
+        first, second, third = (session.id for session in store.list_sessions())
+        files = [chat(HOME, project, agent) for agent in (first, second, third)]
+        away = chat(AWAY, project, "f" * 32)
+        assert client.post(f"/projects/P/sessions/{first}/delete", follow_redirects=False).status_code == 303
+        assert [file.exists() for file in files] == [False, True, True] and away.exists()
+        monkeypatch.setattr(app.state.manager, "server_in_use", lambda server: server == AWAY.id)
+        assert "An agent is using this model server" in client.post(f"/settings/model-servers/{AWAY.id}/remove").text
+        assert away.exists()
+        assert client.post(f"/settings/model-servers/{HOME.id}/remove", follow_redirects=False).status_code == 303
+        assert away.exists() and not files[1].exists()
+        kept = store.load_session(second)
+        kept.server, kept.cli_session_id = AWAY.id, "4d7bd495-e947-44ff-8c58-676b9d4b2ace"
+        store.save_session(kept)
+        old, new = chat(AWAY, project, second), chat(AWAY, project, second, kept.cli_session_id)
+        unknown = chat(AWAY, "e" * 32, second)
+    with local(make(tmp_path, monkeypatch)) as client:  # the next start removes what no agent goes on with
+        assert [file.exists() for file in (old, new, away, unknown)] == [False, True, False, False]
+        assert client.post("/projects/P/unregister", follow_redirects=False).status_code == 303
+        assert not new.exists()
+
+
+def test_removing_an_entry_lets_waiting_turns_go_on(tmp_path: Path, monkeypatch) -> None:
+    both = replace(AWAY, url=HOME.url, parallel=2)
+    app = make(tmp_path, monkeypatch, HOME, both)
+    with local(app) as client:
+        places, limits = app.state.manager.pi.places, []
+        assert places._limit(HOME.url) == 1  # the lowest one counts
+        monkeypatch.setattr(places, "recheck", lambda: limits.append(places._limit(HOME.url)))
+        assert client.post(f"/settings/model-servers/{HOME.id}/remove", follow_redirects=False).status_code == 303
+        assert limits == [2]
+
+
+@pytest.mark.parametrize("scope", ["history", "agents", "full"])
+def test_a_reset_and_a_restore_take_pis_chats_with_them(tmp_path: Path, monkeypatch, scope: str) -> None:
+    app = make(tmp_path, monkeypatch, HOME)
+    with local(app) as client:
+        store, create = agents(client, tmp_path)
+        create()
+        agent, = store.list_sessions()
+
+        def chat(project: str, copy: str = agent.id) -> Path:
+            file = pi_sessions.folder(tmp_path / "home", HOME.id, project, copy) / "2026_3d7bd495-e947-44ff-8c58-676b9d4b2ace.jsonl"
+            file.write_text("{}")
+            return file
+
+        files, other = [chat(store.project.id), chat(store.project.id, "c" * 32)], chat("e" * 32)  # an agent, a run's copy of one
+
+        def reset():
+            return client.post("/projects/P/reset", data={"scope": scope}, follow_redirects=False)
+
+        with monkeypatch.context() as broken:
+            def full(*_args, **_more):
+                raise StorageError("the disk is full")
+
+            broken.setattr("app.project_reset.write_archive", full)
+            assert "Nothing was cleared" in reset().text
+        assert all(file.exists() for file in files)  # as long as nothing was cleared, the chat goes on
+        assert reset().status_code == 303
+        assert not any(file.exists() for file in files) and other.exists()
+
+        chat(store.project.id)
+        archive, = (store.root / "archive").glob("*.zip")
+        shown = client.get(f"/projects/P/reset/archives/{archive.name}").text
+        sent = dict(re.findall(r'name="(name|level|token)" value="([^"]*)"', shown))
+        done = client.post("/projects/P/reset/restore", data={**sent, "accept_unknown": "true"}, follow_redirects=False)
+        assert done.status_code == 303 and "restored=" in done.headers["location"]
+        assert not files[0].exists() and other.exists()

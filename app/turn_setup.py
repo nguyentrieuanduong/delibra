@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from app.mcp_endpoint import McpTurn
     from app.nested_private import PrivateWatch
     from app.note_tool import NoteTool
+    from app.pi_turns import ServerTurn
     from app.runner import AutoRunRequest, RunRequest
 
 STATELESS_CONTINUATION_WARNING = (
@@ -49,6 +50,8 @@ class TurnPlan:
     channel: ChannelChoice = ChannelChoice("files")
     # R16: the tools its native session started with are gone, so it starts again.
     fresh_native: bool = False
+    # Pi: the model server and model this turn is for.
+    server: ServerTurn | None = None
 
 
 @dataclass(frozen=True)
@@ -139,7 +142,7 @@ def new_round(
         error=None,
         warnings=warnings,
         agent=config.agent,
-        model=config.model,
+        model=plan.server.model if plan.server is not None else config.model,
         effort=config.effort,
         started_at=started_at,
         finished_at=None,

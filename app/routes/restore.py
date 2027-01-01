@@ -8,7 +8,7 @@ import logging
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
-from app import restore
+from app import pi_sessions, restore
 from app.models import Project
 from app.pi_turns import known_servers
 from app.project_routing import request_project
@@ -72,6 +72,7 @@ async def _restore_closed(app, project: Project, name: str, level: str, token: s
             servers=known_servers(app.state.settings.home),
         )
         await asyncio.to_thread(restore.swap, prepared)
+        await asyncio.to_thread(pi_sessions.forget, app.state.settings.home, project=project.id)  # no agent goes on with one
         try:
             await asyncio.to_thread(restore.finish, prepared)
         except restore.RecoveryRequired:

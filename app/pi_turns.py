@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
-from app import platform_support
-from app.model_servers import ModelServer, read_servers
+from app import pi_sessions, platform_support
+from app.model_servers import ModelServer, limits_of, locate, parallel_limit, read_servers
+from app.models import SessionConfig
+from app.pi_sandbox import Launch, PiTools, PiUnavailable, Reach, find_tools, in_thread, prepare
+from app.pi_server_test import TestRecord, current, read_record, read_records
+from app.storage import NotFoundError, ProjectStore, RegistryStore, StorageError
 
 REMOVED = "removed server"
 
@@ -37,8 +42,8 @@ def agent_choice(agent: str, server: str) -> str:
 def pi_choices(home: Path, selected: str) -> list[tuple[str, str]]:
     """The entries for Pi in an agent form's list. The saved one stays, also when its server is gone."""
 
-    here = platform_support.capabilities().os_name == "macOS"
-    choices = {agent_choice("pi", item.id): f"Pi · {item.name}" for item in known_servers(home).values()} if here else {}
+    choices = {} if platform_support.pi_refusal() else {
+        agent_choice("pi", item.id): f"Pi · {item.name}" for item in known_servers(home).values()}
     if split_choice(selected)[0] == "pi":
         choices.setdefault(selected, f"Pi · {REMOVED}")
     return list(choices.items())
@@ -99,3 +104,120 @@ class Places:
             if not line and not self.busy.get(url):
                 del self._waiting[url]
                 self.busy.pop(url, None)
+
+
+@dataclass(frozen=True)
+class ServerTurn:
+    """The server and model of one turn, checked."""
+
+    server: ModelServer
+    model: str
+    tools: PiTools
+
+
+def approve(name: str, approved: str, server: ModelServer) -> str:
+    """The address that may get this chat: the one it had, or a new one the user agreed to for this server."""
+
+    if approved and approved != server.url and server.on_change == "ask":
+        raise StorageError(
+            f"{name}: the address of the model server \"{server.name}\" is now {server.url}; this chat went to {approved}. "
+            "To send the chat to the new address, press Continue here on the agent.")
+    return server.url
+
+
+class PiTurns:
+    """What the runner needs for a turn on a model server. `unsaved`: the test result Settings shows for a server when
+    it could not be saved."""
+
+    def __init__(self, home: Path, registry: RegistryStore, *, find: Callable[[], PiTools] = find_tools,
+                 unsaved: Callable[[str], TestRecord | None] = lambda _server: None) -> None:
+        self.home, self.places = home, Places(self._limit)
+        self._registry, self._find, self._unsaved = registry, find, unsaved
+
+    def _limit(self, url: str) -> int:
+        return parallel_limit(known_servers(self.home), url)
+
+    def ready(self, config: SessionConfig) -> ServerTurn:
+        """Blocking, small files only. Whether this agent may have a turn now; the text of a refusal says what to do."""
+
+        refused = platform_support.pi_refusal()
+        if refused:
+            raise StorageError(refused)
+        try:
+            server = read_servers(self.home)[0].get(config.server)
+        except ValueError as exc:
+            raise StorageError(f"The model servers could not be read: {exc}") from None
+        if server is None:
+            raise StorageError(f"{config.name}: its model server was removed, or its entry in config.json is not valid. "
+                               "See Settings → Agents")
+        if not server.enabled:
+            raise StorageError(f"{config.name}: the model server \"{server.name}\" is switched off in Settings → Agents")
+        model = config.model or server.model
+        try:
+            tools = self._find()
+        except PiUnavailable as exc:
+            raise StorageError(str(exc)) from None
+        record = read_record(read_records(self.home), server, tools.versions, model)
+        unsaved = self._unsaved(server.id)
+        if unsaved is not None and current(unsaved, server, tools.versions, model):
+            record = unsaved
+        if record is None:
+            raise StorageError(f"{config.name}: {model} on the model server \"{server.name}\" has not been tested with the "
+                               "present settings and programs. Enter that model for the server in Settings → Agents, and "
+                               "press Test server. Results of the server's other models are kept")
+        if not record.passed:
+            raise StorageError(f"{config.name}: the last test of {model} on the model server \"{server.name}\" failed. "
+                               "See Settings → Agents")
+        return ServerTurn(server, model, tools)
+
+    def sweep(self) -> None:
+        """At startup: Pi's chats that no agent goes on with any more. Those of a project that can't be read stay."""
+
+        def session_of(server: str, project: str, agent: str) -> str | None:
+            try:
+                config = ProjectStore(self._registry.get(project)).load_session(agent)
+            except NotFoundError:
+                return None
+            return config.cli_session_id if config.server == server else None
+
+        pi_sessions.sweep(self.home, session_of)
+
+    def session_kept(self, config: SessionConfig, project: str, workspace: Path) -> bool:
+        """Blocking. Whether Pi can go on in the chat's own session."""
+
+        place = pi_sessions.folder(self.home, config.server, project, config.id)
+        return pi_sessions.found(place, config.cli_session_id or "", workspace)
+
+    async def launch(self, turn: ServerTurn, store: ProjectStore, config: SessionConfig, arguments: Sequence[str], *,
+                     workspace: Path, writable: Sequence[Path], keep_session: bool, resume_id: str | None) -> Launch:
+        target = await locate(turn.server.url, turn.server.private_http)
+
+        def build() -> Launch:
+            # Since the turn was let in, time has passed: a folder may be a link by now, or the chat's file gone.
+            if (store.workspace_dir(config.id), store.resolve_session_writable_roots(config.id)) != (workspace, tuple(writable)):
+                raise StorageError(f"{config.name}: the folders it may write were changed while the turn started; send it again")
+            sessions = None
+            if keep_session:
+                sessions = pi_sessions.folder(self.home, turn.server.id, store.project.id, config.id)
+                if resume_id is not None and not pi_sessions.found(sessions, resume_id, workspace):
+                    raise StorageError(f"{config.name}: Pi's file of this chat was lost while the turn waited; send it again, "
+                                       "and the chat goes on from its saved history")
+                pi_sessions.keep_only(sessions, resume_id)
+            # The rules name what was checked, never what a link made since then leads to.
+            root = store.project_path.resolve()
+            place, *roots = (root / path.relative_to(store.project_path) for path in (workspace, *writable))
+            # `.delibra` is closed to Pi, but for what its prompts name. A link there would lead elsewhere.
+            named = [store.root / name for name in ("notes.json", "questions.json", "skills")]
+            reach = Reach(
+                place, store.project_path, self._others(store.project.id),
+                read=tuple(file for file in named if file.resolve() == file), write=tuple(roots), read_only=(place / "inputs",))
+            return prepare(self.home.resolve(), turn.tools, turn.server, turn.model, limits_of(turn.server), target, reach,
+                           arguments, session_dir=sessions)
+
+        return await in_thread(Launch.remove, build)
+
+    def _others(self, project_id: str) -> tuple[Path, ...]:
+        """As registered and as macOS sees them, since a rule for a link does not cover what it points to."""
+
+        roots = (Path(item.path) for item in self._registry.list_projects() if item.id != project_id)
+        return tuple(dict.fromkeys(path for root in roots for path in (root, root.resolve())))

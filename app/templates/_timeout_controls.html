@@ -1,3 +1,8 @@
+{% if waiting %}
+<section class="timeout-controls">
+  <p>Waiting for the model server. The time limit of {{ timeout.effective_seconds }}s starts when the turn does.</p>
+</section>
+{% else %}
 <section
   class="timeout-controls"
   data-timeout-controls
@@ -61,3 +66,4 @@
     </div>
   {% endif %}
 </section>
+{% endif %}

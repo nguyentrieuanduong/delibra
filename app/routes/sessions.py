@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable
 from uuid import uuid4
 
 from fastapi import APIRouter, Form, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse, Response
 
+from app import pi_sessions
 from app.agent_defaults import EFFORT_LEVELS, typed_model
 from app.agents.claude import ClaudeAdapter
 from app.agents.codex import CodexAdapter
@@ -585,6 +587,8 @@ async def _delete_session(
         store.require_auto_inactive()
         _project_agent(store, session_id)
         store.delete_session(session_id)
+        await asyncio.to_thread(
+            pi_sessions.forget, request.app.state.settings.home, project=resolved_project_id, agent=session_id)
     if return_to == "settings":
         return _back_to_agents_tab(project)
     return RedirectResponse(project_url(project.name), status_code=303)

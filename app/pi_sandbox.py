@@ -206,6 +206,14 @@ def policy(reach: Reach, *, delibra_home: Path, agent_dir: Path, session_dir: Pa
     if any(_inside(reach.workspace, root) for root in reach.write):
         raise PiUnavailable("A writable folder for Pi cannot contain the agent's own workspace; choose folders "
                             "inside the project instead of the whole project")
+    # srt lets a launch write in a place it may not read, so another project must not lie in one of these at all.
+    for place in (reach.workspace, *reach.write):
+        for other in reach.other_projects:
+            # This project lies in that one: its own files may be written, and nothing else there.
+            own_files = reach.project is not None and _inside(reach.project, other) and _inside(place, reach.project)
+            if _overlap(place, other) and not own_files:
+                raise PiUnavailable(f"The writable folder {place} overlaps another project, {other}. Choose a folder for Pi "
+                                    "that holds no other project")
     hidden, unwritable = (
         [f"{root}/**/{name}{end}" for root in _plain(roots) for name in PRIVATE_NAMES for end in ("", "/**")]
         for roots in ([*shown, tools.node.parent, tools.pi.parent, *code], own))
