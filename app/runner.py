@@ -1783,7 +1783,8 @@ class RunManager:
         self, active: ActiveRun, workflow: WorkflowTurn | None, turn: ServerTurn, prepared: Sequence[Path],
     ) -> tuple[ServerTurn, tuple[Path, ...]]:
         """The wait may have been long: what the turn may use is decided now. The address comes last, so that a turn
-        which ends here has approved none. `prepared`: the writable folders the turn was made for."""
+        refused by what was checked before approves none. One accepted here stays approved, also if the turn then ends unsent.
+        `prepared`: the writable folders the turn was made for."""
 
         store, config = active.store, active.config
         async with self.locks.project_sessions(active.key.project_id, [config.id]):
@@ -1803,9 +1804,9 @@ class RunManager:
             approved, now = config.server_url, await self._server_turn(config, workflow, run, turn)
             if config.server_url != approved:
                 try:
+                    store.save_session(config)
                     if run is not None:
                         store.save_auto_run(run)
-                    store.save_session(config)
                 except BaseException:
                     config.server_url = approved  # saved again when the turn ends
                     raise
@@ -3510,7 +3511,7 @@ class RunManager:
             if scope == "current_and_future_auto" and auto_id is None:
                 raise ConflictError("timeout extension scope is not available")
             if scope == "current_and_future_auto" and active.own_limit:
-                raise ConflictError("Later turns get their model server's own time limit; change it in Settings → Agents")
+                raise ConflictError("Later turns of this agent get its model server's own time limit; change it in Settings → Agents")
             if current.version != expected_version:
                 raise ConflictError("timeout version changed")
             added_seconds = minutes * 60

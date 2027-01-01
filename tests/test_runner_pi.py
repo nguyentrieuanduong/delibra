@@ -318,8 +318,8 @@ async def test_only_files_of_this_projects_own_record_can_be_opened_by_name(tmp_
     (tmp_path / "other/secret.md").write_text("SECRET")
     own = setup.store.root / "manifest.json"
     workspace = setup.store.workspace_dir("a" * 32)
-    # As a damaged run.json could name them: the last three are another project, this one, and its whole record.
-    named = [setup.store.project_path / name for name in (str(own), str(tmp_path / "other/secret.md"), "", ".delibra")]
+    # As a damaged run.json could name them: another project, this one, its whole record, and every chat in it.
+    named = [setup.store.project_path / name for name in (str(own), str(tmp_path / "other/secret.md"), "", ".delibra", ".delibra/sessions")]
     launch = await setup.runner.pi.launch(
         setup.runner.pi.ready(setup.agent()), setup.store, setup.agent(), [], workspace=workspace, writable=(),
         keep_session=False, resume_id=None, shown=named)
@@ -330,6 +330,7 @@ async def test_only_files_of_this_projects_own_record_can_be_opened_by_name(tmp_
     opened = policy["filesystem"]["allowRead"]
     assert str(own) in opened and str(workspace) in opened
     assert str(tmp_path / "other/secret.md") not in opened and str(setup.store.root) not in opened
+    assert str(setup.store.sessions_root) not in opened
 
 
 @pytest.mark.asyncio

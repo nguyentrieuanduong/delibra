@@ -196,7 +196,7 @@ async def test_a_failed_summary_does_not_stop_a_run(tmp_path: Path, monkeypatch)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refused", ["context", "save"])
+@pytest.mark.parametrize("refused", ["context", "save_auto_run", "save_session"])
 async def test_a_refused_turn_approves_no_address_for_the_chat(tmp_path: Path, monkeypatch, refused: str) -> None:
     setup, manager = auto(tmp_path, monkeypatch)
     await setup.reply("Hi")
@@ -210,17 +210,17 @@ async def test_a_refused_turn_approves_no_address_for_the_chat(tmp_path: Path, m
     moved = replace(NEW, on_change="continue", context=NEW.context * (2 if refused == "context" else 1))
     setup.save(moved)
     pass_test(setup.home, moved, setup.tools)
-    if refused == "save":
-        real = ProjectStore.save_auto_run
+    if refused != "context":
+        real = getattr(ProjectStore, refused)
 
-        def full(store: ProjectStore, record) -> None:
-            if any(item.server_url == NEW.url for item in record.participants):
+        def full(store: ProjectStore, saved, **more) -> None:
+            if NEW.url in (item.server_url for item in getattr(saved, "participants", [saved])):
                 raise StorageError("No space left")
-            real(store, record)
+            real(store, saved, **more)
 
-        monkeypatch.setattr(ProjectStore, "save_auto_run", full)
+        monkeypatch.setattr(ProjectStore, refused, full)
     await other.__aexit__(None, None, None)
     record = await wait_for_auto_terminal(manager, setup.project.id, run.id)
     assert record.status not in ("converged", "max_cycles") and len(calls(tmp_path)) == 1
-    # Nothing went to the new address, so neither the run nor the chat may go there unasked later.
+    # The address was not accepted, or could not be saved: neither the run nor the chat may go there unasked later.
     assert record.participants[0].server_url == setup.agent().server_url == SERVER.url

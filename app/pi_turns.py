@@ -231,7 +231,8 @@ class PiTurns:
             root = store.project_path.resolve()
             place, *roots = (root / path.relative_to(store.project_path) for path in (workspace, *writable))
             # `.delibra` is closed to Pi, but for what its prompts name. A link there would lead elsewhere.
-            named = (*(store.root / name for name in ("notes.json", "questions.json", "skills")), *shown)
+            named = (*(store.root / name for name in ("notes.json", "questions.json", "skills")),
+                     *(file for file in shown if file.is_file()))
             reach = Reach(
                 place, store.project_path, self._others(store.project.id),
                 read=tuple(file for file in named if store.root in file.parents and file.resolve() == file),

@@ -1360,7 +1360,9 @@ Every live manual or Auto-owned round shows server-authoritative remaining time,
 deadline, effective budget, and hard cap. Add `+5`, `+15`, `+30`, or a custom whole
 number of minutes from 1 through 240 without restarting the provider. Auto turns
 also offer **Extend current + future Auto turns**, which atomically adds the same
-duration to the active deadline and to turns that have not started. **Extend
+duration to the active deadline and to turns that have not started. It is not
+offered for a Pi agent whose model server has a time limit of its own: that limit
+holds for each of its turns instead of the Auto value. **Extend
 current** affects only the active turn. Each later turn starts with the inherited
 budget but a fresh timeout version and extension audit. Rejected stale, late, or
 over-cap submissions refresh the authoritative controls and never revive a
