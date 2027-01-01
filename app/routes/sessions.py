@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable
 from uuid import uuid4
 
 from fastapi import APIRouter, Form, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse, Response
 
+from app import pi_sessions
 from app.agent_defaults import EFFORT_LEVELS, typed_model
 from app.agents.claude import ClaudeAdapter
 from app.agents.codex import CodexAdapter
+from app.agents.pi import PiAdapter
 from app.models import Project, SessionConfig
+from app.pi_turns import known_servers, split_choice
 from app.platform_support import code_execution_refusal
 from app.project_routing import request_project
 from app.prompts import pass_template
@@ -46,6 +50,7 @@ def _resume_after_config_change(agent: str) -> bool:
     capabilities = {
         "claude": ClaudeAdapter.RESUME_AFTER_CONFIG_CHANGE,
         "codex": CodexAdapter.RESUME_AFTER_CONFIG_CHANGE,
+        "pi": PiAdapter.RESUME_AFTER_CONFIG_CHANGE,
     }
     return capabilities[agent]
 
@@ -58,7 +63,7 @@ def _validated_configuration(
 ) -> tuple[str, str, str, str]:
     effort_levels = EFFORT_LEVELS
     if agent not in effort_levels:
-        raise HTTPException(status_code=422, detail="Agent must be claude or codex")
+        raise HTTPException(status_code=422, detail="Agent must be claude, codex or pi")
     # Empty means the CLI's own default model (user decision 2026-11-18).
     model = validate_field(model, "Model", maximum=200, allow_empty=True)
     try:
@@ -78,6 +83,24 @@ def _validated_configuration(
         allow_empty=True,
     )
     return agent, model, effort, role_instructions
+
+
+PI_NO_SHELL = "Pi agents have no shell yet, so code execution can't be switched on for them"
+
+
+def _chosen_agent(request: Request, choice: str, saved: SessionConfig | None = None) -> tuple[str, str]:
+    """The agent type and, for Pi, its model server. A removed server is no reason to refuse the agent's other fields."""
+
+    agent, server = split_choice(choice)
+    if agent != "pi":
+        return choice, ""
+    if saved is not None and (agent, server) == (saved.agent, saved.server):
+        return agent, server
+    if not server:
+        raise HTTPException(status_code=422, detail="Choose a model server for Pi; add one in Settings → Agents")
+    if server not in known_servers(request.app.state.settings.home):
+        raise HTTPException(status_code=422, detail="This model server no longer exists")
+    return agent, server
 
 
 # An agent's writable roots widen what it may write: this machine only (user
@@ -202,6 +225,9 @@ async def _create_session(
     if code_execution and not is_loopback_client(request):
         _refuse_code_execution()
     name = validate_agent_name(name)
+    agent, server = _chosen_agent(request, agent)
+    if code_execution and agent == "pi":
+        raise ConflictError(PI_NO_SHELL)
     agent, model, effort, role_instructions = _validated_configuration(
         agent, model, effort, role_instructions
     )
@@ -236,6 +262,7 @@ async def _create_session(
             writable_roots=validated_writable_roots,
             create_missing_writable_roots=create_missing_writable_roots,
             code_execution=code_execution,
+            server=server,
         )
         store.create_session(config)
     if request.headers.get("HX-Request") == "true":
@@ -385,7 +412,7 @@ async def _edit_session(
         if name is not None and validate_agent_name(name) != config.name:
             raise ConflictError("agent name is immutable")
         if config.rounds:
-            if agent is not None and agent != config.agent:
+            if agent is not None and _chosen_agent(request, agent, config) != (config.agent, config.server):
                 raise ConflictError("the agent cannot change after the first round")
             if (
                 role_instructions is not None
@@ -416,8 +443,11 @@ async def _edit_session(
             ):
                 config.cli_session_id = None
         elif supplied_configuration:
+            chosen, server = (config.agent, config.server) if agent is None else _chosen_agent(request, agent, config)
+            if server != config.server:
+                config.server, config.server_url = server, ""  # an address is approved for one server
             updated = _validated_configuration(
-                agent if agent is not None else config.agent,
+                chosen,
                 model if model is not None else config.model,
                 effort if effort is not None else config.effort,
                 (
@@ -438,6 +468,8 @@ async def _edit_session(
         )
         if writable_roots_changed:
             config.cli_session_id = None
+        if config.agent == "pi" and (config.code_execution if code_execution is None else code_execution):
+            raise ConflictError(PI_NO_SHELL)
         code_changed = code_execution is not None and code_execution != config.code_execution
         if code_changed:
             # The tools and sandbox change, so the next reply starts a fresh
@@ -525,6 +557,19 @@ async def clear_session_context(
     )
 
 
+@router.post("/projects/{project_id}/sessions/{session_id}/continue-here")
+async def continue_here(
+    request: Request, project_id: str, session_id: str, address: str = Form(...), agent: str | None = Query(None),
+):
+    """The user agreed that this agent's chat goes to the new address of its model server."""
+
+    validate_id(session_id, "session id")
+    project = request_project(request, project_id)
+    await request.app.state.manager.continue_on_server(project.id, session_id, address)
+    return sidebar_response(
+        request, request.app.state.registry.get(project.id), selected_id=agent or session_id, composer_oob=False)
+
+
 @router.post("/projects/{project_id}/sessions/{session_id}/delete")
 async def delete_session(
     request: Request,
@@ -555,6 +600,8 @@ async def _delete_session(
         store.require_auto_inactive()
         _project_agent(store, session_id)
         store.delete_session(session_id)
+        await asyncio.to_thread(
+            pi_sessions.forget, request.app.state.settings.home, project=resolved_project_id, agent=session_id)
     if return_to == "settings":
         return _back_to_agents_tab(project)
     return RedirectResponse(project_url(project.name), status_code=303)

@@ -59,6 +59,7 @@ from app import request_channels
 from app.mcp_endpoint import McpService, McpTurn
 from app.note_tool import NoteTool
 from app.notices import Notices, never_raises
+from app.pi_turns import agreed
 from app.providers import traits
 from app.question_tool import QuestionTool
 from app.quota_notices import QuotaNotices
@@ -548,6 +549,7 @@ class AutoManager:
                 for session in sessions
             ):
                 raise ConflictError("all project sessions must be idle before Auto")
+            await self.runner.approve_servers(store, [by_id[item] for item in requested_ids])
             # Refreshed only now: every session is idle, so no turn reads the
             # folder while it is rewritten.
             skill_snapshot = await asyncio.to_thread(
@@ -559,13 +561,7 @@ class AutoManager:
             skills_index = skill_snapshot.index if skill_snapshot is not None else None
 
             participants = [
-                AutoParticipant(
-                    session_id=session.id,
-                    name=session.name,
-                    agent=session.agent,
-                    model=session.model,
-                    effort=session.effort,
-                )
+                AutoParticipant.of(session)
                 for session in (by_id[session_id] for session_id in requested_ids)
             ]
             baseline, baseline_entries = self.context.build_baseline(store, sessions)
@@ -839,6 +835,11 @@ class AutoManager:
                     raise StorageError(
                         f"Auto participant {participant.name} changed name or provider"
                     )
+                if session.server != participant.server:
+                    raise StorageError(
+                        f"{participant.name} now uses another model server than this run was started with. Choose the "
+                        "earlier one for the agent again, or start a new run"
+                    )
             coders = code_sessions(
                 store, record.kind,
                 [by_id[participant.session_id] for participant in record.participants],
@@ -848,6 +849,8 @@ class AutoManager:
                     store, [(session.name, session.agent) for session in coders],
                     build_versions, docker_checked, docker_refusal,
                 )
+
+            await self.runner.approve_servers(store, [by_id[item.session_id] for item in record.participants], record)
 
             # Every session is idle (checked above), so the folder can be
             # rewritten; the index the resumed turns read is recorded on the
@@ -907,13 +910,7 @@ class AutoManager:
             # live SessionConfig; _validate_auto_request compares the exact tuple
             # and would otherwise reject the first resumed turn.
             record.participants = [
-                AutoParticipant(
-                    session_id=participant.session_id,
-                    name=participant.name,
-                    agent=participant.agent,
-                    model=by_id[participant.session_id].model,
-                    effort=by_id[participant.session_id].effort,
-                )
+                AutoParticipant.of(by_id[participant.session_id])
                 for participant in record.participants
             ]
             record.resumptions = [
@@ -968,6 +965,29 @@ class AutoManager:
             name=f"delibra-auto-{auto_id}",
         )
         self._tasks[(project_id, auto_id)] = task
+        return record
+
+    async def continue_on_server(self, project_id: str, auto_id: str, session_id: str, shown: str) -> AutoRunRecord:
+        """The user agreed that this stopped run's work by one agent goes to its server's new address. The run's material
+        holds the agent's chat too, so the chat moves with it."""
+
+        async with self.locks.registry_project_sessions(project_id, [session_id]):
+            store = ProjectStore(self.registry.get(project_id))
+            store.require_auto_inactive()
+            record = store.load_auto_run(auto_id)
+            place = next((n for n, item in enumerate(record.participants) if item.session_id == session_id), None)
+            if place is None:
+                raise StorageError("This agent is not in this run")
+            participant = record.participants[place]
+            url = agreed(self.settings.home, participant.server, participant.server_url, shown)
+            config = store.load_session(session_id)
+            if config.status == "running":
+                raise ConflictError("This agent is working; wait until its turn ends")
+            record.participants[place] = replace(participant, server_url=url)
+            store.save_auto_run(record)
+            if config.server == participant.server and config.server_url:
+                config.server_url = url
+                store.save_session(config)
         return record
 
     @property

@@ -102,6 +102,8 @@ class TurnRef:
     unconfirmed: list[str] = field(default_factory=list)
     # It asked something blocking and got the answer before it ended, so it did not end the task.
     answered: bool = False
+    # Pi: the files its material named for reading, which its session may open later too. None: it got no material.
+    files: list[str] | None = None
 
 
 @dataclass
@@ -213,6 +215,9 @@ class BoundAgent:
     effort: str
     # What the run was started with: whoever edits the agent later does not steer the run (R7).
     role_instructions: str = ""
+    # Pi: its model server, and the address this run's material may go to.
+    server: str = ""
+    server_url: str = ""
 
 
 @dataclass
@@ -473,7 +478,7 @@ class WorkflowRun:
     def parts(self) -> list[Any]:
         """The run and every record in it that changes in place."""
 
-        return [self, *self.tasks.values(), *self.history, *self.paths, *self.proposals, *self.approval_log]
+        return [self, *self.agents.values(), *self.tasks.values(), *self.history, *self.paths, *self.proposals, *self.approval_log]
 
     def task(self, task_id: str) -> TaskRun:
         found = self.tasks.get(task_id)
@@ -500,6 +505,14 @@ class WorkflowRun:
         data["workflow"] = self.workflow.to_dict()
         for path, saved in zip(self.paths, data["paths"]):
             saved["workflow"] = path.workflow.to_dict() if path.workflow is not None else None
+        # Only Pi uses these. Without them an older version still reads the run, should the user go back to one.
+        for agent in data["agents"].values():
+            if not agent["server"]:
+                del agent["server"], agent["server_url"]
+        for task in (*data["tasks"].values(), *data["history"]):
+            for turn in task["turns"]:
+                if turn["files"] is None:
+                    del turn["files"]
         return {"format": FORMAT, **data}
 
     @classmethod
@@ -1091,9 +1104,14 @@ class WorkflowRunStore:
     def contexts(self, run: WorkflowRun) -> Path:
         return self._dir(run.number) / "contexts"
 
-    def write_context(self, run: WorkflowRun, contents: bytes) -> tuple[Path, str]:
+    def context_path(self, run: WorkflowRun, contents: bytes) -> tuple[Path, str]:
+        """Where `write_context` would put this. The name is its digest, so a file never changes."""
+
         digest = sha256(contents).hexdigest()
-        path = self.contexts(run) / f"{digest}.md"
+        return self.contexts(run) / f"{digest}.md", digest
+
+    def write_context(self, run: WorkflowRun, contents: bytes) -> tuple[Path, str]:
+        path, digest = self.context_path(run, contents)
         if not path.exists():
             atomic_write_bytes(path, contents)
         return path, digest

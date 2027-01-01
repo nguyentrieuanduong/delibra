@@ -33,6 +33,8 @@ from app.prompts import load_prompts
 from app.notices import Notices, REPLY_SECONDS, never_raises, short
 from app.questions import Question
 from app.quota_notices import QuotaNotices
+from app.pi_turns import agreed
+from app.providers import traits
 from app.runner import RunManager, WorkflowTurn
 from app.storage import (
     ConflictError, LockCoordinator, NotFoundError, ProjectStore, RegistryStore, StorageError,
@@ -214,15 +216,18 @@ class WorkflowManager:
         topic, allowed = checked_text(topic, "Topic", TOPIC_MAX), checked_limits(workflow, limits or {})
         async with self._project_to_itself(project_id) as store:
             sessions = {item.id: item for item in store.list_sessions()}
-            agents: dict[str, BoundAgent] = {}
+            configs: dict[str, SessionConfig] = {}
             for role in used_roles(workflow):
                 config = sessions.get(chosen.get(role, ""))
                 if config is None:
                     raise StorageError(f"Choose an agent for {role}")
-                agents[role] = BoundAgent(config.id, config.name, config.agent, config.model, config.effort,
-                                          config.role_instructions)
-            if len({item.session_id for item in agents.values()}) != len(agents):
+                configs[role] = config
+            if len({item.id for item in configs.values()}) != len(configs):
                 raise StorageError("Choose a different agent for each role")
+            await self.runner.approve_servers(store, list(configs.values()))
+            agents = {role: BoundAgent(config.id, config.name, config.agent, config.model, config.effort,
+                                       config.role_instructions, config.server, config.server_url)
+                      for role, config in configs.items()}
             files = WorkflowRunStore(store)
             run = files.create(uuid4().hex, workflow, topic, agents, local=local, limits=allowed,
                                auto_branches=auto_branches)
@@ -725,7 +730,7 @@ class WorkflowManager:
         run = live.run
         # Read again for every turn: the project's folder, the agent and its access can change.
         store = ProjectStore(self.registry.get(run.project_id))
-        config = await self._session(store, live, item, task, role)
+        config, bound = await self._session(store, live, item, task, role), run.agents[role]
         await self._check_quota(config)
         allowed = self.access(store, config), self.written(store, config)
 
@@ -734,6 +739,10 @@ class WorkflowManager:
             if self._outdated(now, copy) or (self.access(now, copy), self.written(now, copy)) != allowed:
                 raise _AccessChanged
 
+        def moved(url: str) -> None:
+            with self._action(live.files, run, None):
+                bound.server_url = url
+
         async with self.pool.slot(run.project_id, config.id, allowed[0], lambda: self._wanted(live, task), allowed[1]):
             self._check_lan(run, store)
             # Fixed before the material is made; nothing else changes this task while its turn runs.
@@ -741,11 +750,15 @@ class WorkflowManager:
                      if phase != "preparation" and (form := current_form(run, task.id, kind)) is not None}
             native_chat = phase == "chat" and message is not None and config.cli_session_id is not None
             context: tuple[Path, str] | None = None
+            to_read: set[str] = set()
             requests = self._requests(live, item, task, config.id, role, phase, cycle, material=not native_chat)
             if not native_chat:
                 material = await asyncio.to_thread(
-                    render_context, run, live.files, task.id, phase, limit=self.settings.stateless_history_limit)
+                    render_context, run, live.files, task.id, phase, limit=self.settings.stateless_history_limit, to_read=to_read)
                 context = await asyncio.to_thread(live.files.write_context, run, material)
+            else:  # its session goes on, and knows the files it was told of at its start
+                to_read.update(next((turn.files for turn in reversed(task.turns)
+                                     if turn.session_id == config.id and turn.files is not None), ()))
             prompts = await asyncio.to_thread(load_prompts, self.settings.home, store)
             others = await asyncio.to_thread(other_folders, run, live.files, item)
 
@@ -763,9 +776,11 @@ class WorkflowManager:
                 raise NoLongerWanted
             key = await self.runner.start_workflow_turn(
                 run.project_id, config.id,
-                WorkflowTurn(run.id, phase, prompt, *(context or (None, None)), check, requests), local=True)
+                WorkflowTurn(run.id, phase, prompt, *(context or (None, None)), check, requests, tuple(sorted(to_read)),
+                             lambda: bound.server_url, moved), local=True)
             turn = TurnRef(config.id, key.round_n, role, phase, "running", cycle=cycle,
-                           question=message if phase == "follow_up" else None, shown={} if context is None else shown)
+                           question=message if phase == "follow_up" else None, shown={} if context is None else shown,
+                           files=sorted(to_read) if context is not None and traits(config.agent).model_server else None)
             task.turns.append(turn)
             try:
                 self._save(live.files, run)
@@ -958,7 +973,7 @@ class WorkflowManager:
                 create_missing_writable_roots=source.create_missing_writable_roots,
                 code_execution=source.code_execution, code_grants=list(source.code_grants),
                 code_hosts=list(source.code_hosts),
-                workflow=WorkflowSession(run.id, task.id, bound.session_id),
+                workflow=WorkflowSession(run.id, task.id, bound.session_id), server=bound.server, server_url=bound.server_url,
             ))
             task.sessions[role] = session_id
             self._save(live.files, run)
@@ -1113,6 +1128,18 @@ class WorkflowManager:
             if task.pause == "form":
                 task.form_turns = 0
             task.status, task.reason, task.pause = "running", None, None
+        return run
+
+    async def continue_on_server(self, project_id: str, number: int, role: str, shown: str) -> WorkflowRun:
+        """The user agreed that this run's work goes to the new address of a role's model server."""
+
+        files, run, live = self._input(project_id, number)
+        bound = run.agents.get(role)
+        if bound is None:
+            raise StorageError("This run has no such role")
+        url = agreed(self.settings.home, bound.server, bound.server_url, shown)
+        with self._action(files, run, live):
+            bound.server_url = url
         return run
 
     async def add_cycles(self, project_id: str, number: int, task_id: str, cycles: int) -> WorkflowRun:

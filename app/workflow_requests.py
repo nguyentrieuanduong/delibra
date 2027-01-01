@@ -134,6 +134,12 @@ class TurnRequests:
             self._view = workspace / QUESTIONS_DIR / VIEW_COPY_NAME
             atomic_write_bytes(self._view, view.data)
 
+    @property
+    def view(self) -> Path | None:
+        """The file with the answers that this turn is told to read."""
+
+        return self._view
+
     def begin(self, round_n: int) -> None:
         if self.questions is None or not self.asks:
             return

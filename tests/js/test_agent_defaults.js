@@ -11,7 +11,7 @@ function option(agent, value) {
 function fakeForm(defaults) {
   const model = { value: "opus", dataset: {} };
   const options = [option("claude", "low"), option("claude", "high"), option("claude", "max"),
-                   option("codex", "minimal"), option("codex", "high"), option("codex", "xhigh")];
+                   option("codex", "minimal"), option("codex", "high"), option("codex", "xhigh"), option("pi", "medium")];
   const effort = {
     dataset: {},
     querySelector(selector) {
@@ -60,4 +60,10 @@ test("a form without defaults, or with broken ones, is left alone", function () 
   assert.equal(applyAgentDefaults(form, "codex"), false);
   assert.equal(applyAgentDefaults(fakeForm({}), "codex"), false);
   assert.equal(form.model.value, "opus");
+});
+
+test("every model server of Pi uses Pi's own default", function () {
+  const form = fakeForm({ ...DEFAULTS, pi: { model: "", effort: "medium" } });
+  assert.equal(applyAgentDefaults(form, "pi:server-" + "a".repeat(32)), true);
+  assert.deepEqual(form.options.filter((item) => item.selected).map((item) => [item.agent, item.value]), [["pi", "medium"]]);
 });

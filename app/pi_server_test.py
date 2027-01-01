@@ -23,6 +23,7 @@ from app.pi_launch import run_launch
 from app.pi_sandbox import (
     Launch, PiTools, PiUnavailable, Reach, check_programs, find_tools, in_thread, launches_dir, new_root, prepare,
 )
+from app.platform_support import PI_NEEDS_MACOS
 from app.storage import StorageError, atomic_write_json, utc_now
 
 STEP_SECONDS = 300.0  # a home server may first have to load the model
@@ -57,7 +58,7 @@ async def test_server(home: Path, server: ModelServer, projects: Projects, *, fi
     versions = ""
     try:
         if platform.system() != "Darwin":
-            raise PiUnavailable("Pi agents are not available on this system yet; they need macOS")
+            raise PiUnavailable(PI_NEEDS_MACOS)
         tools = await in_thread(None, find)
         versions = tools.versions
         async with contextlib.aclosing(_steps(home, tools, server, projects, seconds)) as found:

@@ -13,6 +13,7 @@ from app.agents.base import (
     McpLaunch,
     NESTED_PRIVATE,
     RunContext,
+    stateless_prompt,
     system_instructions,
     model_option,
 )
@@ -353,7 +354,7 @@ class ClaudeAdapter:
             if context.resume_strategy == "native" and context.resume_id:
                 argv.extend(["--resume", context.resume_id])
             prompt = (
-                self._stateless_prompt(config, context)
+                stateless_prompt(config, context)
                 if context.resume_strategy == "stateless"
                 else context.user_prompt
             )
@@ -421,7 +422,7 @@ class ClaudeAdapter:
 
         prompt = context.user_prompt
         if context.resume_strategy == "stateless":
-            prompt = self._stateless_prompt(config, context)
+            prompt = stateless_prompt(config, context)
         return Command(argv=argv, stdin=prompt)
 
     def _code_turn_argv(self, config: SessionConfig, context: RunContext) -> list[str]:
@@ -494,24 +495,6 @@ class ClaudeAdapter:
             "--safe-mode", "--setting-sources", "", "--strict-mcp-config",
             "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands", "--no-chrome",
         ]
-
-    @staticmethod
-    def _stateless_prompt(config: SessionConfig, context: RunContext) -> str:
-        history = "\n".join(f"- {path.as_posix()}" for path in context.staged_history)
-        source = (
-            f"\nStaged source document: {context.staged_source.as_posix()}\n"
-            if context.staged_source is not None
-            else ""
-        )
-        return context.prompts.render(
-            "stateless_claude",
-            role_instructions=(
-                "They are in your system prompt." if context.system_once else system_instructions(config, context)
-            ),
-            history=history or "- none",
-            source=source,
-            user_prompt=context.user_prompt,
-        )
 
     def parse_line(self, line: str) -> list[AgentEvent]:
         if not line.strip():

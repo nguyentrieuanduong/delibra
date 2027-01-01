@@ -14,7 +14,7 @@ from app.providers import PROVIDERS, ProviderTraits, traits
 
 
 def test_every_supported_provider_has_an_entry() -> None:
-    assert set(PROVIDERS) == set(REQUEST_CHANNEL_PROVIDERS)
+    assert set(PROVIDERS) == {*REQUEST_CHANNEL_PROVIDERS, "pi"}  # Pi uses files only, so it has no such choice
 
 
 def test_a_name_without_an_entry_has_no_special_behaviour() -> None:

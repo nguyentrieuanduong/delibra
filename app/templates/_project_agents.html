@@ -1,5 +1,5 @@
 {% from "_path_picker_macros.html" import code_execution_field, writable_roots_field %}
-{% from "_form_macros.html" import effort_options, takes_effect %}
+{% from "_form_macros.html" import agent_options, effort_options, takes_effect %}
 <section aria-labelledby="agents-heading">
   <h2 id="agents-heading">Sessions</h2>
   {{ takes_effect("new_agent") }}
@@ -18,14 +18,13 @@
       </label>
       <label>Agent
         <select name="agent" required data-agent-select>
-          <option value="claude"{% if c_agent == 'claude' %} selected{% endif %}>Claude</option>
-          <option value="codex"{% if c_agent == 'codex' %} selected{% endif %}>Codex</option>
+          {{ agent_options(c_agent) }}
         </select>
       </label>
-      <label>Model {% set c_default = agent_defaults()[c_agent] %}<input name="model" maxlength="200" value="{{ c.get('model', c_default.model) }}" placeholder="CLI default"{% if 'model' in c %} data-edited="true"{% endif %}></label>
+      <label>Model {% set c_default = agent_defaults()[c_agent.split(':')[0]] %}<input name="model" maxlength="200" value="{{ c.get('model', c_default.model) }}" placeholder="CLI default"{% if 'model' in c %} data-edited="true"{% endif %}></label>
       <label>Effort
         <select name="effort" required data-effort-select{% if 'effort' in c %} data-edited="true"{% endif %}>
-          {{ effort_options(effort_levels, c_agent, c.get('effort', c_default.effort)) }}
+          {{ effort_options(effort_levels, c_agent.split(':')[0], c.get('effort', c_default.effort)) }}
         </select>
       </label>
       <label>Role instructions
@@ -43,10 +42,10 @@
     <div class="sessions">
       {% for session in sessions %}
         {% set e = typed if typed.get('form') == 'edit:' ~ session.id else {} %}
-        {% set e_agent = e.get('agent', session.agent) %}
+        {% set e_agent = e.get('agent', agent_choice(session.agent, session.server)) %}
         <article class="session-card">
           <h3><a href="{{ project_url(project.name, '/sessions/' ~ session.id) }}">{{ session.name }}</a></h3>
-          <p>{{ session.agent }} · {{ session.model|model_label }} · {{ session.effort }}{% if session.code_execution %} · code execution{% endif %} · {{ session.status }}</p>
+          <p>{{ session.agent }} · {{ session.model|model_label(session.agent, session.server) }} · {{ session.effort }}{% if session.code_execution %} · code execution{% endif %} · {{ session.status }}</p>
           <details{% if e %} open{% endif %}>
             <summary>Edit</summary>
             <form method="post" action="{{ project_url(project.name, '/sessions/' ~ session.id ~ '/edit') }}" data-session-config-form data-agent="{{ e_agent }}">
@@ -56,8 +55,7 @@
               {% if not session.rounds %}
                 <label>Agent
                   <select name="agent" data-agent-select>
-                    <option value="claude"{% if e_agent == 'claude' %} selected{% endif %}>Claude</option>
-                    <option value="codex"{% if e_agent == 'codex' %} selected{% endif %}>Codex</option>
+                    {{ agent_options(e_agent) }}
                   </select>
                 </label>
               {% else %}
@@ -66,7 +64,7 @@
                 <label>Model <input name="model" maxlength="200" value="{{ e.get('model', session.model) }}" placeholder="CLI default"></label>
                 <label>Effort
                   <select name="effort" required data-effort-select>
-                    {{ effort_options(effort_levels, e_agent, e.get('effort', session.effort)) }}
+                    {{ effort_options(effort_levels, e_agent.split(':')[0], e.get('effort', session.effort)) }}
                   </select>
                 </label>
               {% if not session.rounds %}
@@ -80,8 +78,9 @@
               {{ writable_roots_field("Additional writable roots", e.get('writable_roots', session.writable_roots|join('\n')), coding_local,
                                       e.get('create_missing_writable_roots') if 'create_missing_writable_roots' in e else session.create_missing_writable_roots,
                                       "session-writable-roots-" ~ session.id, project_url(project.name, "/browse")) }}
+              {% if session.agent == "pi" and session.rounds %}<p class="hint">Pi agents have no shell yet, so code execution is not offered.</p>{% else %}
               {{ code_execution_field(e.get('code_execution') == 'true' if 'code_execution' in e else session.code_execution,
-                                      coding_local, code_reason) }}
+                                      coding_local, code_reason) }}{% endif %}
               {% with grants=agent_grants_view(project, session, coding_local) %}{% include "_code_grants.html" %}{% endwith %}
               <button type="submit" data-disable-during-auto{% if session.status == 'running' or auto_active %} disabled{% endif %}{% if auto_active %} data-auto-disabled="true"{% endif %}>Save</button>
             </form>

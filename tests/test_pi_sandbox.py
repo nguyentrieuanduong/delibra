@@ -151,7 +151,7 @@ def test_another_program_called_srt_is_refused(tmp_path: Path) -> None:
 
 
 def rules(tmp_path: Path, target: Destination = LAN, tools: PiTools | None = None, **reach: object) -> dict:
-    return policy(Reach(tmp_path / "p/.delibra/w", **{"project": tmp_path / "p", **reach}), delibra_home=tmp_path / "d",
+    return policy(Reach(**{"workspace": tmp_path / "p/.delibra/w", "project": tmp_path / "p", **reach}), delibra_home=tmp_path / "d",
                   agent_dir=tmp_path / "d/l/agent", session_dir=tmp_path / "d/s", temp=tmp_path / "d/l/tmp",
                   tools=tools or fake_tools(tmp_path), target=target, home=tmp_path / "home")
 
@@ -195,6 +195,27 @@ def test_programs_inside_a_project_do_not_open_it(tmp_path: Path, program: str, 
     with pytest.raises(PiUnavailable, match="outside your projects"):
         rules(tmp_path, tools=tools, other_projects=(tmp_path / folder,))
     assert rules(tmp_path, tools=replace(tools, read_roots=(tmp_path / "home/node/bin",)))
+
+
+@pytest.mark.parametrize(("folder", "other"), [("p/out", "p/out/Other"), ("p/out", "P/OUT/Other"), ("p/out/Other/sub", "p/out/Other"),
+                                               ("p/other", "p/.delibra/w/made")])
+def test_no_writable_folder_overlaps_another_project(tmp_path: Path, folder: str, other: str) -> None:
+    # srt 0.0.84 lets a launch write in a place it may not read.
+    with pytest.raises(PiUnavailable, match="another project"):
+        rules(tmp_path, write=(tmp_path / folder,), other_projects=(tmp_path / other,))
+    assert rules(tmp_path, write=(tmp_path / folder,), other_projects=(tmp_path / "p/beside",))
+
+
+def test_a_project_inside_another_one_writes_only_its_own_files(tmp_path: Path) -> None:
+    inner = tmp_path / "outer/p"
+
+    def write(place: Path) -> dict:
+        return rules(tmp_path, workspace=inner / ".delibra/w", project=inner, write=(place,), other_projects=(tmp_path / "outer",))
+
+    files = write(inner / "out")["filesystem"]
+    assert str(inner / "out") in files["allowWrite"] and str(tmp_path / "outer") in files["denyRead"]
+    with pytest.raises(PiUnavailable, match="another project"):
+        write(tmp_path / "outer/beside")
 
 
 def test_a_writable_folder_cannot_hold_the_workspace(tmp_path: Path) -> None:

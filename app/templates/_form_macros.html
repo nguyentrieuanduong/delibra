@@ -1,3 +1,20 @@
+{#- The user agrees that a Pi agent's work goes to its model server's new address. `more`: how the page changes after it.
+    `also`: what else goes there. #}
+{% macro continue_here(server, approved, url, what, more, role=none, also="") %}<div class="notice">
+  <p>The address of the model server “{{ server.name }}” is now {{ server.url }}. {{ what }} went to {{ approved }}, and nothing more is sent until you agree to the new address.{% if also %} {{ also }}{% endif %}</p>
+  <form method="post" action="{{ url }}" hx-post="{{ url }}" data-refusal-popup {{ more }} hx-on::after-request="if (event.detail.successful) this.closest('.notice')?.remove()">
+    <input type="hidden" name="address" value="{{ server.url }}">{% if role is not none %}<input type="hidden" name="role" value="{{ role }}">{% endif %}
+    <button type="submit">Continue here</button>
+  </form>
+</div>{% endmacro %}
+{#- `choice`: "claude", "codex" or "pi:<server id>". One entry per model server, so no form needs a second list. #}
+{% macro agent_options(choice) -%}
+  <option value="claude"{% if choice == 'claude' %} selected{% endif %}>Claude</option>
+  <option value="codex"{% if choice == 'codex' %} selected{% endif %}>Codex</option>
+  {% for value, label in pi_choices(choice) %}<option value="{{ value }}"{% if choice == value %} selected{% endif %}>{{ label }}</option>
+  {% endfor %}
+{%- endmacro %}
+
 {% macro effort_options(effort_levels, active_provider, selected_effort) -%}
   {% for provider, levels in effort_levels.items() %}
     <optgroup label="{{ provider|title }}" data-effort-agent="{{ provider }}"{% if provider != active_provider %} disabled{% endif %}>

@@ -370,8 +370,15 @@ async def research_admission(provider: str, cli_version: str | None, *, purpose:
             f"(found {capabilities().os_name})")
 
 
+PI_NEEDS_MACOS = "Pi agents are not available on this system yet; they need macOS"
+
+
+def pi_refusal() -> str | None:
+    return None if current_system() == "darwin" else PI_NEEDS_MACOS
+
+
 def _label(provider: str) -> str:
-    return "Claude" if provider == "claude" else "Codex" if provider == "codex" else provider
+    return {"claude": "Claude", "codex": "Codex", "pi": "Pi"}.get(provider, provider)
 
 
 async def linux_research_admission(

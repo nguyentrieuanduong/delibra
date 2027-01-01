@@ -337,10 +337,10 @@ async def test_a_preview_counts_until_its_thread_has_ended(tmp_path: Path, monke
             transport=httpx.ASGITransport(app=app, client=LOCAL), base_url="http://localhost") as client:
             data = form((await client.get(f"{prefix}/reset/archives/{name}")).text)
 
-            def slow(*args):
+            def slow(*args, **more):
                 reading.set()
                 assert read_on.wait(5)
-                result = preview(*args)
+                result = preview(*args, **more)
                 order.append("read")
                 return result
 

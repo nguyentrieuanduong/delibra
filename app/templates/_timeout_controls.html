@@ -1,3 +1,8 @@
+{% if waiting %}
+<section class="timeout-controls">
+  <p>Waiting for the model server. The time limit of {{ timeout.effective_seconds }}s starts when the turn does.</p>
+</section>
+{% else %}
 <section
   class="timeout-controls"
   data-timeout-controls
@@ -15,6 +20,7 @@
     · up to {{ maximum_addition_seconds }}s more
     {% if auto_scope_available %}· future Auto turns {{ auto_future_timeout_seconds }}s{% endif %}
   </p>
+  {% if own_limit %}<p class="hint">Later turns of this agent get its model server's own time limit. Change it in Settings → Agents.</p>{% endif %}
   {% if timeout_active and maximum_addition_minutes > 0 %}
     <form
       data-timeout-extension-form
@@ -61,3 +67,4 @@
     </div>
   {% endif %}
 </section>
+{% endif %}

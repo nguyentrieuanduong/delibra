@@ -1,5 +1,5 @@
 {% from "_path_picker_macros.html" import code_execution_field, writable_roots_field %}
-{% from "_form_macros.html" import effort_options, takes_effect %}
+{% from "_form_macros.html" import agent_options, continue_here, effort_options, takes_effect %}
 <article
   class="agent-card{% if agent_view.selected %} selected{% endif %}"
   data-session-id="{{ agent_view.session.id }}"
@@ -18,14 +18,16 @@
           {% if agent_view.selected %}aria-current="true"{% endif %}
         >{{ agent.name }}</a>
       </h3>
-      <p class="agent-card-model">{{ agent.model|model_label }} · {{ agent.effort }}{% if agent.code_execution %} · code execution{% endif %}{% if sandbox_off(agent.agent) %} · <span class="warning">Sandbox off (config.json)</span>{% endif %}</p>
+      <p class="agent-card-model">{{ agent.model|model_label(agent.agent, agent.server) }} · {{ agent.effort }}{% if agent.agent == "pi" %} · no web search{% endif %}{% if agent.code_execution %} · code execution{% endif %}{% if sandbox_off(agent.agent) %} · <span class="warning">Sandbox off (config.json)</span>{% endif %}</p>
     </div>
     {% with agent_card_oob=false %}{% include "_agent_status.html" %}{% endwith %}
   </div>
+  {% set moved = moved_server(agent.server, agent.server_url) if agent.server else none %}
+  {% if moved %}<div id="moved-{{ agent.id }}">{{ continue_here(moved, agent.server_url, project_url(project.name, '/sessions/' ~ agent.id ~ '/continue-here?agent=' ~ (selected_session.id if selected_session else agent.id)), "This agent's chat", 'hx-target="#agent-sidebar" hx-swap="outerHTML"'|safe) }}</div>{% endif %}
   {# Collapsed on render; app.js reopens what the reader opened (user, 2026-11-13). #}
   <details class="agent-details">
     <summary>Agent information</summary>
-    <p>{{ agent.agent }} · {{ agent.model|model_label }} · {{ agent.effort }}</p>
+    <p>{{ agent.agent }} · {{ agent.model|model_label(agent.agent, agent.server) }} · {{ agent.effort }}</p>
     <section class="agent-role" aria-label="Role instructions">
       <h4>Role instructions</h4>
       {% if agent.role_instructions %}
@@ -109,8 +111,7 @@
         {% if not agent.rounds %}
           <label>Agent
             <select name="agent" data-agent-select>
-              <option value="claude"{% if agent.agent == 'claude' %} selected{% endif %}>Claude</option>
-              <option value="codex"{% if agent.agent == 'codex' %} selected{% endif %}>Codex</option>
+              {{ agent_options(agent_choice(agent.agent, agent.server)) }}
             </select>
           </label>
         {% else %}
@@ -131,7 +132,7 @@
           <p class="immutability-hint">Role instructions cannot change after the first round.</p>
         {% endif %}
         {{ writable_roots_field("Additional writable roots", agent.writable_roots|join('\n'), coding_local, agent.create_missing_writable_roots) }}
-        {{ code_execution_field(agent.code_execution, coding_local, agent_view.code_reason) }}
+        {% if agent.agent == "pi" and agent.rounds %}<p class="hint">Pi agents have no shell yet, so code execution is not offered.</p>{% else %}{{ code_execution_field(agent.code_execution, coding_local, agent_view.code_reason) }}{% endif %}
         {% with grants=agent_grants_view(project, agent, coding_local) %}{% include "_code_grants.html" %}{% endwith %}
         <button type="submit" data-disable-during-auto{% if agent.status == 'running' or auto_active %} disabled{% endif %}{% if auto_active %} data-auto-disabled="true"{% endif %}>Save</button>
       </form>

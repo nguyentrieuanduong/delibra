@@ -4,6 +4,7 @@
 {# After success only this field is emptied; a refusal keeps the text. #}
 {% macro cleared() %}hx-on::after-request="if (event.detail.successful) this.reset()"{% endmacro %}
 {% from "_time_macros.html" import stamp %}
+{% from "_form_macros.html" import continue_here %}
 {% from "_workflow_forms.html" import record_view, items_view, versions_view, record_fields, item_fields, review_view, choice_view, earlier_view, question_view with context %}
 <div id="workflow-status">
   <h1>Run {{ run.number }} · {{ run.workflow.name }}</h1>
@@ -15,6 +16,9 @@
   </div>
   {% if active %}<p class="hint">Pause lets the current turns finish; then you can use Chat and Auto, and resume later.</p>{% endif %}
   {% if open and alone_agents %}<p class="notice">{{ alone_agents|join(", ") }}: Delibra cannot limit what {{ "this agent writes" if alone_agents|length == 1 else "these agents write" }}, so {{ "its" if alone_agents|length == 1 else "their" }} turns run alone in this project.</p>{% endif %}
+  {% if open %}{% for role, bound in run.agents.items() if bound.server %}{% set moved = moved_server(bound.server, bound.server_url) %}{% if moved %}
+    {{ continue_here(moved, bound.server_url, run_url ~ "/continue-here", "The work of " ~ role ~ " in this run", 'hx-swap="none"'|safe, role=role) }}
+  {% endif %}{% endfor %}{% endif %}
   <details id="workflow-topic" hx-preserve="true"><summary>Topic</summary><p class="workflow-text">{{ run.topic }}</p></details>
   {% for proposal in proposals %}
     <section class="notice workflow-proposal" aria-label="Proposed change {{ proposal.id }}">

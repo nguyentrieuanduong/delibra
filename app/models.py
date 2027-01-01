@@ -18,7 +18,7 @@ AUTO_FORMAT = "delibra-auto/1"
 # Every numerator Phase 0 proved, named at the point of use so a later gate can
 # change one provider's source without silently reinterpreting stored data.
 NUMERATOR_SOURCES = frozenset(
-    {"claude_final_assistant", "codex_last_token_usage"}
+    {"claude_final_assistant", "codex_last_token_usage", "pi_last_answer"}
 )
 
 
@@ -198,6 +198,13 @@ class AutoParticipant:
     agent: str
     model: str
     effort: str
+    # Pi: its model server, and the address the run's material may go to.
+    server: str = ""
+    server_url: str = ""
+
+    @classmethod
+    def of(cls, session: "SessionConfig") -> "AutoParticipant":
+        return cls(session.id, session.name, session.agent, session.model, session.effort, session.server, session.server_url)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AutoParticipant":
@@ -207,10 +214,12 @@ class AutoParticipant:
             agent=str(data["agent"]),
             model=str(data["model"]),
             effort=str(data["effort"]),
+            server=str(data.get("server", "")),
+            server_url=str(data.get("server_url", "")),
         )
 
     def to_dict(self) -> dict[str, str]:
-        return asdict(self)
+        return {key: value for key, value in asdict(self).items() if value or key not in ("server", "server_url")}
 
 
 @dataclass(frozen=True)
@@ -1404,6 +1413,10 @@ class SessionConfig:
     cli_session_channel: str | None = None
     # Set only on a workflow task's session; absent (None) on every project agent.
     workflow: WorkflowSession | None = None
+    # Pi only: the id of its model server, and the address its chat may be sent to. Set by the first turn, a run it
+    # takes part in, or the user's "Continue here". Not in other agents' files.
+    server: str = ""
+    server_url: str = ""
 
     def __post_init__(self) -> None:
         if type(self.round_floor) is not int or self.round_floor < 0:
@@ -1455,6 +1468,8 @@ class SessionConfig:
             workflow=(
                 WorkflowSession.from_dict(data["workflow"]) if data.get("workflow") is not None else None
             ),
+            server=str(data.get("server", "")),
+            server_url=str(data.get("server_url", "")),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1472,6 +1487,9 @@ class SessionConfig:
         )
         if self.workflow is None:
             del result["workflow"]  # agents' files stay as they were
+        for name in ("server", "server_url"):
+            if not result[name]:
+                del result[name]
         return result
 
 

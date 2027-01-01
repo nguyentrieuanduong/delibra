@@ -381,13 +381,22 @@ function shouldClearChatError(requestPath) {
   return !/^\/projects\/[^/]+\/files(?:\/(?:view|focus))?\/?$/.test(pathname);
 }
 
+// "claude", or "pi:<server id>": one entry per model server.
+function agentType(choice) {
+  return String(choice || "").split(":", 1)[0];
+}
+
 function syncEffortOptions(form) {
   const agentSelect = form.querySelector("[data-agent-select]");
   const effortSelect = form.querySelector("[data-effort-select]");
   if (!effortSelect) {
     return;
   }
-  const agent = agentSelect ? agentSelect.value : form.dataset.agent;
+  const agent = agentType(agentSelect ? agentSelect.value : form.dataset.agent);
+  const model = form.querySelector('input[name="model"]');
+  if (model) {
+    model.placeholder = agent === "pi" ? "The server's model" : "CLI default";
+  }
   const groups = effortSelect.querySelectorAll("[data-effort-agent]");
   groups.forEach(function (group) {
     group.disabled = group.dataset.effortAgent !== agent;
@@ -405,8 +414,9 @@ function syncEffortOptions(form) {
 
 // New-agent forms carry each agent type's default model and effort
 // (Settings → Agents). Switching the type fills them in, except a field the
-// user already edited in this form. An empty model means the CLI default.
-function applyAgentDefaults(form, agent) {
+// user already edited in this form. An empty model means the CLI default, or for Pi the server's.
+function applyAgentDefaults(form, choice) {
+  const agent = agentType(choice);
   let defaults;
   try {
     defaults = JSON.parse(form.dataset.agentDefaults || "")[agent];

@@ -37,6 +37,7 @@ from app.agents.base import (
 )
 from app.security import CODE_EXECUTION_HERE
 from app.agents.codex import chat_instructions
+from app.agents.pi import turn_note as pi_turn_note
 from app.agents.errors import CODEX_AUTH_MARKERS, classify_text, fold_categories
 from app.auto import docker_note
 from app.auto_agreement import parse_auto_verdict
@@ -66,7 +67,7 @@ from app.commit_requests import Scope as CommitScope
 from app.download_store import project_download_excludes
 from app.download_manager import DownloadManager, DownloadTurn, stray_file_warnings, turn_spool_notes
 from app.download_tools import DownloadTools
-from app import request_channels
+from app import pi_sessions, request_channels
 from app.live_questions import watch_spool
 from app.download_rules import CONVERT_DIR, CONVERT_SPOOL, DOWNLOAD_SPOOL, DOWNLOADS_DIR
 from app.questions import QUESTIONS_DIR, SPOOL_NAME, discard_entry, discard_spool
@@ -106,6 +107,10 @@ from app.code_execution import (
     render_code_execution_note,
 )
 from app.health import kill_leftovers, probe_build_version
+from app.model_servers import ModelServerError
+from app.pi_launch import guard
+from app.pi_sandbox import Launch, PiUnavailable, in_thread
+from app.pi_turns import PiTurns, ServerTurn, Unwanted, agreed, approve
 from app.providers import traits
 from app.platform_support import (
     admission_needed, current_system, docker_refusal, private_folders_unguarded, research_admission,
@@ -263,6 +268,10 @@ class ActiveRun:
     usage: TurnUsage | None = None
     context_reading: ContextReading | None = None
     cancel_requested: bool = False
+    # Pi: it waits for a place on its model server, or gets ready to start there; `unwanted` ends that.
+    waiting: bool = False
+    own_limit: bool = False  # its server has a time limit of its own, which later turns of a run get too
+    unwanted: asyncio.Event = field(default_factory=asyncio.Event)
     timeout_claimed: bool = False
     finalized: bool = False
     next_event_id: int = 1
@@ -302,6 +311,18 @@ class WorkflowTurn:
     check: Callable[[ProjectStore, SessionConfig], None]
     # Its questions, forms and plan changes; None when the turn has none to send.
     requests: TurnRequests | None = None
+    # The files its material names for reading, relative to the project folder.
+    files: tuple[str, ...] = ()
+    # Pi: the address the role's work may go to, read when it is needed, since another task may have changed it; and
+    # what saves a new one with the run, before anything is sent there.
+    address: Callable[[], str] | None = None
+    moved: Callable[[str], None] | None = None
+
+    def shown_files(self, project: Path) -> tuple[Path, ...]:
+        """For an agent that may open only what it is told of."""
+
+        view = self.requests.view if self.requests is not None else None
+        return tuple(project / file for file in self.files) + ((view,) if view is not None else ())
 
 
 @dataclass(frozen=True)
@@ -438,6 +459,8 @@ class RunManager:
         # Set by the app (P4): code-execution chat replies lease the project's
         # Docker VM through it, and every turn holding a lease releases it here.
         self.docker: Any | None = None
+        # Set by the app: the turns of Pi agents on the user's model servers.
+        self.pi: PiTurns | None = None
         # One commit at a time per project (P2 commit requests).
         self._commit_locks: dict[str, asyncio.Lock] = {}
 
@@ -612,8 +635,7 @@ class RunManager:
             self._retire_context(store, config)
         return len(configs)
 
-    @staticmethod
-    def _retire_context(store: ProjectStore, config: SessionConfig) -> None:
+    def _retire_context(self, store: ProjectStore, config: SessionConfig) -> None:
         config.context_baseline_round = store.allocate_round(config.id) - 1
         config.context_summary = None
         # The native session is what would otherwise re-supply the context
@@ -621,6 +643,13 @@ class RunManager:
         config.cli_session_id = None
         config.context_observation = None
         store.save_session(config)
+        self._forget_pi_chat(store, config)
+
+    def _forget_pi_chat(self, store: ProjectStore, config: SessionConfig) -> None:
+        """Pi's own chat file still holds what was just cleared or replaced by a summary."""
+
+        if traits(config.agent).model_server:
+            pi_sessions.forget(self.settings.home, project=store.project.id, agent=config.id)
 
     async def compact(self, project_id: str, session_id: str) -> RunKey:
         """Replace this session's unretired rounds with one summary of them."""
@@ -718,12 +747,14 @@ class RunManager:
             participant.agent,
             participant.model,
             participant.effort,
+            participant.server,
         ) != (
             config.id,
             config.name,
             config.agent,
             config.model,
             config.effort,
+            config.server,
         ):
             raise ConflictError("Auto participant configuration changed")
         if (
@@ -1013,6 +1044,8 @@ class RunManager:
             # would be acted on. Auto keeps its own pre-dispatch check.
             await self.refresh_codex_quota()
         plan = await self._prepare_code(store, session_id, config, request)
+        if traits(config.agent).model_server:
+            await self._prepare_server(store, session_id, config, plan, request.workflow, auto_record)
         if request.auto is None and not request.compact:
             await self._prepare_chat(store, project_id, session_id, config, request, prompts, plan)
         if request.workflow is not None:
@@ -1034,6 +1067,7 @@ class RunManager:
             config, request, round_n, replay_code_chat=self._replays_code_chat(config, plan.code_paths),
             fresh_native=plan.fresh_native,
         )
+        keep_session = not request.compact and (request.auto is None or not request.auto.ignore_returned_session)
         if session.forget_native:
             config.cli_session_id = None
         tools = self._register_chat_tools(store, project_id, session_id, config, round_n, plan, request.requests)
@@ -1073,15 +1107,20 @@ class RunManager:
                 else None
             ),
             coding=coding_context,
-            system_note=plan.system_note if request.auto is None else request.auto.system_rules,
+            system_note="\n\n".join(part for part in (
+                plan.system_note if request.auto is None else request.auto.system_rules,
+                pi_turn_note(plan.server.server.context) if plan.server is not None else "") if part),
             system_once=request.auto is not None,
             global_instruction=global_instruction,
             prompts=prompts,
             mcp=McpLaunch(mcp_turn.url, tuple(mcp_turn.tools)) if mcp_turn is not None else None,
+            keep_session=keep_session,
         )
         try:
             adapter = self.adapter_factory(config)
-            command = self._resolved(adapter.build_command(config, context))
+            command = adapter.build_command(config, context)
+            if plan.server is None:
+                command = self._resolved(command)  # Pi's holds options only; its programs are known already
             check_arguments(command.argv)
         except Exception:
             self._cleanup_input_root(staged.root)
@@ -1089,7 +1128,7 @@ class RunManager:
         # Looked up once, before the save: a lookup checks the folders and may fail, and a
         # saved round without an active turn would leave its agent busy.
         files = RoundFiles.of(store.rounds_dir(session_id), round_n)
-        timeout = self._turn_timeout(store, request)  # before the start time, which it may delay
+        timeout = self._turn_timeout(store, request, plan)  # before the start time, which it may delay
         record = new_round(
             config, request, round_n, started_at=utc_now(), strategy=session.strategy, plan=plan, staged=staged,
             coding_warnings=coding_context.warnings if coding_context is not None else (),
@@ -1132,6 +1171,8 @@ class RunManager:
             mcp_turn=mcp_turn,
             request_channel="mcp" if mcp_turn is not None else "files",
             isolation="pending" if mcp_turn is not None and not mcp_turn.verified.is_set() else "none",
+            waiting=plan.server is not None,
+            own_limit=plan.server is not None and plan.server.server.timeout > 0,
         )
         self._active[key] = active
         if plan.docker_lease is not None:
@@ -1139,10 +1180,17 @@ class RunManager:
             active.docker_lease = plan.docker_lease
             plan.docker_lease.transferred = True
         try:
-            await self._spawn_and_supervise(
-                active, command, config, workspace, context,
-                spools=plan.spools, code_paths=plan.code_paths, auto_record=auto_record,
-            )
+            if plan.server is not None:
+                if active.download_turn is not None and self.downloads is not None:
+                    self.downloads.begin_turn(active.download_turn)
+                active.task = asyncio.create_task(
+                    self._run_on_server(active, plan.server, command, context, request.workflow),
+                    name=f"delibra-run-{session_id}-{round_n}")
+            else:
+                await self._spawn_and_supervise(
+                    active, command, config, workspace, context,
+                    spools=plan.spools, code_paths=plan.code_paths, auto_record=auto_record,
+                )
         except BaseException:
             # The setup owns the turn until its supervisor task exists: no
             # process, watch or lease may outlive a failure or a cancel here.
@@ -1224,6 +1272,69 @@ class RunManager:
             plan.docker_warnings.append("Docker unavailable: the project moved while its Docker VM was starting")
         return plan
 
+    async def _prepare_server(
+        self, store: ProjectStore, session_id: str, config: SessionConfig, plan: TurnPlan, workflow: WorkflowTurn | None,
+        run: AutoRunRecord | None,
+    ) -> None:
+        """Pi: its model server, the address its chat may go to, and whether its own session can go on."""
+
+        plan.server = await self._server_turn(config, workflow, run)  # the run is saved with the round
+        if config.cli_session_id and not await asyncio.to_thread(
+                self.pi.session_kept, config, store.project.id, store.workspace_dir(session_id)):
+            plan.fresh_native = True  # Pi would start an empty chat with that id, without an error
+
+    async def _server_turn(
+        self, config: SessionConfig, workflow: WorkflowTurn | None = None, run: AutoRunRecord | None = None,
+        prepared: ServerTurn | None = None,
+    ) -> ServerTurn:
+        """`run`: the Auto run this is for. It keeps the address itself, and the caller saves it. `prepared`: what a turn
+        that waited was made for."""
+
+        if self.pi is None:
+            raise StorageError("Pi agents are not available here")
+        turn = await asyncio.to_thread(self.pi.ready, config)
+        if prepared is not None:  # before the address: a turn that ends here approves none
+            for name, one, other in (("model", prepared.model, turn.model),
+                                     ("context size", prepared.server.context, turn.server.context)):  # its instructions name it
+                if one != other:
+                    raise StorageError(
+                        f"{config.name}: the {name} of its server was changed while the turn waited; send it again")
+        if workflow is not None and workflow.address is not None:
+            config.server_url = workflow.address()
+        place = None
+        if run is not None:
+            place = next((n for n, item in enumerate(run.participants) if item.session_id == config.id), None)
+        url = approve(config, turn.server, run.participants[place].server_url if place is not None else "")
+        if workflow is not None and workflow.moved is not None and url != config.server_url:
+            workflow.moved(url)
+        if place is not None:
+            run.participants[place] = replace(run.participants[place], server_url=url)
+        config.server_url = url
+        return turn
+
+    async def approve_servers(
+        self, store: ProjectStore, configs: Sequence[SessionConfig], run: AutoRunRecord | None = None,
+    ) -> None:
+        """Before a run: every Pi agent in it can work, and its material may go to its server. The caller holds the
+        agents' locks; when one can't, none is changed. `run`: the Auto run that goes on, which has addresses of its own."""
+
+        configs = [config for config in configs if traits(config.agent).model_server]
+        before = [config.server_url for config in configs]
+        for config in configs:
+            await self._server_turn(config, run=run)
+        for config, url in zip(configs, before, strict=True):
+            if config.server_url != url:
+                store.save_session(config)
+
+    async def continue_on_server(self, project_id: str, session_id: str, shown: str) -> None:
+        """The user agreed that this agent's chat goes to its server's new address."""
+
+        async with self.locks.registry_project_sessions(project_id, [session_id]):
+            store = ProjectStore(self.registry.get(project_id))
+            config = self._require_quiescent(store, project_id, session_id)
+            config.server_url = agreed(self.settings.home, config.server, config.server_url, shown)
+            store.save_session(config)
+
     async def _prepare_chat(
         self, store: ProjectStore, project_id: str, session_id: str, config: SessionConfig, request: RunRequest,
         prompts: Prompts, plan: TurnPlan,
@@ -1245,7 +1356,8 @@ class RunManager:
         turn_policy = turn_download_policy(store.coding_policy().downloads)
         transfers = self.downloads is not None and (turn_policy.enabled or turn_policy.convert)
         if transfers or request.requests is not None or plan.code_paths is not None:
-            plan.channel, plan.fresh_native = await self._chat_channel(store, config, request, plan.code_paths)
+            plan.channel, tools_gone = await self._chat_channel(store, config, request, plan.code_paths)
+            plan.fresh_native = plan.fresh_native or tools_gone
         if plan.code_paths is not None:
             assert plan.spools is not None
             policy = store.coding_policy()
@@ -1493,9 +1605,11 @@ class RunManager:
             return ""
         return MARKING_WITHOUT_TOOL.format(marks=chat_note_store(store, session_id).marks_path.as_posix())
 
-    def _turn_timeout(self, store: ProjectStore, request: RunRequest) -> TimeoutRecord:
+    def _turn_timeout(self, store: ProjectStore, request: RunRequest, plan: TurnPlan) -> TimeoutRecord:
+        own = plan.server.server.timeout if plan.server is not None else 0
         seconds = (
-            request.auto.initial_timeout_seconds
+            min(own, self.settings.max_run_timeout) if own
+            else request.auto.initial_timeout_seconds
             if request.auto is not None
             else store.effective_turn_timeout_seconds(
                 self.settings.run_timeout,
@@ -1622,6 +1736,125 @@ class RunManager:
             self._run_active(active, command.stdin),
             name=f"delibra-run-{session_id}-{round_n}",
         )
+
+    async def _run_on_server(
+        self, active: ActiveRun, turn: ServerTurn, command: Command, context: RunContext, workflow: WorkflowTurn | None,
+    ) -> None:
+        """The supervisor task of a Pi turn: wait for a place, check again, run Pi in its sandbox."""
+
+        returncode = None
+        waited = False
+
+        def waits(before: int) -> None:
+            nonlocal waited
+            waited = True
+            self._publish(active, "progress", f"Waiting for the model server: {before} before this turn")
+
+        try:
+            while active.waiting:
+                url = turn.server.url
+                async with self.pi.places.place(url, active.unwanted, waits):
+                    turn, writable = await self._admit_again(active, workflow, turn, context.writable_roots)
+                    if turn.server.url != url:
+                        continue  # the address was changed meanwhile: its places are counted apart
+                    launch = await self.pi.launch(
+                        turn, active.store, active.config, command.argv, workspace=context.workspace, writable=writable,
+                        keep_session=context.keep_session, resume_id=context.resume_id,
+                        shown=workflow.shown_files(active.store.project_path) if workflow is not None else ())
+                    try:
+                        if waited:
+                            await self._start_clock(active)
+                        returncode = await self._run_pi(active, turn, launch, command.stdin, context.workspace)
+                    finally:
+                        await in_thread(None, launch.remove)
+        except Unwanted:
+            pass
+        except asyncio.CancelledError:
+            active.cancel_requested = True
+        except (StorageError, PiUnavailable, ModelServerError, OSError) as exc:
+            active.errors.append(str(exc))
+        except Exception as exc:
+            LOGGER.exception("The Pi turn %s failed", active.key)
+            active.errors.append(f"agent runner failed: {exc}")
+        active.waiting = False
+        await self._finalize(active, returncode)
+
+    async def _admit_again(
+        self, active: ActiveRun, workflow: WorkflowTurn | None, turn: ServerTurn, prepared: Sequence[Path],
+    ) -> tuple[ServerTurn, tuple[Path, ...]]:
+        """The wait may have been long: what the turn may use is decided now. The address comes last, so that a turn
+        refused by what was checked before approves none. One accepted here stays approved, also if the turn then ends unsent.
+        `prepared`: the writable folders the turn was made for."""
+
+        store, config = active.store, active.config
+        async with self.locks.project_sessions(active.key.project_id, [config.id]):
+            if active.unwanted.is_set():
+                raise Unwanted
+            writable = store.prepare_session_writable_roots(config.id)
+            if workflow is not None:
+                try:
+                    workflow.check(store, config)
+                except Exception as exc:  # its own signals; there is a round now, so they end it
+                    raise StorageError(str(exc) or f"What this agent may use was changed while {config.name} waited for the "
+                                       "model server") from exc
+            if writable != tuple(prepared):
+                raise StorageError(
+                    f"{config.name}: the folders it may write were changed while the turn waited; send it again")
+            run = store.require_auto_owner(active.auto_request.auto_id) if active.auto_request is not None else None
+            approved, now = config.server_url, await self._server_turn(config, workflow, run, turn)
+            if config.server_url != approved:
+                try:
+                    store.save_session(config)
+                    if run is not None:
+                        store.save_auto_run(run)
+                except BaseException:
+                    config.server_url = approved  # saved again when the turn ends
+                    raise
+            return now, writable
+
+    async def _start_clock(self, active: ActiveRun) -> None:
+        """After a wait: the time limit counts from here."""
+
+        async with self.locks.project_sessions(active.key.project_id, [active.key.session_id]):
+            if active.unwanted.is_set():
+                raise Unwanted
+            timeout = active.record.timeout
+            now = asyncio.get_running_loop().time()
+            active.deadline_monotonic = now + timeout.effective_seconds
+            active.hard_deadline_monotonic = now + timeout.hard_cap_seconds
+            timeout.deadline_at = self._display_deadline_after(timeout.effective_seconds)
+            if active.auto_request is not None:
+                auto_record = active.store.require_auto_owner(active.auto_request.auto_id)
+                auto_record.active_timeout = deepcopy(timeout)
+                active.store.save_auto_run(auto_record)
+            active.store.save_session(active.config)
+
+    async def _run_pi(
+        self, active: ActiveRun, turn: ServerTurn, launch: Launch, prompt: str, workspace: Path,
+    ) -> int | None:
+        active.process = await asyncio.create_subprocess_exec(
+            *launch.argv, cwd=workspace, env=launch.env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=self.settings.stdout_line_limit + 1)
+        active.waiting = False
+        self._publish(active, "timeout_extended", str(active.record.timeout.version))  # the page shows the time left now
+        if active.unwanted.is_set():  # asked for while the process was being made
+            await self._terminate(active)
+
+        async def stop(reason: str) -> None:
+            active.errors.append(reason)
+            await self._terminate(active)
+
+        guarding = asyncio.create_task(guard(active.process, stop))
+        returncode = await self._supervise(active, prompt)
+        await guarding
+        ended = active.cancel_requested or active.timeout_claimed
+        outcome = active.adapter.finished(None if ended else returncode, active.stderr_tail.decode("utf-8", "replace"))
+        if outcome.error and not ended and not active.errors:
+            active.errors.append(outcome.error)
+        active.usage = outcome.usage
+        if outcome.context_used is not None:
+            active.context_reading = ContextReading(outcome.context_used, turn.server.context, "pi_last_answer")
+        return returncode
 
     async def _abort_setup(self, active: ActiveRun) -> None:
         """Under the caller's locks: end a turn whose setup failed after it was
@@ -1930,7 +2163,7 @@ class RunManager:
             sha256=sha256(body).hexdigest(),
             source_round=round_n,
             created_at=active.record.finished_at or utc_now(),
-            model=config.model,
+            model=active.record.model,
         )
         # The compaction round's own number retires the rounds it read and the
         # summarization exchange itself in one comparison.
@@ -2117,6 +2350,8 @@ class RunManager:
         dropped, so incidental noise cannot outrank a proven retryable event.
         """
 
+        if traits(active.config.agent).model_server:
+            return "permanent"  # Pi repeated what can be repeated, and its text may quote anything
         if active.refused:
             # A refused MCP turn is final: quota or auth text on stderr must not turn it into
             # a resumable pause (fold_categories ranks quota above permanent).
@@ -2139,6 +2374,18 @@ class RunManager:
         )
 
     async def _run_active(self, active: ActiveRun, stdin_payload: str) -> None:
+        returncode = await self._supervise(active, stdin_payload)
+        if active.shell:
+            kill_leftovers(active.process.pid)
+        if active.mcp_turn is not None:
+            # No call after the CLI exits; a started one finishes and is recorded first. No
+            # lock is held here, so a started call that holds the project lock can finish.
+            await active.mcp_turn.close()
+        await self._finalize(active, returncode)
+
+    async def _supervise(self, active: ActiveRun, stdin_payload: str) -> int | None:
+        """Feed the process and read it until it ends or its time is up."""
+
         process = active.process
         assert process is not None
         try:
@@ -2183,13 +2430,7 @@ class RunManager:
             active.stopping.cancel()  # a refusal's stop; _terminate above already ended the CLI
         if active.stopping is not None:
             await asyncio.gather(active.stopping, return_exceptions=True)
-        if active.shell:
-            kill_leftovers(process.pid)
-        if active.mcp_turn is not None:
-            # No call after the CLI exits; a started one finishes and is recorded first. No
-            # lock is held here, so a started call that holds the project lock can finish.
-            await active.mcp_turn.close()
-        await self._finalize(active, returncode)
+        return returncode
 
     async def _wait_for_process_or_deadline(
         self,
@@ -2574,6 +2815,7 @@ class RunManager:
                 del active.stderr_tail[:excess]
 
     async def _terminate(self, active: ActiveRun) -> None:
+        active.unwanted.set()
         process = active.process
         if process is None or process.returncode is not None:
             return
@@ -2923,7 +3165,7 @@ class RunManager:
         suppress_native_warning = active.compact or (
             active.auto_request is not None
             and active.auto_request.ignore_returned_session
-        )
+        ) or (active.process is None and traits(active.config.agent).model_server)  # it never got its place
         if not active.cli_session_id and not suppress_native_warning and active.isolation != "refused":
             active.warnings.append("provider did not return a native session id")
 
@@ -3059,6 +3301,8 @@ class RunManager:
                 LOGGER.warning("Retrying the refused turn's save for %s", active.key, exc_info=True)
                 active.store.save_session(active.config, replace_recovery=True)
             metadata_persisted = True
+            if active.compact and record.status == "complete":
+                self._forget_pi_chat(active.store, active.config)
         except Exception as exc:
             status = "error"
             record.status = "error"
@@ -3266,6 +3510,8 @@ class RunManager:
             auto_id = descriptor.auto_id if descriptor is not None else None
             if scope == "current_and_future_auto" and auto_id is None:
                 raise ConflictError("timeout extension scope is not available")
+            if scope == "current_and_future_auto" and active.own_limit:
+                raise ConflictError("Later turns of this agent get its model server's own time limit; change it in Settings → Agents")
             if current.version != expected_version:
                 raise ConflictError("timeout version changed")
             added_seconds = minutes * 60
@@ -3331,6 +3577,21 @@ class RunManager:
                 auto_id=auto_id,
             )
 
+    def waiting(self, key: RunKey) -> bool:
+        """Whether the turn has not started because its model server has no place yet."""
+
+        active = self._active.get(key)
+        return active is not None and active.waiting
+
+    def own_limit(self, key: RunKey) -> bool:
+        """Whether the turn has the time limit of its model server, and later ones of its run will too."""
+
+        active = self._active.get(key)
+        return active is not None and active.own_limit
+
+    def server_in_use(self, server_id: str) -> bool:
+        return any(active.config.server == server_id for active in self._active.values())
+
     def active_key(self, project_id: str, session_id: str) -> RunKey | None:
         """Return the single active run for a session, if one exists."""
         return next(
@@ -3366,8 +3627,8 @@ class RunManager:
         if (
             active.finalized
             or active.timeout_claimed
-            or process is None
-            or process.returncode is not None
+            or (process is None and not active.waiting)
+            or (process is not None and process.returncode is not None)
         ):
             return False
         active.cancel_requested = True

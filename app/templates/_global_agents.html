@@ -7,7 +7,7 @@
     {% for row in agent_rows %}
       <fieldset class="agent-default">
         <legend>{{ row.agent|title }}</legend>
-        <label>Model <input name="model_{{ row.agent }}" value="{{ row.model }}" maxlength="200" placeholder="CLI default"></label>
+        {% if row.agent != "pi" %}<label>Model <input name="model_{{ row.agent }}" value="{{ row.model }}" maxlength="200" placeholder="CLI default"></label>{% endif %}
         <label>Effort
           <select name="effort_{{ row.agent }}">{% for level in row.levels %}<option value="{{ level }}"{% if level == row.effort %} selected{% endif %}>{{ level }}</option>{% endfor %}</select>
         </label>

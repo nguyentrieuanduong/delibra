@@ -30,7 +30,7 @@ STEERING = [
     ("questions/Q1", {"answer": "x"}), ("lists/b", {}), ("lists/b/extra", {"shown": "x"}), ("changes/1", {}),
     ("return", {"task": "a", "question": "x"}), ("branch", {"task": "a", "name": "N", "question": "x"}),
     ("paths/1/close", {}), ("tasks/a/follow", {"shown": "1", "attempt": "1"}),
-    ("tasks/a/approve", {"shown": "1", "attempt": "1"}),
+    ("tasks/a/approve", {"shown": "1", "attempt": "1"}), ("continue-here", {"role": "Lead", "address": "x"}),
 ]
 
 

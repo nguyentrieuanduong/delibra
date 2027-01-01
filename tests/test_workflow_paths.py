@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import re
+
 import pytest
 
 from app.storage import ConflictError, ProjectStore
@@ -618,9 +621,20 @@ def test_the_report_reads_the_settled_review(compared, report: str) -> None:
         assert "THE SUMMARY" in material and "THE CAVEAT" in material
         assert "The user accepted" in turn_prompt(run, run.planned(name), "Lead", "single", "m.md")
         assert '"accept": false' in material  # the agents' view stays readable beside the user's choice
+    assert list(files.contexts(run).iterdir()) == []  # what is in the material needs no file of its own
     content["summary"] = "LONG " * 9_000
-    small = render_context(run, files, name, "single", limit=15_000).decode()
-    assert "LONG LONG" not in small and "tasks → e → forms, version 1" in small
+    to_read: set[str] = set()
+    small = render_context(run, files, name, "single", limit=15_000, to_read=to_read).decode()
+    kept, = files.contexts(run).iterdir()
+    named = kept.relative_to(files.store.project_path).as_posix()
+    assert "LONG LONG" not in small and len(small.encode()) <= 15_000
+    assert re.search(rf"- .*Review of the paths by .*, version 1: {re.escape(named)}\n", small) and named in to_read
+    assert json.loads(kept.read_text()) == content and max(map(len, kept.read_bytes().splitlines())) < 50 * 1024  # Pi reads no longer line
+    assert not any(file.endswith("run.json") for file in to_read) and "run.json" not in small
+    before = kept.read_bytes()
+    content["summary"] = "CHANGED " * 6_000
+    render_context(run, files, name, "single", limit=15_000)
+    assert kept.read_bytes() == before and len(list(files.contexts(run).iterdir())) == 2  # an earlier turn keeps what it got
 
 
 def test_a_correction_elsewhere_is_flagged_but_a_branch_is_none(compared) -> None:

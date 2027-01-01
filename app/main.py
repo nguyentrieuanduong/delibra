@@ -19,10 +19,11 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from app import converter_env, converter_install, pi_sandbox, platform_support
+from app import converter_env, converter_install, pi_sandbox, pi_turns, platform_support
 from app.agent_defaults import defaults_json, read_agent_defaults
 from app.agents.claude import ClaudeAdapter
 from app.agents.codex import CodexAdapter
+from app.agents.pi import PiAdapter
 from app.auto import AutoManager
 from app.converter_models import mark_interrupted
 from app.download_manager import DownloadManager
@@ -218,6 +219,8 @@ def create_app(
             return ClaudeAdapter(commands["claude"])
         if config.agent == "codex":
             return CodexAdapter(commands["codex"])
+        if config.agent == "pi":
+            return PiAdapter()
         raise ValueError(f"unknown agent: {config.agent}")
 
     adapter_factory = adapter_factory_override or built_in_adapter
@@ -236,7 +239,10 @@ def create_app(
     # New agents start from their type's default (Settings → Agents); empty = CLI default.
     templates.env.globals["agent_defaults"] = lambda: read_agent_defaults(app_settings.home)
     templates.env.globals["agent_defaults_json"] = lambda: defaults_json(read_agent_defaults(app_settings.home))
-    templates.env.filters["model_label"] = lambda model: model or "CLI default"
+    templates.env.filters["model_label"] = functools.partial(pi_turns.model_label, app_settings.home)
+    templates.env.globals["pi_choices"] = functools.partial(pi_turns.pi_choices, app_settings.home)
+    templates.env.globals["moved_server"] = functools.partial(pi_turns.moved, app_settings.home)
+    templates.env.globals["agent_choice"] = pi_turns.agent_choice
     templates.env.globals["static_url"] = static_url
     # Ubuntu U1: a callable, so each render reads the OS (tests switch it).
     templates.env.globals["converter_sentence"] = converter_sentence
@@ -305,6 +311,7 @@ def create_app(
             manager.downloads = download_manager  # chat replies request downloads too
             manager.mcp = mcp  # MCP step 2: chat replies request them through Delibra's tools too
             manager.events = events
+            manager.pi = pi_turns.PiTurns(app_settings.home, registry, unsaved=app.state.model_server_test.result)
             manager.docker = docker_controller  # P4: chat replies lease Docker too
             auto_manager = AutoManager(
                 registry=registry,
@@ -423,6 +430,7 @@ def create_app(
                     LOGGER.warning("Startup migration deferred for project %s: %s", project.id, exc)
                 except StorageError:
                     LOGGER.exception("Startup reconciliation failed for project %s", project.id)
+            await asyncio.to_thread(manager.pi.sweep)
             await asyncio.to_thread(shutil.rmtree, app_settings.home / "build-tmp", ignore_errors=True)
             await asyncio.to_thread(shutil.rmtree, app_settings.home / "browser-tmp", ignore_errors=True)
             # A crash can leave VMs running; no build run is active yet, and

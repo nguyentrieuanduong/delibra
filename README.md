@@ -334,7 +334,7 @@ Rebind have a **Browse…** button that lists this machine's folders, and
 writable-roots fields browse the project's own folders.
 
 Open `http://127.0.0.1:8000`, register an existing absolute directory, create a
-Claude or Codex agent, and submit a prompt. The project chat keeps project context
+Claude or Codex agent (or one on [your own model server](#pi-agents-on-your-own-model-server)), and submit a prompt. The project chat keeps project context
 and agent cards in the wider left rail. Each card shows the agent's model and
 effort in small text under its name; its **Agent information** starts
 collapsed, and choosing an agent does not open it. Agent information and
@@ -943,12 +943,12 @@ ever, so a run you leave stopped never reminds you again.
   Delibra, copy the project's `.delibra` folder, and remove every `"waits": <number>` from that run's
   `.delibra/workflow-runs/run-<number>/run.json`; nothing else is lost.
 
-## Model servers for Pi (in preparation)
+## Pi agents on your own model server
 
 Settings → Agents → **Model servers** holds your own servers with an OpenAI-compatible API, such as llama.cpp. They are for
 agents that run on [Pi](https://docs.earendil.com/pi/latest) inside Anthropic's
-[sandbox runtime](https://github.com/anthropics/sandbox-runtime) (`srt`), on macOS. This version sets up and tests a server;
-Pi can't be chosen for an agent yet.
+[sandbox runtime](https://github.com/anthropics/sandbox-runtime) (`srt`), on macOS. Choose
+**Pi · its name** as an agent's type; the agent can work once the server has passed **Test server**. Such agents work in Chat, Auto and workflows, next to Claude and Codex agents.
 
 ```sh
 brew install pi-coding-agent ripgrep fd
@@ -964,6 +964,30 @@ Install Node, `srt` and Pi outside your projects: Delibra refuses programs that 
 - **Read model and context from server** fills the form from `/models`. The other values have defaults for one user's server at home, and each can be changed.
 - **Test server** checks the file and network rules of the sandbox without the model, then asks the model to find, read and write a file and to continue
   a chat. A pass counts only for the tested model, settings and versions of Pi, `srt` and macOS. A server that is off can be tested too.
+- **What a Pi agent can do.** It reads the project and writes its own workspace and the writable roots. It has no shell, no web search and no code
+  execution yet, and it asks for downloads and marks notes through files. A writable root that is the whole project, or that
+  holds another registered project, is refused: choose folders inside the project without one. In a project that lies inside
+  another one, Pi can write that inner project's files only.
+- **Waiting.** A server gets as many turns at once as you set, one by default, counted over all projects and all entries with the same address. Other
+  turns wait in the order they came. A waiting turn shows as running, can be cancelled, and its time limit starts when it gets its place. If the
+  server's model or context size, the agent's folders or Pi's file of the chat change meanwhile, the turn ends and asks you to send it again. In a
+  workflow it keeps its agent slot while it waits.
+- **Time limit.** A server's own *Turn time limit* also holds in Auto, before the one in the Auto form. "Extend current" works for the running turn;
+  for later ones, change the server's limit.
+- **A new address.** If you change a server's address, its agents stop before anything is sent there: press **Continue here** on the agent in Chat, or on
+  the workflow's page and then Retry. A stopped Auto run asks for itself, under Continue Auto, once for each of its agents on that
+  server; agreeing in Chat doesn't cover it. A run goes on only with the servers its agents had at its start. "Continue the same
+  chats on the new server" skips the question.
+- **Model.** An agent with an empty model uses the server's. Any other model needs its own passed test on that server.
+- **Small contexts.** Delibra never shortens the history or the material for a small context. The agent is told the size and to read large files in
+  parts, and Pi shortens its own conversation when it is full. If the time limit ends the turn while Pi does that, the answer is lost.
+- **Errors.** Pi repeats a failed request as often as the server's entry says; after that the turn ends with the server's error. An Auto run stops
+  there and Continue Auto repeats the turn; a workflow offers Retry. When only a summary of an Auto run's earlier discussion fails, the run goes on
+  with the whole discussion and a warning.
+- **One turn reads at most** about 240 full pages of files; then it ends with "agent stdout line limit exceeded".
+- Pi's own chats are kept under `$DELIBRA_HOME/providers/pi/sessions`, not in the project. When one is missing, or the project was moved, the agent
+  goes on from the saved history. Removing the agent, the project or the server removes them, and so does
+  clearing or restoring the project's data.
 - Delibra uses its own Pi settings under `$DELIBRA_HOME/providers/pi`, never your `~/.pi`. API keys aren't supported.
 
 ## What an Auto turn receives
@@ -1206,7 +1230,8 @@ never touched.
 **Restore**, in the same tab and on this machine only, puts an archive back without
 stopping Delibra. **Preview** opens the zip and shows what it holds beside what is
 there now, the agents it adds or removes, and every access setting it brings back.
-A restore replaces the data of its level; it never merges. The current data is
+A restore replaces the data of its level; it never merges. Restoring only History is refused when an agent has since
+changed its type or its model server. The current data is
 saved first as a `<time>-before-restore-<level>-<id>.zip`, listed like any other,
 so restoring that one undoes it. Counters continue from the higher side, native CLI
 sessions are dropped, and the project's name, Python environment, Docker records,
@@ -1335,7 +1360,9 @@ Every live manual or Auto-owned round shows server-authoritative remaining time,
 deadline, effective budget, and hard cap. Add `+5`, `+15`, `+30`, or a custom whole
 number of minutes from 1 through 240 without restarting the provider. Auto turns
 also offer **Extend current + future Auto turns**, which atomically adds the same
-duration to the active deadline and to turns that have not started. **Extend
+duration to the active deadline and to turns that have not started. It is not
+offered for a Pi agent whose model server has a time limit of its own: that limit
+holds for each of its turns instead of the Auto value. **Extend
 current** affects only the active turn. Each later turn starts with the inherited
 budget but a fresh timeout version and extension audit. Rejected stale, late, or
 over-cap submissions refresh the authoritative controls and never revive a

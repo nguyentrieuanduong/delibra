@@ -14,6 +14,7 @@ from pathlib import Path
 
 from app.agents.claude import ClaudeAdapter
 from app.agents.codex import CodexAdapter
+from app.agents.pi import PiAdapter
 from app.config import read_config_file, write_config_file
 
 CONFIG_KEY = "agent_defaults"
@@ -21,6 +22,7 @@ MODEL_MAX_CHARS = 200
 EFFORT_LEVELS: Mapping[str, list[str]] = {
     "claude": ClaudeAdapter.EFFORT_LEVELS,
     "codex": CodexAdapter.EFFORT_LEVELS,
+    "pi": PiAdapter.EFFORT_LEVELS,
 }
 
 
@@ -34,6 +36,7 @@ class AgentDefault:
 BUILT_IN_AGENT_DEFAULTS: Mapping[str, AgentDefault] = {
     "claude": AgentDefault("opus", "high"),
     "codex": AgentDefault("", "high"),
+    "pi": AgentDefault("", "medium"),  # its model is the one of the chosen server
 }
 
 

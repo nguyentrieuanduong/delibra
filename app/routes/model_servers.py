@@ -10,6 +10,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from app import pi_sessions
 from app.model_servers import (
     CONTEXT_DEFAULT, ON_CHANGE, PARALLEL_MAX, QUOTAS, RETRIES_MAX, THINKING_FORMATS, TIMEOUT_MAX, ModelServer,
     ModelServerError, NameNotFound, checked, discover, limits_of, locate, new_id, parallel_limit, read_servers,
@@ -27,6 +28,7 @@ from app.storage import StorageError, utc_now
 router = APIRouter()
 LOGGER = logging.getLogger(__name__)
 BUSY = "A model server is being tested; wait until it ends"
+IN_USE = "An agent is using this model server; wait until its turn ends, or cancel it"
 CHANGED = "model-server-test"  # the event other rows listen for
 PAGE = "/settings/agents#model-servers-heading"
 
@@ -50,6 +52,12 @@ class ServerTest:
         end at any moment, and has saved its result by then."""
 
         return self.server_id if self.running else ""
+
+    def result(self, server_id: str) -> TestRecord | None:
+        """What Settings shows for a server when it could not be saved."""
+
+        unsaved = self.unsaved.get(server_id)
+        return unsaved[0] if unsaved is not None else None
 
     async def stop(self) -> None:
         if self.task is not None:
@@ -168,6 +176,7 @@ async def save_model_server(request: Request):
             await asyncio.to_thread(save_server, home, server)
         except (ValueError, StorageError, OSError) as exc:
             return _refused(request, typed, str(exc))
+        request.app.state.manager.pi.places.recheck()  # more turns at once may be allowed now
     return RedirectResponse(PAGE, status_code=303)
 
 
@@ -207,10 +216,15 @@ async def remove_model_server(request: Request, server_id: str):
         test: ServerTest = request.app.state.model_server_test
         if test.running and test.server_id == server_id:
             return _refused(request, None, BUSY, 409)
+        if request.app.state.manager.server_in_use(server_id):
+            return _refused(request, None, IN_USE, 409)
         try:
-            await asyncio.to_thread(remove_server, request.app.state.settings.home, server_id)
+            home = request.app.state.settings.home
+            await asyncio.to_thread(remove_server, home, server_id)
+            await asyncio.to_thread(pi_sessions.forget, home, server=server_id)
         except (ValueError, StorageError, OSError) as exc:
             return _refused(request, None, str(exc))
+        request.app.state.manager.pi.places.recheck()  # another entry for its address may allow more turns at once
     return RedirectResponse(PAGE, status_code=303)
 
 

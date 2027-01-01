@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 import contextlib
 from dataclasses import dataclass
 import os
@@ -20,6 +21,7 @@ GRACE_SECONDS = 1.0
 # srt and Pi need about 250 MB. A server that never ends its line or its error text makes Pi keep all of it.
 MEMORY_MAX = 1024 ** 3
 MEMORY_POLL_SECONDS = 0.5
+ENDED_POLL_SECONDS = 0.1  # how soon a turn's leftovers are ended
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,36 @@ class _TooMuch(Exception):
 
 def _size(size: int) -> str:
     return f"{size // 1024 ** 3} GB" if size >= 1024 ** 3 else f"{size // 1024 ** 2} MB"
+
+
+async def _excess(pid: int) -> str | None:
+    """Why this launch may not go on, for its use of memory. ProcessLookupError: it has ended."""
+
+    try:
+        used = await asyncio.to_thread(process_tree_rss, pid)
+    except psutil.NoSuchProcess:
+        raise ProcessLookupError from None
+    except psutil.Error:
+        return "could not be watched for its use of memory"
+    return f"used more than {_size(MEMORY_MAX)} of memory" if used > MEMORY_MAX else None
+
+
+async def guard(process: asyncio.subprocess.Process, stop: Callable[[str], Awaitable[object]]) -> None:
+    """Beside a turn whose output is read by someone else. When the first process ends, whatever it leaves is ended too:
+    a child that holds the output would keep the turn open. `stop` gets the reason when memory runs over."""
+
+    watched = asyncio.get_running_loop().time()
+    while process.returncode is None:
+        await asyncio.sleep(ENDED_POLL_SECONDS)
+        if process.returncode is None and asyncio.get_running_loop().time() - watched >= MEMORY_POLL_SECONDS:
+            with contextlib.suppress(ProcessLookupError):
+                if (reason := await _excess(process.pid)) is not None:
+                    await stop(f"Pi {reason}, so it was stopped")
+                    break
+            watched = asyncio.get_running_loop().time()
+    while process.returncode is None:
+        await asyncio.sleep(ENDED_POLL_SECONDS)
+    kill_leftovers(process.pid)
 
 
 async def run_launch(launch: Launch, cwd: Path, prompt: str, seconds: float) -> Ran:
@@ -72,13 +104,11 @@ async def run_launch(launch: Launch, cwd: Path, prompt: str, seconds: float) -> 
     async def watch() -> None:
         while not (await asyncio.wait({work[0]}, timeout=MEMORY_POLL_SECONDS))[0]:
             try:
-                used = await asyncio.to_thread(process_tree_rss, process.pid)
-            except psutil.NoSuchProcess:
+                reason = await _excess(process.pid)
+            except ProcessLookupError:
                 return
-            except psutil.Error:
-                raise _TooMuch("could not be watched for its use of memory") from None
-            if used > MEMORY_MAX:
-                raise _TooMuch(f"used more than {_size(MEMORY_MAX)} of memory")
+            if reason is not None:
+                raise _TooMuch(reason)
 
     async def discard(stream: asyncio.StreamReader) -> None:
         while await stream.read(65_536):

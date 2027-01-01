@@ -336,6 +336,13 @@ async def answer_question(request: Request, project_id: str, number: int, questi
     return _done()
 
 
+@router.post(RUN + "/continue-here")
+async def continue_here(request: Request, project_id: str, number: int, role: str = Form(...), address: str = Form(...)):
+    project, _run = _steering(request, project_id, number)
+    await _manager(request).continue_on_server(project.id, number, role, address)
+    return _done()
+
+
 @router.post(RUN + "/lists/{key}")
 async def write_list(request: Request, project_id: str, number: int, key: str):
     form = await request.form()

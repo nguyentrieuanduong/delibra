@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 
-from fastapi import APIRouter, Form, Header, HTTPException, Request
+from fastapi import APIRouter, Form, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sse_starlette.sse import EventSourceResponse
 from starlette.responses import Response
@@ -26,6 +26,7 @@ from app.models import (
     Project,
     SessionConfig,
 )
+from app.pi_turns import moved
 from app.project_routing import request_project
 from app.questions import QuestionStore
 from app.code_execution import agents_have_code_execution
@@ -38,7 +39,7 @@ from app.routes.guards import (
 from app.security import (
     require_loopback_client, validate_field,
 )
-from app.storage import ConflictError, ProjectStore, StorageError, parse_auto_reference
+from app.storage import ConflictError, ProjectStore, StorageError, parse_auto_reference, validate_id
 from app.urls import project_url
 from app.views import agent_views, auto_notes_context, auto_run_usage, undelivered_notes
 
@@ -506,6 +507,7 @@ def _status_response(
     status_code: int = 200,
     clear_setup: bool = False,
     refresh_history_index: bool = False,
+    **more: object,
 ) -> HTMLResponse:
     return request.app.state.templates.TemplateResponse(
         request=request,
@@ -518,7 +520,7 @@ def _status_response(
             refresh_history_index=refresh_history_index,
             refresh_history_status=not refresh_history_index,
             refresh_agent_cards=True,
-        ),
+        ) | more,
         status_code=status_code,
     )
 
@@ -837,6 +839,22 @@ async def extend_auto_cycles(
         additional_cycles=additional_cycles,
     )
     return _status_response(request, resolved_project_id, record)
+
+
+@router.post("/projects/{project_id}/auto-runs/{auto_id}/continue-here", response_class=HTMLResponse)
+async def continue_here(
+    request: Request, project_id: str, auto_id: str, agent: str = Query(...), address: str = Form(...),
+) -> HTMLResponse:
+    """The user agreed that one agent's work in this run goes to the new address of its model server."""
+
+    project = request_project(request, project_id)
+    record, _ = _load_auto_reference(ProjectStore(project), auto_id)
+    require_local_for_run(request, ProjectStore(project), record)
+    record = await request.app.state.auto_manager.continue_on_server(
+        project.id, record.id, validate_id(agent, "session id"), address)
+    chat = ProjectStore(project).load_session(agent)
+    settled = moved(request.app.state.settings.home, chat.server, chat.server_url) is None
+    return _status_response(request, project.id, record, keep_open=True, settled_agent=agent if settled else None)
 
 
 @router.post(

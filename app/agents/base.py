@@ -197,6 +197,8 @@ class RunContext:
     prompts: Prompts = BUILT_IN
     # Delibra's MCP server for this turn (MCP step 1); None: the turn uses files.
     mcp: McpLaunch | None = None
+    # Whether the chat may go on in the session this turn makes. Only Pi is told: the other CLIs always make one.
+    keep_session: bool = True
 
 
 def global_text(context: RunContext) -> str:
@@ -217,6 +219,26 @@ def system_instructions(config: SessionConfig, context: RunContext) -> str:
         part
         for part in (_global_section(context), config.role_instructions, context.system_note)
         if part
+    )
+
+
+def stateless_prompt(config: SessionConfig, context: RunContext) -> str:
+    """The request with the names of its staged files, for a turn without an earlier session."""
+
+    history = "\n".join(f"- {path.as_posix()}" for path in context.staged_history)
+    source = (
+        f"\nStaged source document: {context.staged_source.as_posix()}\n"
+        if context.staged_source is not None
+        else ""
+    )
+    return context.prompts.render(
+        "stateless_claude",
+        role_instructions=(
+            "They are in your system prompt." if context.system_once else system_instructions(config, context)
+        ),
+        history=history or "- none",
+        source=source,
+        user_prompt=context.user_prompt,
     )
 
 
