@@ -19,9 +19,13 @@ import uvicorn
 from app import pi_check, pi_server_test, platform_support
 from app.config import Settings
 from app.main import create_app
+from app.model_servers import ModelServer, save_server
+from app.models import AutoParticipant
 from app.pi_check import Step
 from app.storage import ProjectStore
+from tests.pi_agents import pi_agent
 from tests.scripted_model import model_server
+from tests.test_auto_storage import create_numeric_auto_run
 from tests.test_pi_sandbox import fake_tools
 
 # Pi's part in it, for a machine without Pi: ask the server, use the tools it names, keep the chat in the session file.
@@ -162,3 +166,33 @@ def test_everything_is_set_up_and_used_through_the_pages(empty: tuple[str, Any, 
         assert {(agent.agent, agent.server_url) for agent in agents} == {("pi", address)}
         assert [item.status for item in agents[0].rounds][:2] == ["complete"] * 2 and agents[0].rounds[1].warnings == []
         assert store.list_workflow_sessions() and list((root / "home/providers/pi/launches").iterdir()) == []
+
+
+@pytest.mark.browser
+@pytest.mark.parametrize("empty", ["double"], indirect=True)
+def test_agreeing_in_the_auto_history_takes_the_question_away(empty: tuple[str, Any, Path], page: Any) -> None:
+    base, app, root = empty
+    server = ModelServer("server-" + "a" * 32, "Home", "http://127.0.0.1:9/v1", "demo", context=32_768)
+    save_server(root / "home", server)
+    store = ProjectStore(app.state.registry.register("Demo", root / "project"))
+    agent = pi_agent("Ann", server_url="http://127.0.0.1:10/v1")
+    both = [agent, pi_agent("Bob", "b", agent="claude", server="")]
+    for item in both:
+        store.create_session(item)
+    record = create_numeric_auto_run(store, number=1, auto_id="a" * 32)
+    record.status, record.terminal_reason, record.finished_at = "stopped", "Stopped", "2026-07-19T00:01:00Z"
+    record.participants = [AutoParticipant.of(item) for item in both]
+    store.save_auto_run(record)
+    page.goto(f"{base}/projects/Demo/chat")
+    form = page.locator("#agent-sidebar form[data-session-config-form]").first
+    page.locator("#agent-sidebar summary", has_text="Create agent").click()
+    expect(form.locator("[name=model]")).to_have_attribute("placeholder", "CLI default")
+    form.locator("[name=agent]").select_option(label="Pi · Home")
+    expect(form.locator("[name=model]")).to_have_attribute("placeholder", "The server's model")
+
+    page.locator("#auto-history-index button").click()
+    history = page.locator("#auto-history-view")
+    history.locator(".auto-resume summary").click()
+    history.get_by_role("button", name="Continue here").click()
+    expect(page.get_by_role("button", name="Continue here")).to_have_count(0)  # also on the agent and under Auto's status
+    assert store.load_auto_run(record.id).participants[0].server_url == store.load_session(agent.id).server_url == server.url

@@ -270,6 +270,7 @@ class ActiveRun:
     cancel_requested: bool = False
     # Pi: it waits for a place on its model server, or gets ready to start there; `unwanted` ends that.
     waiting: bool = False
+    own_limit: bool = False  # its server has a time limit of its own, which later turns of a run get too
     unwanted: asyncio.Event = field(default_factory=asyncio.Event)
     timeout_claimed: bool = False
     finalized: bool = False
@@ -1171,6 +1172,7 @@ class RunManager:
             request_channel="mcp" if mcp_turn is not None else "files",
             isolation="pending" if mcp_turn is not None and not mcp_turn.verified.is_set() else "none",
             waiting=plan.server is not None,
+            own_limit=plan.server is not None and plan.server.server.timeout > 0,
         )
         self._active[key] = active
         if plan.docker_lease is not None:
@@ -1283,12 +1285,20 @@ class RunManager:
 
     async def _server_turn(
         self, config: SessionConfig, workflow: WorkflowTurn | None = None, run: AutoRunRecord | None = None,
+        prepared: ServerTurn | None = None,
     ) -> ServerTurn:
-        """`run`: the Auto run this is for. It keeps the address itself, and the caller saves it."""
+        """`run`: the Auto run this is for. It keeps the address itself, and the caller saves it. `prepared`: what a turn
+        that waited was made for."""
 
         if self.pi is None:
             raise StorageError("Pi agents are not available here")
         turn = await asyncio.to_thread(self.pi.ready, config)
+        if prepared is not None:  # before the address: a turn that ends here approves none
+            for name, one, other in (("model", prepared.model, turn.model),
+                                     ("context size", prepared.server.context, turn.server.context)):  # its instructions name it
+                if one != other:
+                    raise StorageError(
+                        f"{config.name}: the {name} of its server was changed while the turn waited; send it again")
         if workflow is not None and workflow.address is not None:
             config.server_url = workflow.address()
         place = None
@@ -1744,7 +1754,7 @@ class RunManager:
             while active.waiting:
                 url = turn.server.url
                 async with self.pi.places.place(url, active.unwanted, waits):
-                    turn, writable = await self._admit_again(active, workflow, turn)
+                    turn, writable = await self._admit_again(active, workflow, turn, context.writable_roots)
                     if turn.server.url != url:
                         continue  # the address was changed meanwhile: its places are counted apart
                     launch = await self.pi.launch(
@@ -1770,25 +1780,15 @@ class RunManager:
         await self._finalize(active, returncode)
 
     async def _admit_again(
-        self, active: ActiveRun, workflow: WorkflowTurn | None, turn: ServerTurn,
+        self, active: ActiveRun, workflow: WorkflowTurn | None, turn: ServerTurn, prepared: Sequence[Path],
     ) -> tuple[ServerTurn, tuple[Path, ...]]:
-        """The wait may have been long: what the turn may use is decided now."""
+        """The wait may have been long: what the turn may use is decided now. The address comes last, so that a turn
+        which ends here has approved none. `prepared`: the writable folders the turn was made for."""
 
         store, config = active.store, active.config
         async with self.locks.project_sessions(active.key.project_id, [config.id]):
             if active.unwanted.is_set():
                 raise Unwanted
-            run = store.require_auto_owner(active.auto_request.auto_id) if active.auto_request is not None else None
-            approved, now = config.server_url, await self._server_turn(config, workflow, run)
-            for name, one, other in (("model", turn.model, now.model),
-                                     ("context size", turn.server.context, now.server.context)):  # its instructions name it
-                if one != other:
-                    raise StorageError(
-                        f"{config.name}: the {name} of its server was changed while the turn waited; send it again")
-            if config.server_url != approved:
-                if run is not None:
-                    store.save_auto_run(run)
-                store.save_session(config)
             writable = store.prepare_session_writable_roots(config.id)
             if workflow is not None:
                 try:
@@ -1796,6 +1796,19 @@ class RunManager:
                 except Exception as exc:  # its own signals; there is a round now, so they end it
                     raise StorageError(str(exc) or f"What this agent may use was changed while {config.name} waited for the "
                                        "model server") from exc
+            if writable != tuple(prepared):
+                raise StorageError(
+                    f"{config.name}: the folders it may write were changed while the turn waited; send it again")
+            run = store.require_auto_owner(active.auto_request.auto_id) if active.auto_request is not None else None
+            approved, now = config.server_url, await self._server_turn(config, workflow, run, turn)
+            if config.server_url != approved:
+                try:
+                    if run is not None:
+                        store.save_auto_run(run)
+                    store.save_session(config)
+                except BaseException:
+                    config.server_url = approved  # saved again when the turn ends
+                    raise
             return now, writable
 
     async def _start_clock(self, active: ActiveRun) -> None:
@@ -3496,6 +3509,8 @@ class RunManager:
             auto_id = descriptor.auto_id if descriptor is not None else None
             if scope == "current_and_future_auto" and auto_id is None:
                 raise ConflictError("timeout extension scope is not available")
+            if scope == "current_and_future_auto" and active.own_limit:
+                raise ConflictError("Later turns get their model server's own time limit; change it in Settings → Agents")
             if current.version != expected_version:
                 raise ConflictError("timeout version changed")
             added_seconds = minutes * 60
@@ -3566,6 +3581,12 @@ class RunManager:
 
         active = self._active.get(key)
         return active is not None and active.waiting
+
+    def own_limit(self, key: RunKey) -> bool:
+        """Whether the turn has the time limit of its model server, and later ones of its run will too."""
+
+        active = self._active.get(key)
+        return active is not None and active.own_limit
 
     def server_in_use(self, server_id: str) -> bool:
         return any(active.config.server == server_id for active in self._active.values())

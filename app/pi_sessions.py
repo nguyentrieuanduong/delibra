@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+import fcntl
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
@@ -13,6 +15,7 @@ from app.storage import StorageError, ensure_owned_directory
 
 LOGGER = logging.getLogger(__name__)
 HEADER_MAX = 64 * 1024
+PATH_MAX = 1024  # macOS, for F_GETPATH
 _SESSION = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 _SERVER, _ID = re.compile(r"server-[0-9a-f]{32}\Z"), re.compile(r"[0-9a-f]{32}\Z")
 
@@ -24,6 +27,19 @@ def folder(home: Path, server: str, project: str, agent: str) -> Path:
     for name in ("providers", "pi", "sessions", server, project, agent):
         place = ensure_owned_directory(place / name, home)
     return place
+
+
+def _name_on_disk(folder: Path) -> str:
+    """As the system reports a working folder, which is what Pi writes down and compares. macOS opens a folder by other
+    capitals and accent forms too, and `resolve` keeps those the path was given with."""
+
+    if not hasattr(fcntl, "F_GETPATH"):
+        return str(folder.resolve())
+    opened = os.open(folder, os.O_RDONLY)
+    try:
+        return os.fsdecode(fcntl.fcntl(opened, fcntl.F_GETPATH, bytes(PATH_MAX)).split(b"\0", 1)[0])
+    finally:
+        os.close(opened)
 
 
 def found(place: Path, session: str, workspace: Path) -> bool:
@@ -38,7 +54,7 @@ def found(place: Path, session: str, workspace: Path) -> bool:
                 continue
             with file.open("rb") as text:
                 header = json.loads(text.readline(HEADER_MAX))
-            if header["id"] == session and header["cwd"] == str(workspace.resolve()):
+            if header["id"] == session and header["cwd"] == _name_on_disk(workspace):
                 return True
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
             continue

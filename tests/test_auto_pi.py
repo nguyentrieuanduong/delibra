@@ -12,7 +12,7 @@ import pytest
 from app.auto import AutoManager
 from app.model_servers import remove_server
 from app.models import AutoContextPolicy
-from app.storage import ConflictError, StorageError
+from app.storage import ConflictError, ProjectStore, StorageError
 from tests.pi_agents import Setup, calls, pass_test, pi_agent
 from tests.test_auto import wait_for_active_auto_key, wait_for_auto_terminal
 from tests.test_pi_sandbox import SERVER
@@ -193,3 +193,34 @@ async def test_a_failed_summary_does_not_stop_a_run(tmp_path: Path, monkeypatch)
     assert (record.status, len(record.discussion), record.summaries) == ("limit_reached", 4, [])
     assert [item.outcome for item in record.compaction_attempts] == ["failed"]
     assert "the server is full" in record.compaction_attempts[0].warning
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused", ["context", "save"])
+async def test_a_refused_turn_approves_no_address_for_the_chat(tmp_path: Path, monkeypatch, refused: str) -> None:
+    setup, manager = auto(tmp_path, monkeypatch)
+    await setup.reply("Hi")
+    other = setup.runner.pi.places.place(SERVER.url, asyncio.Event(), print)
+    await other.__aenter__()
+    run = await create(setup, manager)
+    key = await wait_for_active_auto_key(manager, setup.project.id, run.id)
+    async with asyncio.timeout(5):
+        while not setup.runner._active[key].replay:
+            await asyncio.sleep(0.01)
+    moved = replace(NEW, on_change="continue", context=NEW.context * (2 if refused == "context" else 1))
+    setup.save(moved)
+    pass_test(setup.home, moved, setup.tools)
+    if refused == "save":
+        real = ProjectStore.save_auto_run
+
+        def full(store: ProjectStore, record) -> None:
+            if any(item.server_url == NEW.url for item in record.participants):
+                raise StorageError("No space left")
+            real(store, record)
+
+        monkeypatch.setattr(ProjectStore, "save_auto_run", full)
+    await other.__aexit__(None, None, None)
+    record = await wait_for_auto_terminal(manager, setup.project.id, run.id)
+    assert record.status not in ("converged", "max_cycles") and len(calls(tmp_path)) == 1
+    # Nothing went to the new address, so neither the run nor the chat may go there unasked later.
+    assert record.participants[0].server_url == setup.agent().server_url == SERVER.url

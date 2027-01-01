@@ -3,11 +3,15 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+import subprocess
+import sys
+import unicodedata
 
 import pytest
 
 from app import pi_sessions
 from app.pi_turns import Places, Unwanted
+from tests.platform_marks import MAC
 
 SERVER_ID, AGENT, PROJECT = "server-" + "a" * 32, "b" * 32, "c" * 32
 SESSION = "3d7bd495-e947-44ff-8c58-676b9d4b2ace"
@@ -92,6 +96,8 @@ def write_session(home: Path, workspace: Path, session: str = SESSION, agent: st
 
 def test_a_session_counts_only_for_the_folder_it_was_made_in(tmp_path: Path) -> None:
     here, moved = tmp_path / "here", tmp_path / "moved"
+    here.mkdir()
+    moved.mkdir()
     folder = pi_sessions.folder(tmp_path, SERVER_ID, PROJECT, AGENT)
     assert not pi_sessions.found(folder, SESSION, here)
     file = write_session(tmp_path, here)
@@ -103,6 +109,22 @@ def test_a_session_counts_only_for_the_folder_it_was_made_in(tmp_path: Path) -> 
     file.unlink()
     file.symlink_to(write_session(tmp_path, here, agent="d" * 32))
     assert not pi_sessions.found(folder, SESSION, here)
+
+
+@MAC
+def test_a_folder_is_known_by_its_name_on_disk(tmp_path: Path) -> None:
+    # macOS opens a folder by other capitals and accent forms too. Pi compares the name that the system reports.
+    def reported(folder: Path) -> Path:
+        return Path(subprocess.run([sys.executable, "-c", "import os; print(os.getcwd())"], cwd=folder, capture_output=True,
+                                   text=True, check=True).stdout.rstrip("\n"))
+
+    (tmp_path / unicodedata.normalize("NFD", "Café")).mkdir()
+    typed = tmp_path / unicodedata.normalize("NFC", "café")  # as the user registered it
+    folder = pi_sessions.folder(tmp_path, SERVER_ID, PROJECT, AGENT)
+    write_session(tmp_path, reported(typed))
+    assert str(reported(typed)) != str(typed) and pi_sessions.found(folder, SESSION, typed)
+    typed.rename(tmp_path / "CAFE\u0301")  # the registered path still opens it, and Pi would start an empty chat
+    assert typed.is_dir() and not pi_sessions.found(folder, SESSION, typed)
 
 
 def test_only_the_session_an_agent_refers_to_is_kept(tmp_path: Path) -> None:

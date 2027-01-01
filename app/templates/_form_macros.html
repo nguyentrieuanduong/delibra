@@ -2,7 +2,7 @@
     `also`: what else goes there. #}
 {% macro continue_here(server, approved, url, what, more, role=none, also="") %}<div class="notice">
   <p>The address of the model server “{{ server.name }}” is now {{ server.url }}. {{ what }} went to {{ approved }}, and nothing more is sent until you agree to the new address.{% if also %} {{ also }}{% endif %}</p>
-  <form method="post" action="{{ url }}" hx-post="{{ url }}" data-refusal-popup {{ more }}>
+  <form method="post" action="{{ url }}" hx-post="{{ url }}" data-refusal-popup {{ more }} hx-on::after-request="if (event.detail.successful) this.closest('.notice')?.remove()">
     <input type="hidden" name="address" value="{{ server.url }}">{% if role is not none %}<input type="hidden" name="role" value="{{ role }}">{% endif %}
     <button type="submit">Continue here</button>
   </form>

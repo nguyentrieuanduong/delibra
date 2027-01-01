@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 import re
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -16,6 +17,7 @@ from app.model_servers import ModelServer, remove_server, save_server
 from app.models import AutoParticipant, RoundRecord, SessionConfig, SourceDescriptor, TimeoutRecord
 from app.storage import ProjectStore, StorageError
 from app.workflow_runs import BoundAgent, WorkflowRunStore
+from tests.pi_agents import calls, installed_pi, pass_test
 from tests.test_auto_storage import create_numeric_auto_run
 from tests.test_workflow_manager import definition, task
 
@@ -300,3 +302,37 @@ def test_a_waiting_turn_shows_no_time_left(tmp_path: Path, monkeypatch) -> None:
         monkeypatch.setattr(app.state.manager, "waiting", lambda _key: True)
         waiting = client.get(url).text
         assert "Waiting for the model server" in waiting and "Time remaining" not in waiting
+
+
+def test_a_servers_own_time_limit_holds_for_later_turns_of_a_run(tmp_path: Path, monkeypatch) -> None:
+    tools, own = installed_pi(tmp_path, monkeypatch), replace(HOME, timeout=60)
+    app = make(tmp_path, monkeypatch, own)
+    pass_test(tmp_path / "home", own, tools)
+    with local(app) as client:
+        app.state.manager.pi._find = lambda: tools
+        store, create = agents(client, tmp_path)
+        create()
+        create(name="You")
+        started = client.post("/projects/P/auto-runs", data={
+            "topic": "HOLD", "participant_id": [item.id for item in store.list_sessions()], "agreement_policy": "first_agree",
+            "max_cycles": "1", "turn_timeout_seconds": "300"})
+        assert started.status_code == 202
+        until = time.monotonic() + 10
+        while not calls(tmp_path):
+            assert time.monotonic() < until, "the turn did not start"
+            time.sleep(0.02)
+        key = store.list_auto_runs()[0].active_key
+        url = f"/projects/P/sessions/{key.session_id}/rounds/{key.round_n}/timeout"
+        page = client.get(url).text
+        assert "Budget 60s" in page and "future Auto turns" not in page and "its model server's own time limit" in page
+
+        def extend(scope: str):
+            return client.post(f"{url}/extend", data={"minutes": "5", "scope": scope, "expected_timeout_version": "0"})
+
+        refused = extend("current_and_future_auto")
+        assert refused.status_code == 409 and "Settings → Agents" in refused.json()["detail"]
+        assert "Budget 360s" in extend("current").text and store.list_auto_runs()[0].future_turn_timeout_seconds == 300
+        (tmp_path / "tools/go").touch()
+        while store.list_auto_runs()[0].status == "discussing":
+            assert time.monotonic() < until + 10, "the run did not end"
+            time.sleep(0.02)

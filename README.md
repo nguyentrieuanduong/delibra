@@ -334,7 +334,7 @@ Rebind have a **Browse…** button that lists this machine's folders, and
 writable-roots fields browse the project's own folders.
 
 Open `http://127.0.0.1:8000`, register an existing absolute directory, create a
-Claude or Codex agent, and submit a prompt. The project chat keeps project context
+Claude or Codex agent (or one on [your own model server](#pi-agents-on-your-own-model-server)), and submit a prompt. The project chat keeps project context
 and agent cards in the wider left rail. Each card shows the agent's model and
 effort in small text under its name; its **Agent information** starts
 collapsed, and choosing an agent does not open it. Agent information and
@@ -947,8 +947,8 @@ ever, so a run you leave stopped never reminds you again.
 
 Settings → Agents → **Model servers** holds your own servers with an OpenAI-compatible API, such as llama.cpp. They are for
 agents that run on [Pi](https://docs.earendil.com/pi/latest) inside Anthropic's
-[sandbox runtime](https://github.com/anthropics/sandbox-runtime) (`srt`), on macOS. Once a server passed **Test server**, choose
-**Pi · its name** as an agent's type. Such agents work in Chat, Auto and workflows, next to Claude and Codex agents.
+[sandbox runtime](https://github.com/anthropics/sandbox-runtime) (`srt`), on macOS. Choose
+**Pi · its name** as an agent's type; the agent can work once the server has passed **Test server**. Such agents work in Chat, Auto and workflows, next to Claude and Codex agents.
 
 ```sh
 brew install pi-coding-agent ripgrep fd
@@ -972,6 +972,8 @@ Install Node, `srt` and Pi outside your projects: Delibra refuses programs that 
   turns wait in the order they came. A waiting turn shows as running, can be cancelled, and its time limit starts when it gets its place. If the
   server's model or context size, the agent's folders or Pi's file of the chat change meanwhile, the turn ends and asks you to send it again. In a
   workflow it keeps its agent slot while it waits.
+- **Time limit.** A server's own *Turn time limit* also holds in Auto, before the one in the Auto form. "Extend current" works for the running turn;
+  for later ones, change the server's limit.
 - **A new address.** If you change a server's address, its agents stop before anything is sent there: press **Continue here** on the agent in Chat, or on
   the workflow's page and then Retry. A stopped Auto run asks for itself, under Continue Auto, once for each of its agents on that
   server; agreeing in Chat doesn't cover it. A run goes on only with the servers its agents had at its start. "Continue the same
@@ -1228,7 +1230,8 @@ never touched.
 **Restore**, in the same tab and on this machine only, puts an archive back without
 stopping Delibra. **Preview** opens the zip and shows what it holds beside what is
 there now, the agents it adds or removes, and every access setting it brings back.
-A restore replaces the data of its level; it never merges. The current data is
+A restore replaces the data of its level; it never merges. Restoring only History is refused when an agent has since
+changed its type or its model server. The current data is
 saved first as a `<time>-before-restore-<level>-<id>.zip`, listed like any other,
 so restoring that one undoes it. Counters continue from the higher side, native CLI
 sessions are dropped, and the project's name, Python environment, Docker records,

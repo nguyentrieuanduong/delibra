@@ -15,6 +15,7 @@ from app.model_servers import remove_server
 from app.storage import ConflictError, StorageError
 from app.turn_setup import STATELESS_CONTINUATION_WARNING
 from tests.pi_agents import Setup, calls, pass_test, pi_agent, rules
+from tests.platform_marks import MAC
 from tests.test_pi_sandbox import SERVER
 
 NEW_URL = "http://192.168.1.11:8080/v1"
@@ -269,6 +270,66 @@ async def test_a_context_changed_during_the_wait_is_not_told_wrongly(tmp_path: P
     await refused_after_the_wait(setup, first, second, "context size of its server was changed")
     assert (await setup.reply("More", "b")).status == "complete"
     assert "16,384 tokens" in " ".join(calls(tmp_path)[2]["argv"])
+
+
+@pytest.mark.asyncio
+async def test_writable_folders_changed_during_the_wait_end_the_turn(tmp_path: Path, monkeypatch) -> None:
+    setup = Setup(tmp_path, monkeypatch)
+    for name in ("out", "new"):
+        (tmp_path / "project" / name).mkdir()
+    setup.store.set_writable_roots(["out"])
+    first, second = await one_turn_waits(setup)
+    setup.store.set_writable_roots(["new"])
+    await refused_after_the_wait(setup, first, second, "folders it may write were changed while the turn waited; send it again")
+    assert (await setup.reply("More", "b")).status == "complete"
+    assert str(tmp_path / "project/new") in rules(tmp_path)["filesystem"]["allowWrite"]
+
+
+@pytest.mark.asyncio
+async def test_a_waiting_turn_follows_its_server_when_the_user_chose_so(tmp_path: Path, monkeypatch) -> None:
+    setup = Setup(tmp_path, monkeypatch)
+    first, second = await one_turn_waits(setup)
+    moved = replace(SERVER, url=NEW_URL, on_change="continue")
+    setup.save(moved)
+    pass_test(setup.home, moved, setup.tools)
+    (tmp_path / "tools/go").touch()
+    assert [(await setup.runner.wait(key)).status for key in (first, second)] == ["complete"] * 2
+    assert rules(tmp_path)["network"]["allowedDomains"] == ["192.168.1.11:8080"]
+    assert setup.agent("b").server_url == NEW_URL and setup.runner.pi.places.busy == {}
+
+
+@MAC
+@pytest.mark.asyncio
+async def test_a_project_renamed_only_in_capitals_goes_on_from_the_saved_history(tmp_path: Path, monkeypatch) -> None:
+    setup = Setup(tmp_path, monkeypatch)
+    await setup.reply("Hi")
+    (tmp_path / "project").rename(tmp_path / "Project")
+    record = await setup.reply("Go on")
+    assert record.status == "complete" and STATELESS_CONTINUATION_WARNING in record.warnings
+    assert "Staged history files" in calls(tmp_path)[1]["prompt"]
+    assert (await setup.reply("And on")).warnings == []
+
+
+@pytest.mark.asyncio
+async def test_only_files_of_this_projects_own_record_can_be_opened_by_name(tmp_path: Path, monkeypatch) -> None:
+    setup = Setup(tmp_path, monkeypatch)
+    await setup.reply("Hi")
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other/secret.md").write_text("SECRET")
+    own = setup.store.root / "manifest.json"
+    workspace = setup.store.workspace_dir("a" * 32)
+    # As a damaged run.json could name them: the last three are another project, this one, and its whole record.
+    named = [setup.store.project_path / name for name in (str(own), str(tmp_path / "other/secret.md"), "", ".delibra")]
+    launch = await setup.runner.pi.launch(
+        setup.runner.pi.ready(setup.agent()), setup.store, setup.agent(), [], workspace=workspace, writable=(),
+        keep_session=False, resume_id=None, shown=named)
+    try:
+        policy = json.loads(Path(launch.argv[launch.argv.index("--settings") + 1]).read_text())
+    finally:
+        launch.remove()
+    opened = policy["filesystem"]["allowRead"]
+    assert str(own) in opened and str(workspace) in opened
+    assert str(tmp_path / "other/secret.md") not in opened and str(setup.store.root) not in opened
 
 
 @pytest.mark.asyncio

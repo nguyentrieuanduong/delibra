@@ -77,9 +77,9 @@ class Places:
         turn: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         line = self._waiting.setdefault(url, deque())
         line.append(turn)
-        self.recheck()
         stop = asyncio.create_task(unwanted.wait())
         try:
+            self.recheck()
             if not turn.done():
                 waits(self.busy.get(url, 0) + line.index(turn))
             await asyncio.wait({turn, stop}, return_when=asyncio.FIRST_COMPLETED)
@@ -211,7 +211,8 @@ class PiTurns:
     async def launch(self, turn: ServerTurn, store: ProjectStore, config: SessionConfig, arguments: Sequence[str], *,
                      workspace: Path, writable: Sequence[Path], keep_session: bool, resume_id: str | None,
                      shown: Sequence[Path] = ()) -> Launch:
-        """`shown`: files inside `.delibra` that this turn is told to read, besides those of every turn."""
+        """`shown`: files inside `.delibra` that this turn is told to read, besides those of every turn. Others are not
+        opened: the names of a workflow turn come from a saved file."""
 
         target = await locate(turn.server.url, turn.server.private_http)
 
@@ -233,7 +234,8 @@ class PiTurns:
             named = (*(store.root / name for name in ("notes.json", "questions.json", "skills")), *shown)
             reach = Reach(
                 place, store.project_path, self._others(store.project.id),
-                read=tuple(file for file in named if file.resolve() == file), write=tuple(roots), read_only=(place / "inputs",))
+                read=tuple(file for file in named if store.root in file.parents and file.resolve() == file),
+                write=tuple(roots), read_only=(place / "inputs",))
             return prepare(self.home.resolve(), turn.tools, turn.server, turn.model, limits_of(turn.server), target, reach,
                            arguments, session_dir=sessions)
 

@@ -28,7 +28,7 @@
 {% endmacro %}
 <section aria-labelledby="model-servers-heading" class="global-settings">
   <h2 id="model-servers-heading">Model servers</h2>
-  <p class="hint">Your own servers with an OpenAI-compatible API, such as llama.cpp, for agents that run on Pi inside Anthropic's sandbox runtime (srt). A server that passed its test can be chosen as an agent's type: “Pi · its name”.</p>
+  <p class="hint">Your own servers with an OpenAI-compatible API, such as llama.cpp, for agents that run on Pi inside Anthropic's sandbox runtime (srt). Choose “Pi · its name” as an agent's type; the agent can work once the server has passed its test.</p>
   {% if platform().os_name != "macOS" %}<p class="hint platform-unavailable">Pi agents: not available on {{ platform().os_name }} yet.</p>{% endif %}
   {% for problem in model_server_problems %}<p class="warning">{{ problem }}</p>{% endfor %}
   {% if model_server_note %}<p role="status">{{ model_server_note }}</p>{% endif %}
