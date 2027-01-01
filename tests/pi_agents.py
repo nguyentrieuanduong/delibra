@@ -101,13 +101,14 @@ def closed_files(tmp_path: Path, launch: int = -1) -> list[str]:
 class Setup:
     """A project with one Pi agent, whose server passed its test."""
 
-    def __init__(self, tmp_path: Path, monkeypatch, *, server: ModelServer = SERVER, adapters: Callable | None = None) -> None:
+    def __init__(self, tmp_path: Path, monkeypatch, *, server: ModelServer = SERVER, adapters: Callable | None = None,
+                 tools: PiTools | None = None) -> None:
         self.tmp_path, self.home, self.server = tmp_path, tmp_path / "home", server
         self.registry = RegistryStore(self.home)
         (tmp_path / "project").mkdir()
         self.project = self.registry.register("P", tmp_path / "project")
         self.store = ProjectStore(self.project)
-        self.tools = installed_pi(tmp_path, monkeypatch)
+        self.tools = tools or installed_pi(tmp_path, monkeypatch)
         self.save(server)
         pass_test(self.home, server, self.tools)
         self.config = pi_agent()
