@@ -14,7 +14,7 @@ from app.model_servers import ModelServer, limits_of, locate, parallel_limit, re
 from app.models import SessionConfig
 from app.pi_sandbox import Launch, PiTools, PiUnavailable, Reach, find_tools, in_thread, prepare
 from app.pi_server_test import TestRecord, current, read_record, read_records
-from app.storage import NotFoundError, ProjectStore, RegistryStore, StorageError
+from app.storage import ConflictError, NotFoundError, ProjectStore, RegistryStore, StorageError
 
 REMOVED = "removed server"
 
@@ -115,13 +115,33 @@ class ServerTurn:
     tools: PiTools
 
 
-def approve(name: str, approved: str, server: ModelServer) -> str:
-    """The address that may get this chat: the one it had, or a new one the user agreed to for this server."""
+def moved(home: Path, server_id: str, approved: str) -> ModelServer | None:
+    """The server, when its address is a new one that the user has to agree to for this chat or run."""
 
-    if approved and approved != server.url and server.on_change == "ask":
-        raise StorageError(
-            f"{name}: the address of the model server \"{server.name}\" is now {server.url}; this chat went to {approved}. "
-            "To send the chat to the new address, press Continue here on the agent.")
+    server = known_servers(home).get(server_id)
+    return server if server is not None and approved not in ("", server.url) and server.on_change == "ask" else None
+
+
+def agreed(home: Path, server_id: str, approved: str, shown: str) -> str:
+    """The new address, when it is still the one the user saw."""
+
+    server = moved(home, server_id, approved)
+    if server is None or server.url != shown:
+        raise ConflictError("The address of this model server was changed again; reload the page")
+    return server.url
+
+
+def approve(config: SessionConfig, server: ModelServer, run_url: str = "") -> str:
+    """The address that may get this chat: the one it had, or a new one the user agreed to for this server. `run_url`:
+    the address that the Auto run of this turn may use. Agreeing to one for a chat says nothing about the run."""
+
+    chat = "on the workflow page" if config.workflow is not None else "on the agent in Chat"
+    for what, approved, where in (("the run", run_url, "under Continue Auto on that run"), ("this chat", config.server_url, chat)):
+        if approved not in ("", server.url) and server.on_change == "ask":
+            raise StorageError(
+                f"{config.name}: the address of the model server \"{server.name}\" is now {server.url}; {what} went to "
+                f"{approved}. To send it to the new address, press Continue here {where}, then try again. "
+                "If you don't see it, reload the page.")
     return server.url
 
 

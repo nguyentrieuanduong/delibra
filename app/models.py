@@ -198,6 +198,13 @@ class AutoParticipant:
     agent: str
     model: str
     effort: str
+    # Pi: its model server, and the address the run's material may go to.
+    server: str = ""
+    server_url: str = ""
+
+    @classmethod
+    def of(cls, session: "SessionConfig") -> "AutoParticipant":
+        return cls(session.id, session.name, session.agent, session.model, session.effort, session.server, session.server_url)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AutoParticipant":
@@ -207,10 +214,12 @@ class AutoParticipant:
             agent=str(data["agent"]),
             model=str(data["model"]),
             effort=str(data["effort"]),
+            server=str(data.get("server", "")),
+            server_url=str(data.get("server_url", "")),
         )
 
     def to_dict(self) -> dict[str, str]:
-        return asdict(self)
+        return {key: value for key, value in asdict(self).items() if value or key not in ("server", "server_url")}
 
 
 @dataclass(frozen=True)

@@ -48,10 +48,12 @@ if "HOLD" in prompt:
         time.sleep(0.02)
 text = ("continued" if known else "new chat") + (" word" * 500 if "LONG" in prompt else "")
 if "Converged" in prompt + " ".join(a):  # an Auto turn, whose rules ask for it
-    text += "\\n\\nConverged"
+    text += "\\n\\nNot converged" if (here / "no-summary").exists() else "\\n\\nConverged"
 say(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": text})
 usage = {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 15}
-if "FAIL" in prompt:
+if "auto-context.md" in prompt and "ummar" in prompt and (here / "no-summary").exists():
+    say(type="message_end", message={"role": "assistant", "content": [], "stopReason": "error", "errorMessage": "the server is full", "usage": usage})
+elif "FAIL" in prompt:
     say(type="message_end", message={"role": "assistant", "content": [], "stopReason": "error", "errorMessage": "429 rate limit, please login", "usage": usage})
 else:
     say(type="message_end", message={"role": "assistant", "content": [{"type": "text", "text": text}], "stopReason": "stop", "usage": usage})

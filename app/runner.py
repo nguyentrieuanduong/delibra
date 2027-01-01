@@ -734,12 +734,14 @@ class RunManager:
             participant.agent,
             participant.model,
             participant.effort,
+            participant.server,
         ) != (
             config.id,
             config.name,
             config.agent,
             config.model,
             config.effort,
+            config.server,
         ):
             raise ConflictError("Auto participant configuration changed")
         if (
@@ -1030,7 +1032,7 @@ class RunManager:
             await self.refresh_codex_quota()
         plan = await self._prepare_code(store, session_id, config, request)
         if traits(config.agent).model_server:
-            await self._prepare_server(store, session_id, config, plan)
+            await self._prepare_server(store, session_id, config, plan, auto_record)
         if request.auto is None and not request.compact:
             await self._prepare_chat(store, project_id, session_id, config, request, prompts, plan)
         if request.workflow is not None:
@@ -1257,21 +1259,43 @@ class RunManager:
         return plan
 
     async def _prepare_server(
-        self, store: ProjectStore, session_id: str, config: SessionConfig, plan: TurnPlan,
+        self, store: ProjectStore, session_id: str, config: SessionConfig, plan: TurnPlan, run: AutoRunRecord | None,
     ) -> None:
         """Pi: its model server, the address its chat may go to, and whether its own session can go on."""
 
-        plan.server = await self._server_turn(config)
+        plan.server = await self._server_turn(config, run)  # the run is saved with the round
         if config.cli_session_id and not await asyncio.to_thread(
                 self.pi.session_kept, config, store.project.id, store.workspace_dir(session_id)):
             plan.fresh_native = True  # Pi would start an empty chat with that id, without an error
 
-    async def _server_turn(self, config: SessionConfig) -> ServerTurn:
+    async def _server_turn(self, config: SessionConfig, run: AutoRunRecord | None = None) -> ServerTurn:
+        """`run`: the Auto run this is for. It keeps the address itself, and the caller saves it."""
+
         if self.pi is None:
             raise StorageError("Pi agents are not available here")
         turn = await asyncio.to_thread(self.pi.ready, config)
-        config.server_url = approve(config.name, config.server_url, turn.server)
+        place = None
+        if run is not None:
+            place = next((n for n, item in enumerate(run.participants) if item.session_id == config.id), None)
+        url = approve(config, turn.server, run.participants[place].server_url if place is not None else "")
+        if place is not None:
+            run.participants[place] = replace(run.participants[place], server_url=url)
+        config.server_url = url
         return turn
+
+    async def approve_servers(
+        self, store: ProjectStore, configs: Sequence[SessionConfig], run: AutoRunRecord | None = None,
+    ) -> None:
+        """Before a run: every Pi agent in it can work, and its material may go to its server. The caller holds the
+        agents' locks; when one can't, none is changed. `run`: the Auto run that goes on, which has addresses of its own."""
+
+        configs = [config for config in configs if traits(config.agent).model_server]
+        before = [config.server_url for config in configs]
+        for config in configs:
+            await self._server_turn(config, run=run)
+        for config, url in zip(configs, before, strict=True):
+            if config.server_url != url:
+                store.save_session(config)
 
     async def _prepare_chat(
         self, store: ProjectStore, project_id: str, session_id: str, config: SessionConfig, request: RunRequest,
@@ -1725,13 +1749,16 @@ class RunManager:
         async with self.locks.project_sessions(active.key.project_id, [config.id]):
             if active.unwanted.is_set():
                 raise Unwanted
-            approved, now = config.server_url, await self._server_turn(config)
+            run = store.require_auto_owner(active.auto_request.auto_id) if active.auto_request is not None else None
+            approved, now = config.server_url, await self._server_turn(config, run)
             for name, one, other in (("model", turn.model, now.model),
                                      ("context size", turn.server.context, now.server.context)):  # its instructions name it
                 if one != other:
                     raise StorageError(
                         f"{config.name}: the {name} of its server was changed while the turn waited; send it again")
             if config.server_url != approved:
+                if run is not None:
+                    store.save_auto_run(run)
                 store.save_session(config)
             writable = store.prepare_session_writable_roots(config.id)
             if workflow is not None:
