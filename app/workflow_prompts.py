@@ -234,6 +234,7 @@ class _Entry:
     path: str  # where the full reply is, inside the project
     paths: tuple[int, ...] = ()  # the run's paths that use it, where several meet
     linked: bool = False  # only named: the item does not list it among its sources
+    saved: bool = True  # False: it is part of the run's record, and gets that file only when it is left out
 
 
 def _reply(files: WorkflowRunStore, turn: TurnRef, label: str, *, linked: bool = False) -> _Entry:
@@ -244,11 +245,21 @@ def _reply(files: WorkflowRunStore, turn: TurnRef, label: str, *, linked: bool =
     return _Entry(label, text, path, linked=linked)
 
 
-def render_context(run: WorkflowRun, files: WorkflowRunStore, task_id: str, phase: str, *, limit: int) -> bytes:
+def _record(run: WorkflowRun, files: WorkflowRunStore, content: dict[str, Any], label: str) -> _Entry:
+    """A decision or a review. The run's own file is one long line, which Pi can't read, and holds every path's work."""
+
+    text = _json(content)
+    path = files.context_path(run, text.encode("utf-8"))[0]
+    return _Entry(label, text, path.relative_to(files.store.project_path).as_posix(), saved=False)
+
+
+def render_context(run: WorkflowRun, files: WorkflowRunStore, task_id: str, phase: str, *, limit: int,
+                   to_read: set[str] | None = None) -> bytes:
     """The material for one turn, at most `limit` bytes.
 
     A preparation sees the topic and earlier results only, never a peer's preparation. What does
-    not fit is not dropped silently: the material names each omitted reply's file.
+    not fit is not dropped silently: the material names each omitted reply's file. `to_read` gets every
+    file it names for reading, inside the project folder: some agents may open only those.
     """
 
     task, own = run.task(task_id), run.planned(task_id)
@@ -259,7 +270,10 @@ def render_context(run: WorkflowRun, files: WorkflowRunStore, task_id: str, phas
             "title": part.item.title, "aspects": list(part.item.aspects), "sources": list(part.item.sources),
             "other_items": others}))
     if own.task.compare or len(run.paths) > 1:
-        fixed.append(_paths_section(run, files, own))
+        paths = _paths_shown(run, files, own)
+        fixed.append(_json_section("Paths of this run" if own.shared else "Your path", {"paths": paths}))
+        if to_read is not None:
+            to_read.update(file for path in paths for line in path.get("tasks", ()) for file in line.get("files", ()))
     if task.focus is not None and task.focus.by == "agents":
         fixed.append(untrusted_section("What to look at now", task.focus.question.encode("utf-8")))
     if phase != "preparation":
@@ -276,14 +290,13 @@ def render_context(run: WorkflowRun, files: WorkflowRunStore, task_id: str, phas
         linked = named and item.task.name.casefold() not in wanted and not any(part in own.parts for part in item.parts)
         done = run.tasks[item.id]
         if done.decisions and (record := done.decisions[-1].record) is not None:
-            _add(results, seen, item, own, _Entry(
-                f"Decision record of “{item.task.name}”{_named(item)}, as the user saved it",
-                _json(record), f"{_run_path(run, files)}, tasks → {item.id} → decisions"), f"decision {decision_state(done)}")
+            _add(results, seen, item, own, _record(
+                run, files, record, f"Decision record of “{item.task.name}”{_named(item)}, as the user saved it"),
+                f"decision {decision_state(done)}")
         if item.task.compare and (review := current_form(run, item.id, "review")) is not None:
             # The agents' own words, also where the user then chose otherwise: the prompt says what holds.
-            _add(results, seen, item, own, _Entry(
-                f"Review of the paths by “{item.task.name}”, version {review.n}", _json(review.content),
-                f"{_run_path(run, files)}, tasks → {item.id} → forms, version {review.n}"), f"review {item.id}")
+            _add(results, seen, item, own, _record(
+                run, files, review.content, f"Review of the paths by “{item.task.name}”, version {review.n}"), f"review {item.id}")
         for turn in result_turns(run, item.id):
             entry = _reply(files, turn, f"Result of “{item.task.name}”{_named(item)} by {turn.role}", linked=linked)
             _add(results, seen, item, own, entry, entry.path)
@@ -320,9 +333,14 @@ def render_context(run: WorkflowRun, files: WorkflowRunStore, task_id: str, phas
         parts.append(("## Other earlier results\n\nThey are not named as sources of your part. Read these files, relative "
                       f"to the project folder, if your part needs them after all:\n\n{lines}").encode("utf-8"))
     if omitted := [entry for entry in entries if not entry.linked and id(entry) not in kept]:
+        for entry in omitted:
+            if not entry.saved:
+                files.write_context(run, entry.text.encode("utf-8"))
         lines = "".join(f"- {_line(entry.label)}: {entry.path}\n" for entry in omitted)
         parts.append(("## Left out because of the size limit\n\nRead these files, relative to the project "
                       f"folder, when they matter to the task:\n\n{lines}").encode("utf-8"))
+    if to_read is not None:
+        to_read.update(entry.path for entry in [*others, *omitted])
     return heading + b"\n".join(parts)
 
 
@@ -380,7 +398,7 @@ def path_state(run: WorkflowRun, path: RunPath) -> str:
     return "done" if not waiting and all(task.status == "done" for task in tasks) else "active"
 
 
-def _paths_section(run: WorkflowRun, files: WorkflowRunStore, own: Instance) -> bytes:
+def _paths_shown(run: WorkflowRun, files: WorkflowRunStore, own: Instance) -> list[dict[str, Any]]:
     """Every path with its state (D12). A path sees only its own entry."""
 
     shown = []
@@ -400,7 +418,7 @@ def _paths_section(run: WorkflowRun, files: WorkflowRunStore, own: Instance) -> 
             entry["tasks"] = [_task_line(run, files, item, item.path not in own.sources) for item in run.expansion.tasks
                               if item.path == path.n and not item.shared]
         shown.append(entry)
-    return _json_section("Paths of this run" if own.shared else "Your path", {"paths": shown})
+    return shown
 
 
 def _task_line(run: WorkflowRun, files: WorkflowRunStore, item: Instance, with_files: bool) -> dict[str, Any]:
@@ -449,10 +467,6 @@ def _json_section(label: str, content: dict[str, Any]) -> bytes:
 
 def _named(item: Instance) -> str:
     return "".join(f", item {part.number} “{part.item.title}”" for part in item.parts)
-
-
-def _run_path(run: WorkflowRun, files: WorkflowRunStore) -> str:
-    return (files.folder(run) / "run.json").relative_to(files.store.project_path).as_posix()
 
 
 def _shown_forms(run: WorkflowRun, task_id: str, kind: str) -> list[FormVersion]:

@@ -209,7 +209,10 @@ class PiTurns:
         return pi_sessions.found(place, config.cli_session_id or "", workspace)
 
     async def launch(self, turn: ServerTurn, store: ProjectStore, config: SessionConfig, arguments: Sequence[str], *,
-                     workspace: Path, writable: Sequence[Path], keep_session: bool, resume_id: str | None) -> Launch:
+                     workspace: Path, writable: Sequence[Path], keep_session: bool, resume_id: str | None,
+                     shown: Sequence[Path] = ()) -> Launch:
+        """`shown`: files inside `.delibra` that this turn is told to read, besides those of every turn."""
+
         target = await locate(turn.server.url, turn.server.private_http)
 
         def build() -> Launch:
@@ -227,7 +230,7 @@ class PiTurns:
             root = store.project_path.resolve()
             place, *roots = (root / path.relative_to(store.project_path) for path in (workspace, *writable))
             # `.delibra` is closed to Pi, but for what its prompts name. A link there would lead elsewhere.
-            named = [store.root / name for name in ("notes.json", "questions.json", "skills")]
+            named = (*(store.root / name for name in ("notes.json", "questions.json", "skills")), *shown)
             reach = Reach(
                 place, store.project_path, self._others(store.project.id),
                 read=tuple(file for file in named if file.resolve() == file), write=tuple(roots), read_only=(place / "inputs",))

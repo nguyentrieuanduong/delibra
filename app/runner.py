@@ -110,7 +110,7 @@ from app.health import kill_leftovers, probe_build_version
 from app.model_servers import ModelServerError
 from app.pi_launch import guard
 from app.pi_sandbox import Launch, PiUnavailable, in_thread
-from app.pi_turns import PiTurns, ServerTurn, Unwanted, approve
+from app.pi_turns import PiTurns, ServerTurn, Unwanted, agreed, approve
 from app.providers import traits
 from app.platform_support import (
     admission_needed, current_system, docker_refusal, private_folders_unguarded, research_admission,
@@ -310,6 +310,18 @@ class WorkflowTurn:
     check: Callable[[ProjectStore, SessionConfig], None]
     # Its questions, forms and plan changes; None when the turn has none to send.
     requests: TurnRequests | None = None
+    # The files its material names for reading, relative to the project folder.
+    files: tuple[str, ...] = ()
+    # Pi: the address the role's work may go to, read when it is needed, since another task may have changed it; and
+    # what saves a new one with the run, before anything is sent there.
+    address: Callable[[], str] | None = None
+    moved: Callable[[str], None] | None = None
+
+    def shown_files(self, project: Path) -> tuple[Path, ...]:
+        """For an agent that may open only what it is told of."""
+
+        view = self.requests.view if self.requests is not None else None
+        return tuple(project / file for file in self.files) + ((view,) if view is not None else ())
 
 
 @dataclass(frozen=True)
@@ -1032,7 +1044,7 @@ class RunManager:
             await self.refresh_codex_quota()
         plan = await self._prepare_code(store, session_id, config, request)
         if traits(config.agent).model_server:
-            await self._prepare_server(store, session_id, config, plan, auto_record)
+            await self._prepare_server(store, session_id, config, plan, request.workflow, auto_record)
         if request.auto is None and not request.compact:
             await self._prepare_chat(store, project_id, session_id, config, request, prompts, plan)
         if request.workflow is not None:
@@ -1259,25 +1271,32 @@ class RunManager:
         return plan
 
     async def _prepare_server(
-        self, store: ProjectStore, session_id: str, config: SessionConfig, plan: TurnPlan, run: AutoRunRecord | None,
+        self, store: ProjectStore, session_id: str, config: SessionConfig, plan: TurnPlan, workflow: WorkflowTurn | None,
+        run: AutoRunRecord | None,
     ) -> None:
         """Pi: its model server, the address its chat may go to, and whether its own session can go on."""
 
-        plan.server = await self._server_turn(config, run)  # the run is saved with the round
+        plan.server = await self._server_turn(config, workflow, run)  # the run is saved with the round
         if config.cli_session_id and not await asyncio.to_thread(
                 self.pi.session_kept, config, store.project.id, store.workspace_dir(session_id)):
             plan.fresh_native = True  # Pi would start an empty chat with that id, without an error
 
-    async def _server_turn(self, config: SessionConfig, run: AutoRunRecord | None = None) -> ServerTurn:
+    async def _server_turn(
+        self, config: SessionConfig, workflow: WorkflowTurn | None = None, run: AutoRunRecord | None = None,
+    ) -> ServerTurn:
         """`run`: the Auto run this is for. It keeps the address itself, and the caller saves it."""
 
         if self.pi is None:
             raise StorageError("Pi agents are not available here")
         turn = await asyncio.to_thread(self.pi.ready, config)
+        if workflow is not None and workflow.address is not None:
+            config.server_url = workflow.address()
         place = None
         if run is not None:
             place = next((n for n, item in enumerate(run.participants) if item.session_id == config.id), None)
         url = approve(config, turn.server, run.participants[place].server_url if place is not None else "")
+        if workflow is not None and workflow.moved is not None and url != config.server_url:
+            workflow.moved(url)
         if place is not None:
             run.participants[place] = replace(run.participants[place], server_url=url)
         config.server_url = url
@@ -1296,6 +1315,15 @@ class RunManager:
         for config, url in zip(configs, before, strict=True):
             if config.server_url != url:
                 store.save_session(config)
+
+    async def continue_on_server(self, project_id: str, session_id: str, shown: str) -> None:
+        """The user agreed that this agent's chat goes to its server's new address."""
+
+        async with self.locks.registry_project_sessions(project_id, [session_id]):
+            store = ProjectStore(self.registry.get(project_id))
+            config = self._require_quiescent(store, project_id, session_id)
+            config.server_url = agreed(self.settings.home, config.server, config.server_url, shown)
+            store.save_session(config)
 
     async def _prepare_chat(
         self, store: ProjectStore, project_id: str, session_id: str, config: SessionConfig, request: RunRequest,
@@ -1721,7 +1749,8 @@ class RunManager:
                         continue  # the address was changed meanwhile: its places are counted apart
                     launch = await self.pi.launch(
                         turn, active.store, active.config, command.argv, workspace=context.workspace, writable=writable,
-                        keep_session=context.keep_session, resume_id=context.resume_id)
+                        keep_session=context.keep_session, resume_id=context.resume_id,
+                        shown=workflow.shown_files(active.store.project_path) if workflow is not None else ())
                     try:
                         if waited:
                             await self._start_clock(active)
@@ -1750,7 +1779,7 @@ class RunManager:
             if active.unwanted.is_set():
                 raise Unwanted
             run = store.require_auto_owner(active.auto_request.auto_id) if active.auto_request is not None else None
-            approved, now = config.server_url, await self._server_turn(config, run)
+            approved, now = config.server_url, await self._server_turn(config, workflow, run)
             for name, one, other in (("model", turn.model, now.model),
                                      ("context size", turn.server.context, now.server.context)):  # its instructions name it
                 if one != other:
@@ -1762,7 +1791,11 @@ class RunManager:
                 store.save_session(config)
             writable = store.prepare_session_writable_roots(config.id)
             if workflow is not None:
-                workflow.check(store, config)
+                try:
+                    workflow.check(store, config)
+                except Exception as exc:  # its own signals; there is a round now, so they end it
+                    raise StorageError(str(exc) or f"What this agent may use was changed while {config.name} waited for the "
+                                       "model server") from exc
             return now, writable
 
     async def _start_clock(self, active: ActiveRun) -> None:
