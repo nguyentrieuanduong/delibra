@@ -1,5 +1,9 @@
-<details class="auto-resume">
+{% from "_form_macros.html" import continue_here %}
+<details class="auto-resume"{% if keep_open|default(false) %} open{% endif %}>
   <summary>Continue Auto</summary>
+  {% for item in auto.participants if item.server %}{% set moved = moved_server(item.server, item.server_url) %}{% if moved %}
+    {{ continue_here(moved, item.server_url, project_url(project.name, '/auto-runs/' ~ auto.number ~ '/continue-here?agent=' ~ item.session_id), "The work of " ~ item.name ~ " in this run", 'hx-target="#auto-status" hx-swap="outerHTML"'|safe, also="The agent's chat goes there too.") }}
+  {% endif %}{% endfor %}
   <form
     method="post"
     action="{{ project_url(project.name, '/auto-runs/' ~ auto.number ~ '/resume') }}"

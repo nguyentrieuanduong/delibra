@@ -557,6 +557,19 @@ async def clear_session_context(
     )
 
 
+@router.post("/projects/{project_id}/sessions/{session_id}/continue-here")
+async def continue_here(
+    request: Request, project_id: str, session_id: str, address: str = Form(...), agent: str | None = Query(None),
+):
+    """The user agreed that this agent's chat goes to the new address of its model server."""
+
+    validate_id(session_id, "session id")
+    project = request_project(request, project_id)
+    await request.app.state.manager.continue_on_server(project.id, session_id, address)
+    return sidebar_response(
+        request, request.app.state.registry.get(project.id), selected_id=agent or session_id, composer_oob=False)
+
+
 @router.post("/projects/{project_id}/sessions/{session_id}/delete")
 async def delete_session(
     request: Request,

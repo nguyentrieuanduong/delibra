@@ -241,6 +241,7 @@ def create_app(
     templates.env.globals["agent_defaults_json"] = lambda: defaults_json(read_agent_defaults(app_settings.home))
     templates.env.filters["model_label"] = functools.partial(pi_turns.model_label, app_settings.home)
     templates.env.globals["pi_choices"] = functools.partial(pi_turns.pi_choices, app_settings.home)
+    templates.env.globals["moved_server"] = functools.partial(pi_turns.moved, app_settings.home)
     templates.env.globals["agent_choice"] = pi_turns.agent_choice
     templates.env.globals["static_url"] = static_url
     # Ubuntu U1: a callable, so each render reads the OS (tests switch it).

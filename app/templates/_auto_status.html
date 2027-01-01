@@ -13,6 +13,7 @@
 {% for agent_view in auto_agent_cards|default([]) %}
   {% include "_agent_card_oob.html" %}
 {% endfor %}
+{% if settled_agent|default(none) %}<div id="moved-{{ settled_agent }}" hx-swap-oob="delete"></div>{% endif %}
 {% for question in auto_question_outcomes|default([]) %}
   <span id="question-{{ question.id }}-outcome" class="question-outcome" hx-swap-oob="true">From {{ question.turn_outcome }} turn</span>
 {% endfor %}

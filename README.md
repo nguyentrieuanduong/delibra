@@ -943,12 +943,12 @@ ever, so a run you leave stopped never reminds you again.
   Delibra, copy the project's `.delibra` folder, and remove every `"waits": <number>` from that run's
   `.delibra/workflow-runs/run-<number>/run.json`; nothing else is lost.
 
-## Model servers for Pi (in preparation)
+## Pi agents on your own model server
 
 Settings → Agents → **Model servers** holds your own servers with an OpenAI-compatible API, such as llama.cpp. They are for
 agents that run on [Pi](https://docs.earendil.com/pi/latest) inside Anthropic's
-[sandbox runtime](https://github.com/anthropics/sandbox-runtime) (`srt`), on macOS. This version sets up and tests a server;
-Pi can't be chosen for an agent yet.
+[sandbox runtime](https://github.com/anthropics/sandbox-runtime) (`srt`), on macOS. Once a server passed **Test server**, choose
+**Pi · its name** as an agent's type. Such agents work in Chat, Auto and workflows, next to Claude and Codex agents.
 
 ```sh
 brew install pi-coding-agent ripgrep fd
@@ -964,6 +964,28 @@ Install Node, `srt` and Pi outside your projects: Delibra refuses programs that 
 - **Read model and context from server** fills the form from `/models`. The other values have defaults for one user's server at home, and each can be changed.
 - **Test server** checks the file and network rules of the sandbox without the model, then asks the model to find, read and write a file and to continue
   a chat. A pass counts only for the tested model, settings and versions of Pi, `srt` and macOS. A server that is off can be tested too.
+- **What a Pi agent can do.** It reads the project and writes its own workspace and the writable roots. It has no shell, no web search and no code
+  execution yet, and it asks for downloads and marks notes through files. A writable root that is the whole project, or that
+  holds another registered project, is refused: choose folders inside the project without one. In a project that lies inside
+  another one, Pi can write that inner project's files only.
+- **Waiting.** A server gets as many turns at once as you set, one by default, counted over all projects and all entries with the same address. Other
+  turns wait in the order they came. A waiting turn shows as running, can be cancelled, and its time limit starts when it gets its place. If the
+  server's model or context size, the agent's folders or Pi's file of the chat change meanwhile, the turn ends and asks you to send it again. In a
+  workflow it keeps its agent slot while it waits.
+- **A new address.** If you change a server's address, its agents stop before anything is sent there: press **Continue here** on the agent in Chat, or on
+  the workflow's page and then Retry. A stopped Auto run asks for itself, under Continue Auto, once for each of its agents on that
+  server; agreeing in Chat doesn't cover it. A run goes on only with the servers its agents had at its start. "Continue the same
+  chats on the new server" skips the question.
+- **Model.** An agent with an empty model uses the server's. Any other model needs its own passed test on that server.
+- **Small contexts.** Delibra never shortens the history or the material for a small context. The agent is told the size and to read large files in
+  parts, and Pi shortens its own conversation when it is full. If the time limit ends the turn while Pi does that, the answer is lost.
+- **Errors.** Pi repeats a failed request as often as the server's entry says; after that the turn ends with the server's error. An Auto run stops
+  there and Continue Auto repeats the turn; a workflow offers Retry. When only a summary of an Auto run's earlier discussion fails, the run goes on
+  with the whole discussion and a warning.
+- **One turn reads at most** about 240 full pages of files; then it ends with "agent stdout line limit exceeded".
+- Pi's own chats are kept under `$DELIBRA_HOME/providers/pi/sessions`, not in the project. When one is missing, or the project was moved, the agent
+  goes on from the saved history. Removing the agent, the project or the server removes them, and so does
+  clearing or restoring the project's data.
 - Delibra uses its own Pi settings under `$DELIBRA_HOME/providers/pi`, never your `~/.pi`. API keys aren't supported.
 
 ## What an Auto turn receives

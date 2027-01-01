@@ -13,8 +13,11 @@ from app import pi_sessions, platform_support
 from app.config import Settings
 from app.main import create_app
 from app.model_servers import ModelServer, remove_server, save_server
-from app.models import SessionConfig
+from app.models import AutoParticipant, RoundRecord, SessionConfig, SourceDescriptor, TimeoutRecord
 from app.storage import ProjectStore, StorageError
+from app.workflow_runs import BoundAgent, WorkflowRunStore
+from tests.test_auto_storage import create_numeric_auto_run
+from tests.test_workflow_manager import definition, task
 
 HOME = ModelServer("server-" + "a" * 32, "Home", "http://127.0.0.1:9/v1", "qwen", context=32_768)
 AWAY = ModelServer("server-" + "b" * 32, "Away", "http://127.0.0.1:10/v1", "glm", context=32_768)
@@ -211,3 +214,89 @@ def test_a_reset_and_a_restore_take_pis_chats_with_them(tmp_path: Path, monkeypa
         done = client.post("/projects/P/reset/restore", data={**sent, "accept_unknown": "true"}, follow_redirects=False)
         assert done.status_code == 303 and "restored=" in done.headers["location"]
         assert not files[0].exists() and other.exists()
+
+
+def test_the_user_agrees_to_the_address_that_was_shown(tmp_path: Path, monkeypatch) -> None:
+    app = make(tmp_path, monkeypatch, HOME)
+    with local(app) as client:
+        store, create = agents(client, tmp_path)
+        create()
+        agent, = store.list_sessions()
+        agent.server_url = AWAY.url
+        store.save_session(agent)
+        chat = client.get("/projects/P/chat").text
+        assert "is now http://127.0.0.1:9/v1" in chat and f"went to {AWAY.url}" in chat
+
+        def agree(address: str):
+            return client.post(f"/projects/P/sessions/{agent.id}/continue-here", data={"address": address})
+
+        refused = agree(AWAY.url)
+        assert refused.status_code == 409 and "changed again" in refused.text
+        answer = agree(HOME.url)
+        assert answer.status_code == 200 and "Continue here" not in answer.text
+        assert store.load_session(agent.id).server_url == HOME.url
+        assert agree(HOME.url).status_code == 409
+
+
+def test_a_workflow_shows_where_its_work_would_go(tmp_path: Path, monkeypatch) -> None:
+    app = make(tmp_path, monkeypatch, HOME)
+    with local(app) as client:
+        store, _create = agents(client, tmp_path)
+        bound = BoundAgent("1" * 32, "Ann", "pi", "", "low", "", HOME.id, AWAY.url)
+        WorkflowRunStore(store).create("f" * 32, definition(task("a")), "Topic", {"Lead": bound}, local=True)
+        assert "The work of Lead in this run" in client.get("/projects/P/workflows/1").text
+        agreed = client.post("/projects/P/workflows/1/continue-here", data={"role": "Lead", "address": HOME.url})
+        assert agreed.status_code == 204
+        assert "Continue here" not in client.get("/projects/P/workflows/1").text
+        assert WorkflowRunStore(store).load(1).agents["Lead"].server_url == HOME.url
+
+
+def test_an_auto_run_asks_for_itself(tmp_path: Path, monkeypatch) -> None:
+    app = make(tmp_path, monkeypatch, HOME)
+    with local(app) as client:
+        store, create = agents(client, tmp_path)
+        create()
+        create(name="You")
+        first, second = store.list_sessions()
+        for agent, url in ((first, AWAY.url), (second, "")):  # the second has no chat of its own
+            agent.server_url = url
+            store.save_session(agent)
+        record = create_numeric_auto_run(store, number=1, auto_id="a" * 32)
+        record.status, record.terminal_reason, record.finished_at = "stopped", "Stopped", "2026-07-19T00:01:00Z"
+        record.participants = [replace(AutoParticipant.of(agent), server_url=AWAY.url) for agent in (first, second)]
+        store.save_auto_run(record)
+        assert f'id="moved-{first.id}"' in client.get("/projects/P/chat").text
+        for page in ("/projects/P/chat", f"/projects/P/auto-runs/{record.number}/history"):
+            shown = client.get(page).text
+            assert all(f"The work of {name} in this run went to {AWAY.url}" in shown for name in ("Me", "You")), page
+
+        def agree(agent: str, address: str):
+            return client.post(f"/projects/P/auto-runs/{record.number}/continue-here?agent={agent}", data={"address": address})
+
+        assert agree(first.id, AWAY.url).status_code == 409
+        answer = agree(first.id, HOME.url)
+        assert answer.status_code == 200 and "The work of Me" not in answer.text and "The work of You" in answer.text
+        # The next one can be pressed at once, and the same question on the agent's card is settled.
+        assert '<details class="auto-resume" open>' in answer.text and f'id="moved-{first.id}" hx-swap-oob="delete"' in answer.text
+        assert f'id="moved-{first.id}"' not in client.get("/projects/P/chat").text
+        assert [item.server_url for item in store.load_auto_run(record.id).participants] == [HOME.url, AWAY.url]
+        assert agree(second.id, HOME.url).status_code == 200
+        assert [store.load_session(item.id).server_url for item in (first, second)] == [HOME.url, ""]
+
+
+def test_a_waiting_turn_shows_no_time_left(tmp_path: Path, monkeypatch) -> None:
+    app = make(tmp_path, monkeypatch, HOME)
+    with local(app) as client:
+        store, create = agents(client, tmp_path)
+        create()
+        agent, = store.list_sessions()
+        agent.rounds = [RoundRecord(n=1, status="complete", error=None, warnings=[], agent="pi", model="qwen", effort="low",
+                                    started_at="2026-07-17T00:00:00Z", finished_at=None, source=SourceDescriptor("user"),
+                                    retry_of=None, timeout=TimeoutRecord(60, 60, 600, "2026-07-17T00:00:00Z"))]
+        store.save_session(agent)
+        (store.rounds_dir(agent.id) / "round-01.md").write_text("x")
+        url = f"/projects/P/sessions/{agent.id}/rounds/1/timeout"
+        assert "Time remaining" in client.get(url).text
+        monkeypatch.setattr(app.state.manager, "waiting", lambda _key: True)
+        waiting = client.get(url).text
+        assert "Waiting for the model server" in waiting and "Time remaining" not in waiting
