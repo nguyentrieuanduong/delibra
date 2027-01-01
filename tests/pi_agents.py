@@ -14,7 +14,7 @@ from app.model_servers import ModelServer, save_server
 from app.models import SessionConfig
 from app.pi_check import Step
 from app.pi_sandbox import PiTools
-from app.pi_server_test import STEPS, TestRecord, fingerprint, save_record, system_version
+from app.pi_server_test import STEPS, WEB_STEP, TestRecord, fingerprint, save_record, system_version
 from app.pi_turns import PiTurns
 from app.runner import RunManager
 from app.storage import LockCoordinator, ProjectStore, RegistryStore, utc_now
@@ -28,7 +28,7 @@ with open(a[a.index("--settings") + 1]) as rules, open(os.path.join(os.path.dirn
 rest = a[a.index("--", 1) + 1:]
 os.execv(rest[0], rest)
 '''
-PI = f"#!{sys.executable}\n" + '''import json, os, pathlib, sys, time
+PI = f"#!{sys.executable}\n" + '''import json, os, pathlib, re, sys, time
 prompt, a = sys.stdin.read(), sys.argv
 def option(name): return a[a.index(name) + 1] if name in a else None
 def say(**event): print(json.dumps(event), flush=True)
@@ -46,7 +46,32 @@ say(type="agent_start")
 if "HOLD" in prompt:
     while not (here / "go").exists():
         time.sleep(0.02)
+web = pathlib.Path(option("--agent-dir"), "mcp.json")
+if web.exists():
+    import urllib.request
+    url = json.loads(web.read_text())["mcpServers"]["delibra"]["url"]
+    def ask(method, **params):
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+        request = urllib.request.Request(url, body, {"Content-Type": "application/json"})
+        return json.load(urllib.request.urlopen(request, timeout=30))["result"]
+    ask("initialize", protocolVersion="2025-06-18", capabilities={}, clientInfo={"name": "pi", "version": "1"})
+    offered = [item["name"] for item in ask("tools/list")["tools"]]
+    found = []
+    # An Auto or workflow prompt names the file that holds the topic.
+    texts = [prompt, *(pathlib.Path(name).read_text() for name in re.findall(r"[^\\s`]+\\.md", prompt) if pathlib.Path(name).is_file())]
+    lines = dict.fromkeys(line.strip("> ") for text in texts for line in text.splitlines() if line.strip("> ").startswith("WEB "))
+    for n, line in enumerate(lines):
+        name, arguments = line[4:].split(" ", 1)
+        arguments = json.loads(arguments)
+        say(type="tool_execution_start", toolName="mcp__delibra__" + name, args=arguments)
+        result = ask("tools/call", name=name, arguments={"request_id": f"r{n}", **arguments})
+        found.append(result["structuredContent"])
+        say(type="tool_execution_end", toolName="mcp__delibra__" + name, isError=result["isError"])
+    with (here / "web.jsonl").open("a") as kept:
+        kept.write(json.dumps({"url": url, "offered": offered, "found": found}) + "\\n")
 text = ("continued" if known else "new chat") + (" word" * 500 if "LONG" in prompt else "")
+if web.exists():
+    text += "".join(f"\\nSource: {item['url']} ({item['characters']})" for item in found if "url" in item)
 if "Converged" in prompt + " ".join(a):  # an Auto turn, whose rules ask for it
     text += "\\n\\nNot converged" if (here / "no-summary").exists() else "\\n\\nConverged"
 say(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": text})
@@ -61,9 +86,10 @@ say(type="agent_settled", aborted=False)
 '''
 
 
-def pass_test(home: Path, server: ModelServer, tools: PiTools, *, ok: bool = True) -> None:
+def pass_test(home: Path, server: ModelServer, tools: PiTools, *, ok: bool = True, web: bool | None = None) -> None:
     save_record(home, server.id, TestRecord(server.model, fingerprint(server), tools.versions, system_version(), utc_now(),
-                                            tuple(Step(name, ok, "") for name in STEPS)))
+                                            (*(Step(name, ok, "") for name in STEPS),
+                                             *([Step(WEB_STEP, web, "")] if web is not None else []))))
 
 
 def installed_pi(tmp_path: Path, monkeypatch) -> PiTools:
@@ -117,7 +143,8 @@ class Setup:
             registry=self.registry, locks=LockCoordinator(), settings=Settings(home=self.home, run_timeout=20),
             adapter_factory=lambda config: PiAdapter() if config.agent == "pi" else adapters(config),
             codex_executable="/missing/codex")
-        self.runner.pi = PiTurns(self.home, self.registry, find=lambda: self.tools)
+        self.runner.pi = PiTurns(self.home, self.registry, find=lambda: self.tools, tools_up=lambda: (
+            self.runner.mcp is not None and self.runner.mcp.available))
 
     def save(self, server: ModelServer) -> None:
         save_server(self.home, server)

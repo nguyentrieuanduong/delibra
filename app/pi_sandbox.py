@@ -18,10 +18,12 @@ import re
 import shutil
 from typing import ParamSpec, TypeVar
 import unicodedata
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import psutil
 
+from app.agents.pi import TOOL_SERVER, WEB_TOOLS
 from app.health import kill_leftovers
 from app.model_servers import Destination, Limits, ModelServer
 from app.storage import StorageError, atomic_write_bytes, ensure_owned_directory
@@ -41,6 +43,7 @@ NO_PROXY = ""
 GLOB = frozenset("*?[]{}\\")
 # Pi keeps locks and an empty login file beside these, so its folder stays writable for the launch.
 AGENT_FILES = ("models.json", "settings.json")
+TOOLS_FILE = "mcp.json"
 POLICY_FILE = "policy.json"
 LAUNCH_NAME = re.compile(r"(test-)?[0-9a-f]{32}\Z")
 PRIVATE_NAMES = (".delibra", ".git", ".env", ".env.*")
@@ -189,8 +192,8 @@ class Reach:
 
 
 def policy(reach: Reach, *, delibra_home: Path, agent_dir: Path, session_dir: Path | None, temp: Path,
-           tools: PiTools, target: Destination, home: Path | None = None) -> dict[str, object]:
-    """srt's settings for one launch."""
+           tools: PiTools, target: Destination, home: Path | None = None, tools_url: str = "") -> dict[str, object]:
+    """srt's settings for one launch. `tools_url`: Delibra's own tools for this turn, on 127.0.0.1."""
 
     home = (Path.home() if home is None else home).resolve()
     known = [delibra_home, *([reach.project] if reach.project is not None else []), *reach.other_projects]
@@ -220,10 +223,11 @@ def policy(reach: Reach, *, delibra_home: Path, agent_dir: Path, session_dir: Pa
     denied = _plain([home, OTHER_DISKS, delibra_home, *reach.other_projects, *map(Path, SRT_SHARED_TEMP)])
     host = f"[{target.host}]" if ":" in target.host else target.host
     return {
-        "network": {"allowedDomains": [f"{host}:{target.port}"], "deniedDomains": []},
+        "network": {"allowedDomains": [f"{host}:{target.port}", *([urlsplit(tools_url).netloc] if tools_url else [])],
+                    "deniedDomains": []},
         "filesystem": {
             "denyRead": [*denied, *hidden], "allowRead": _plain(shown), "allowWrite": _plain(own),
-            "denyWrite": [*_plain([*(agent_dir / name for name in AGENT_FILES), *reach.read_only, *map(Path, SRT_SHARED_TEMP)]), *unwritable],
+            "denyWrite": [*_plain([*(agent_dir / name for name in (*AGENT_FILES, *([TOOLS_FILE] if tools_url else []))), *reach.read_only, *map(Path, SRT_SHARED_TEMP)]), *unwritable],
         },
     }
 
@@ -249,6 +253,13 @@ def models_file(server: ModelServer, model: str, target: Destination, limits: Li
         "models": [{"id": model, "reasoning": server.thinking != "none", "contextWindow": limits.context,
                     "maxTokens": limits.output}],
     }}}
+
+
+def tools_file(url: str) -> dict[str, object]:
+    """Pi's MCP client: this one server, and of it only the web tools. `timeout` is for one call, which may wait its turn."""
+
+    return {"autoEnableCodemode": False, "mcpServers": {TOOL_SERVER: {
+        "url": url, "timeout": 180, "exposure": "hidden", "toolExposure": dict.fromkeys(WEB_TOOLS, "direct")}}}
 
 
 def settings_file(server: ModelServer, limits: Limits) -> dict[str, object]:
@@ -323,7 +334,7 @@ async def in_thread(undo: Callable[[T], object] | None, func: Callable[P, T], *a
 
 
 def prepare(home: Path, tools: PiTools, server: ModelServer, model: str, limits: Limits, target: Destination,
-            reach: Reach, arguments: Sequence[str], *, session_dir: Path | None = None) -> Launch:
+            reach: Reach, arguments: Sequence[str], *, session_dir: Path | None = None, tools_url: str = "") -> Launch:
     """The folder, the policy and the command for Pi with these arguments."""
 
     root = new_root(home)
@@ -332,10 +343,12 @@ def prepare(home: Path, tools: PiTools, server: ModelServer, model: str, limits:
         agent.mkdir(mode=0o700)
         _write(agent / "models.json", models_file(server, model, target, limits))
         _write(agent / "settings.json", settings_file(server, limits))
+        if tools_url:
+            _write(agent / TOOLS_FILE, tools_file(tools_url))
         extra = ["--session-dir", str(session_dir)] if session_dir is not None else ["--no-session"]
         command = [str(tools.pi), "--agent-dir", str(agent), *extra, "--provider", "server", "--model", model, *arguments]
         rules = policy(reach, delibra_home=home, agent_dir=agent, session_dir=session_dir, temp=temp, tools=tools,
-                       target=target)
+                       target=target, tools_url=tools_url)
         return wrapped(root, tools, rules, command)
     except BaseException:
         shutil.rmtree(root, ignore_errors=True)

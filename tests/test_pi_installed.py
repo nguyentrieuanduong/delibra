@@ -16,14 +16,17 @@ import sys
 
 import pytest
 
+from app.agents.pi import WEB_TOOLS
 from app.auto import AutoManager
+from app.mcp_endpoint import McpService
 from app.notes import NoteStore
 from app.pi_sandbox import find_tools
 from app.storage import ProjectStore
 from app.workflow_forms import FORM_MAX_BYTES
 from app.workflow_manager import WorkflowManager
 from app.workflow_runs import Decision
-from tests.pi_agents import Setup, pi_agent
+from tests.fake_web import fake_web, said
+from tests.pi_agents import Setup, pass_test, pi_agent
 from tests.scripted_model import call, model_server, text
 from tests.test_auto import wait_for_auto_terminal
 from tests.test_pi_sandbox import SERVER
@@ -163,3 +166,50 @@ async def test_a_workflow_and_a_message_to_its_chat(monkeypatch) -> None:
         finally:
             await bench.manager.shutdown()
             await setup.runner.shutdown()
+
+
+@pytest.mark.parametrize("unit", ["日本語の文。", "😀 \"\\\n", "\x01word "])
+async def test_a_long_web_page_and_a_search_arrive_whole(monkeypatch, unit: str) -> None:
+    """Pi cuts the middle out of a long answer of a tool, and says so."""
+
+    page, texts = ("start " + unit * 3_000)[:12_000] + "end", []
+
+    def model(messages: list[dict]) -> dict:
+        given = [text(item) for item in messages if item["role"] == "tool"]
+        texts[:] = given
+        answers = [json.loads(item) for item in given if item.startswith("{")]
+        if len(answers) < len(given):
+            return {"content": "An answer was not as it was sent"}
+        if not answers:
+            return call(0, WEB_TOOLS["web_search"], {"request_id": "r0", "query": "x"})
+        last = answers[-1]
+        if len(answers) == 1 or "next_offset" in last:
+            return call(len(answers), WEB_TOOLS["web_fetch"], {
+                "request_id": f"r{len(answers)}", "url": "http://site.test/long", "offset": last.get("next_offset", 0)})
+        return {"content": "Done"}
+
+    root = Path(__file__).resolve().parents[1] / "tmp" / f"pi-web-{os.getpid()}"
+    root.mkdir(parents=True)
+    service = McpService()
+    await service.start()
+    try:
+        with model_server(model) as (address, _requests), fake_web() as fake:
+            server = replace(SERVER, url=address)
+            setup = Setup(root, monkeypatch, server=server, tools=find_tools())
+            pass_test(setup.home, server, setup.tools, web=True)
+            agent = setup.agent()
+            agent.web_access = True
+            setup.store.save_session(agent)
+            fake.page("site.test/long", page, "text/plain; charset=utf-8")
+            fake.exa = lambda *_: said("\n\n---\n\n".join(f"Title: {n}\n" + unit * 2_000 for n in range(5)))
+            setup.runner.mcp, setup.runner.web = service, fake.web(setup.home)
+            done = await setup.reply("Read the page")
+            assert (done.status, done.error, done.warnings) == ("complete", None, []), texts
+            assert (setup.store.rounds_dir("a" * 32) / "round-01.md").read_text().strip() == "Done"
+            found, *parts = (json.loads(item) for item in texts)
+            whole = "".join(part["text"] for part in parts) == page
+            assert whole and len(parts) > 1 and found["results"].count("Title: ") == 5
+            await setup.runner.shutdown()
+    finally:
+        await service.stop()
+        shutil.rmtree(root)

@@ -13,10 +13,12 @@ from app import pi_sessions, platform_support
 from app.model_servers import ModelServer, limits_of, locate, parallel_limit, read_servers
 from app.models import SessionConfig
 from app.pi_sandbox import Launch, PiTools, PiUnavailable, Reach, find_tools, in_thread, prepare
-from app.pi_server_test import TestRecord, current, read_record, read_records
+from app.pi_server_test import WEB_STEP, TestRecord, current, read_record, read_records
 from app.storage import ConflictError, NotFoundError, ProjectStore, RegistryStore, StorageError
 
 REMOVED = "removed server"
+NO_LISTENER = "No web access in this turn: Delibra's tool listener is not running; restart Delibra"
+LISTENER_LOST = "No web access in this turn: Delibra's tool listener stopped while this turn was prepared"
 
 
 def known_servers(home: Path) -> dict[str, ModelServer]:
@@ -113,6 +115,8 @@ class ServerTurn:
     server: ModelServer
     model: str
     tools: PiTools
+    web: bool = False  # the web tools are offered
+    no_web: str = ""  # why not, for an agent that has web access
 
 
 def moved(home: Path, server_id: str, approved: str) -> ModelServer | None:
@@ -150,9 +154,10 @@ class PiTurns:
     it could not be saved."""
 
     def __init__(self, home: Path, registry: RegistryStore, *, find: Callable[[], PiTools] = find_tools,
-                 unsaved: Callable[[str], TestRecord | None] = lambda _server: None) -> None:
+                 unsaved: Callable[[str], TestRecord | None] = lambda _server: None,
+                 tools_up: Callable[[], bool] = lambda: False) -> None:
         self.home, self.places = home, Places(self._limit)
-        self._registry, self._find, self._unsaved = registry, find, unsaved
+        self._registry, self._find, self._unsaved, self._tools_up = registry, find, unsaved, tools_up
 
     def _limit(self, url: str) -> int:
         return parallel_limit(known_servers(self.home), url)
@@ -188,7 +193,11 @@ class PiTurns:
         if not record.passed:
             raise StorageError(f"{config.name}: the last test of {model} on the model server \"{server.name}\" failed. "
                                "See Settings → Agents")
-        return ServerTurn(server, model, tools)
+        no_web = "" if not config.web_access else (
+            f"No web access in this turn: {model} has not passed the step \"{WEB_STEP}\" on \"{server.name}\" with the installed "
+            "programs. Press Test server in Settings → Agents" if not record.web else
+            NO_LISTENER if not self._tools_up() else "")
+        return ServerTurn(server, model, tools, config.web_access and not no_web, no_web)
 
     def sweep(self) -> None:
         """At startup: Pi's chats that no agent goes on with any more. Those of a project that can't be read stay."""
@@ -210,7 +219,7 @@ class PiTurns:
 
     async def launch(self, turn: ServerTurn, store: ProjectStore, config: SessionConfig, arguments: Sequence[str], *,
                      workspace: Path, writable: Sequence[Path], keep_session: bool, resume_id: str | None,
-                     shown: Sequence[Path] = ()) -> Launch:
+                     shown: Sequence[Path] = (), tools_url: str = "") -> Launch:
         """`shown`: files inside `.delibra` that this turn is told to read, besides those of every turn. Others are not
         opened: the names of a workflow turn come from a saved file."""
 
@@ -238,7 +247,7 @@ class PiTurns:
                 read=tuple(file for file in named if store.root in file.parents and file.resolve() == file),
                 write=tuple(roots), read_only=(place / "inputs",))
             return prepare(self.home.resolve(), turn.tools, turn.server, turn.model, limits_of(turn.server), target, reach,
-                           arguments, session_dir=sessions)
+                           arguments, session_dir=sessions, tools_url=tools_url)
 
         return await in_thread(Launch.remove, build)
 

@@ -738,6 +738,7 @@ class WorkflowManager:
             self._check_lan(run, now)
             if self._outdated(now, copy) or (self.access(now, copy), self.written(now, copy)) != allowed:
                 raise _AccessChanged
+            self._follow_web(now, copy)
 
         def moved(url: str) -> None:
             with self._action(live.files, run, None):
@@ -836,6 +837,18 @@ class WorkflowManager:
         except NotFoundError:
             return True
         return _held_access(copy) != _allowed_access(source, copy)
+
+    @staticmethod
+    def _follow_web(store: ProjectStore, copy: SessionConfig) -> bool:
+        """Switched off for the project's agent, web access stops for its copy too, also in a turn that still waits: that
+        one goes on without it. It is never switched on. Saved at once, and no backup brings it back."""
+
+        assert copy.workflow is not None
+        if not copy.web_access or store.load_session(copy.workflow.source_id).web_access:
+            return False
+        copy.web_access = False
+        store.save_session(copy, replace_recovery=True)
+        return True
 
     # --- What a turn sends --------------------------------------------------------------------
 
@@ -964,6 +977,7 @@ class WorkflowManager:
                         # old access, so the next turn starts a new one from the saved conversation.
                         config.cli_session_id = config.context_observation = None
                     store.save_session(config, replace_recovery=True)
+                self._follow_web(store, config)
                 return config
             number = len(store.list_workflow_sessions()) + 1
             config = store.create_session(SessionConfig(
@@ -974,6 +988,7 @@ class WorkflowManager:
                 code_execution=source.code_execution, code_grants=list(source.code_grants),
                 code_hosts=list(source.code_hosts),
                 workflow=WorkflowSession(run.id, task.id, bound.session_id), server=bound.server, server_url=bound.server_url,
+                web_access=source.web_access,
             ))
             task.sessions[role] = session_id
             self._save(live.files, run)

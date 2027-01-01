@@ -199,6 +199,8 @@ class RunContext:
     mcp: McpLaunch | None = None
     # Whether the chat may go on in the session this turn makes. Only Pi is told: the other CLIs always make one.
     keep_session: bool = True
+    # Pi only: Delibra's web tools are offered in this turn (PW).
+    web: bool = False
 
 
 def global_text(context: RunContext) -> str:

@@ -37,6 +37,7 @@ from app.image_view import ImageService, human_size
 from app.log_setup import LOG_DIRNAME, LOG_FILENAME, install_logging
 from app.markdown import render_markdown
 from app.mcp_endpoint import McpService
+from app.web_pages import Web
 from app.notices import Notices
 from app.quota_notices import QuotaNotices
 from app.project_list import DEFAULT_SORT
@@ -311,7 +312,9 @@ def create_app(
             manager.downloads = download_manager  # chat replies request downloads too
             manager.mcp = mcp  # MCP step 2: chat replies request them through Delibra's tools too
             manager.events = events
-            manager.pi = pi_turns.PiTurns(app_settings.home, registry, unsaved=app.state.model_server_test.result)
+            manager.pi = pi_turns.PiTurns(app_settings.home, registry, unsaved=app.state.model_server_test.result,
+                                          tools_up=lambda: mcp.available)
+            manager.web = Web(app_settings.home)
             manager.docker = docker_controller  # P4: chat replies lease Docker too
             auto_manager = AutoManager(
                 registry=registry,

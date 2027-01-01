@@ -1417,6 +1417,8 @@ class SessionConfig:
     # takes part in, or the user's "Continue here". Not in other agents' files.
     server: str = ""
     server_url: str = ""
+    # Pi only: Delibra's web tools (PW). Not in other agents' files, nor when off.
+    web_access: bool = False
 
     def __post_init__(self) -> None:
         if type(self.round_floor) is not int or self.round_floor < 0:
@@ -1470,6 +1472,7 @@ class SessionConfig:
             ),
             server=str(data.get("server", "")),
             server_url=str(data.get("server_url", "")),
+            web_access=_strict_bool(data, "web_access", default=False),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1487,7 +1490,7 @@ class SessionConfig:
         )
         if self.workflow is None:
             del result["workflow"]  # agents' files stay as they were
-        for name in ("server", "server_url"):
+        for name in ("server", "server_url", "web_access"):
             if not result[name]:
                 del result[name]
         return result
