@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from bisect import bisect_right
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
 import json
@@ -213,11 +214,11 @@ def _result(body: str) -> str | None:
     return text
 
 
-async def _converted(data: bytes, url: str, charset: str | None, xhtml: bool) -> str:
-    """In a thread, which has ended when this does: also when the turn ends first."""
+async def _converted(make: Callable[..., str], *given: object, **named: object) -> str:
+    """`make` in a thread, which has ended when this does: also when the turn ends first."""
 
     end = Deadline(TEXT_SECONDS)
-    work = asyncio.ensure_future(asyncio.to_thread(read_text, data, url, charset=charset, xhtml=xhtml, end=end))
+    work = asyncio.ensure_future(asyncio.to_thread(make, *given, **named, end=end))
     try:
         return await asyncio.shield(work)
     except asyncio.CancelledError:
@@ -309,9 +310,10 @@ class Web:
                 raise FetchError(f"not a text page ({file}); ask Delibra to download it")
             if kind in _PAGE_TYPES:
                 async with self._converting:
-                    text = await _converted(found.data, found.final_url, charset, is_xhtml(found.media))
+                    text = await _converted(read_text, found.data, found.final_url, charset=charset, xhtml=is_xhtml(found.media))
             elif kind.startswith("text/") or kind in _TEXT_TYPES or kind.endswith(("+json", "+xml")):
-                text = decode_text(found.data, charset, xml=kind.endswith(("/xml", "+xml")))
+                async with self._converting:
+                    text = await _converted(decode_text, found.data, charset, kind=kind)
             else:
                 raise FetchError(f"not a text page ({kind or 'no type given'}); ask Delibra to download it")
         except FetchError as exc:

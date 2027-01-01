@@ -442,6 +442,36 @@ async def test_text_is_read_in_its_own_encoding(fake: FakeWeb, tmp_path: Path, k
     assert (await fake.web(tmp_path).page("http://site.test/a")).text == given and fake.asked == []
 
 
+VIETNAMESE = "Một câu tiếng Việt bình thường. " * 30
+
+
+@pytest.mark.parametrize(("kind", "sent", "given"), [
+    *((kind, VIETNAMESE.encode() + b"\xff", VIETNAMESE + "\ufffd") for kind in ("application/json", "application/ld+json", "text/plain", "text/markdown", "application/xml")),
+    ("application/json", ("x" * 300 + "é").encode("latin-1"), "x" * 300 + "\ufffd")])  # JSON is always UTF-8
+async def test_one_bad_byte_does_not_garble_the_rest(fake: FakeWeb, tmp_path: Path, kind: str, sent: bytes, given: str) -> None:
+    fake.sites["site.test/a"] = (200, {"Content-Type": kind}, sent)
+    assert (await fake.web(tmp_path).page("http://site.test/a")).text == given
+
+
+@pytest.mark.parametrize("charset", ["iso-2022-jp", "euc-jp", "big5"])
+async def test_reading_bad_text_does_not_hold_up_delibra_and_has_a_time_limit(fake: FakeWeb, tmp_path: Path, monkeypatch, charset: str) -> None:
+    fake.sites["site.test/a"] = (200, {"Content-Type": f"text/plain; charset={charset}"}, b"\xff" * web_pages.PAGE_MAX_BYTES)
+    monkeypatch.setattr(web_pages, "TEXT_SECONDS", 0.5)
+    loop, longest = asyncio.get_running_loop(), 0.0
+
+    async def beat() -> None:
+        nonlocal longest
+        while True:
+            before = loop.time()
+            await asyncio.sleep(0.01)
+            longest = max(longest, loop.time() - before)
+
+    beating = asyncio.create_task(beat())
+    page = await fake.web(tmp_path).page("http://site.test/a")
+    beating.cancel()
+    assert page.read_by == STORED_COPY and longest < 1.5  # it was 3 to 5 s, and no limit ended it
+
+
 async def test_yaml_is_text(fake: FakeWeb, tmp_path: Path) -> None:
     fake.page("site.test/a", "key: value\n" * 50, "application/yaml")
     assert (await fake.web(tmp_path).page("http://site.test/a")).read_by == THIS_MAC

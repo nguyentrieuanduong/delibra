@@ -115,11 +115,27 @@ def page_encoding(data: bytes, charset: str | None, *, xhtml: bool = False) -> s
     return _named_or_guessed(data, declared or meta.found if xhtml else meta.found or declared)
 
 
-def decode_text(data: bytes, charset: str | None, *, xml: bool) -> str:
-    """A text that is no web page: a <meta> in it is only something it quotes, and so is an XML line unless it is XML."""
+def decode_text(data: bytes, charset: str | None, *, kind: str, end: Deadline) -> str:
+    """A text that is no web page: a <meta> in it is only something it quotes, and so is an XML line unless it is XML.
+    `kind`: its media type. Blocking: each byte that can't be read may take a call of `_as_browsers`."""
 
-    encoding = _marked(data) or charset or _named_or_guessed(data, _xml_charset(data) if xml else None)
-    return data.decode(encoding, _unreadable(encoding))
+    encoding = _marked(data) or charset
+    if encoding is None and kind.endswith(("/xml", "+xml")) and (named := _xml_charset(data)) is not None:
+        encoding = _named_or_guessed(data, named)
+    if encoding is None:  # JSON is always UTF-8
+        encoding = "utf-8" if kind.endswith(("/json", "+json")) or _mostly_utf8(data) else "cp1252"
+    decoder, made = codecs.getincrementaldecoder(encoding)(_unreadable(encoding)), []
+    for at in range(0, len(data), FEED_CHARS):
+        made.append(decoder.decode(data[at:at + FEED_CHARS]))
+        _in_time(end)
+    return "".join((*made, decoder.decode(b"", True)))
+
+
+def _mostly_utf8(data: bytes) -> bool:
+    """A few damaged bytes do not make it another encoding, which would garble every other letter."""
+
+    read = data.decode("utf-8", "ignore")
+    return data.decode("utf-8", "replace").count("\ufffd") <= len(read) - len(read.encode("ascii", "ignore"))
 
 
 def _marked(data: bytes) -> str | None:
