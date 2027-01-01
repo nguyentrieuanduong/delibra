@@ -397,6 +397,10 @@ function syncEffortOptions(form) {
   if (model) {
     model.placeholder = agent === "pi" ? "The server's model" : "CLI default";
   }
+  const piOnly = form.querySelector("[data-pi-only]");
+  if (piOnly) {
+    piOnly.hidden = agent !== "pi";
+  }
   const groups = effortSelect.querySelectorAll("[data-effort-agent]");
   groups.forEach(function (group) {
     group.disabled = group.dataset.effortAgent !== agent;
@@ -2297,6 +2301,7 @@ function retryWaitingImages(root) {
 
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
+    syncEffortOptions,
     IMAGE_WAITING_CLASS,
     isProjectImage,
     imageRetryUrl,

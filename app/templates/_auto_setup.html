@@ -36,7 +36,7 @@
             <li class="auto-order-item" data-auto-order-item data-code-execution="{{ 'true' if session.code_execution else 'false' }}">
               <label class="auto-choice">
                 <input type="checkbox" name="participant_id" value="{{ session.id }}" checked>
-                {{ session.name }} · {{ session.agent }} · {{ session.model|model_label(session.agent, session.server) }}{% if session.agent == "pi" %} · <span class="hint">no web search</span>{% endif %}{% if session.code_execution %} · <span class="hint">code execution</span>{% endif %}
+                {{ session.name }} · {{ session.agent }} · {{ session.model|model_label(session.agent, session.server) }}{% if session.agent == "pi" %} · <span class="hint">{{ "web access" if session.web_access else "no web access" }}</span>{% endif %}{% if session.code_execution %} · <span class="hint">code execution</span>{% endif %}
               </label>
               <button type="button" data-auto-order-move="up" aria-label="Move {{ session.name }} up"{% if loop.first %} disabled{% endif %}>↑</button>
               <button type="button" data-auto-order-move="down" aria-label="Move {{ session.name }} down"{% if loop.last %} disabled{% endif %}>↓</button>

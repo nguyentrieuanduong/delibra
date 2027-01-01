@@ -17,6 +17,15 @@
 {% endif %}
 {%- endmacro %}
 
+{# Only for Pi: Claude and Codex bring web tools of their own. app.js hides it while another type is chosen. #}
+{% macro web_access_field(checked) -%}
+<div data-pi-only>
+<input type="hidden" name="web_access_shown" value="1">
+<label class="auto-choice"><input type="checkbox" name="web_access" value="true"{% if checked %} checked{% endif %}> Web access (Pi agents): search the web and read pages</label>
+<p class="hint">Search text goes to Exa, which may use it to train its models. Addresses of pages can go to Exa too; Settings → Agents says when. Claude and Codex have their own web tools.</p>
+</div>
+{%- endmacro %}
+
 {# Under the writable roots box: only a form with that box decides the flag. #}
 {% macro code_execution_field(checked, local, reason) -%}
 {% if not platform().code_execution %}
