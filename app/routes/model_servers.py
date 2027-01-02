@@ -19,7 +19,7 @@ from app.model_servers import (
 from app.pi_check import Step
 from app.pi_sandbox import in_thread
 from app.pi_server_test import (
-    DamagedResults, Records, TestRecord, current, fingerprint, forget_record, installed_versions, read_record, read_records, save_record,
+    DamagedResults, Projects, Records, TestRecord, current, fingerprint, forget_record, installed_versions, read_record, read_records, save_record,
     system_version, test_server,
 )
 from app.routes.settings import _require_local, _sentence, _settings_page
@@ -298,5 +298,8 @@ def _failed(server: ModelServer, reason: str) -> TestRecord:
 def install(app) -> None:
     """App state; tests replace `run_model_server_test`."""
 
+    async def run(home: Path, server: ModelServer, projects: Projects) -> TestRecord:
+        return await test_server(home, server, projects, mcp=app.state.mcp)
+
     app.state.model_server_test = ServerTest()
-    app.state.run_model_server_test = test_server
+    app.state.run_model_server_test = run

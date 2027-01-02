@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from contextlib import suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -38,6 +38,8 @@ from app.agents.base import (
 from app.security import CODE_EXECUTION_HERE
 from app.agents.codex import chat_instructions
 from app.agents.pi import turn_note as pi_turn_note
+from app.web_pages import Web
+from app.web_tools import WebTurn
 from app.agents.errors import CODEX_AUTH_MARKERS, classify_text, fold_categories
 from app.auto import docker_note
 from app.auto_agreement import parse_auto_verdict
@@ -110,7 +112,7 @@ from app.health import kill_leftovers, probe_build_version
 from app.model_servers import ModelServerError
 from app.pi_launch import guard
 from app.pi_sandbox import Launch, PiUnavailable, in_thread
-from app.pi_turns import PiTurns, ServerTurn, Unwanted, agreed, approve
+from app.pi_turns import LISTENER_LOST, NO_LISTENER, PiTurns, ServerTurn, Unwanted, agreed, approve
 from app.providers import traits
 from app.platform_support import (
     admission_needed, current_system, docker_refusal, private_folders_unguarded, research_admission,
@@ -454,6 +456,7 @@ class RunManager:
         self.downloads: DownloadManager | None = None
         # Set by the app (MCP step 2): chat replies may request downloads through its tools.
         self.mcp: McpService | None = None
+        self.web: Web | None = None  # web search and pages for Pi agents, set by the app
         self.events: EventHub | None = None  # the page channel, set by the app
         self.notices: Notices | None = None  # what the user is told about, set by the app
         # Set by the app (P4): code-execution chat replies lease the project's
@@ -1046,6 +1049,8 @@ class RunManager:
         plan = await self._prepare_code(store, session_id, config, request)
         if traits(config.agent).model_server:
             await self._prepare_server(store, session_id, config, plan, request.workflow, auto_record)
+            if request.compact or request.auto is not None and request.auto.phase == "compaction":
+                plan.server = replace(plan.server, web=False, no_web="")  # a summary needs no web
         if request.auto is None and not request.compact:
             await self._prepare_chat(store, project_id, session_id, config, request, prompts, plan)
         if request.workflow is not None:
@@ -1109,12 +1114,13 @@ class RunManager:
             coding=coding_context,
             system_note="\n\n".join(part for part in (
                 plan.system_note if request.auto is None else request.auto.system_rules,
-                pi_turn_note(plan.server.server.context) if plan.server is not None else "") if part),
+                pi_turn_note(plan.server.server.context, plan.server.web) if plan.server is not None else "") if part),
             system_once=request.auto is not None,
             global_instruction=global_instruction,
             prompts=prompts,
             mcp=McpLaunch(mcp_turn.url, tuple(mcp_turn.tools)) if mcp_turn is not None else None,
             keep_session=keep_session,
+            web=plan.server is not None and plan.server.web,
         )
         try:
             adapter = self.adapter_factory(config)
@@ -1299,6 +1305,7 @@ class RunManager:
                 if one != other:
                     raise StorageError(
                         f"{config.name}: the {name} of its server was changed while the turn waited; send it again")
+            turn = replace(turn, web=prepared.web and turn.web, no_web=turn.no_web or prepared.no_web)
         if workflow is not None and workflow.address is not None:
             config.server_url = workflow.address()
         place = None
@@ -1757,16 +1764,30 @@ class RunManager:
                     turn, writable = await self._admit_again(active, workflow, turn, context.writable_roots)
                     if turn.server.url != url:
                         continue  # the address was changed meanwhile: its places are counted apart
-                    launch = await self.pi.launch(
-                        turn, active.store, active.config, command.argv, workspace=context.workspace, writable=writable,
-                        keep_session=context.keep_session, resume_id=context.resume_id,
-                        shown=workflow.shown_files(active.store.project_path) if workflow is not None else ())
-                    try:
-                        if waited:
-                            await self._start_clock(active)
-                        returncode = await self._run_pi(active, turn, launch, command.stdin, context.workspace)
-                    finally:
-                        await in_thread(None, launch.remove)
+                    while active.waiting and turn.server.url == url:  # again when something changed meanwhile
+                        if turn.web and not self._web_up():
+                            turn = replace(turn, web=False, no_web=NO_LISTENER)
+                        if context.web and not turn.web:
+                            command, context = self._without_web(active, turn, context)
+                        made = turn
+                        async with self._web_tools(active, turn) as tools:
+                            launch = await self.pi.launch(
+                                turn, active.store, active.config, command.argv, workspace=context.workspace, writable=writable,
+                                keep_session=context.keep_session, resume_id=context.resume_id,
+                                shown=workflow.shown_files(active.store.project_path) if workflow is not None else (),
+                                tools_url=tools.url if tools is not None else "")
+                            try:
+                                if waited:
+                                    await self._start_clock(active)
+                                    waited = False
+                                # Making any launch takes time, so it is decided here whether it may still start; nothing waits after it.
+                                turn, _ = await self._admit_again(active, workflow, turn, context.writable_roots)
+                                if tools is not None and turn.web and not self._web_up(tools):
+                                    turn = replace(turn, web=False, no_web=LISTENER_LOST)
+                                if (turn.server, turn.tools, turn.web) == (made.server, made.tools, made.web):
+                                    returncode = await self._run_pi(active, turn, launch, command.stdin, context.workspace, tools)
+                            finally:
+                                await in_thread(None, launch.remove)
         except Unwanted:
             pass
         except asyncio.CancelledError:
@@ -1779,6 +1800,47 @@ class RunManager:
         active.waiting = False
         await self._finalize(active, returncode)
 
+    def _web_up(self, tools: McpTurn | None = None) -> bool:
+        """Whether web tools can be offered, and those of a turn still are."""
+
+        return (self.web is not None and self.mcp is not None and self.mcp.available
+                and (tools is None or self.mcp.turn(tools.path) is tools))
+
+    @asynccontextmanager
+    async def _web_tools(self, active: ActiveRun, turn: ServerTurn) -> AsyncIterator[McpTurn | None]:
+        """Delibra's web tools for one Pi turn, in Chat, Auto and workflows alike. Its other requests stay on files."""
+
+        if not turn.web:
+            yield None
+            return
+        assert self.web is not None and self.mcp is not None  # checked just before, and nothing waited since
+        web = WebTurn(self.web)
+        tools = self.mcp.register(
+            project_name=active.project.name, agent_name=active.config.name, project_id=active.key.project_id,
+            session_id=active.key.session_id, round_n=active.key.round_n, tools=web.tools(), lock=nullcontext)
+        try:
+            yield tools
+            if active.process is not None and not (active.cancel_requested or active.timeout_claimed):  # else Pi never ran
+                active.warnings.extend(tools.warnings())
+        finally:
+            self.mcp.forget(tools)  # the address answers 404 from here
+            await web.end()
+
+    def _without_web(self, active: ActiveRun, turn: ServerTurn, context: RunContext) -> tuple[Command, RunContext]:
+        """The turn was made with the web tools, which it can't have any more: it goes on without them, and is told so."""
+
+        size = turn.server.context  # as it was: a turn whose server has another one by now has ended
+        context = replace(context, web=False, system_note=(
+            context.system_note.removesuffix(pi_turn_note(size, True)) + pi_turn_note(size)))
+        active.warnings.append(
+            turn.no_web or "No web access in this turn: it was switched off for this agent while the turn waited")
+        if active.auto_request is not None:
+            files = RoundFiles.of(active.store.rounds_dir(active.key.session_id), active.key.round_n)
+            atomic_write_text(files.system, system_record(active.config, context))
+        command = active.adapter.build_command(active.config, context)
+        check_arguments(command.argv)
+        return command, context
+
     async def _admit_again(
         self, active: ActiveRun, workflow: WorkflowTurn | None, turn: ServerTurn, prepared: Sequence[Path],
     ) -> tuple[ServerTurn, tuple[Path, ...]]:
@@ -1787,29 +1849,36 @@ class RunManager:
         `prepared`: the writable folders the turn was made for."""
 
         store, config = active.store, active.config
-        async with self.locks.project_sessions(active.key.project_id, [config.id]):
-            if active.unwanted.is_set():
-                raise Unwanted
-            writable = store.prepare_session_writable_roots(config.id)
+
+        def check() -> None:
             if workflow is not None:
                 try:
                     workflow.check(store, config)
                 except Exception as exc:  # its own signals; there is a round now, so they end it
                     raise StorageError(str(exc) or f"What this agent may use was changed while {config.name} waited for the "
                                        "model server") from exc
+
+        async with self.locks.project_sessions(active.key.project_id, [config.id]):
+            if active.unwanted.is_set():
+                raise Unwanted
+            writable = store.prepare_session_writable_roots(config.id)
+            check()
             if writable != tuple(prepared):
                 raise StorageError(
                     f"{config.name}: the folders it may write were changed while the turn waited; send it again")
             run = store.require_auto_owner(active.auto_request.auto_id) if active.auto_request is not None else None
             approved, now = config.server_url, await self._server_turn(config, workflow, run, turn)
-            if config.server_url != approved:
-                try:
+            try:
+                if now.web:  # a workflow's agent may have lost it while the test result was read
+                    check()
+                    now = replace(now, web=config.web_access)
+                if config.server_url != approved:
                     store.save_session(config)
                     if run is not None:
                         store.save_auto_run(run)
-                except BaseException:
-                    config.server_url = approved  # saved again when the turn ends
-                    raise
+            except BaseException:
+                config.server_url = approved  # saved again when the turn ends
+                raise
             return now, writable
 
     async def _start_clock(self, active: ActiveRun) -> None:
@@ -1830,12 +1899,15 @@ class RunManager:
             active.store.save_session(active.config)
 
     async def _run_pi(
-        self, active: ActiveRun, turn: ServerTurn, launch: Launch, prompt: str, workspace: Path,
+        self, active: ActiveRun, turn: ServerTurn, launch: Launch, prompt: str, workspace: Path, tools: McpTurn | None = None,
     ) -> int | None:
         active.process = await asyncio.create_subprocess_exec(
             *launch.argv, cwd=workspace, env=launch.env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=self.settings.stdout_line_limit + 1)
         active.waiting = False
+        if tools is not None:
+            process = active.process
+            tools.alive = lambda: process.returncode is None
         self._publish(active, "timeout_extended", str(active.record.timeout.version))  # the page shows the time left now
         if active.unwanted.is_set():  # asked for while the process was being made
             await self._terminate(active)

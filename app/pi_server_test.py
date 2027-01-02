@@ -3,7 +3,7 @@ saved results (design 2026-12-26 revision 5)."""
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 import contextlib
 from dataclasses import asdict, dataclass
 import hashlib
@@ -16,7 +16,8 @@ import shutil
 from typing import Any
 from uuid import uuid4
 
-from app.agents.pi import PiOutcome, PiReader, pi_arguments, writable
+from app.agents.pi import WEB_TOOLS, PiOutcome, PiReader, pi_arguments, writable
+from app.mcp_endpoint import McpService, Tool, request_id_schema
 from app.model_servers import ModelServer, ModelServerError, limits_of, locate, server_ids
 from app.pi_check import Step, sandbox_check
 from app.pi_launch import run_launch
@@ -28,6 +29,8 @@ from app.storage import StorageError, atomic_write_json, utc_now
 
 STEP_SECONDS = 300.0  # a home server may first have to load the model
 STEPS = ("Programs", "Sandbox", "Answer", "Files", "Continue a chat")
+WEB_STEP = "Web tools"  # one more, which only agents with web access need
+WITHOUT_WEB = ". Agents can work, but without web access"
 RECORDS_MAX = 64
 TESTS_FILE = "tests.json"
 FILE_WORK = {"search": {"grep", "find"}, "read": {"read"}, "write": {"write", "edit"}}
@@ -47,12 +50,18 @@ class TestRecord:
 
     @property
     def passed(self) -> bool:
-        return tuple(step.name for step in self.steps) == STEPS and all(step.ok for step in self.steps)
+        steps = self.steps[:-1] if self.steps and self.steps[-1].name == WEB_STEP else self.steps
+        return tuple(step.name for step in steps) == STEPS and all(step.ok for step in steps)
+
+    @property
+    def web(self) -> bool:
+        return self.passed and self.steps[-1].name == WEB_STEP and self.steps[-1].ok
 
 
 async def test_server(home: Path, server: ModelServer, projects: Projects, *, find: Callable[[], PiTools] = find_tools,
-                      seconds: float = STEP_SECONDS) -> TestRecord:
-    """The steps up to the first that fails. `projects` returns the folder of every registered project."""
+                      seconds: float = STEP_SECONDS, mcp: McpService | None = None) -> TestRecord:
+    """The steps up to the first that fails. `projects` returns the folder of every registered project. `mcp` serves
+    the tools of the web step, which is left out without it."""
 
     steps: list[Step] = []
     versions = ""
@@ -61,7 +70,7 @@ async def test_server(home: Path, server: ModelServer, projects: Projects, *, fi
             raise PiUnavailable(PI_NEEDS_MACOS)
         tools = await in_thread(None, find)
         versions = tools.versions
-        async with contextlib.aclosing(_steps(home, tools, server, projects, seconds)) as found:
+        async with contextlib.aclosing(_steps(home, tools, server, projects, seconds, mcp)) as found:
             async for step in found:
                 steps.append(step)
                 if not step.ok:
@@ -71,7 +80,8 @@ async def test_server(home: Path, server: ModelServer, projects: Projects, *, fi
     return TestRecord(server.model, fingerprint(server), versions, system_version(), utc_now(), tuple(steps))
 
 
-async def _steps(home: Path, tools: PiTools, server: ModelServer, projects: Projects, seconds: float) -> AsyncIterator[Step]:
+async def _steps(home: Path, tools: PiTools, server: ModelServer, projects: Projects, seconds: float,
+                 mcp: McpService | None) -> AsyncIterator[Step]:
     # Before anything starts, the sandbox check included: node and srt themselves run without a sandbox.
     await in_thread(None, lambda: check_programs(tools, (home.resolve(), *_roots(projects))))
     yield Step("Programs", not tools.missing, tools.versions if not tools.missing else (
@@ -83,13 +93,14 @@ async def _steps(home: Path, tools: PiTools, server: ModelServer, projects: Proj
     try:
         (workspace / "notes.txt").write_text(f"code word: {word}\n", encoding="utf-8")
 
-        async def ask(prompt: str) -> PiOutcome:
+        async def ask(prompt: str, tools_url: str = "") -> PiOutcome:
             # Both again each time: since the last question a project may have been added, or the name moved.
             target = await locate(server.url, server.private_http)
             reach = Reach(workspace, other_projects=await in_thread(None, _roots, projects))
             launch = await in_thread(
                 Launch.remove, prepare, home.resolve(), tools, server, server.model, limits_of(server), target, reach,
-                pi_arguments(thinking="low", session_id=session_id), session_dir=sessions)
+                pi_arguments(thinking="low", session_id=session_id, web=bool(tools_url)), session_dir=sessions,
+                tools_url=tools_url)
             try:
                 ran = await run_launch(launch, workspace, prompt, seconds)
             finally:
@@ -115,8 +126,46 @@ async def _steps(home: Path, tools: PiTools, server: ModelServer, projects: Proj
         kept = second.error is None and {item for item in _words(second.text) if re.search(r"\d", item)} == {number}
         yield Step("Continue a chat", kept, "The model remembered the first message" if kept else
                    second.error or "The model did not remember the first message")
+        if mcp is not None:
+            yield await _web_step(mcp, ask)
     finally:
         await in_thread(None, shutil.rmtree, root, True)
+
+
+async def _web_step(mcp: McpService, ask: Callable[[str, str], Awaitable[PiOutcome]]) -> Step:
+    """Whether this Pi reaches Delibra's web tools and the model uses them. Neither Exa nor a
+    website is asked: the search and the page are made up here. The model server may be another machine."""
+
+    if not mcp.available:
+        return Step(WEB_STEP, False, "Delibra's tool listener is not running; restart Delibra and test again" + WITHOUT_WEB)
+    word, address, called = secrets.token_hex(4), "https://delibra.example/test", set()
+
+    def tool(name: str, field: str, answer: dict[str, str]) -> Tool:
+        def handler(arguments: dict[str, Any]) -> dict[str, str]:
+            called.add(name)
+            return answer
+
+        return Tool(name, {"web_search": "Search the web.", "web_fetch": "Read a web page as text."}[name],
+                    {"type": "object", "required": ["request_id", field],
+                     "properties": {"request_id": request_id_schema(), field: {"type": "string"}}}, handler, lock=contextlib.nullcontext)
+
+    turn = mcp.register(
+        project_name="test", agent_name="test", project_id="test", session_id="test", round_n=1, lock=contextlib.nullcontext,
+        tools={"web_search": tool("web_search", "query", {"results": f"Title: Test page\nURL: {address}"}),
+               "web_fetch": tool("web_fetch", "url", {"url": address, "text": f"The code word of this page is {word}."})})
+    try:
+        outcome = await ask("Search the web for 'Delibra test page', open the page that is found with your web tools, and reply "
+                            "with the code word on it.", turn.url)
+    except (PiUnavailable, ModelServerError, StorageError, OSError) as exc:  # the steps before have passed, and that stays
+        outcome = PiOutcome(error=str(exc)[:400] or type(exc).__name__)
+    finally:
+        mcp.forget(turn)
+    if outcome.error is None and called == set(WEB_TOOLS) and word in _words(outcome.text):
+        return Step(WEB_STEP, True, "The model searched and opened a page (a made-up one on this Mac)")
+    unused = [name for name in WEB_TOOLS if name not in called]
+    return Step(WEB_STEP, False, (outcome.error or (
+        f"The model did not use {' or '.join(unused)}" if unused else "The model used its web tools, but its answer is wrong"))
+                + WITHOUT_WEB)
 
 
 def _roots(projects: Projects) -> tuple[Path, ...]:

@@ -33,6 +33,7 @@ FEED_CHARS = 256 * 1024
 TOO_LONG = "it is over the 20 MB limit"
 
 _DROPPED = frozenset({"script", "style", "noscript", "template"})
+MENUS = frozenset({"nav", "footer"})  # not "aside": documentation keeps its notes and warnings there
 _HEADINGS = {f"h{level}": "#" * level + " " for level in range(1, 7)}
 _BLOCKS = frozenset(
     "address article aside blockquote body caption center dd details dialog div dl dt fieldset figcaption figure "
@@ -106,23 +107,62 @@ def page_encoding(data: bytes, charset: str | None, *, xhtml: bool = False) -> s
     """As browsers decide: the file's own mark, the header, the page's <meta>, its XML line, then a guess.
     For XHTML the XML line comes first."""
 
-    if data.startswith(codecs.BOM_UTF8):
-        return "utf-8-sig"
-    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        return "utf-16"
-    if charset is not None:
-        return charset
+    if (known := _marked(data) or charset) is not None:
+        return known
     meta = _MetaCharset()
     meta.feed(data[:4096].decode("latin-1"))
+    declared = _xml_charset(data)
+    return _named_or_guessed(data, declared or meta.found if xhtml else meta.found or declared)
+
+
+def decode_text(data: bytes, charset: str | None, *, kind: str, end: Deadline) -> str:
+    """A text that is no web page: a <meta> in it is only something it quotes, and so is an XML line unless it is XML.
+    `kind`: its media type. Blocking: each byte that can't be read may take a call of `_as_browsers`."""
+
+    encoding = _marked(data) or charset
+    if encoding is None and kind.endswith(("/xml", "+xml")) and (named := _xml_charset(data)) is not None:
+        encoding = _named_or_guessed(data, named)
+    if encoding is None:  # JSON is always UTF-8
+        encoding = "utf-8" if kind.endswith(("/json", "+json")) or _mostly_utf8(data) else "cp1252"
+    decoder, made = codecs.getincrementaldecoder(encoding)(_unreadable(encoding)), []
+    for at in range(0, len(data), FEED_CHARS):
+        made.append(decoder.decode(data[at:at + FEED_CHARS]))
+        _in_time(end)
+    return "".join((*made, decoder.decode(b"", True)))
+
+
+def _mostly_utf8(data: bytes) -> bool:
+    """A few damaged bytes do not make it another encoding, which would garble every other letter."""
+
+    read = data.decode("utf-8", "ignore")
+    return data.decode("utf-8", "replace").count("\ufffd") <= len(read) - len(read.encode("ascii", "ignore"))
+
+
+def _marked(data: bytes) -> str | None:
+    if data.startswith(codecs.BOM_UTF8):
+        return "utf-8-sig"
+    return "utf-16" if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else None
+
+
+def _xml_charset(data: bytes) -> str | None:
     line = _XML_ENCODING.match(data[:1024])
-    declared = known_charset(line[1].decode("ascii")) if line is not None else None
-    if (named := declared or meta.found if xhtml else meta.found or declared) is not None:
+    return known_charset(line[1].decode("ascii")) if line is not None else None
+
+
+def _named_or_guessed(data: bytes, named: str | None) -> str:
+    if named is not None:
         return "utf-8" if named.startswith("utf-16") else named  # it was read as ASCII, so it is not UTF-16
     try:
         data.decode("utf-8")
     except UnicodeDecodeError:
         return "cp1252"
     return "utf-8"
+
+
+def _unreadable(encoding: str) -> str:
+    """What the decoder does with bytes it does not know."""
+
+    return "delibra-as-browsers" if encoding in _LACKING else "replace"
 
 
 def _one_space(text: str) -> str:
@@ -241,8 +281,9 @@ class _Reader(HTMLParser):
     # Raw text up to its end tag, as in browsers that run scripts: bad markup in it ends there too.
     CDATA_CONTENT_ELEMENTS = (*HTMLParser.CDATA_CONTENT_ELEMENTS, "noscript", "iframe")
 
-    def __init__(self, url: str, *, end: float, xhtml: bool) -> None:
+    def __init__(self, url: str, *, end: Deadline, xhtml: bool, skip: frozenset[str] = frozenset()) -> None:
         super().__init__(convert_charrefs=True)
+        self.skip = skip  # parts of the page to leave out
         self.end, self.xhtml = end, xhtml
         self.base, self.based = _plain_base(url), False
         # Both ways it can come out of `_resolve`, which may drop an empty part of it.
@@ -418,6 +459,12 @@ class _Reader(HTMLParser):
         if tag in _DROPPED:
             if tag != "template" or given.get("shadowrootmode") != "open":  # the inside of a web component is text
                 self.dropped.append(tag)
+        elif tag in self.skip:
+            if self.code is not None:  # the text before it and after it stay apart
+                self._code_line(tag)
+            else:
+                self._flush()
+            self.dropped.append(tag)
         elif tag == "base":
             if not self.based and "href" in given:  # an empty one counts too
                 self.based = True
@@ -620,12 +667,22 @@ class _Reader(HTMLParser):
         self._flush()
 
 
-def _in_time(end: float) -> None:
-    if time.monotonic() > end:
+class Deadline:
+    """When the work on a page has to end. It works in a thread, which only it can stop."""
+
+    def __init__(self, seconds: float) -> None:
+        self.at = time.monotonic() + seconds
+
+    def stop(self) -> None:
+        self.at = 0.0
+
+
+def _in_time(end: Deadline) -> None:
+    if time.monotonic() > end.at:
         raise FetchError("it took too long")
 
 
-def _pieces(reader: _Reader, data: bytes, encoding: str, end: float) -> Iterator[bytes]:
+def _pieces(reader: _Reader, data: bytes, encoding: str, end: Deadline) -> Iterator[bytes]:
     written = 0
 
     def piece() -> bytes:
@@ -637,7 +694,7 @@ def _pieces(reader: _Reader, data: bytes, encoding: str, end: float) -> Iterator
             raise FetchError(TOO_LONG)
         return made
 
-    decoder = codecs.getincrementaldecoder(encoding)("delibra-as-browsers" if encoding in _LACKING else "replace")
+    decoder = codecs.getincrementaldecoder(encoding)(_unreadable(encoding))
     for at in range(0, len(data), FEED_CHARS):
         reader.feed(_MARKS.sub("", decoder.decode(data[at:at + FEED_CHARS])))
         if _too_large(reader.rawdata, in_tag=reader.cdata_elem is None):
@@ -647,6 +704,21 @@ def _pieces(reader: _Reader, data: bytes, encoding: str, end: float) -> Iterator
     reader.feed(decoder.decode(b"", True))
     reader.finish()
     yield piece()
+
+
+def read_text(data: bytes, url: str, *, charset: str | None, xhtml: bool, end: Deadline) -> str:
+    """The page's text for an agent, without its menus and footer. Blocking."""
+
+    encoding = page_encoding(data, charset, xhtml=xhtml)
+
+    def text(skip: frozenset[str]) -> tuple[str, bool]:
+        reader = _Reader(url, end=end, xhtml=xhtml, skip=skip)
+        made = b"".join(_pieces(reader, data, encoding, end)).decode("utf-8").strip()
+        # A part that was never closed would hide the rest of the page, and some pages are nothing but links.
+        return made, not reader.dropped and reader.chars >= 200
+
+    made, whole = text(MENUS)
+    return made if whole else text(frozenset())[0]
 
 
 @dataclass(frozen=True)
@@ -668,7 +740,7 @@ def publish_text(project_root: Path, source: str, data: bytes, url: str, request
     folder, _, leaf = source.rpartition("/")
     stem = leaf[: -len(PurePosixPath(leaf).suffix)] if PurePosixPath(leaf).suffix.lower() in (".html", ".htm") else leaf
     stem = safe_name(stem, max_chars=DOWNLOAD_NAME_MAX_CHARS - len(".text.md"))
-    end = time.monotonic() + TEXT_SECONDS
+    end = Deadline(TEXT_SECONDS)
     reader = _Reader(url, end=end, xhtml=xhtml)
     # A name of its own: _PartFile removes a file that already has the part's name.
     with _PartFile(project_root, folder, f"{stem}.text.md", f"{request_id}-{uuid4().hex}") as part:

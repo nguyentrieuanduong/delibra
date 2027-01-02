@@ -1,4 +1,4 @@
-{% from "_path_picker_macros.html" import code_execution_field, writable_roots_field %}
+{% from "_path_picker_macros.html" import code_execution_field, web_access_field, writable_roots_field %}
 {% from "_form_macros.html" import agent_options, effort_options, takes_effect %}
 <section aria-labelledby="agents-heading">
   <h2 id="agents-heading">Sessions</h2>
@@ -33,6 +33,7 @@
       {{ writable_roots_field("Additional writable roots", c.get('writable_roots', ''), coding_local,
                               c.get('create_missing_writable_roots'), "new-session-writable-roots",
                               project_url(project.name, "/browse")) }}
+      {{ web_access_field(c.get('web_access') == 'true', c_agent) }}
       {{ code_execution_field(c.get('code_execution') == 'true', coding_local, none) }}
       <button type="submit">Create session</button>
     </form>
@@ -78,6 +79,7 @@
               {{ writable_roots_field("Additional writable roots", e.get('writable_roots', session.writable_roots|join('\n')), coding_local,
                                       e.get('create_missing_writable_roots') if 'create_missing_writable_roots' in e else session.create_missing_writable_roots,
                                       "session-writable-roots-" ~ session.id, project_url(project.name, "/browse")) }}
+              {% if session.agent == "pi" or not session.rounds %}{{ web_access_field(e.get('web_access') == 'true' if 'web_access' in e else session.web_access, e_agent) }}{% endif %}
               {% if session.agent == "pi" and session.rounds %}<p class="hint">Pi agents have no shell yet, so code execution is not offered.</p>{% else %}
               {{ code_execution_field(e.get('code_execution') == 'true' if 'code_execution' in e else session.code_execution,
                                       coding_local, code_reason) }}{% endif %}

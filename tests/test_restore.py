@@ -182,6 +182,20 @@ def test_a_history_restore_keeps_a_pi_agent_on_its_model_server(store: ProjectSt
     assert store.load_session(ALPHA).server_url == "http://127.0.0.1:9/v1"
 
 
+def test_web_access_is_a_setting_that_history_keeps_and_a_full_restore_names(store: ProjectStore) -> None:
+    def switch(on: bool) -> None:
+        session = store.load_session(ALPHA)
+        session.agent, session.web_access = "pi", on
+        store.save_session(session)
+
+    switch(True)
+    archive = clear_project(store, "history", view_limit=1000)
+    switch(False)
+    assert "Alpha: web access on" in restore.preview(store, archive.name, "agents").permissions
+    run(store, archive.name, "history")
+    assert store.load_session(ALPHA).web_access is False
+
+
 def test_undo_after_an_agent_known_only_by_its_recovery_copy(store: ProjectStore) -> None:
     session = store.load_session(ALPHA)
     session.code_execution = True

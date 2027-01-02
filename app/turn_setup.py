@@ -136,6 +136,8 @@ def new_round(
     warnings += [*coding_warnings, *plan.docker_warnings]
     if plan.channel.warning:
         warnings.append(plan.channel.warning)
+    if plan.server is not None and plan.server.no_web:
+        warnings.append(plan.server.no_web)
     return RoundRecord(
         n=round_n,
         status="running",

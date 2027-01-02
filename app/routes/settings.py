@@ -45,6 +45,7 @@ from app.coding import (
     skill_layout,
 )
 from app.config import (
+    WEB_PAGES_FIRST,
     GUIDANCE_PRESET_FILES_MAX,
     GUIDANCE_PRESET_SKILLS_MAX,
     GUIDANCE_PRESET_MAX,
@@ -56,7 +57,9 @@ from app.config import (
     read_config_file,
     read_converter_device,
     read_longest_conversion_minutes,
+    read_web_pages_first,
     save_request_channels,
+    save_web_pages_first,
     save_converter_device,
     save_longest_conversion_minutes,
     save_workflow_pools,
@@ -354,6 +357,8 @@ def _settings_page(
             **(_browser_context(request) if tab == "access" else {}),
             **(_notifications_context(request) if tab == "notifications" else {}),
             "docker_orphans": _docker_orphans(request) if tab == "agents" else [],
+            "web_pages_choices": WEB_PAGES_FIRST,
+            "web_pages_first": read_web_pages_first(request.app.state.settings.home) if tab == "agents" else "direct",
             "request_channel_rows": (
                 _request_channel_rows(request.app.state.settings.home, request_channel_typed)
                 if tab == "agents" else []
@@ -891,6 +896,21 @@ async def save_request_channel_settings(request: Request):
                 request_channel_typed=typed,
             )
     return RedirectResponse("/settings/agents", status_code=303)
+
+
+@router.post("/settings/web-pages")
+async def save_web_pages_order(request: Request):
+    _require_local(request)
+    first = str((await request.form()).get("first", ""))
+    async with request.app.state.global_settings_lock:
+        settings = request.app.state.settings
+        try:
+            await asyncio.to_thread(save_web_pages_first, settings.home, first)
+        except (ValueError, StorageError, OSError) as exc:
+            return _settings_page(
+                request, "agents", None, settings.allowed_clients, settings.allowed_hosts,
+                error=f"Nothing was saved: {_sentence(str(exc))}", status_code=422)
+    return RedirectResponse("/settings/agents#web-pages-heading", status_code=303)
 
 
 @router.post("/settings/workflow-pools")

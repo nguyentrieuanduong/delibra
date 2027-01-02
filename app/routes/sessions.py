@@ -190,11 +190,12 @@ async def create_session(
     writable_roots: str = Form(""),
     create_missing_writable_roots: bool = Form(False),
     code_execution: bool = Form(False),
+    web_access: bool = Form(False),
     # Only "settings" changes the redirect (to the Agents tab); anything else is ignored.
     return_to: str = Form(""),
 ):
     typed = {
-        "form": "create", "name": name, "agent": agent, "model": model, "effort": effort,
+        "form": "create", "web_access": "true" if web_access else "", "name": name, "agent": agent, "model": model, "effort": effort,
         "role_instructions": role_instructions,
     } | _typed_roots(request, writable_roots, create_missing_writable_roots) | (
         {"code_execution": "true" if code_execution else ""} if is_loopback_client(request) else {}
@@ -203,7 +204,7 @@ async def create_session(
         return await _on_agents_tab(request, project_id, return_to, typed, _refused(refusal))
     return await _on_agents_tab(request, project_id, return_to, typed, _create_session(
         request, project_id, name, agent, model, effort, role_instructions,
-        writable_roots, create_missing_writable_roots, return_to, code_execution,
+        writable_roots, create_missing_writable_roots, return_to, code_execution, web_access,
     ))
 
 
@@ -219,6 +220,7 @@ async def _create_session(
     create_missing_writable_roots: bool,
     return_to: str,
     code_execution: bool,
+    web_access: bool,
 ):
     if (writable_roots.strip() or create_missing_writable_roots) and not is_loopback_client(request):
         _refuse_agent_roots()
@@ -263,6 +265,7 @@ async def _create_session(
             create_missing_writable_roots=create_missing_writable_roots,
             code_execution=code_execution,
             server=server,
+            web_access=web_access and agent == "pi",  # the others have web tools of their own
         )
         store.create_session(config)
     if request.headers.get("HX-Request") == "true":
@@ -302,6 +305,7 @@ async def edit_session(
     create_missing_writable_roots: bool = Form(False),
     # Read only with the roots box it sits under, like the create-missing tick.
     code_execution: bool = Form(False),
+    web_access: bool = Form(False),
     return_to: str = Form(""),
     selected_agent: str | None = Query(None, alias="agent"),
 ):
@@ -316,6 +320,10 @@ async def edit_session(
         typed |= _typed_roots(request, str(sent["writable_roots"]), create_missing_writable_roots)
         if is_loopback_client(request):
             typed["code_execution"] = "true" if code_execution else ""
+    # An unticked box sends nothing, so the form says that it has one.
+    wanted_web = web_access if {"web_access", "web_access_shown"} & sent.keys() else None
+    if wanted_web is not None:
+        typed["web_access"] = "true" if wanted_web else ""
     if "model" in sent:
         model = str(sent["model"])  # an emptied box is a choice: the CLI default (review round 1)
     # An unticked box sends nothing: only a form with the roots box decides it.
@@ -330,7 +338,7 @@ async def edit_session(
     return await _on_agents_tab(request, project_id, return_to, typed, _edit_session(
         request, project_id, session_id, name, agent, model, effort, role_instructions,
         writable_roots, create_missing_writable_roots, return_to, selected_agent,
-        wanted_code, refuse_code="code_execution" in sent and not is_loopback_client(request),
+        wanted_code, refuse_code="code_execution" in sent and not is_loopback_client(request), web_access=wanted_web,
     ))
 
 
@@ -360,6 +368,7 @@ async def _edit_session(
     code_execution: bool | None = None,
     *,
     refuse_code: bool = False,
+    web_access: bool | None = None,
 ):
     if writable_roots is None:
         submitted_form = await request.form()
@@ -470,6 +479,9 @@ async def _edit_session(
             config.cli_session_id = None
         if config.agent == "pi" and (config.code_execution if code_execution is None else code_execution):
             raise ConflictError(PI_NO_SHELL)
+        # Pi gets its tools and rules anew on every turn, so its chat goes on.
+        had_web = config.web_access
+        config.web_access = config.agent == "pi" and (config.web_access if web_access is None else web_access)
         code_changed = code_execution is not None and code_execution != config.code_execution
         if code_changed:
             # The tools and sandbox change, so the next reply starts a fresh
@@ -477,7 +489,7 @@ async def _edit_session(
             config.code_execution = code_execution
             config.cli_session_id = None
             config.context_observation = None
-        store.save_session(config, replace_recovery=writable_roots_changed or code_changed)
+        store.save_session(config, replace_recovery=writable_roots_changed or code_changed or had_web and not config.web_access)
     if request.headers.get("HX-Request") == "true":
         return sidebar_response(
             request,

@@ -576,6 +576,8 @@ def _agent_permissions(session: SessionConfig) -> list[str]:
     found = []
     if session.server_url:
         found.append(f"{session.name}: sends its work to {session.server_url}")
+    if session.web_access:
+        found.append(f"{session.name}: web access on")
     if session.code_execution:
         found.append(f"{session.name}: code execution on")
     for label, values in (("may write to", session.writable_roots), ("approved paths", session.code_grants),
@@ -808,7 +810,7 @@ def _merge(store: ProjectStore, staged: ProjectStore, level: str) -> None:
         session.round_floor = max(session.round_floor, rounds, store.allocate_round(now.id) - 1 if now is not None else 0)
         if now is not None:
             if level == "history":
-                for name in ("model", "effort", "role_instructions", "writable_roots",
+                for name in ("model", "effort", "role_instructions", "web_access", "writable_roots",
                              "create_missing_writable_roots", "code_execution", "code_grants", "code_hosts"):
                     setattr(session, name, getattr(now, name))
         session.cli_session_id = session.cli_session_channel = None

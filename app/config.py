@@ -272,6 +272,24 @@ def save_request_channels(home: Path, channels: dict[str, str]) -> None:
     _save_setting(home, REQUEST_CHANNELS_KEY, dict(channels), _request_channels_ok, REQUEST_CHANNELS_REFUSED)
 
 
+# Who reads a web page first for a Pi agent; the other one is asked when that fails (PW, user 2027-01-01).
+WEB_PAGES_KEY = "web_pages_first"
+WEB_PAGES_FIRST = {"direct": "This Mac first, then Exa", "exa": "Exa first, then this Mac"}
+WEB_PAGES_REFUSED = "choose who reads web pages first: this Mac or Exa"
+
+
+def _web_pages_ok(value: object) -> bool:
+    return isinstance(value, str) and value in WEB_PAGES_FIRST
+
+
+def read_web_pages_first(home: Path) -> str:
+    return _read_setting(home, WEB_PAGES_KEY, _web_pages_ok, "direct")
+
+
+def save_web_pages_first(home: Path, first: object) -> None:
+    _save_setting(home, WEB_PAGES_KEY, first, _web_pages_ok, WEB_PAGES_REFUSED)
+
+
 # The converter's memory cap (U3 A2.2, user decision M4): config.json only, no Settings field.
 # Measured peaks with batches of 1 stay under the default (AGENTS.md "Known figures").
 CONVERTER_MEMORY_KEY = "converter_memory_limit_gib"

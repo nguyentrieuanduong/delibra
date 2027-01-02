@@ -17,6 +17,17 @@
   </section>
 </form>
 {% include "_model_servers.html" %}
+<form method="post" action="/settings/web-pages" class="global-settings">
+  <section aria-labelledby="web-pages-heading">
+    <h2 id="web-pages-heading">Web pages for Pi</h2>
+    {{ takes_effect("now") }}
+    <p class="hint">Who reads a page for Pi agents with web access. The second is asked when the first can't read it or finds under 200 characters of text, blanks not counted. So with this Mac first, Exa gets the addresses of such pages; with Exa first, it gets every address. This Mac reads the page as it is now. Exa can read some pages that refuse this Mac, such as Medium, but gives a stored copy that may be weeks old. Searches always go to Exa.</p>
+    <label>Order
+      <select name="first">{% for value, label in web_pages_choices.items() %}<option value="{{ value }}"{% if value == web_pages_first %} selected{% endif %}>{{ label }}</option>{% endfor %}</select>
+    </label>
+    <button type="submit">Save order</button>
+  </section>
+</form>
 <form method="post" action="/settings/request-channels" class="global-settings">
   <section aria-labelledby="request-channel-heading">
     <h2 id="request-channel-heading">Request channel</h2>

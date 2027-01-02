@@ -1185,7 +1185,7 @@ def settle_restored(staged: ProjectStore, live: ProjectStore) -> None:
         session.status = "idle"
         # It never runs again, so it needs no access. The archive's lists are not even checked here,
         # and one that cannot be read would stop the user from removing the agent's own grants.
-        session.code_execution = session.create_missing_writable_roots = False
+        session.code_execution = session.create_missing_writable_roots = session.web_access = False
         session.code_grants, session.code_hosts, session.writable_roots = [], [], []
         staged.save_session(session, replace_recovery=True, grants=True)
     if files.root.is_dir() or current.root.is_dir():
